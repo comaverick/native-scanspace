@@ -31,21 +31,43 @@ jobs:
 
       - name: Build unsigned Release iOS app
         working-directory: ios
+        shell: bash
         run: |
           WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)
           echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+          set +e
           xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            build
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build > xcodebuild.log 2>&1
+          STATUS=$?
+          set -e
+          if [ $STATUS -ne 0 ]; then
+            echo "================ XCODEBUILD ERRORS ================"
+            grep -n -C 2 -E "error:|fatal error:|BUILD FAILED|The following build commands failed|Undefined symbols|ld:" xcodebuild.log | tail -n 120 || tail -n 80 xcodebuild.log
+            echo "================ END ERRORS (exit $STATUS) ================"
+            exit $STATUS
+          fi
+          echo "xcodebuild succeeded cleanly!"
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-error-log
+          path: ios/xcodebuild.log
+          retention-days: 7
 
       - name: Package unsigned IPA
         working-directory: ios

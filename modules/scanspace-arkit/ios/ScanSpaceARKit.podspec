@@ -16,6 +16,7 @@ Pod::Spec.new do |s|
 
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
+    'SWIFT_VERSION' => '5.0',
     'SWIFT_COMPILATION_MODE' => 'wholemodule'
   }
 

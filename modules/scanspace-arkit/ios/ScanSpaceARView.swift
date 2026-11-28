@@ -315,7 +315,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.session.delegateQueue = DispatchQueue.main
     sceneView.automaticallyUpdatesLighting = true
     sceneView.antialiasingMode = .multisampling4X
-    sceneView.debugOptions = [.showFeaturePoints]
+    sceneView.debugOptions = [ARSCNDebugOptions.showFeaturePoints]
     addSubview(sceneView)
     arSceneView = sceneView
 
@@ -1112,7 +1112,7 @@ final class RoomPlanBridgeDelegate: NSObject, RoomCaptureViewDelegate {
   func encode(with coder: NSCoder) {}
   required init?(coder: NSCoder) { return nil }
 
-  func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
+  func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: (any Error)?) -> Bool {
     if let error = error {
       onFailure(error.localizedDescription)
       return false
@@ -1120,7 +1120,7 @@ final class RoomPlanBridgeDelegate: NSObject, RoomCaptureViewDelegate {
     return true
   }
 
-  func captureView(didPresent processedResult: CapturedRoom, error: Error?) {
+  func captureView(didPresent processedResult: CapturedRoom, error: (any Error)?) {
     if let error = error {
       onFailure(error.localizedDescription)
       return

@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "jsx": "react-native",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@/assets/*": ["./assets/*"],
+      "@/modules/*": ["./modules/*"]
+    }
+  },
+  "exclude": ["node_modules", "dist", ".expo"]
+}

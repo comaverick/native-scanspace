@@ -1,0 +1,956 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { GLView } from 'expo-gl';
+import { Ionicons } from '@expo/vector-icons';
+import * as THREE from 'three';
+import { Radii } from '@/constants/theme';
+import { useShopTheme } from '@/hooks/use-shop-theme';
+import { distance, placementValid, roomCenter, signedArea, walkable } from '../core/domain';
+import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
+
+function createExpoRenderer(gl) {
+  const width = gl.drawingBufferWidth || 1;
+  const height = gl.drawingBufferHeight || 1;
+  const canvasShim = {
+    width,
+    height,
+    clientWidth: width,
+    clientHeight: height,
+    style: {},
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  const renderer = new THREE.WebGLRenderer({
+    canvas: canvasShim,
+    context: gl,
+    antialias: true,
+    alpha: false
+  });
+  renderer.setSize(width, height, false);
+  renderer.setPixelRatio(1);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.08;
+  return renderer;
+}
+
+function buildWallGeometry(wall, flip) {
+  const length = distance(wall.start, wall.end);
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.lineTo(length, 0);
+  shape.lineTo(length, wall.height);
+  shape.lineTo(0, wall.height);
+  shape.closePath();
+  wall.openings.forEach(o => {
+    const hole = new THREE.Path();
+    hole.moveTo(o.offset, o.bottom);
+    hole.lineTo(o.offset, o.bottom + o.height);
+    hole.lineTo(o.offset + o.width, o.bottom + o.height);
+    hole.lineTo(o.offset + o.width, o.bottom);
+    hole.closePath();
+    shape.holes.push(hole);
+  });
+  const geo = new THREE.ShapeGeometry(shape);
+  if (flip && geo.index) {
+    const idx = geo.index;
+    for (let i = 0; i < idx.count; i += 3) {
+      const a = idx.getX(i);
+      idx.setX(i, idx.getX(i + 2));
+      idx.setX(i + 2, a);
+    }
+    geo.computeVertexNormals();
+  }
+  return geo;
+}
+
+function buildFurnitureGroup(item, isSelected) {
+  const group = new THREE.Group();
+  group.position.set(item.position.x, item.position.y, item.position.z);
+  group.rotation.set(0, item.rotation, 0);
+  group.userData = {
+    selectId: item.id,
+    isObject: true
+  };
+  const {
+    width: w,
+    height: h,
+    depth: d
+  } = item.dimensions;
+  const baseColor = new THREE.Color(item.color || '#ad8563');
+  const darkColor = baseColor.clone().multiplyScalar(0.76);
+  const mainMat = new THREE.MeshStandardMaterial({
+    color: baseColor,
+    roughness: 0.82,
+    metalness: 0.04
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: darkColor,
+    roughness: 0.72,
+    metalness: 0.08
+  });
+  const lowerName = item.name.toLowerCase();
+  const addPart = (geo, mat, x, y, z) => {
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(x, y, z);
+    mesh.userData = {
+      selectId: item.id,
+      isObject: true
+    };
+    group.add(mesh);
+  };
+  if (lowerName.includes('sofa')) {
+    // Base + seat + backrest + 2 armrests
+    addPart(new THREE.BoxGeometry(w, h * 0.46, d), mainMat, 0, h * 0.23, 0);
+    addPart(new THREE.BoxGeometry(w, h * 0.54, d * 0.24), trimMat, 0, h * 0.73, -d * 0.38);
+    addPart(new THREE.BoxGeometry(w * 0.1, h * 0.3, d * 0.85), trimMat, -w * 0.45, h * 0.58, d * 0.05);
+    addPart(new THREE.BoxGeometry(w * 0.1, h * 0.3, d * 0.85), trimMat, w * 0.45, h * 0.58, d * 0.05);
+  } else if (lowerName.includes('table') || lowerName.includes('workbench')) {
+    const topThick = Math.min(0.06, h * 0.14);
+    const legH = h - topThick;
+    const legW = Math.min(0.06, w * 0.08, d * 0.1);
+    addPart(new THREE.BoxGeometry(w, topThick, d), mainMat, 0, h - topThick / 2, 0);
+    const ox = w / 2 - legW;
+    const oz = d / 2 - legW;
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        addPart(new THREE.BoxGeometry(legW, legH, legW), trimMat, sx * ox, legH / 2, sz * oz);
+      }
+    }
+  } else if (lowerName.includes('rack') || lowerName.includes('shelv')) {
+    const post = 0.04;
+    const ox = w / 2 - post / 2;
+    const oz = d / 2 - post / 2;
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        addPart(new THREE.BoxGeometry(post, h, post), trimMat, sx * ox, h / 2, sz * oz);
+      }
+    }
+    for (let s = 0; s < 5; s++) {
+      const y = 0.08 + s * (h - 0.12) / 4;
+      addPart(new THREE.BoxGeometry(w, 0.03, d), mainMat, 0, y, 0);
+    }
+  } else {
+    // Cabinet / sideboard / generic fixture
+    addPart(new THREE.BoxGeometry(w, h * 0.92, d), mainMat, 0, h * 0.54, 0);
+    addPart(new THREE.BoxGeometry(w * 0.92, h * 0.08, d * 0.9), trimMat, 0, h * 0.04, 0);
+  }
+  if (isSelected) {
+    const pad = new THREE.Mesh(new THREE.PlaneGeometry(w + 0.14, d + 0.14), new THREE.MeshBasicMaterial({
+      color: '#e96b32',
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide
+    }));
+    pad.rotation.x = -Math.PI / 2;
+    pad.position.y = 0.015;
+    group.add(pad);
+  }
+  return group;
+}
+
+function disposeObject3D(root) {
+  root.traverse(node => {
+    const mesh = node;
+    if (mesh.geometry) mesh.geometry.dispose();
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    mats.filter(Boolean).forEach(m => {
+      const std = m;
+      if (std.map && !std.userData?.sharedMap) std.map.dispose();
+      m.dispose();
+    });
+  });
+}
+
+export function RoomViewport3D({
+  room,
+  mode,
+  selected,
+  before,
+  snap,
+  snapWall,
+  onSelect,
+  onModeChange,
+  onToggleBefore,
+  onMoveObject
+}) {
+  const {
+    colors,
+    isDark
+  } = useShopTheme();
+  const [size, setSize] = useState({
+    width: 340,
+    height: 284
+  });
+  const [glError, setGlError] = useState(false);
+  const [pbrVersion, setPbrVersion] = useState(0);
+  const center = useMemo(() => {
+    const poly = room.floorPolygon;
+    return {
+      x: poly.reduce((s, p) => s + p.x, 0) / poly.length,
+      z: poly.reduce((s, p) => s + p.z, 0) / poly.length
+    };
+  }, [room.floorPolygon]);
+  const roomExtent = useMemo(() => {
+    const maxR = Math.max(...room.floorPolygon.map(p => Math.hypot(p.x - center.x, p.z - center.z)), 2.2);
+    return maxR * 2;
+  }, [room.floorPolygon, center]);
+  const defaultFpStart = useMemo(() => roomCenter(room), [room]);
+
+  // Mutable Three.js scene references (accessed only inside GL lifecycle & gesture handlers)
+  const glRef = useRef(null);
+  const rendererRef = useRef(null);
+  const sceneRef = useRef(null);
+  const roomGroupRef = useRef(null);
+  const perspCamRef = useRef(null);
+  const orthoCamRef = useRef(null);
+  const rafRef = useRef(null);
+  const wallCutawayEntriesRef = useRef([]);
+  const pbrMapsRef = useRef({});
+
+  // Camera state refs for 60fps loop without triggering React rerenders on every drag pixel
+  const cameraStateRef = useRef({
+    orbitYaw: 0.72,
+    orbitPitch: 0.56,
+    orbitDist: 1.0,
+    fpX: defaultFpStart.x,
+    fpZ: defaultFpStart.z,
+    fpYaw: 0.4,
+    fpPitch: -0.08,
+    orthoZoom: 1.0,
+    mode: mode,
+    centerX: center.x,
+    centerZ: center.z,
+    extent: roomExtent,
+    ceilingHeight: room.ceilingHeight,
+    isDark
+  });
+
+  // Gesture tracking ref
+  const gestureRef = useRef({
+    startX: 0,
+    startY: 0,
+    moved: false,
+    startYaw: 0,
+    startPitch: 0,
+    dragObjectId: null,
+    dragObjectMesh: null,
+    dragOffsetX: 0,
+    dragOffsetZ: 0,
+    latestPos: null
+  });
+  const [contextReady, setContextReady] = useState(0);
+
+  // Sync scalar props into camera ref via effect (React Compiler safe)
+  useEffect(() => {
+    const cam = cameraStateRef.current;
+    cam.mode = mode;
+    cam.centerX = center.x;
+    cam.centerZ = center.z;
+    cam.extent = roomExtent;
+    cam.ceilingHeight = room.ceilingHeight;
+    cam.isDark = isDark;
+    if (!walkable({
+      x: cam.fpX,
+      z: cam.fpZ
+    }, room)) {
+      cam.fpX = defaultFpStart.x;
+      cam.fpZ = defaultFpStart.z;
+    }
+    if (sceneRef.current) {
+      sceneRef.current.background = new THREE.Color(isDark ? '#1a2022' : '#edf0ef');
+    }
+  }, [mode, center, roomExtent, room, defaultFpStart, isDark]);
+
+  // Preload 1K PBR wood & stone flooring textures asynchronously
+  useEffect(() => {
+    let active = true;
+    void Promise.all([loadPbrFloorMaps('wood'), loadPbrFloorMaps('tile')]).then(([wood, tile]) => {
+      if (!active) return;
+      let updated = false;
+      if (wood) {
+        pbrMapsRef.current.wood = wood;
+        updated = true;
+      }
+      if (tile) {
+        pbrMapsRef.current.tile = tile;
+        updated = true;
+      }
+      if (updated) setPbrVersion(v => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Rebuild Three.js room meshes whenever room, selection, mode, or loaded PBR textures change
+  useEffect(() => {
+    const roomGroup = roomGroupRef.current;
+    if (!roomGroup) return;
+    while (roomGroup.children.length > 0) {
+      const child = roomGroup.children[0];
+      roomGroup.remove(child);
+      disposeObject3D(child);
+    }
+    wallCutawayEntriesRef.current = [];
+
+    // 1. Floor polygon
+    const floorShape = new THREE.Shape();
+    room.floorPolygon.forEach((p, idx) => idx === 0 ? floorShape.moveTo(p.x, -p.z) : floorShape.lineTo(p.x, -p.z));
+    floorShape.closePath();
+    const floorGeo = new THREE.ShapeGeometry(floorShape);
+    const floorKind = room.floorMaterial.kind;
+    const pbrKey = floorKind === 'tile' ? 'tile' : floorKind === 'wood' || floorKind === 'vinyl' ? 'wood' : null;
+    const pbrSet = pbrKey ? pbrMapsRef.current[pbrKey] : undefined;
+    let floorMat;
+    if (pbrSet && pbrKey) {
+      const metres = pbrKey === 'wood' ? 1.7 : 2.4;
+      const rot = (room.floorMaterial.rotation || 0) * Math.PI / 180 + (pbrKey === 'wood' ? Math.PI / 2 : 0);
+      [pbrSet.diff, pbrSet.normal, pbrSet.roughness].forEach(tex => {
+        tex.center.set(0.5, 0.5);
+        tex.repeat.set(1 / metres, 1 / metres);
+        tex.rotation = rot;
+      });
+      floorMat = new THREE.MeshStandardMaterial({
+        color: computeFloorTintColor(room.floorMaterial.color, pbrKey),
+        map: pbrSet.diff,
+        normalMap: pbrSet.normal,
+        normalScale: new THREE.Vector2(floorKind === 'vinyl' ? 0.14 : 0.34, floorKind === 'vinyl' ? 0.14 : 0.34),
+        roughnessMap: pbrSet.roughness,
+        roughness: floorKind === 'tile' ? 0.72 : 0.88,
+        metalness: 0
+      });
+      floorMat.userData = {
+        sharedMap: true
+      };
+    } else {
+      const floorTex = createProceduralSurfaceTexture(room.floorMaterial);
+      floorMat = new THREE.MeshStandardMaterial({
+        map: floorTex,
+        roughness: floorKind === 'tile' ? 0.65 : 0.9,
+        metalness: 0
+      });
+    }
+    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+    floorMesh.rotation.x = -Math.PI / 2;
+    floorMesh.userData = {
+      selectId: 'floor'
+    };
+    roomGroup.add(floorMesh);
+    if (selected === 'floor') {
+      const floorEdges = new THREE.LineSegments(new THREE.EdgesGeometry(floorGeo), new THREE.LineBasicMaterial({
+        color: '#e96b32'
+      }));
+      floorEdges.rotation.x = -Math.PI / 2;
+      floorEdges.position.y = 0.015;
+      roomGroup.add(floorEdges);
+    }
+
+    // Subtle ground plane outside room
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({
+      color: isDark ? '#1e2427' : '#e3e8e6',
+      roughness: 1
+    }));
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -0.04;
+    roomGroup.add(ground);
+
+    // Optional ceiling in Walk-Inside mode
+    if (mode === 'first') {
+      const ceilGeo = floorGeo.clone();
+      if (ceilGeo.index) {
+        const idx = ceilGeo.index;
+        for (let i = 0; i < idx.count; i += 3) {
+          const a = idx.getX(i);
+          idx.setX(i, idx.getX(i + 2));
+          idx.setX(i + 2, a);
+        }
+        ceilGeo.computeVertexNormals();
+      }
+      const ceilMesh = new THREE.Mesh(ceilGeo, new THREE.MeshStandardMaterial({
+        color: room.ceilingMaterial.color || '#f4f2ee',
+        roughness: 0.95
+      }));
+      ceilMesh.rotation.x = -Math.PI / 2;
+      ceilMesh.position.y = room.ceilingHeight;
+      roomGroup.add(ceilMesh);
+    }
+
+    // 2. Walls with real cutout doors & windows
+    const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
+    const flip = polySign < 0;
+    room.walls.forEach(wall => {
+      const wallGroup = new THREE.Group();
+      const angle = -Math.atan2(wall.end.z - wall.start.z, wall.end.x - wall.start.x);
+      wallGroup.position.set(wall.start.x, 0, wall.start.z);
+      wallGroup.rotation.set(0, angle, 0);
+      const wallGeo = buildWallGeometry(wall, flip);
+      const wallTex = createProceduralSurfaceTexture(wall.material);
+      const wallMat = new THREE.MeshStandardMaterial({
+        map: wallTex,
+        roughness: 0.9,
+        metalness: 0,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 1
+      });
+      const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+      wallMesh.userData = {
+        selectId: wall.id
+      };
+      wallGroup.add(wallMesh);
+      const dx = wall.end.x - wall.start.x;
+      const dz = wall.end.z - wall.start.z;
+      const len = Math.hypot(dx, dz) || 1;
+      wallCutawayEntriesRef.current.push({
+        midX: (wall.start.x + wall.end.x) / 2,
+        midZ: (wall.start.z + wall.end.z) / 2,
+        nx: -dz / len * polySign,
+        nz: dx / len * polySign,
+        material: wallMat
+      });
+      if (selected === wall.id) {
+        const edges = new THREE.LineSegments(new THREE.EdgesGeometry(wallGeo), new THREE.LineBasicMaterial({
+          color: '#e96b32'
+        }));
+        wallGroup.add(edges);
+      }
+
+      // Window glass + 3D trim frames
+      wall.openings.forEach(o => {
+        const openingGroup = new THREE.Group();
+        openingGroup.position.set(o.offset + o.width / 2, o.bottom + o.height / 2, 0);
+        if (o.type === 'window') {
+          const glass = new THREE.Mesh(new THREE.PlaneGeometry(o.width, o.height), new THREE.MeshStandardMaterial({
+            color: '#cce4ea',
+            transparent: true,
+            opacity: 0.32,
+            roughness: 0.15,
+            side: THREE.DoubleSide
+          }));
+          openingGroup.add(glass);
+        }
+        const frameMat = new THREE.MeshStandardMaterial({
+          color: '#f5f0e8',
+          roughness: 0.72
+        });
+        const frameParts = [[0, -o.height / 2, o.width + 0.07, 0.05], [0, o.height / 2, o.width + 0.07, 0.05], [-o.width / 2, 0, 0.05, o.height], [o.width / 2, 0, 0.05, o.height]];
+        frameParts.forEach(([fx, fy, fw, fh]) => {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(fw, fh, 0.09), frameMat);
+          bar.position.set(fx, fy, 0);
+          openingGroup.add(bar);
+        });
+        wallGroup.add(openingGroup);
+      });
+      roomGroup.add(wallGroup);
+    });
+
+    // 3. Placed 3D furniture & hardware fixtures
+    room.placedProducts.forEach(item => {
+      const furniture = buildFurnitureGroup(item, selected === item.id);
+      roomGroup.add(furniture);
+    });
+  }, [room, selected, mode, isDark, contextReady, pbrVersion]);
+
+  // Clean up animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (roomGroupRef.current) {
+        disposeObject3D(roomGroupRef.current);
+      }
+      rendererRef.current?.dispose();
+    };
+  }, []);
+  const handleContextCreate = useCallback(gl => {
+    try {
+      glRef.current = gl;
+      const renderer = createExpoRenderer(gl);
+      rendererRef.current = renderer;
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(cameraStateRef.current.isDark ? '#1a2022' : '#edf0ef');
+      sceneRef.current = scene;
+      const hemi = new THREE.HemisphereLight('#fff8eb', '#8e9c99', 1.85);
+      scene.add(hemi);
+      const ambient = new THREE.AmbientLight('#ffffff', 0.4);
+      scene.add(ambient);
+      const dir = new THREE.DirectionalLight('#fffaf0', 1.65);
+      dir.position.set(4, 9, 5);
+      scene.add(dir);
+      const roomGroup = new THREE.Group();
+      scene.add(roomGroup);
+      roomGroupRef.current = roomGroup;
+      const aspect = (gl.drawingBufferWidth || 1) / Math.max(1, gl.drawingBufferHeight || 1);
+      perspCamRef.current = new THREE.PerspectiveCamera(44, aspect, 0.05, 120);
+      orthoCamRef.current = new THREE.OrthographicCamera(-4 * aspect, 4 * aspect, 4, -4, 0.1, 80);
+      setContextReady(v => v + 1);
+      const renderLoop = () => {
+        rafRef.current = requestAnimationFrame(renderLoop);
+        const state = cameraStateRef.current;
+        const pCam = perspCamRef.current;
+        const oCam = orthoCamRef.current;
+        if (!pCam || !oCam) return;
+        const w = gl.drawingBufferWidth || 1;
+        const h = Math.max(1, gl.drawingBufferHeight || 1);
+        const currentAspect = w / h;
+        let activeCamera = pCam;
+        if (state.mode === 'top') {
+          const half = Math.max(2.2, state.extent * 0.62) / state.orthoZoom;
+          oCam.left = -half * currentAspect;
+          oCam.right = half * currentAspect;
+          oCam.top = half;
+          oCam.bottom = -half;
+          oCam.position.set(state.centerX, 20, state.centerZ + 0.001);
+          oCam.lookAt(state.centerX, 0, state.centerZ);
+          oCam.updateProjectionMatrix();
+          activeCamera = oCam;
+          wallCutawayEntriesRef.current.forEach(entry => {
+            entry.material.opacity = 1;
+            entry.material.depthWrite = true;
+          });
+        } else if (state.mode === 'first') {
+          pCam.fov = 66;
+          pCam.aspect = currentAspect;
+          pCam.position.set(state.fpX, Math.min(1.6, state.ceilingHeight - 0.15), state.fpZ);
+          pCam.rotation.order = 'YXZ';
+          pCam.rotation.set(state.fpPitch, state.fpYaw, 0);
+          pCam.updateProjectionMatrix();
+          activeCamera = pCam;
+          wallCutawayEntriesRef.current.forEach(entry => {
+            entry.material.opacity = 1;
+            entry.material.depthWrite = true;
+          });
+        } else {
+          pCam.fov = 42;
+          pCam.aspect = currentAspect;
+          const radius = Math.max(4.4, state.extent * 1.38) * state.orbitDist;
+          const targetY = state.ceilingHeight * 0.36;
+          pCam.position.set(state.centerX + radius * Math.cos(state.orbitPitch) * Math.sin(state.orbitYaw), targetY + radius * Math.sin(state.orbitPitch), state.centerZ + radius * Math.cos(state.orbitPitch) * Math.cos(state.orbitYaw));
+          pCam.lookAt(state.centerX, targetY, state.centerZ);
+          pCam.updateProjectionMatrix();
+          activeCamera = pCam;
+
+          // Dollhouse cutaway: walls facing away from camera become translucent
+          wallCutawayEntriesRef.current.forEach(entry => {
+            const dot = entry.nx * (pCam.position.x - entry.midX) + entry.nz * (pCam.position.z - entry.midZ);
+            const hide = dot < 0;
+            entry.material.opacity = hide ? 0.22 : 1;
+            entry.material.depthWrite = !hide;
+          });
+        }
+        renderer.render(scene, activeCamera);
+        gl.endFrameEXP();
+      };
+      renderLoop();
+    } catch {
+      setGlError(true);
+    }
+  }, []);
+  function getActiveCamera() {
+    return cameraStateRef.current.mode === 'top' ? orthoCamRef.current : perspCamRef.current;
+  }
+  function screenToFloorPoint(locX, locY) {
+    const cam = getActiveCamera();
+    if (!cam || size.width <= 0 || size.height <= 0) return null;
+    const ndc = new THREE.Vector2(locX / size.width * 2 - 1, -(locY / size.height) * 2 + 1);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, cam);
+    const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const hit = new THREE.Vector3();
+    return raycaster.ray.intersectPlane(floorPlane, hit) ? hit : null;
+  }
+  function raycastSelectId(locX, locY) {
+    const cam = getActiveCamera();
+    const group = roomGroupRef.current;
+    if (!cam || !group || size.width <= 0 || size.height <= 0) return null;
+    const ndc = new THREE.Vector2(locX / size.width * 2 - 1, -(locY / size.height) * 2 + 1);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, cam);
+    const hits = raycaster.intersectObjects(group.children, true);
+    for (const hit of hits) {
+      const id = hit.object.userData?.selectId;
+      if (id) return id;
+    }
+    return null;
+  }
+  function handleResponderGrant(event) {
+    const {
+      pageX,
+      pageY,
+      locationX,
+      locationY
+    } = event.nativeEvent;
+    const g = gestureRef.current;
+    g.startX = pageX;
+    g.startY = pageY;
+    g.moved = false;
+    g.dragObjectId = null;
+    g.dragObjectMesh = null;
+    g.latestPos = null;
+    if (mode === 'orbit') {
+      g.startYaw = cameraStateRef.current.orbitYaw;
+      g.startPitch = cameraStateRef.current.orbitPitch;
+    } else if (mode === 'first') {
+      g.startYaw = cameraStateRef.current.fpYaw;
+      g.startPitch = cameraStateRef.current.fpPitch;
+    } else if (mode === 'top' && !before) {
+      const hitId = raycastSelectId(locationX, locationY);
+      const hitObj = room.placedProducts.find(o => o.id === hitId);
+      if (hitObj) {
+        onSelect(hitObj.id);
+        const floorHit = screenToFloorPoint(locationX, locationY);
+        g.dragObjectId = hitObj.id;
+        g.dragOffsetX = floorHit ? hitObj.position.x - floorHit.x : 0;
+        g.dragOffsetZ = floorHit ? hitObj.position.z - floorHit.z : 0;
+        g.dragObjectMesh = roomGroupRef.current?.children.find(child => child.userData?.selectId === hitObj.id) || null;
+      }
+    }
+  }
+  function handleResponderMove(event) {
+    const {
+      pageX,
+      pageY,
+      locationX,
+      locationY
+    } = event.nativeEvent;
+    const g = gestureRef.current;
+    const dx = pageX - g.startX;
+    const dy = pageY - g.startY;
+    if (Math.hypot(dx, dy) > 5) g.moved = true;
+    if (mode === 'orbit') {
+      cameraStateRef.current.orbitYaw = g.startYaw - dx * 0.008;
+      cameraStateRef.current.orbitPitch = Math.max(0.16, Math.min(1.38, g.startPitch + dy * 0.006));
+    } else if (mode === 'first') {
+      cameraStateRef.current.fpYaw = g.startYaw - dx * 0.006;
+      cameraStateRef.current.fpPitch = Math.max(-0.85, Math.min(0.85, g.startPitch - dy * 0.005));
+    } else if (mode === 'top' && g.dragObjectId) {
+      const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
+      const floorHit = screenToFloorPoint(locationX, locationY);
+      if (!obj || !floorHit) return;
+      let nextX = floorHit.x + g.dragOffsetX;
+      let nextZ = floorHit.z + g.dragOffsetZ;
+      if (snap) {
+        nextX = Math.round(nextX * 10) / 10;
+        nextZ = Math.round(nextZ * 10) / 10;
+      }
+      if (snapWall) {
+        let best = null;
+        const sign = signedArea(room.floorPolygon) > 0 ? 1 : -1;
+        for (const w of room.walls) {
+          const wdx = w.end.x - w.start.x;
+          const wdz = w.end.z - w.start.z;
+          const len = Math.hypot(wdx, wdz) || 1;
+          const t = Math.max(0, Math.min(1, ((nextX - w.start.x) * wdx + (nextZ - w.start.z) * wdz) / (len * len)));
+          const px = w.start.x + t * wdx;
+          const pz = w.start.z + t * wdz;
+          const dist = Math.hypot(nextX - px, nextZ - pz);
+          if (!best || dist < best.d) {
+            const offset = Math.max(obj.dimensions.width, obj.dimensions.depth) / 2 + 0.03;
+            best = {
+              d: dist,
+              x: px - wdz / len * sign * offset,
+              z: pz + wdx / len * sign * offset
+            };
+          }
+        }
+        if (best && best.d < 0.65) {
+          nextX = Math.round(best.x * 100) / 100;
+          nextZ = Math.round(best.z * 100) / 100;
+        }
+      }
+      const candidatePos = {
+        ...obj.position,
+        x: nextX,
+        z: nextZ
+      };
+      if (placementValid({
+        ...obj,
+        position: candidatePos
+      }, room.floorPolygon)) {
+        g.latestPos = candidatePos;
+        if (g.dragObjectMesh) {
+          g.dragObjectMesh.position.set(candidatePos.x, candidatePos.y, candidatePos.z);
+        }
+      }
+    }
+  }
+  function handleResponderRelease(event) {
+    const g = gestureRef.current;
+    if (g.dragObjectId && g.latestPos) {
+      onMoveObject(g.dragObjectId, g.latestPos);
+    } else if (!g.moved && !before) {
+      const hitId = raycastSelectId(event.nativeEvent.locationX, event.nativeEvent.locationY);
+      if (hitId) onSelect(hitId);
+    }
+    g.dragObjectId = null;
+    g.dragObjectMesh = null;
+    g.latestPos = null;
+  }
+  function resetCamera() {
+    cameraStateRef.current.orbitYaw = 0.72;
+    cameraStateRef.current.orbitPitch = 0.56;
+    cameraStateRef.current.orbitDist = 1.0;
+    cameraStateRef.current.orthoZoom = 1.0;
+    cameraStateRef.current.fpX = defaultFpStart.x;
+    cameraStateRef.current.fpZ = defaultFpStart.z;
+    cameraStateRef.current.fpYaw = 0.4;
+    cameraStateRef.current.fpPitch = -0.08;
+  }
+  function adjustZoom(delta) {
+    if (mode === 'top') {
+      cameraStateRef.current.orthoZoom = Math.max(0.55, Math.min(2.5, cameraStateRef.current.orthoZoom + delta * 0.2));
+    } else {
+      cameraStateRef.current.orbitDist = Math.max(0.55, Math.min(1.9, cameraStateRef.current.orbitDist - delta * 0.14));
+    }
+  }
+  function walkStep(forward, right) {
+    const step = 0.45;
+    const state = cameraStateRef.current;
+    const dx = (Math.cos(state.fpYaw) * right - Math.sin(state.fpYaw) * forward) * step;
+    const dz = (-Math.sin(state.fpYaw) * right - Math.cos(state.fpYaw) * forward) * step;
+    if (walkable({
+      x: state.fpX + dx,
+      z: state.fpZ
+    }, room)) {
+      state.fpX += dx;
+    }
+    if (walkable({
+      x: state.fpX,
+      z: state.fpZ + dz
+    }, room)) {
+      state.fpZ += dz;
+    }
+  }
+  function handleLayout(event) {
+    const {
+      width,
+      height
+    } = event.nativeEvent.layout;
+    if (width > 0 && height > 0) setSize({
+      width,
+      height
+    });
+  }
+  return <View style={[styles.container, {
+    borderBottomColor: colors.line
+  }]}>
+      <View style={styles.canvasWrap} onLayout={handleLayout} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={handleResponderGrant} onResponderMove={handleResponderMove} onResponderRelease={handleResponderRelease} onResponderTerminate={handleResponderRelease}>
+        {glError ? <View style={[styles.fallbackBox, {
+        backgroundColor: colors.surface
+      }]}>
+            <Text style={[styles.fallbackText, {
+          color: colors.muted
+        }]}>
+              3D graphics context unavailable on this device.
+            </Text>
+          </View> : <GLView style={styles.glView} msaaSamples={Platform.OS === 'ios' ? 4 : 0} onContextCreate={handleContextCreate} />}
+      </View>
+
+      {/* Top View Mode Bar */}
+      <View style={styles.topOverlay}>
+        <View style={[styles.modePill, {
+        backgroundColor: colors.glass,
+        borderColor: colors.line
+      }]}>
+          {[['orbit', 'Dollhouse'], ['top', 'Top down'], ['first', 'Walk']].map(([id, label]) => {
+          const active = mode === id;
+          return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
+            backgroundColor: colors.accent
+          }]}>
+                <Text style={[styles.modeBtnText, {
+              color: active ? colors.onAccent : colors.ink
+            }]}>
+                  {label}
+                </Text>
+              </Pressable>;
+        })}
+        </View>
+
+        <View style={styles.topRightBtns}>
+          {mode !== 'first' && <>
+              <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={[styles.smallRoundBtn, {
+            backgroundColor: colors.glass,
+            borderColor: colors.line
+          }]}>
+                <Ionicons name="add" size={16} color={colors.ink} />
+              </Pressable>
+              <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={[styles.smallRoundBtn, {
+            backgroundColor: colors.glass,
+            borderColor: colors.line
+          }]}>
+                <Ionicons name="remove" size={16} color={colors.ink} />
+              </Pressable>
+            </>}
+          <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={[styles.smallRoundBtn, {
+          backgroundColor: colors.glass,
+          borderColor: colors.line
+        }]}>
+            <Ionicons name="refresh" size={15} color={colors.ink} />
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Walk-Inside D-Pad */}
+      {mode === 'first' && <View style={[styles.walkPad, {
+      backgroundColor: colors.glass,
+      borderColor: colors.line
+    }]}>
+          <Pressable onPress={() => walkStep(1, 0)} style={styles.walkBtn} accessibilityLabel="Walk forward">
+            <Ionicons name="chevron-up" size={18} color={colors.ink} />
+          </Pressable>
+          <View style={styles.walkMidRow}>
+            <Pressable onPress={() => walkStep(0, -1)} style={styles.walkBtn} accessibilityLabel="Step left">
+              <Ionicons name="chevron-back" size={18} color={colors.ink} />
+            </Pressable>
+            <Pressable onPress={() => walkStep(-1, 0)} style={styles.walkBtn} accessibilityLabel="Step backward">
+              <Ionicons name="chevron-down" size={18} color={colors.ink} />
+            </Pressable>
+            <Pressable onPress={() => walkStep(0, 1)} style={styles.walkBtn} accessibilityLabel="Step right">
+              <Ionicons name="chevron-forward" size={18} color={colors.ink} />
+            </Pressable>
+          </View>
+        </View>}
+
+      {/* Bottom Controls */}
+      <View style={styles.bottomOverlay}>
+        <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
+        backgroundColor: before ? colors.ink : colors.glass,
+        borderColor: before ? colors.ink : colors.line
+      }]}>
+          <Ionicons name="eye-outline" size={15} color={before ? colors.background : colors.ink} />
+          <Text style={[styles.beforeText, {
+          color: before ? colors.background : colors.ink
+        }]}>
+            {before ? 'Viewing original' : 'Before & after'}
+          </Text>
+        </Pressable>
+
+        <View style={[styles.hintPill, {
+        backgroundColor: colors.glass,
+        borderColor: colors.line
+      }]}>
+          <Text style={[styles.hintText, {
+          color: colors.muted
+        }]}>
+            {mode === 'first' ? 'Drag to look · Arrows to walk' : mode === 'top' ? 'Drag objects · Tap walls' : '3D Three.js · Drag to orbit'}
+          </Text>
+        </View>
+      </View>
+    </View>;
+}
+
+const styles = StyleSheet.create({
+  container: {
+    height: 290,
+    borderBottomWidth: 1,
+    position: 'relative',
+    overflow: 'hidden'
+  },
+  canvasWrap: {
+    flex: 1
+  },
+  glView: {
+    flex: 1
+  },
+  fallbackBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20
+  },
+  fallbackText: {
+    fontSize: 13,
+    textAlign: 'center'
+  },
+  topOverlay: {
+    position: 'absolute',
+    top: 10,
+    left: 10,
+    right: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  modePill: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: Radii.pill,
+    borderWidth: 1,
+    gap: 2
+  },
+  modeBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: Radii.pill
+  },
+  modeBtnText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  topRightBtns: {
+    flexDirection: 'row',
+    gap: 6
+  },
+  smallRoundBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: Radii.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  walkPad: {
+    position: 'absolute',
+    right: 10,
+    bottom: 46,
+    padding: 4,
+    borderRadius: 16,
+    borderWidth: 1,
+    alignItems: 'center'
+  },
+  walkMidRow: {
+    flexDirection: 'row'
+  },
+  walkBtn: {
+    width: 32,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  bottomOverlay: {
+    position: 'absolute',
+    bottom: 10,
+    left: 10,
+    right: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  beforeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: Radii.pill,
+    borderWidth: 1
+  },
+  beforeText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  hintPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: Radii.pill,
+    borderWidth: 1
+  },
+  hintText: {
+    fontSize: 11
+  }
+});

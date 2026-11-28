@@ -1,0 +1,1520 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { router } from 'expo-router';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import * as Haptics from 'expo-haptics';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BranchPickerModal } from '@/components/BranchPickerModal';
+import { Radii, Spacing } from '@/constants/theme';
+import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
+import { useShopTheme } from '@/hooks/use-shop-theme';
+import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
+import { clone, estimateRoom, material, placementValid, roomCenter, surfaceAreas } from '@/features/scanspace/core/domain';
+import { paintColors } from '@/features/scanspace/core/finishCatalog';
+import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
+import { randomUuid } from '@/lib/crypto';
+import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
+import { computeReservedStockMap, useReservationsStore } from '@/store/reservationsStore';
+
+export default function RoomEditorScreen() {
+  const insets = useSafeAreaInsets();
+  const {
+    colors
+  } = useShopTheme();
+  const room = useScanSpaceStore(s => s.room);
+  const original = useScanSpaceStore(s => s.original);
+  const history = useScanSpaceStore(s => s.history);
+  const future = useScanSpaceStore(s => s.future);
+  const selected = useScanSpaceStore(s => s.selected);
+  const mode = useScanSpaceStore(s => s.mode);
+  const before = useScanSpaceStore(s => s.before);
+  const openRoom = useScanSpaceStore(s => s.openRoom);
+  const edit = useScanSpaceStore(s => s.edit);
+  const undo = useScanSpaceStore(s => s.undo);
+  const redo = useScanSpaceStore(s => s.redo);
+  const select = useScanSpaceStore(s => s.select);
+  const setMode = useScanSpaceStore(s => s.setMode);
+  const toggleBefore = useScanSpaceStore(s => s.toggleBefore);
+  const resetDesign = useScanSpaceStore(s => s.resetDesign);
+  const setReviewDraft = useScanSpaceStore(s => s.setReviewDraft);
+  const saveCurrentRoomToDevice = useScanSpaceStore(s => s.saveCurrentRoomToDevice);
+  const branchId = useReservationCart(s => s.branchId);
+  const setBranchId = useReservationCart(s => s.setBranchId);
+  const showCart = useReservationCart(s => s.show);
+  const cartDraft = useReservationCart(s => s.draft);
+  const reservations = useReservationsStore(s => s.records);
+  const [tab, setTab] = useState('surfaces');
+  const [snap, setSnap] = useState(true);
+  const [snapWall, setSnapWall] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [estimate, setEstimate] = useState(null);
+  const [branchModalOpen, setBranchModalOpen] = useState(false);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveName, setSaveName] = useState('');
+  const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
+  const scanCatalog = useMemo(() => STORE_PRODUCTS.filter(p => p.scanSpace?.enabled), []);
+  const activeRoom = room || sampleRoom();
+  const shownRoom = before && original ? original : activeRoom;
+  const areas = useMemo(() => surfaceAreas(activeRoom), [activeRoom]);
+  const selectedWall = activeRoom.walls.find(w => w.id === selected);
+  const selectedObject = activeRoom.placedProducts.find(o => o.id === selected);
+  const activeSurface = selected === 'floor' ? activeRoom.floorMaterial : selectedWall?.material;
+  const selectedBranch = getBranchById(branchId);
+  const cartCount = cartDraft?.items?.reduce((sum, i) => sum + Number(i.quantity || 0), 0) || 0;
+  useEffect(() => {
+    if (!room) {
+      openRoom(sampleRoom(), null);
+    }
+  }, [room, openRoom]);
+  function safeEdit(fn) {
+    try {
+      edit(fn);
+      setError('');
+      setEstimate(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Change could not apply.');
+    }
+  }
+  function chooseMaterial(values) {
+    safeEdit(r => {
+      if (selected === 'floor') {
+        r.floorMaterial = material({
+          ...r.floorMaterial,
+          ...values
+        });
+      } else {
+        const w = r.walls.find(wall => wall.id === selected);
+        if (w) w.material = material({
+          ...w.material,
+          ...values
+        });
+      }
+    });
+  }
+  function applyProduct(product) {
+    const m = product.scanSpace;
+    if (!m) return;
+    if (m.materialType === 'object') {
+      addObject(product);
+      return;
+    }
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync();
+    }
+    chooseMaterial({
+      productId: product._id,
+      color: m.color || '#e6e1d8',
+      kind: m.materialType,
+      textureUrl: m.textureUrl || '',
+      tileSize: m.tileSize || 0.6,
+      coats: m.recommendedCoats || 2,
+      waste: m.wastePercentage ?? 0.1
+    });
+    setNotice(`Applied ${product.name}.`);
+  }
+  function addObject(product) {
+    const dims = product.scanSpace?.modelDimensions;
+    if (!dims?.width || !dims.height || !dims.depth) {
+      setError('This product needs dimensions before it can be placed.');
+      return;
+    }
+    const center = roomCenter(activeRoom);
+    const item = {
+      id: randomUuid(),
+      productId: product._id,
+      name: product.name,
+      modelUrl: '',
+      position: {
+        x: Math.round(center.x * 100) / 100,
+        y: 0,
+        z: Math.round(center.z * 100) / 100
+      },
+      rotation: 0,
+      dimensions: dims,
+      color: product.scanSpace?.color || '#ad8563'
+    };
+    if (!placementValid(item, activeRoom.floorPolygon)) {
+      setError('This object is too large for the current room outline.');
+      return;
+    }
+    safeEdit(r => {
+      r.placedProducts.push(item);
+    });
+    select(item.id);
+    setMode('top');
+    setNotice(`Placed ${product.name}. Drag on Top-Down plan to move.`);
+  }
+  function handleMoveObject(id, position) {
+    safeEdit(r => {
+      const target = r.placedProducts.find(o => o.id === id);
+      if (target) target.position = position;
+    });
+  }
+  function handleCalculate(addToCart = false) {
+    setError('');
+    setNotice('');
+    if (!selectedBranch) {
+      setError('Choose a pickup branch to calculate stock & pricing.');
+      return;
+    }
+    try {
+      const result = estimateRoom(activeRoom, STORE_PRODUCTS, productId => {
+        const prod = STORE_PRODUCTS.find(p => p._id === productId);
+        return prod ? getBranchStock(prod, selectedBranch._id, reservedMap) : 0;
+      });
+      setEstimate(result);
+      if (addToCart) {
+        const msg = acceptScanSpaceCart({
+          canAdd: result.canAdd,
+          branch: selectedBranch,
+          items: result.items
+        });
+        if (Platform.OS !== 'web') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
+        setNotice(msg);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Material estimate could not run.');
+    }
+  }
+  async function handleExportRoom() {
+    setError('');
+    try {
+      const slug = activeRoom.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      await exportJsonFile(`scanspace-${slug || 'room'}.json`, JSON.stringify(activeRoom, null, 2));
+      setNotice('Room exported as JSON.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export failed.');
+    }
+  }
+  function handleSaveModalSubmit() {
+    const saved = saveCurrentRoomToDevice(saveName || activeRoom.name);
+    setSaveModalOpen(false);
+    if (saved) {
+      if (Platform.OS !== 'web') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+      setNotice(`Saved “${saved.name}” on this iPhone.`);
+    }
+  }
+  const modeBadgeLabel = activeRoom.scanMetadata.mode === 'lidar' ? 'iPhone LiDAR' : activeRoom.scanMetadata.mode === 'iphone-ar' ? 'iPhone AR Scan' : activeRoom.scanMetadata.mode === 'sample' ? 'Sample room' : 'Measured room';
+  return <View style={[styles.screen, {
+    backgroundColor: colors.background,
+    paddingTop: Math.max(insets.top, 6)
+  }]}>
+      {/* Editor Top Bar */}
+      <View style={[styles.header, {
+      borderBottomColor: colors.line
+    }]}>
+        <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={[styles.iconBtn, {
+        backgroundColor: colors.surface
+      }]}>
+          <Ionicons name="arrow-back" size={19} color={colors.ink} />
+        </Pressable>
+
+        <View style={styles.headerCenter}>
+          <Text style={[styles.roomTitle, {
+          color: colors.ink
+        }]} numberOfLines={1}>
+            {activeRoom.name}
+          </Text>
+          <Text style={[styles.roomSub, {
+          color: colors.muted
+        }]} numberOfLines={1}>
+            {areas.floor.toFixed(1)} m² · {modeBadgeLabel}
+          </Text>
+        </View>
+
+        <View style={styles.headerActions}>
+          <Pressable disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.iconBtn, {
+          backgroundColor: colors.surface,
+          opacity: history.length ? 1 : 0.4
+        }]}>
+            <Ionicons name="arrow-undo" size={17} color={colors.ink} />
+          </Pressable>
+          <Pressable disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.iconBtn, {
+          backgroundColor: colors.surface,
+          opacity: future.length ? 1 : 0.4
+        }]}>
+            <Ionicons name="arrow-redo" size={17} color={colors.ink} />
+          </Pressable>
+          <Pressable onPress={() => {
+          setSaveName(activeRoom.name);
+          setSaveModalOpen(true);
+        }} accessibilityLabel="Save room" style={[styles.savePill, {
+          backgroundColor: colors.accent
+        }]}>
+            <Ionicons name="bookmark-outline" size={15} color={colors.onAccent} />
+            <Text style={[styles.savePillText, {
+            color: colors.onAccent
+          }]}>
+              Save
+            </Text>
+          </Pressable>
+          <Pressable onPress={showCart} accessibilityLabel="Open reservation cart" style={[styles.iconBtn, {
+          backgroundColor: colors.surface
+        }]}>
+            <Ionicons name="cart-outline" size={18} color={colors.ink} />
+            {cartCount > 0 && <View style={[styles.badge, {
+            backgroundColor: colors.accent
+          }]}>
+                <Text style={[styles.badgeText, {
+              color: colors.onAccent
+            }]}>
+                  {cartCount}
+                </Text>
+              </View>}
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Interactive 3D / Top-Down / Walk Viewport */}
+      <RoomViewport3D room={shownRoom} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+      select(id);
+      if (activeRoom.placedProducts.some(o => o.id === id)) {
+        setTab('objects');
+      } else {
+        setTab('surfaces');
+      }
+    }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} />
+
+      {/* Tool Tabs */}
+      <View style={[styles.tabsBar, {
+      borderBottomColor: colors.line,
+      backgroundColor: colors.background
+    }]}>
+        {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
+        const active = tab === id;
+        return <Pressable key={id} onPress={() => setTab(id)} style={[styles.toolTab, active && {
+          borderBottomWidth: 2.5,
+          borderBottomColor: colors.accent
+        }]}>
+              <MaterialCommunityIcons name={iconName} size={19} color={active ? colors.accent : colors.muted} />
+              <Text style={[styles.toolTabLabel, {
+            color: active ? colors.accent : colors.muted
+          }]}>
+                {label}
+              </Text>
+            </Pressable>;
+      })}
+      </View>
+
+      {/* Inspector Scroll Panel */}
+      <ScrollView style={styles.panel} contentContainerStyle={[styles.panelContent, {
+      paddingBottom: Math.max(insets.bottom, 20) + 16
+    }]} showsVerticalScrollIndicator={false}>
+        {Boolean(notice) && <View style={[styles.banner, {
+        backgroundColor: colors.successSoft,
+        borderColor: colors.success
+      }]}>
+            <Text style={[styles.bannerText, {
+          color: colors.success
+        }]}>
+              {notice}
+            </Text>
+            <Pressable onPress={() => setNotice('')} hitSlop={8}>
+              <Ionicons name="close" size={16} color={colors.success} />
+            </Pressable>
+          </View>}
+
+        {Boolean(error) && <View style={[styles.banner, {
+        backgroundColor: colors.dangerSoft,
+        borderColor: colors.danger
+      }]}>
+            <Text style={[styles.bannerText, {
+          color: colors.danger
+        }]}>
+              {error}
+            </Text>
+            <Pressable onPress={() => setError('')} hitSlop={8}>
+              <Ionicons name="close" size={16} color={colors.danger} />
+            </Pressable>
+          </View>}
+
+        {/* SURFACES TAB */}
+        {tab === 'surfaces' && <View style={styles.tabBody}>
+            <Text style={[styles.panelTitle, {
+          color: colors.ink
+        }]}>
+              A new look, one surface at a time.
+            </Text>
+            <Text style={[styles.panelHint, {
+          color: colors.muted
+        }]}>
+              Tap a wall or floor in 3D or select below, then apply a color or
+              store product.
+            </Text>
+
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillsRow}>
+              {activeRoom.walls.map((w, i) => {
+            const active = selected === w.id;
+            return <Pressable key={w.id} onPress={() => select(w.id)} style={[styles.selectPill, {
+              backgroundColor: active ? colors.ink : colors.surface
+            }]}>
+                    <View style={[styles.miniDot, {
+                backgroundColor: w.material.color
+              }]} />
+                    <Text style={[styles.selectPillText, {
+                color: active ? colors.background : colors.ink
+              }]}>
+                      Wall {i + 1}
+                    </Text>
+                  </Pressable>;
+          })}
+              <Pressable onPress={() => select('floor')} style={[styles.selectPill, {
+            backgroundColor: selected === 'floor' ? colors.ink : colors.surface
+          }]}>
+                <View style={[styles.miniDot, {
+              backgroundColor: activeRoom.floorMaterial.color
+            }]} />
+                <Text style={[styles.selectPillText, {
+              color: selected === 'floor' ? colors.background : colors.ink
+            }]}>
+                  Floor
+                </Text>
+              </Pressable>
+            </ScrollView>
+
+            {activeSurface && <>
+                <View style={styles.swatchRow}>
+                  {paintColors.map(choice => {
+              const active = activeSurface.color.toLowerCase() === choice.color.toLowerCase();
+              return <Pressable key={choice.id} accessibilityLabel={`Apply ${choice.name}`} onPress={() => chooseMaterial({
+                color: choice.color,
+                productId: '',
+                textureUrl: ''
+              })} style={[styles.swatchBtn, {
+                backgroundColor: choice.color,
+                borderColor: active ? colors.accent : colors.line,
+                borderWidth: active ? 2.5 : 1
+              }]}>
+                        {active && <Ionicons name="checkmark" size={16} color={choice.id === 'forest' || choice.id === 'slate' ? '#ffffff' : '#1d1d1f'} />}
+                      </Pressable>;
+            })}
+                </View>
+
+                {selected === 'floor' && <View style={styles.floorOptions}>
+                    <View style={styles.floorRow}>
+                      {['wood', 'tile', 'vinyl'].map(kind => <Pressable key={kind} onPress={() => chooseMaterial({
+                kind,
+                productId: '',
+                textureUrl: ''
+              })} style={[styles.smallChip, {
+                backgroundColor: activeSurface.kind === kind ? colors.ink : colors.surface
+              }]}>
+                          <Text style={[styles.smallChipText, {
+                  color: activeSurface.kind === kind ? colors.background : colors.ink
+                }]}>
+                            {kind[0].toUpperCase() + kind.slice(1)}
+                          </Text>
+                        </Pressable>)}
+                    </View>
+
+                    <View style={styles.floorRow}>
+                      <Text style={[styles.inlineLabel, {
+                color: colors.muted
+              }]}>
+                        Direction:
+                      </Text>
+                      {[0, 45, 90, 135].map(deg => <Pressable key={deg} onPress={() => chooseMaterial({
+                rotation: deg
+              })} style={[styles.smallChip, {
+                backgroundColor: activeSurface.rotation === deg ? colors.accentSoft : colors.surface,
+                borderColor: activeSurface.rotation === deg ? colors.accent : 'transparent',
+                borderWidth: 1
+              }]}>
+                          <Text style={[styles.smallChipText, {
+                  color: activeSurface.rotation === deg ? colors.accent : colors.ink
+                }]}>
+                            {deg}°
+                          </Text>
+                        </Pressable>)}
+                    </View>
+                  </View>}
+
+                {selectedWall && <Pressable onPress={() => {
+            safeEdit(r => {
+              r.walls.forEach(w => {
+                w.material = clone(activeSurface);
+              });
+            });
+            setNotice('Finish applied to all walls.');
+          }} style={[styles.outlineBtn, {
+            borderColor: colors.line
+          }]}>
+                    <Text style={[styles.outlineBtnText, {
+              color: colors.ink
+            }]}>
+                      Apply finish to all walls
+                    </Text>
+                  </Pressable>}
+
+                <Text style={[styles.subTitle, {
+            color: colors.ink
+          }]}>
+                  Choose a store product
+                </Text>
+                <Text style={[styles.panelHint, {
+            color: colors.muted
+          }]}>
+                  Select a store product to include it in your material estimate.
+                </Text>
+
+                <View style={styles.catalogList}>
+                  {scanCatalog.filter(p => selected === 'floor' ? ['wood', 'tile', 'vinyl'].includes(p.scanSpace?.materialType || '') : p.scanSpace?.materialType === 'paint').map(p => {
+              const isChosen = activeSurface.productId === p._id;
+              return <Pressable key={p._id} onPress={() => applyProduct(p)} style={[styles.catalogRow, {
+                backgroundColor: isChosen ? colors.accentSoft : colors.surface,
+                borderColor: isChosen ? colors.accent : 'transparent'
+              }]}>
+                          <View style={[styles.catSwatch, {
+                  backgroundColor: p.scanSpace?.color || '#e5e0d7'
+                }]} />
+                          <View style={{
+                  flex: 1,
+                  gap: 2
+                }}>
+                            <Text style={[styles.catName, {
+                    color: colors.ink
+                  }]} numberOfLines={1}>
+                              {p.name}
+                            </Text>
+                            <Text style={[styles.catPrice, {
+                    color: colors.muted
+                  }]}>
+                              {formatPrice(p.sellingPrice)} / {p.unit}
+                            </Text>
+                          </View>
+                          <Ionicons name={isChosen ? 'checkmark-circle' : 'add-circle-outline'} size={20} color={isChosen ? colors.accent : colors.muted} />
+                        </Pressable>;
+            })}
+                </View>
+              </>}
+          </View>}
+
+        {/* OBJECTS TAB */}
+        {tab === 'objects' && <View style={styles.tabBody}>
+            <Text style={[styles.panelTitle, {
+          color: colors.ink
+        }]}>
+              Find its place.
+            </Text>
+            <Text style={[styles.panelHint, {
+          color: colors.muted
+        }]}>
+              Switch to Top-down view to drag objects into position, or fine-tune
+              coordinates below.
+            </Text>
+
+            <View style={styles.toggleRow}>
+              <Pressable onPress={() => setSnap(v => !v)} style={[styles.toggleChip, {
+            backgroundColor: snap ? colors.accentSoft : colors.surface,
+            borderColor: snap ? colors.accent : colors.line
+          }]}>
+                <Ionicons name={snap ? 'checkbox' : 'square-outline'} size={16} color={snap ? colors.accent : colors.muted} />
+                <Text style={[styles.toggleText, {
+              color: colors.ink
+            }]}>
+                  Snap 10 cm grid
+                </Text>
+              </Pressable>
+
+              <Pressable onPress={() => setSnapWall(v => !v)} style={[styles.toggleChip, {
+            backgroundColor: snapWall ? colors.accentSoft : colors.surface,
+            borderColor: snapWall ? colors.accent : colors.line
+          }]}>
+                <Ionicons name={snapWall ? 'checkbox' : 'square-outline'} size={16} color={snapWall ? colors.accent : colors.muted} />
+                <Text style={[styles.toggleText, {
+              color: colors.ink
+            }]}>
+                  Snap near walls
+                </Text>
+              </Pressable>
+            </View>
+
+            {activeRoom.placedProducts.length > 0 && <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillsRow}>
+                {activeRoom.placedProducts.map(o => {
+            const active = selected === o.id;
+            return <Pressable key={o.id} onPress={() => select(o.id)} style={[styles.selectPill, {
+              backgroundColor: active ? colors.ink : colors.surface
+            }]}>
+                      <Text style={[styles.selectPillText, {
+                color: active ? colors.background : colors.ink
+              }]}>
+                        {o.name}
+                      </Text>
+                    </Pressable>;
+          })}
+              </ScrollView>}
+
+            {selectedObject && <View style={[styles.objectCard, {
+          backgroundColor: colors.surface,
+          borderColor: colors.line
+        }]}>
+                <Text style={[styles.objName, {
+            color: colors.ink
+          }]}>
+                  {selectedObject.name}
+                </Text>
+                <Text style={[styles.panelHint, {
+            color: colors.muted
+          }]}>
+                  {selectedObject.dimensions.width} ×{' '}
+                  {selectedObject.dimensions.depth} ×{' '}
+                  {selectedObject.dimensions.height} m
+                </Text>
+
+                {/* Position X/Z/Rotation Steppers */}
+                <View style={styles.stepperGrid}>
+                  {[['X', 'x', 0.1], ['Z', 'z', 0.1]].map(([label, axis, delta]) => <View key={axis} style={styles.stepperCell}>
+                      <Text style={[styles.stepperLabel, {
+                color: colors.muted
+              }]}>
+                        {label}: {selectedObject.position[axis].toFixed(2)} m
+                      </Text>
+                      <View style={styles.stepperBtns}>
+                        <Pressable onPress={() => safeEdit(r => {
+                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
+                  if (target) {
+                    target.position[axis] = Math.round((target.position[axis] - delta) * 100) / 100;
+                  }
+                })} style={[styles.miniStep, {
+                  backgroundColor: colors.background
+                }]}>
+                          <Ionicons name="remove" size={16} color={colors.ink} />
+                        </Pressable>
+                        <Pressable onPress={() => safeEdit(r => {
+                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
+                  if (target) {
+                    target.position[axis] = Math.round((target.position[axis] + delta) * 100) / 100;
+                  }
+                })} style={[styles.miniStep, {
+                  backgroundColor: colors.background
+                }]}>
+                          <Ionicons name="add" size={16} color={colors.ink} />
+                        </Pressable>
+                      </View>
+                    </View>)}
+
+                  <View style={styles.stepperCell}>
+                    <Text style={[styles.stepperLabel, {
+                color: colors.muted
+              }]}>
+                      Rotate:{' '}
+                      {Math.round(selectedObject.rotation * 180 / Math.PI)}°
+                    </Text>
+                    <View style={styles.stepperBtns}>
+                      <Pressable onPress={() => safeEdit(r => {
+                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
+                  if (target) target.rotation -= Math.PI / 12;
+                })} style={[styles.miniStep, {
+                  backgroundColor: colors.background
+                }]}>
+                        <Ionicons name="refresh-outline" size={15} color={colors.ink} />
+                      </Pressable>
+                      <Pressable onPress={() => safeEdit(r => {
+                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
+                  if (target) target.rotation += Math.PI / 12;
+                })} style={[styles.miniStep, {
+                  backgroundColor: colors.background
+                }]}>
+                        <Ionicons name="reload-outline" size={15} color={colors.ink} />
+                      </Pressable>
+                    </View>
+                  </View>
+                </View>
+
+                <View style={styles.objActions}>
+                  <Pressable onPress={() => safeEdit(r => {
+              const copy = clone(selectedObject);
+              copy.id = randomUuid();
+              copy.position.x += 0.2;
+              copy.position.z += 0.2;
+              r.placedProducts.push(copy);
+            })} style={[styles.smallActionBtn, {
+              borderColor: colors.line
+            }]}>
+                    <Ionicons name="copy-outline" size={15} color={colors.ink} />
+                    <Text style={[styles.smallActionText, {
+                color: colors.ink
+              }]}>
+                      Duplicate
+                    </Text>
+                  </Pressable>
+                  <Pressable onPress={() => {
+              safeEdit(r => {
+                r.placedProducts = r.placedProducts.filter(o => o.id !== selectedObject.id);
+              });
+              select('floor');
+            }} style={[styles.smallActionBtn, {
+              borderColor: colors.danger,
+              backgroundColor: colors.dangerSoft
+            }]}>
+                    <Ionicons name="trash-outline" size={15} color={colors.danger} />
+                    <Text style={[styles.smallActionText, {
+                color: colors.danger
+              }]}>
+                      Delete
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>}
+
+            <Text style={[styles.subTitle, {
+          color: colors.ink
+        }]}>
+              Store furniture &amp; fixtures
+            </Text>
+            <View style={styles.catalogList}>
+              {scanCatalog.filter(p => p.scanSpace?.materialType === 'object').map(p => <Pressable key={p._id} onPress={() => addObject(p)} style={[styles.catalogRow, {
+            backgroundColor: colors.surface,
+            borderColor: 'transparent'
+          }]}>
+                    <View style={[styles.catSwatch, {
+              backgroundColor: p.scanSpace?.color || '#b2956e',
+              alignItems: 'center',
+              justifyContent: 'center'
+            }]}>
+                      <MaterialCommunityIcons name="cube-outline" size={18} color="#ffffff" />
+                    </View>
+                    <View style={{
+              flex: 1,
+              gap: 2
+            }}>
+                      <Text style={[styles.catName, {
+                color: colors.ink
+              }]} numberOfLines={1}>
+                        {p.name}
+                      </Text>
+                      <Text style={[styles.catPrice, {
+                color: colors.muted
+              }]}>
+                        {formatPrice(p.sellingPrice)}
+                      </Text>
+                    </View>
+                    <Ionicons name="add-circle-outline" size={20} color={colors.accent} />
+                  </Pressable>)}
+            </View>
+          </View>}
+
+        {/* ROOM / MEASURE TAB */}
+        {tab === 'measure' && <View style={styles.tabBody}>
+            <Text style={[styles.panelTitle, {
+          color: colors.ink
+        }]}>
+              Your room, measured.
+            </Text>
+
+            <View style={[styles.totalsCard, {
+          backgroundColor: colors.surface,
+          borderColor: colors.line
+        }]}>
+              <View style={styles.totalStat}>
+                <Text style={[styles.totalNum, {
+              color: colors.ink
+            }]}>
+                  {areas.floor.toFixed(2)} m²
+                </Text>
+                <Text style={[styles.totalSub, {
+              color: colors.muted
+            }]}>
+                  floor area
+                </Text>
+              </View>
+              <View style={[styles.totalDivider, {
+            backgroundColor: colors.line
+          }]} />
+              <View style={styles.totalStat}>
+                <Text style={[styles.totalNum, {
+              color: colors.ink
+            }]}>
+                  {areas.wallNet.toFixed(2)} m²
+                </Text>
+                <Text style={[styles.totalSub, {
+              color: colors.muted
+            }]}>
+                  paintable walls
+                </Text>
+              </View>
+            </View>
+
+            <Text style={[styles.panelHint, {
+          color: colors.muted
+        }]}>
+              Ceiling height: {activeRoom.ceilingHeight.toFixed(2)} m ·{' '}
+              {activeRoom.walls.length} walls ·{' '}
+              {activeRoom.placedProducts.length} objects
+            </Text>
+
+            <Pressable onPress={() => {
+          setReviewDraft(clone(activeRoom));
+          router.push('/scanspace/review');
+        }} style={[styles.outlineBtn, {
+          borderColor: colors.line
+        }]}>
+              <MaterialCommunityIcons name="ruler" size={17} color={colors.ink} />
+              <Text style={[styles.outlineBtnText, {
+            color: colors.ink
+          }]}>
+                Edit measurements &amp; openings
+              </Text>
+            </Pressable>
+
+            <Pressable onPress={() => void handleExportRoom()} style={[styles.outlineBtn, {
+          borderColor: colors.line
+        }]}>
+              <Ionicons name="share-outline" size={17} color={colors.ink} />
+              <Text style={[styles.outlineBtnText, {
+            color: colors.ink
+          }]}>
+                Export room JSON
+              </Text>
+            </Pressable>
+
+            <Pressable onPress={() => {
+          resetDesign();
+          setNotice('Design reset to original room.');
+        }} style={[styles.outlineBtn, {
+          borderColor: colors.line
+        }]}>
+              <Ionicons name="refresh-outline" size={17} color={colors.ink} />
+              <Text style={[styles.outlineBtnText, {
+            color: colors.ink
+          }]}>
+                Reset design to original
+              </Text>
+            </Pressable>
+
+            <View style={[styles.metaCard, {
+          backgroundColor: colors.surface,
+          borderColor: colors.line
+        }]}>
+              <Text style={[styles.subTitle, {
+            color: colors.ink
+          }]}>
+                Capture info
+              </Text>
+              <Text style={[styles.panelHint, {
+            color: colors.muted
+          }]}>
+                Mode: {modeBadgeLabel}
+                {'\n'}Device: {activeRoom.scanMetadata.deviceInfo || 'iPhone'}
+                {'\n'}Storage: Saved locally on this device
+              </Text>
+            </View>
+          </View>}
+
+        {/* ESTIMATE TAB */}
+        {tab === 'estimate' && <View style={styles.tabBody}>
+            <Text style={[styles.panelTitle, {
+          color: colors.ink
+        }]}>
+              From room to reservation.
+            </Text>
+            <Text style={[styles.panelHint, {
+          color: colors.muted
+        }]}>
+              Choose store products in Surfaces and Objects, then calculate
+              exact cans, boxes, and branch availability.
+            </Text>
+
+            {/* Branch picker */}
+            <Pressable onPress={() => setBranchModalOpen(true)} style={[styles.selectBox, {
+          backgroundColor: colors.surface,
+          borderColor: colors.line
+        }]}>
+              <Ionicons name="location-outline" size={18} color={colors.accent} />
+              <Text style={[styles.selectBoxText, {
+            color: colors.ink
+          }]}>
+                {selectedBranch ? `${selectedBranch.name} (${selectedBranch.code})` : 'Choose pickup branch'}
+              </Text>
+              <Ionicons name="chevron-down" size={18} color={colors.muted} />
+            </Pressable>
+
+            {/* Coats & Waste Allowance steppers */}
+            <View style={styles.twoCol}>
+              <View style={[styles.settingBox, {
+            backgroundColor: colors.surface,
+            borderColor: colors.line
+          }]}>
+                <Text style={[styles.stepperLabel, {
+              color: colors.muted
+            }]}>
+                  Wall coats
+                </Text>
+                <View style={styles.settingStepper}>
+                  <Pressable onPress={() => safeEdit(r => {
+                const next = Math.max(1, r.walls[0].material.coats - 1);
+                r.walls.forEach(w => {
+                  w.material.coats = next;
+                });
+              })} style={[styles.miniStep, {
+                backgroundColor: colors.background
+              }]}>
+                    <Ionicons name="remove" size={15} color={colors.ink} />
+                  </Pressable>
+                  <Text style={[styles.settingVal, {
+                color: colors.ink
+              }]}>
+                    {activeRoom.walls[0].material.coats}
+                  </Text>
+                  <Pressable onPress={() => safeEdit(r => {
+                const next = Math.min(6, r.walls[0].material.coats + 1);
+                r.walls.forEach(w => {
+                  w.material.coats = next;
+                });
+              })} style={[styles.miniStep, {
+                backgroundColor: colors.background
+              }]}>
+                    <Ionicons name="add" size={15} color={colors.ink} />
+                  </Pressable>
+                </View>
+              </View>
+
+              <View style={[styles.settingBox, {
+            backgroundColor: colors.surface,
+            borderColor: colors.line
+          }]}>
+                <Text style={[styles.stepperLabel, {
+              color: colors.muted
+            }]}>
+                  Allowance
+                </Text>
+                <View style={styles.settingStepper}>
+                  <Pressable onPress={() => safeEdit(r => {
+                const next = Math.max(0, Math.round((r.floorMaterial.waste - 0.05) * 100) / 100);
+                r.walls.forEach(w => {
+                  w.material.waste = next;
+                });
+                r.floorMaterial.waste = next;
+              })} style={[styles.miniStep, {
+                backgroundColor: colors.background
+              }]}>
+                    <Ionicons name="remove" size={15} color={colors.ink} />
+                  </Pressable>
+                  <Text style={[styles.settingVal, {
+                color: colors.ink
+              }]}>
+                    {Math.round(activeRoom.floorMaterial.waste * 100)}%
+                  </Text>
+                  <Pressable onPress={() => safeEdit(r => {
+                const next = Math.min(0.5, Math.round((r.floorMaterial.waste + 0.05) * 100) / 100);
+                r.walls.forEach(w => {
+                  w.material.waste = next;
+                });
+                r.floorMaterial.waste = next;
+              })} style={[styles.miniStep, {
+                backgroundColor: colors.background
+              }]}>
+                    <Ionicons name="add" size={15} color={colors.ink} />
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+
+            <Pressable onPress={() => handleCalculate(false)} style={[styles.primaryBtn, {
+          backgroundColor: colors.accent
+        }]}>
+              <Text style={[styles.primaryBtnText, {
+            color: colors.onAccent
+          }]}>
+                Calculate materials
+              </Text>
+            </Pressable>
+
+            {estimate && <View style={styles.estimateBlock}>
+                <View style={[styles.estimateTotalCard, {
+            backgroundColor: colors.surface
+          }]}>
+                  <Text style={[styles.totalSub, {
+              color: colors.muted
+            }]}>
+                    Current branch estimate ({selectedBranch?.code})
+                  </Text>
+                  <Text style={[styles.estimateGrandTotal, {
+              color: colors.ink
+            }]}>
+                    {formatPrice(estimate.total)}
+                  </Text>
+                </View>
+
+                {estimate.items.length === 0 ? <Text style={[styles.panelHint, {
+            color: colors.muted
+          }]}>
+                    No purchasable products selected yet. Apply a store product
+                    in Surfaces or Objects first.
+                  </Text> : <>
+                    {estimate.calculations.map((calc, idx) => <View key={idx} style={[styles.calcCard, {
+              backgroundColor: colors.background,
+              borderColor: colors.line
+            }]}>
+                        <Text style={[styles.calcName, {
+                color: colors.ink
+              }]}>
+                          {calc.name}
+                        </Text>
+                        <Text style={[styles.calcDetail, {
+                color: colors.muted
+              }]}>
+                          Measured: {(calc.grossArea ?? calc.area).toFixed(2)} m²
+                          {calc.openingArea ? ` − ${calc.openingArea.toFixed(2)} m² openings` : ''}
+                          {calc.coats ? ` · ${calc.coats} coats` : ''}
+                          {'\n'}Coverage: {calc.coverage}{' '}
+                          {calc.kind === 'paint' ? 'm²/L/coat' : 'm²/box'} ·
+                          Allowance: {Math.round(calc.waste * 100)}%{'\n'}
+                          Required: {calc.required.toFixed(2)} {calc.unit}
+                          {calc.packages ? ` (${calc.packages.map(p => `${p.quantity} × ${p.volume} L`).join(' + ')})` : ''}
+                        </Text>
+                      </View>)}
+
+                    <View style={styles.linesList}>
+                      {estimate.items.map(line => <View key={line.productId} style={[styles.estLineRow, {
+                borderTopColor: colors.line
+              }]}>
+                          <View style={{
+                  flex: 1,
+                  gap: 2
+                }}>
+                            <Text style={[styles.estLineName, {
+                    color: colors.ink
+                  }]}>
+                              {line.name}
+                            </Text>
+                            <Text style={[styles.estLineMeta, {
+                    color: line.inStock ? colors.success : colors.danger
+                  }]}>
+                              {line.quantity} × {formatPrice(line.unitPrice)} ·{' '}
+                              {line.inStock ? `Available (${line.available})` : `Insufficient stock (${line.available})`}
+                            </Text>
+                          </View>
+                          <Text style={[styles.estLineTotal, {
+                  color: colors.ink
+                }]}>
+                            {formatPrice(line.total)}
+                          </Text>
+                        </View>)}
+                    </View>
+
+                    <Pressable disabled={!estimate.canAdd} onPress={() => handleCalculate(true)} style={[styles.primaryBtn, {
+              backgroundColor: colors.accent,
+              opacity: estimate.canAdd ? 1 : 0.45
+            }]}>
+                      <Ionicons name="cart-outline" size={18} color={colors.onAccent} />
+                      <Text style={[styles.primaryBtnText, {
+                color: colors.onAccent
+              }]}>
+                        Add materials to cart
+                      </Text>
+                    </Pressable>
+                  </>}
+              </View>}
+          </View>}
+      </ScrollView>
+
+      <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} onSelect={next => {
+      setBranchId(next);
+      setEstimate(null);
+    }} onClose={() => setBranchModalOpen(false)} />
+
+      {/* Save Room Name Modal */}
+      <Modal visible={saveModalOpen} transparent animationType="fade" onRequestClose={() => setSaveModalOpen(false)}>
+        <Pressable style={[styles.modalBackdrop, {
+        backgroundColor: colors.overlay
+      }]} onPress={() => setSaveModalOpen(false)}>
+          <Pressable style={[styles.modalCard, {
+          backgroundColor: colors.elevated,
+          borderColor: colors.line
+        }]} onPress={e => e.stopPropagation()}>
+            <Text style={[styles.modalTitle, {
+            color: colors.ink
+          }]}>
+              Save your space
+            </Text>
+            <Text style={[styles.panelHint, {
+            color: colors.muted
+          }]}>
+              Stored privately on this iPhone. You can reopen or export it
+              anytime.
+            </Text>
+            <TextInput style={[styles.modalInput, {
+            backgroundColor: colors.surface,
+            borderColor: colors.line,
+            color: colors.ink
+          }]} value={saveName} onChangeText={setSaveName} placeholder="Room name" placeholderTextColor={colors.muted} maxLength={100} autoFocus />
+            <View style={styles.modalActions}>
+              <Pressable onPress={() => setSaveModalOpen(false)} style={[styles.modalBtn, {
+              borderColor: colors.line
+            }]}>
+                <Text style={[styles.outlineBtnText, {
+                color: colors.ink
+              }]}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable disabled={!saveName.trim()} onPress={handleSaveModalSubmit} style={[styles.modalBtn, {
+              backgroundColor: colors.accent,
+              borderColor: colors.accent,
+              opacity: saveName.trim() ? 1 : 0.45
+            }]}>
+                <Text style={[styles.primaryBtnText, {
+                color: colors.onAccent
+              }]}>
+                  Save
+                </Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </View>;
+}
+
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1
+  },
+  header: {
+    paddingHorizontal: Spacing.md,
+    paddingBottom: 8,
+    borderBottomWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  headerCenter: {
+    flex: 1,
+    minWidth: 0
+  },
+  roomTitle: {
+    fontSize: 15,
+    fontWeight: '700'
+  },
+  roomSub: {
+    fontSize: 11
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5
+  },
+  iconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: Radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative'
+  },
+  savePill: {
+    height: 34,
+    paddingHorizontal: 11,
+    borderRadius: Radii.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4
+  },
+  savePillText: {
+    fontSize: 12,
+    fontWeight: '700'
+  },
+  badge: {
+    position: 'absolute',
+    top: -3,
+    right: -3,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 3
+  },
+  badgeText: {
+    fontSize: 9,
+    fontWeight: '700'
+  },
+  tabsBar: {
+    flexDirection: 'row',
+    borderBottomWidth: 1
+  },
+  toolTab: {
+    flex: 1,
+    minHeight: 46,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2
+  },
+  toolTabLabel: {
+    fontSize: 11,
+    fontWeight: '600'
+  },
+  panel: {
+    flex: 1
+  },
+  panelContent: {
+    padding: Spacing.lg,
+    gap: 12
+  },
+  banner: {
+    padding: 11,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  bannerText: {
+    fontSize: 12,
+    fontWeight: '500',
+    flex: 1
+  },
+  tabBody: {
+    gap: 12
+  },
+  panelTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: -0.3
+  },
+  subTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    marginTop: 4
+  },
+  panelHint: {
+    fontSize: 12,
+    lineHeight: 18
+  },
+  pillsRow: {
+    gap: 8,
+    paddingVertical: 2
+  },
+  selectPill: {
+    minHeight: 36,
+    paddingHorizontal: 13,
+    borderRadius: Radii.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7
+  },
+  miniDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(0,0,0,0.2)'
+  },
+  selectPillText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  swatchRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10
+  },
+  swatchBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  floorOptions: {
+    gap: 8
+  },
+  floorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap'
+  },
+  inlineLabel: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  smallChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: Radii.pill
+  },
+  smallChipText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  outlineBtn: {
+    minHeight: 44,
+    borderRadius: Radii.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 16
+  },
+  outlineBtnText: {
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  catalogList: {
+    gap: 8
+  },
+  catalogRow: {
+    padding: 11,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12
+  },
+  catSwatch: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(0,0,0,0.12)'
+  },
+  catName: {
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  catPrice: {
+    fontSize: 12
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    gap: 8
+  },
+  toggleChip: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  toggleText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  objectCard: {
+    padding: 14,
+    borderRadius: Radii.cardSm,
+    borderWidth: 1,
+    gap: 10
+  },
+  objName: {
+    fontSize: 15,
+    fontWeight: '700'
+  },
+  stepperGrid: {
+    flexDirection: 'row',
+    gap: 8
+  },
+  stepperCell: {
+    flex: 1,
+    gap: 6
+  },
+  stepperLabel: {
+    fontSize: 11,
+    fontWeight: '600'
+  },
+  stepperBtns: {
+    flexDirection: 'row',
+    gap: 6
+  },
+  miniStep: {
+    flex: 1,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  objActions: {
+    flexDirection: 'row',
+    gap: 8
+  },
+  smallActionBtn: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: Radii.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6
+  },
+  smallActionText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  totalsCard: {
+    borderRadius: Radii.cardSm,
+    borderWidth: 1,
+    padding: Spacing.lg,
+    flexDirection: 'row',
+    alignItems: 'center'
+  },
+  totalStat: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2
+  },
+  totalNum: {
+    fontSize: 20,
+    fontWeight: '700'
+  },
+  totalSub: {
+    fontSize: 12
+  },
+  totalDivider: {
+    width: 1,
+    height: 34
+  },
+  metaCard: {
+    padding: 14,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    gap: 6
+  },
+  selectBox: {
+    minHeight: 46,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  selectBoxText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '600'
+  },
+  twoCol: {
+    flexDirection: 'row',
+    gap: 10
+  },
+  settingBox: {
+    flex: 1,
+    padding: 12,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    gap: 8
+  },
+  settingStepper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  settingVal: {
+    fontSize: 15,
+    fontWeight: '700',
+    minWidth: 34,
+    textAlign: 'center'
+  },
+  primaryBtn: {
+    minHeight: 48,
+    borderRadius: Radii.pill,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8
+  },
+  primaryBtnText: {
+    fontSize: 14,
+    fontWeight: '700'
+  },
+  estimateBlock: {
+    gap: 12,
+    marginTop: 4
+  },
+  estimateTotalCard: {
+    padding: Spacing.lg,
+    borderRadius: Radii.field,
+    gap: 4
+  },
+  estimateGrandTotal: {
+    fontSize: 26,
+    fontWeight: '700',
+    letterSpacing: -0.5
+  },
+  calcCard: {
+    padding: 12,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    gap: 4
+  },
+  calcName: {
+    fontSize: 13,
+    fontWeight: '700'
+  },
+  calcDetail: {
+    fontSize: 12,
+    lineHeight: 18
+  },
+  linesList: {
+    gap: 2
+  },
+  estLineRow: {
+    borderTopWidth: 1,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10
+  },
+  estLineName: {
+    fontSize: 13,
+    fontWeight: '600'
+  },
+  estLineMeta: {
+    fontSize: 12
+  },
+  estLineTotal: {
+    fontSize: 14,
+    fontWeight: '700'
+  },
+  modalBackdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: Spacing.xl
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: Radii.card,
+    borderWidth: 1,
+    padding: Spacing.xl,
+    gap: 12
+  },
+  modalTitle: {
+    fontSize: 18,
+    fontWeight: '700'
+  },
+  modalInput: {
+    minHeight: 46,
+    borderRadius: Radii.field,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    fontSize: 15
+  },
+  modalActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4
+  },
+  modalBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: Radii.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center'
+  }
+});

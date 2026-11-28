@@ -1,41 +1,68 @@
 {
   "expo": {
-    "name": "hardware-native",
+    "name": "Anchor Hardware",
     "slug": "hardware-native",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/store/anchor-hardware-mark.png",
     "scheme": "hardwarenative",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "supportsTablet": true,
+      "bundleIdentifier": "com.anchorhardware.scanspace",
+      "icon": "./assets/store/anchor-hardware-mark.png",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCameraUsageDescription": "Allow Anchor Hardware ScanSpace to use your iPhone camera and ARKit to scan and measure rooms.",
+        "NSMotionUsageDescription": "Allow Anchor Hardware ScanSpace to read iPhone motion sensors to track room corners and ceiling height."
+      }
     },
     "android": {
+      "package": "com.anchorhardware.scanspace",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#FDFDFD",
+        "foregroundImage": "./assets/store/anchor-hardware-mark.png"
       },
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "server",
-      "favicon": "./assets/images/favicon.png"
+      "output": "single",
+      "favicon": "./assets/store/anchor-hardware-mark.png"
     },
     "plugins": [
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#FDFDFD",
+          "image": "./assets/store/anchor-hardware-mark.png",
+          "imageWidth": 120
+        }
+      ],
+      "expo-sharing",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Anchor Hardware ScanSpace to use your iPhone camera to scan and measure rooms."
+        }
+      ],
+      [
+        "expo-sensors",
+        {
+          "motionPermission": "Allow Anchor Hardware ScanSpace to read iPhone tilt and orientation to calculate room corners and ceiling height."
+        }
+      ],
+      "expo-asset",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "16.4"
+          }
         }
       ]
     ],
     "experiments": {
-      "typedRoutes": true,
       "reactCompiler": true
     }
   }

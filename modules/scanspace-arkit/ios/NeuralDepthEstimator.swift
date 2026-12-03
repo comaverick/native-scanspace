@@ -525,12 +525,15 @@ final class NeuralDepthEstimator {
           continue
         }
 
+        let distFactor: Float = cRes.depth <= 2.8 ? 1.0 : (cRes.depth <= 4.0 ? 0.50 : 0.22)
+        let sampleConf = conf * distFactor
+
         samples.append(DepthPointSample(
           position: cRes.world,
           normal: normal,
           color: sampleRGB(mx: mx, my: my),
           kind: kind,
-          confidence: conf
+          confidence: sampleConf
         ))
       }
     }

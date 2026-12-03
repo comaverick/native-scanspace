@@ -155,7 +155,7 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   const positions = new Float32Array(count * 4 * 3);
   const colors = new Float32Array(count * 4 * 3);
   const indices = new Uint16Array(count * 6);
-  const half = 0.058;
+  const half = 0.068;
   const nudge = 0.015;
 
   for (let i = 0; i < count; i++) {
@@ -305,7 +305,8 @@ export function RoomViewport3D({
     centerZ: center.z,
     extent: roomExtent,
     ceilingHeight: room.ceilingHeight,
-    isDark
+    isDark,
+    showScanMesh: false
   });
 
   // Gesture tracking ref
@@ -332,6 +333,7 @@ export function RoomViewport3D({
     cam.extent = roomExtent;
     cam.ceilingHeight = room.ceilingHeight;
     cam.isDark = isDark;
+    cam.showScanMesh = showScanMesh && hasCapturedMesh;
     if (!walkable({
       x: cam.fpX,
       z: cam.fpZ
@@ -342,7 +344,7 @@ export function RoomViewport3D({
     if (sceneRef.current) {
       sceneRef.current.background = new THREE.Color(isDark ? '#1a2022' : '#edf0ef');
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, isDark]);
+  }, [mode, center, roomExtent, room, defaultFpStart, isDark, showScanMesh, hasCapturedMesh]);
 
   // Preload 1K PBR wood & stone flooring textures asynchronously
   useEffect(() => {
@@ -413,6 +415,10 @@ export function RoomViewport3D({
         metalness: 0
       });
     }
+    if (showScanMesh && hasCapturedMesh) {
+      floorMat.transparent = true;
+      floorMat.opacity = 0.32;
+    }
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
     floorMesh.rotation.x = -Math.PI / 2;
     floorMesh.userData = {
@@ -474,7 +480,8 @@ export function RoomViewport3D({
         metalness: 0,
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 1
+        opacity: showScanMesh && hasCapturedMesh ? 0.16 : 1,
+        depthWrite: !(showScanMesh && hasCapturedMesh)
       });
       const wallMesh = new THREE.Mesh(wallGeo, wallMat);
       wallMesh.userData = {
@@ -534,10 +541,10 @@ export function RoomViewport3D({
     });
 
     // 4. Optional captured 3D surface surfels from live scan
-    if (showScanMesh && Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0) {
+    if (showScanMesh && hasCapturedMesh) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
-  }, [room, selected, mode, isDark, contextReady, pbrVersion, showScanMesh]);
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, showScanMesh, hasCapturedMesh]);
 
   // Clean up animation frame on unmount
   useEffect(() => {
@@ -595,8 +602,8 @@ export function RoomViewport3D({
           oCam.updateProjectionMatrix();
           activeCamera = oCam;
           wallCutawayEntriesRef.current.forEach(entry => {
-            entry.material.opacity = 1;
-            entry.material.depthWrite = true;
+            entry.material.opacity = state.showScanMesh ? 0.16 : 1;
+            entry.material.depthWrite = !state.showScanMesh;
           });
         } else if (state.mode === 'first') {
           pCam.fov = 66;
@@ -607,8 +614,8 @@ export function RoomViewport3D({
           pCam.updateProjectionMatrix();
           activeCamera = pCam;
           wallCutawayEntriesRef.current.forEach(entry => {
-            entry.material.opacity = 1;
-            entry.material.depthWrite = true;
+            entry.material.opacity = state.showScanMesh ? 0.16 : 1;
+            entry.material.depthWrite = !state.showScanMesh;
           });
         } else {
           pCam.fov = 42;
@@ -620,12 +627,17 @@ export function RoomViewport3D({
           pCam.updateProjectionMatrix();
           activeCamera = pCam;
 
-          // Dollhouse cutaway: walls facing away from camera become translucent
+          // Dollhouse cutaway: walls facing away from camera become translucent (or all walls when 3D Scan is active)
           wallCutawayEntriesRef.current.forEach(entry => {
-            const dot = entry.nx * (pCam.position.x - entry.midX) + entry.nz * (pCam.position.z - entry.midZ);
-            const hide = dot < 0;
-            entry.material.opacity = hide ? 0.22 : 1;
-            entry.material.depthWrite = !hide;
+            if (state.showScanMesh) {
+              entry.material.opacity = 0.16;
+              entry.material.depthWrite = false;
+            } else {
+              const dot = entry.nx * (pCam.position.x - entry.midX) + entry.nz * (pCam.position.z - entry.midZ);
+              const hide = dot < 0;
+              entry.material.opacity = hide ? 0.22 : 1;
+              entry.material.depthWrite = !hide;
+            }
           });
         }
         renderer.render(scene, activeCamera);
@@ -899,19 +911,19 @@ export function RoomViewport3D({
           backgroundColor: colors.ink,
           borderColor: colors.ink
         }]}>
-              <Ionicons name="eye-outline" size={15} color={colors.background} />
+              <Ionicons name="eye-outline" size={14} color={colors.background} />
               <Text style={[styles.beforeText, {
             color: colors.background
-          }]}>
-                Viewing original
+          }]} numberOfLines={1}>
+                Original
               </Text>
             </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
               <Pressable onPress={onToggleBefore} style={styles.beforeBtnInner}>
-                <Ionicons name="eye-outline" size={15} color={colors.ink} />
+                <Ionicons name="eye-outline" size={14} color={colors.ink} />
                 <Text style={[styles.beforeText, {
               color: colors.ink
-            }]}>
-                  Before &amp; after
+            }]} numberOfLines={1}>
+                  {hasCapturedMesh ? 'Before/after' : 'Before & after'}
                 </Text>
               </Pressable>
             </GlassSurface>}
@@ -920,18 +932,18 @@ export function RoomViewport3D({
           backgroundColor: colors.accent,
           borderColor: colors.accent
         }]}>
-              <Ionicons name="cube-outline" size={15} color={colors.onAccent} />
+              <Ionicons name="cube-outline" size={14} color={colors.onAccent} />
               <Text style={[styles.beforeText, {
             color: colors.onAccent
-          }]}>
+          }]} numberOfLines={1}>
                 3D Scan
               </Text>
             </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
               <Pressable onPress={() => setShowScanMesh(true)} style={styles.beforeBtnInner}>
-                <Ionicons name="cube-outline" size={15} color={colors.ink} />
+                <Ionicons name="cube-outline" size={14} color={colors.ink} />
                 <Text style={[styles.beforeText, {
               color: colors.ink
-            }]}>
+            }]} numberOfLines={1}>
                   3D Scan
                 </Text>
               </Pressable>
@@ -941,8 +953,8 @@ export function RoomViewport3D({
         <GlassSurface style={styles.hintPill}>
           <Text style={[styles.hintText, {
           color: colors.muted
-        }]}>
-            {mode === 'first' ? 'Drag to look · Arrows to walk' : mode === 'top' ? 'Drag objects · Tap walls' : '3D Three.js · Drag to orbit'}
+        }]} numberOfLines={1}>
+            {mode === 'first' ? 'Drag · Walk' : mode === 'top' ? 'Drag · Tap walls' : 'Drag to orbit'}
           </Text>
         </GlassSurface>
       </View>
@@ -1039,7 +1051,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8
+    gap: 6
   },
   bottomLeftRow: {
     flexDirection: 'row',
@@ -1049,9 +1061,9 @@ const styles = StyleSheet.create({
   beforeBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6.5,
     borderRadius: Radii.pill,
     borderWidth: 1
   },
@@ -1061,16 +1073,17 @@ const styles = StyleSheet.create({
   beforeBtnInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6.5
   },
   beforeText: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '600'
   },
   hintPill: {
-    paddingHorizontal: 10,
+    flexShrink: 1,
+    paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: Radii.pill
   },

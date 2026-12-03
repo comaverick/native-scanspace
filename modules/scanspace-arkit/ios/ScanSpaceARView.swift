@@ -38,6 +38,27 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var roomPreviewNode: SCNNode?
   private var isReconstructingFrame = false
   private var sessionGeneration: Int = 0
+  private lazy var gridTileImage: UIImage = ScanSpaceARView.makeGridTileTexture()
+
+  private static func makeGridTileTexture() -> UIImage {
+    let size = CGSize(width: 64, height: 64)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    return renderer.image { ctx in
+      let cg = ctx.cgContext
+      cg.clear(CGRect(origin: .zero, size: size))
+      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.88).cgColor)
+      cg.setLineWidth(4.0)
+      cg.stroke(CGRect(x: 2, y: 2, width: 60, height: 60))
+
+      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.24).cgColor)
+      cg.setLineWidth(1.2)
+      cg.move(to: CGPoint(x: 32, y: 2))
+      cg.addLine(to: CGPoint(x: 32, y: 62))
+      cg.move(to: CGPoint(x: 2, y: 32))
+      cg.addLine(to: CGPoint(x: 62, y: 32))
+      cg.strokePath()
+    }
+  }
 
   // Tier 2B: ARKit 6-DoF SLAM Tap-to-Measure state (precision corner fallback)
   private var reticleNode: SCNNode?
@@ -373,7 +394,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     let veilGeo = SCNPlane(width: 60.0, height: 60.0)
     let veilMat = SCNMaterial()
-    veilMat.diffuse.contents = UIColor(red: 0.16, green: 0.27, blue: 0.88, alpha: 0.50)
+    veilMat.diffuse.contents = UIColor(red: 0.14, green: 0.27, blue: 0.95, alpha: 0.66)
     veilMat.lightingModel = .constant
     veilMat.readsFromDepthBuffer = true
     veilMat.writesToDepthBuffer = false
@@ -533,9 +554,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       scannedMaskNode?.geometry = nil
       scannedWireNode?.geometry = nil
     } else {
-      let halfMask: Float = 0.068
-      let halfWire: Float = 0.048
-      let wireOffset: Float = 0.004
+      let halfMask: Float = 0.056
+      let halfWire: Float = 0.051
+      let maskInset: Float = 0.015
+      let wireOffset: Float = 0.012
 
       var maskVerts: [SCNVector3] = []
       maskVerts.reserveCapacity(surfels.count * 4)
@@ -544,21 +566,24 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
       var wireVerts: [SCNVector3] = []
       wireVerts.reserveCapacity(surfels.count * 4)
+      var wireUVs: [CGPoint] = []
+      wireUVs.reserveCapacity(surfels.count * 4)
       var wireIndices: [Int32] = []
-      wireIndices.reserveCapacity(surfels.count * 8)
+      wireIndices.reserveCapacity(surfels.count * 6)
 
       for (idx, s) in surfels.enumerated() {
         let nLen = simd_length(s.normal)
         let n = nLen > 1e-4 ? (s.normal / nLen) : SIMD3<Float>(0, 1, 0)
-        let ref = abs(n.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+        let ref = abs(n.y) < 0.5 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
         let t1 = simd_normalize(simd_cross(ref, n))
         let t2 = simd_normalize(simd_cross(n, t1))
 
         let p = s.position
-        let m0 = p - t1 * halfMask - t2 * halfMask
-        let m1 = p + t1 * halfMask - t2 * halfMask
-        let m2 = p + t1 * halfMask + t2 * halfMask
-        let m3 = p - t1 * halfMask + t2 * halfMask
+        let mp = p - n * maskInset
+        let m0 = mp - t1 * halfMask - t2 * halfMask
+        let m1 = mp + t1 * halfMask - t2 * halfMask
+        let m2 = mp + t1 * halfMask + t2 * halfMask
+        let m3 = mp - t1 * halfMask + t2 * halfMask
         let base = Int32(idx * 4)
         maskVerts.append(SCNVector3(m0.x, m0.y, m0.z))
         maskVerts.append(SCNVector3(m1.x, m1.y, m1.z))
@@ -575,12 +600,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         wireVerts.append(SCNVector3(w1.x, w1.y, w1.z))
         wireVerts.append(SCNVector3(w2.x, w2.y, w2.z))
         wireVerts.append(SCNVector3(w3.x, w3.y, w3.z))
-        wireIndices.append(contentsOf: [
-          base, base + 1,
-          base + 1, base + 2,
-          base + 2, base + 3,
-          base + 3, base
+        wireUVs.append(contentsOf: [
+          CGPoint(x: 0, y: 0),
+          CGPoint(x: 1, y: 0),
+          CGPoint(x: 1, y: 1),
+          CGPoint(x: 0, y: 1)
         ])
+        wireIndices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
       }
 
       if let maskNode = scannedMaskNode {
@@ -588,6 +614,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         let mElem = SCNGeometryElement(indices: maskIndices, primitiveType: .triangles)
         let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
         let mMat = SCNMaterial()
+        mMat.diffuse.contents = UIColor.white
         mMat.colorBufferWriteMask = []
         mMat.writesToDepthBuffer = true
         mMat.readsFromDepthBuffer = true
@@ -599,10 +626,15 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
       if let wireNode = scannedWireNode {
         let wSrc = SCNGeometrySource(vertices: wireVerts)
-        let wElem = SCNGeometryElement(indices: wireIndices, primitiveType: .line)
-        let wGeo = SCNGeometry(sources: [wSrc], elements: [wElem])
+        let uvSrc = SCNGeometrySource(textureCoordinates: wireUVs)
+        let wElem = SCNGeometryElement(indices: wireIndices, primitiveType: .triangles)
+        let wGeo = SCNGeometry(sources: [wSrc, uvSrc], elements: [wElem])
         let wMat = SCNMaterial()
-        wMat.diffuse.contents = UIColor(white: 1.0, alpha: 0.36)
+        wMat.diffuse.contents = gridTileImage
+        wMat.diffuse.minificationFilter = .linear
+        wMat.diffuse.mipFilter = .linear
+        wMat.transparencyMode = .aOne
+        wMat.isDoubleSided = true
         wMat.lightingModel = .constant
         wMat.readsFromDepthBuffer = true
         wMat.writesToDepthBuffer = false
@@ -1097,17 +1129,26 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     if activeMode == "arkit-autoscan" {
       let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
-      let snapshot: ReconstructedRoomSnapshot = reconQueue.sync {
-        return reconstructor.reconstruct(cameraTransform: camTransform)
+      let result: (snapshot: ReconstructedRoomSnapshot, minX: Float, minZ: Float, capturedMesh: [[Double]]) = reconQueue.sync {
+        let snap = reconstructor.reconstruct(cameraTransform: camTransform)
+        let mx = snap.polygon.map(\.x).min() ?? 0
+        let mz = snap.polygon.map(\.y).min() ?? 0
+        let mesh = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
+          ? reconstructor.exportCapturedMesh(snapshot: snap, minX: mx, minZ: mz, maxCount: 1400)
+          : []
+        return (snap, mx, mz, mesh)
       }
+
+      let snapshot = result.snapshot
+      let minX = result.minX
+      let minZ = result.minZ
+      let capturedMesh = result.capturedMesh
 
       guard snapshot.polygon.count >= 3 && snapshot.areaSqm >= 1.0 else {
         onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
         return
       }
 
-      let minX = snapshot.polygon.map(\.x).min() ?? 0
-      let minZ = snapshot.polygon.map(\.y).min() ?? 0
       var roundedPts: [SIMD2<Float>] = []
       var roundedInferred: [Bool] = []
 
@@ -1139,12 +1180,6 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       let shifted = roundedPts.map { pt -> [String: Double] in
         ["x": Double(pt.x), "z": Double(pt.y)]
       }
-      let capturedMesh = reconstructor.exportCapturedMesh(
-        snapshot: snapshot,
-        minX: minX,
-        minZ: minZ,
-        maxCount: 1100
-      )
       let usedNeuralDepth = depthEstimator.hasProducedDepth
       onRoomCaptured([
         "mode": "iphone-ar",

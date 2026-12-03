@@ -349,6 +349,7 @@ final class RoomReconstructor {
       floorPoints: floorPointsXZ,
       wallObs: wallObs,
       floorLocked: floorLocked,
+      floorY: floorY,
       interiorCenter: interiorCenter
     )
 
@@ -385,7 +386,12 @@ final class RoomReconstructor {
     let baseConfidence = depthFrameCount > 0 ? 0.72 : 0.62
     let confidence = min(0.95, baseConfidence + Double(coverage) * 0.0022)
 
-    let previewSurfels = buildSubsampledPreviewSurfels(maxTotal: 2600)
+    let previewSurfels = buildSubsampledPreviewSurfels(
+      maxTotal: 2600,
+      axisU: axisU,
+      axisV: axisV,
+      floorY: floorY
+    )
     let sampledWallColor = computeDominantHexColor(from: depthWallVoxels, minWeight: 1.2, minCount: 15, fallback: "#eee8dd")
     let sampledFloorColor = computeDominantHexColor(from: depthFloorVoxels, minWeight: 1.0, minCount: 15, fallback: "#b99d7a")
     let placedSurfaces = extractPlacedSurfaces(floorY: floorY, polygon: polygon)
@@ -530,9 +536,11 @@ final class RoomReconstructor {
   private func buildWallObservationPool(floorY: Float) -> [Wall2DObservation] {
     var obs: [Wall2DObservation] = []
 
-    for plane in planes.values where plane.isVertical {
-      let major = max(plane.width, plane.height)
-      guard major >= 0.40 else { continue }
+    let verticalPlanes = planes.values.filter { $0.isVertical && max($0.width, $0.height) >= 0.40 }
+    let tallPlanes = verticalPlanes.filter { $0.maxY >= floorY + 0.85 }
+    let chosenPlanes = tallPlanes.isEmpty ? verticalPlanes : tallPlanes
+
+    for plane in chosenPlanes {
       let centerXZ = SIMD2<Float>(plane.center.x, plane.center.z)
       let n2 = SIMD2<Float>(plane.normalWorld.x, plane.normalWorld.z)
       let nLen = simd_length(n2)
@@ -571,9 +579,20 @@ final class RoomReconstructor {
 
     let strongCount = depthWallVoxels.values.reduce(0) { $0 + ($1.weight >= 1.5 ? 1 : 0) }
     let minWeight: Float = strongCount >= 30 ? 1.5 : 1.0
+    var upperWallCount = 0
+    for cell in depthWallVoxels.values where cell.weight >= minWeight {
+      let py = cell.position.y
+      if py >= floorY + 1.05 && py <= floorY + 2.95 {
+        upperWallCount += 1
+      }
+    }
+    let useUpperWallBand = upperWallCount >= 25
+    let minWallObsY = floorY + (useUpperWallBand ? 1.00 : 0.50)
+    let maxWallObsY = floorY + (useUpperWallBand ? 3.05 : 3.20)
+
     for cell in depthWallVoxels.values where cell.weight >= minWeight {
       let p = cell.position
-      guard p.y >= floorY + 0.25 && p.y <= floorY + 3.5 else { continue }
+      guard p.y >= minWallObsY && p.y <= maxWallObsY else { continue }
       let n3 = cell.normal
       let n2 = SIMD2<Float>(n3.x, n3.z)
       let nLen = simd_length(n2)
@@ -585,9 +604,11 @@ final class RoomReconstructor {
       ))
     }
 
+    let minSlamY = floorY + (useUpperWallBand ? 1.00 : 0.50)
+    let maxSlamY = floorY + (useUpperWallBand ? 2.60 : 2.50)
     for cell in slamVoxels.values where cell.weight >= 2.0 {
       let p = cell.position
-      guard p.y >= floorY + 0.40 && p.y <= floorY + 2.5 else { continue }
+      guard p.y >= minSlamY && p.y <= maxSlamY else { continue }
       obs.append(Wall2DObservation(
         pos: SIMD2<Float>(p.x, p.z),
         normal: nil,
@@ -920,23 +941,38 @@ final class RoomReconstructor {
     floorPoints: [(pos: SIMD2<Float>, weight: Float)],
     wallObs: [Wall2DObservation],
     floorLocked: Bool,
+    floorY: Float,
     interiorCenter: SIMD2<Float>
   ) -> (polygon: [SIMD2<Float>], wallsInferred: [Bool], scannedCount: Int, inferredCount: Int) {
 
-    // Collect room footprint coordinates in (u, v) frame
+    // Collect deduplicated 0.20 m room footprint cells in (u, v) frame so dense close clutter
+    // never pulls outer room bounds inward
+    struct FootprintCell: Hashable {
+      let gu: Int32
+      let gv: Int32
+    }
+    var seenCells: Set<FootprintCell> = []
     var uVals: [Float] = []
     var vVals: [Float] = []
+
+    func appendFootprint(_ pt: SIMD2<Float>) {
+      let u = simd_dot(pt, axisU)
+      let v = simd_dot(pt, axisV)
+      let cell = FootprintCell(gu: Int32(floor(u / 0.20)), gv: Int32(floor(v / 0.20)))
+      if seenCells.insert(cell).inserted {
+        uVals.append(u)
+        vVals.append(v)
+      }
+    }
+
     for fp in floorPoints {
-      uVals.append(simd_dot(fp.pos, axisU))
-      vVals.append(simd_dot(fp.pos, axisV))
+      appendFootprint(fp.pos)
     }
     for ob in wallObs where ob.weight >= 1.2 {
-      uVals.append(simd_dot(ob.pos, axisU))
-      vVals.append(simd_dot(ob.pos, axisV))
+      appendFootprint(ob.pos)
     }
     for c in cameraPathXZ {
-      uVals.append(simd_dot(c, axisU))
-      vVals.append(simd_dot(c, axisV))
+      appendFootprint(c)
     }
 
     guard uVals.count >= 4, vVals.count >= 4 else {
@@ -946,10 +982,10 @@ final class RoomReconstructor {
     uVals.sort()
     vVals.sort()
 
-    var uMin = percentile(uVals, 0.03)
-    var uMax = percentile(uVals, 0.97)
-    var vMin = percentile(vVals, 0.03)
-    var vMax = percentile(vVals, 0.97)
+    var uMin = percentile(uVals, 0.02)
+    var uMax = percentile(uVals, 0.98)
+    var vMin = percentile(vVals, 0.02)
+    var vMax = percentile(vVals, 0.98)
 
     // Always contain camera walking path with 0.25 m margin
     for c in cameraPathXZ {
@@ -975,25 +1011,25 @@ final class RoomReconstructor {
 
     // Outer perimeter wall along -U (normal ~ +axisU, offset = uMin)
     if let best = uNegCandidates
-      .filter({ $0.offset <= uMin + 0.65 || ($0.offset < uMin + (uMax - uMin) * 0.28) })
+      .filter({ $0.offset <= uMin + 0.75 || ($0.offset < uMin + (uMax - uMin) * 0.30) })
       .min(by: { $0.offset < $1.offset }) {
       uMin = min(uMin, best.offset)
       uNegScanned = true
     }
     if let best = uPosCandidates
-      .filter({ -$0.offset >= uMax - 0.65 || (-$0.offset > uMax - (uMax - uMin) * 0.28) })
+      .filter({ -$0.offset >= uMax - 0.75 || (-$0.offset > uMax - (uMax - uMin) * 0.30) })
       .max(by: { -$0.offset < -$1.offset }) {
       uMax = max(uMax, -best.offset)
       uPosScanned = true
     }
     if let best = vNegCandidates
-      .filter({ $0.offset <= vMin + 0.65 || ($0.offset < vMin + (vMax - vMin) * 0.28) })
+      .filter({ $0.offset <= vMin + 0.75 || ($0.offset < vMin + (vMax - vMin) * 0.30) })
       .min(by: { $0.offset < $1.offset }) {
       vMin = min(vMin, best.offset)
       vNegScanned = true
     }
     if let best = vPosCandidates
-      .filter({ -$0.offset >= vMax - 0.65 || (-$0.offset > vMax - (vMax - vMin) * 0.28) })
+      .filter({ -$0.offset >= vMax - 0.75 || (-$0.offset > vMax - (vMax - vMin) * 0.30) })
       .max(by: { -$0.offset < -$1.offset }) {
       vMax = max(vMax, -best.offset)
       vPosScanned = true
@@ -1026,12 +1062,16 @@ final class RoomReconstructor {
       !uNegScanned
     ]
 
-    // 7B. Sutherland-Hodgman clipping for strong non-orthogonal walls (angled rooms / bay windows)
+    // 7B. Sutherland-Hodgman clipping ONLY for tall, ARKit-verified non-orthogonal architectural walls
     let orthoLimitCos = cos(Float(18.0 * .pi / 180.0))
     let angledWalls = walls.filter { w in
       let maxDot = max(abs(simd_dot(w.normal, axisU)), abs(simd_dot(w.normal, axisV)))
-      return maxDot < orthoLimitCos && w.span >= 0.90 && w.support >= 14.0 &&
-        (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.30
+      return maxDot < orthoLimitCos &&
+        w.hasVerticalPlane &&
+        w.span >= 1.45 &&
+        w.support >= 35.0 &&
+        w.maxY >= floorY + 1.60 &&
+        (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.40
     }
     for aw in angledWalls {
       let (clipped, clippedInf) = clipPolygonWithHalfPlane(
@@ -1227,41 +1267,101 @@ final class RoomReconstructor {
 
   // MARK: - Subsampled Preview Surfels, Colors & Captured Mesh Export
 
-  private func buildSubsampledPreviewSurfels(maxTotal: Int) -> [PreviewSurfel] {
+  private func snapPreviewNormal(
+    _ rawNormal: SIMD3<Float>,
+    kind: UInt8,
+    axisU: SIMD2<Float>,
+    axisV: SIMD2<Float>
+  ) -> SIMD3<Float> {
+    if kind == SurfaceKind.floor.rawValue || kind == SurfaceKind.surface.rawValue {
+      return SIMD3<Float>(0, 1, 0)
+    }
+    if kind == SurfaceKind.ceiling.rawValue {
+      return SIMD3<Float>(0, -1, 0)
+    }
+    let n2 = SIMD2<Float>(rawNormal.x, rawNormal.z)
+    let len = simd_length(n2)
+    guard len > 1e-4 else {
+      return SIMD3<Float>(axisU.x, 0, axisU.y)
+    }
+    let unit2 = n2 / len
+    let snapCos = cos(Float(25.0 * .pi / 180.0))
+    for ax in [axisU, -axisU, axisV, -axisV] {
+      if simd_dot(unit2, ax) >= snapCos {
+        return SIMD3<Float>(ax.x, 0, ax.y)
+      }
+    }
+    return SIMD3<Float>(unit2.x, 0, unit2.y)
+  }
+
+  private func buildSubsampledPreviewSurfels(
+    maxTotal: Int,
+    axisU: SIMD2<Float>,
+    axisV: SIMD2<Float>,
+    floorY: Float
+  ) -> [PreviewSurfel] {
+    struct DisplayTileKey: Hashable {
+      let gx: Int32
+      let gy: Int32
+      let gz: Int32
+      let kind: UInt8
+    }
+
+    let gridSize: Float = 0.10
+    var seen: Set<DisplayTileKey> = []
     var result: [PreviewSurfel] = []
     result.reserveCapacity(maxTotal)
 
-    func appendFrom(_ dict: [VoxelKey: VoxelCell], kind: UInt8, budget: Int) {
-      guard !dict.isEmpty && budget > 0 else { return }
-      let strideStep = max(1, dict.count / budget)
-      var idx = 0
+    func appendSnapped(_ pos: SIMD3<Float>, _ normal: SIMD3<Float>, _ color: SIMD3<Float>, kind: UInt8) {
+      let gx = Int32(floor(pos.x / gridSize))
+      let gz = Int32(floor(pos.z / gridSize))
+      let isFloorLevel = (kind == SurfaceKind.floor.rawValue && abs(pos.y - floorY) <= 0.14)
+      let gy = isFloorLevel ? Int32(round(floorY / gridSize)) : Int32(floor(pos.y / gridSize))
+      let key = DisplayTileKey(gx: gx, gy: gy, gz: gz, kind: kind)
+      guard seen.insert(key).inserted else { return }
+
+      let sx = (Float(gx) + 0.5) * gridSize
+      let sy = isFloorLevel ? floorY : (Float(gy) + 0.5) * gridSize
+      let sz = (Float(gz) + 0.5) * gridSize
+      let snappedNorm = snapPreviewNormal(normal, kind: kind, axisU: axisU, axisV: axisV)
+      result.append(PreviewSurfel(
+        position: SIMD3<Float>(sx, sy, sz),
+        normal: snappedNorm,
+        color: color,
+        kind: kind
+      ))
+    }
+
+    func appendFrom(_ dict: [VoxelKey: VoxelCell], kind: UInt8, minWeight: Float, budget: Int) {
+      guard !dict.isEmpty && budget > 0 && result.count < maxTotal else { return }
+      let qualifying = dict.values.filter { $0.weight >= minWeight }
+      guard !qualifying.isEmpty else { return }
+      let strideStep = max(1, qualifying.count / budget)
       var added = 0
-      for cell in dict.values {
-        if idx % strideStep == 0 && added < budget {
-          result.append(PreviewSurfel(
-            position: cell.position,
-            normal: cell.normal,
-            color: cell.color,
-            kind: kind
-          ))
+      var idx = 0
+      while idx < qualifying.count && added < budget && result.count < maxTotal {
+        let cell = qualifying[idx]
+        let before = result.count
+        appendSnapped(cell.position, cell.normal, cell.color, kind: kind)
+        if result.count > before {
           added += 1
         }
-        idx += 1
+        idx += strideStep
       }
     }
 
-    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, budget: 1200)
-    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, budget: 800)
-    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, budget: 300)
-    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, budget: 300)
+    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, minWeight: 1.5, budget: 1200)
+    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, minWeight: 1.5, budget: 800)
+    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, minWeight: 1.2, budget: 300)
+    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, minWeight: 1.5, budget: 300)
 
-    // Synthesize oriented surfels from ARPlaneAnchors if neural depth hasn't populated enough yet
-    if result.count < 150 && !planes.isEmpty {
-      for plane in planes.values {
+    // Synthesize oriented surfels from ARPlaneAnchors only before neural depth settles
+    if result.count < 40 && !planes.isEmpty {
+      for plane in planes.values where (plane.width * plane.height) >= 0.35 {
         guard result.count < maxTotal else { break }
-        let halfX = min(2.2, max(0.2, plane.width * 0.45))
-        let halfZ = min(2.2, max(0.2, plane.height * 0.45))
-        let step: Float = 0.16
+        let halfX = min(2.0, max(0.2, plane.width * 0.45))
+        let halfZ = min(2.0, max(0.2, plane.height * 0.45))
+        let step: Float = 0.10
         let kind: UInt8 = plane.isVertical ? SurfaceKind.wall.rawValue : SurfaceKind.floor.rawValue
         let defaultColor = plane.isVertical
           ? SIMD3<Float>(0.88, 0.85, 0.80)
@@ -1271,12 +1371,7 @@ final class RoomReconstructor {
           var lz = -halfZ
           while lz <= halfZ && result.count < maxTotal {
             let p4 = plane.transform * SIMD4<Float>(lx, 0, lz, 1.0)
-            result.append(PreviewSurfel(
-              position: SIMD3<Float>(p4.x, p4.y, p4.z),
-              normal: plane.normalWorld,
-              color: defaultColor,
-              kind: kind
-            ))
+            appendSnapped(SIMD3<Float>(p4.x, p4.y, p4.z), plane.normalWorld, defaultColor, kind: kind)
             lz += step
           }
           lx += step
@@ -1313,9 +1408,28 @@ final class RoomReconstructor {
     snapshot: ReconstructedRoomSnapshot,
     minX: Float,
     minZ: Float,
-    maxCount: Int = 1100
+    maxCount: Int = 1400
   ) -> [[Double]] {
-    let surfels = snapshot.previewSurfels
+    var pool: [PreviewSurfel] = []
+    pool.reserveCapacity(maxCount * 2)
+
+    func collect(_ dict: [VoxelKey: VoxelCell], kind: UInt8) {
+      for cell in dict.values where cell.weight >= 0.75 {
+        pool.append(PreviewSurfel(
+          position: cell.position,
+          normal: cell.normal,
+          color: cell.color,
+          kind: kind
+        ))
+      }
+    }
+
+    collect(depthWallVoxels, kind: SurfaceKind.wall.rawValue)
+    collect(depthFloorVoxels, kind: SurfaceKind.floor.rawValue)
+    collect(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue)
+    collect(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue)
+
+    let surfels = pool.isEmpty ? snapshot.previewSurfels : pool
     guard !surfels.isEmpty else { return [] }
     let strideStep = max(1, surfels.count / maxCount)
     var out: [[Double]] = []

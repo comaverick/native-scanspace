@@ -1,0 +1,1285 @@
+import Foundation
+import simd
+
+enum SurfaceKind: UInt8 {
+  case floor = 0
+  case wall = 1
+  case ceiling = 2
+  case surface = 3
+}
+
+struct PlaneAnchorSnapshot {
+  let id: UUID
+  let isVertical: Bool
+  let transform: simd_float4x4
+  let center: SIMD3<Float>
+  let normalWorld: SIMD3<Float>
+  let width: Float
+  let height: Float
+  let worldBoundaryXZ: [SIMD2<Float>]
+  let minY: Float
+  let maxY: Float
+  let triangleCount: Int
+}
+
+struct DepthPointSample {
+  let position: SIMD3<Float>
+  let normal: SIMD3<Float>
+  let kind: SurfaceKind
+  let confidence: Float
+}
+
+struct CalibratedDepthBatch {
+  let samples: [DepthPointSample]
+  let calibrationError: Float
+  let inlierCount: Int
+}
+
+struct PreviewPoint {
+  let position: SIMD3<Float>
+  let kind: UInt8
+}
+
+struct ReconstructedRoomSnapshot {
+  let polygon: [SIMD2<Float>]
+  let wallsInferred: [Bool]
+  let areaSqm: Double
+  let floorY: Float
+  let floorLocked: Bool
+  let ceilingHeight: Double
+  let scannedWallCount: Int
+  let inferredWallCount: Int
+  let coverage: Int
+  let depthFrames: Int
+  let pointCount: Int
+  let confidence: Double
+  let previewPoints: [PreviewPoint]
+  let placedSurfaces: [[String: Any]]
+  let cameraPosXZ: SIMD2<Float>
+  let cameraDirXZ: SIMD2<Float>
+}
+
+private struct VoxelKey: Hashable {
+  let x: Int32
+  let y: Int32
+  let z: Int32
+}
+
+private struct VoxelCell {
+  var sumPos: SIMD3<Float>
+  var sumNormal: SIMD3<Float>
+  var weight: Float
+  var maxY: Float
+
+  var position: SIMD3<Float> {
+    sumPos / max(weight, 1e-4)
+  }
+
+  var normal: SIMD3<Float> {
+    let len = simd_length(sumNormal)
+    return len > 1e-4 ? (sumNormal / len) : SIMD3<Float>(0, 1, 0)
+  }
+}
+
+private struct Wall2DObservation {
+  let pos: SIMD2<Float>
+  let normal: SIMD2<Float>?
+  let weight: Float
+  let maxY: Float
+}
+
+private struct DetectedWallLine {
+  var normal: SIMD2<Float>       // points inward toward room interior
+  var offset: Float              // dot(normal, p) == offset
+  var support: Float
+  var span: Float
+  var minT: Float
+  var maxT: Float
+  var maxY: Float
+  var hasVerticalPlane: Bool
+}
+
+final class RoomReconstructor {
+  private let voxelSize: Float = 0.08
+  private var planes: [UUID: PlaneAnchorSnapshot] = [:]
+
+  private var depthFloorVoxels: [VoxelKey: VoxelCell] = [:]
+  private var depthWallVoxels: [VoxelKey: VoxelCell] = [:]
+  private var depthCeilingVoxels: [VoxelKey: VoxelCell] = [:]
+  private var depthSurfaceVoxels: [VoxelKey: VoxelCell] = [:]
+  private var slamVoxels: [VoxelKey: VoxelCell] = [:]
+
+  private var cameraPathXZ: [SIMD2<Float>] = []
+  private var latestCameraY: Float = 0.0
+  private var minCameraY: Float = 0.0
+  private var hasCameraPose = false
+  private var depthFrameCount: Int = 0
+
+  func reset() {
+    planes.removeAll()
+    depthFloorVoxels.removeAll()
+    depthWallVoxels.removeAll()
+    depthCeilingVoxels.removeAll()
+    depthSurfaceVoxels.removeAll()
+    slamVoxels.removeAll()
+    cameraPathXZ.removeAll()
+    latestCameraY = 0.0
+    minCameraY = 0.0
+    hasCameraPose = false
+    depthFrameCount = 0
+  }
+
+  func ingestPlane(_ snapshot: PlaneAnchorSnapshot) {
+    planes[snapshot.id] = snapshot
+  }
+
+  func removePlane(id: UUID) {
+    planes.removeValue(forKey: id)
+  }
+
+  func getPlaneSnapshots() -> [PlaneAnchorSnapshot] {
+    return Array(planes.values)
+  }
+
+  func ingestCameraAndFeatures(transform: simd_float4x4, featurePoints: [SIMD3<Float>]) {
+    let camPos = SIMD3<Float>(transform.columns.3.x, transform.columns.3.y, transform.columns.3.z)
+    latestCameraY = camPos.y
+    if !hasCameraPose {
+      minCameraY = camPos.y
+      hasCameraPose = true
+    } else {
+      minCameraY = min(minCameraY, camPos.y)
+    }
+
+    let camXZ = SIMD2<Float>(camPos.x, camPos.z)
+    if let last = cameraPathXZ.last {
+      if simd_distance(last, camXZ) >= 0.12 && cameraPathXZ.count < 500 {
+        cameraPathXZ.append(camXZ)
+      }
+    } else {
+      cameraPathXZ.append(camXZ)
+    }
+
+    for pt in featurePoints {
+      let dist = simd_distance(pt, camPos)
+      guard dist >= 0.35 && dist <= 5.5 else { continue }
+      let key = voxelKey(for: pt)
+      accumulateVoxel(
+        in: &slamVoxels,
+        key: key,
+        pos: pt,
+        normal: SIMD3<Float>(0, 1, 0),
+        weight: 0.65,
+        cap: 4500
+      )
+    }
+  }
+
+  func ingestDepthBatch(_ batch: CalibratedDepthBatch) {
+    depthFrameCount += 1
+    for s in batch.samples {
+      let key = voxelKey(for: s.position)
+      switch s.kind {
+      case .floor:
+        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 3500)
+      case .wall:
+        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 5000)
+      case .ceiling:
+        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 1500)
+      case .surface:
+        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 1500)
+      }
+    }
+  }
+
+  func getVisibleAnchorPoints(cameraTransform: simd_float4x4, maxCount: Int = 200) -> [SIMD3<Float>] {
+    let invCam = simd_inverse(cameraTransform)
+    var out: [SIMD3<Float>] = []
+    out.reserveCapacity(maxCount)
+
+    for cell in depthFloorVoxels.values where cell.weight >= 3.0 {
+      let p = cell.position
+      let pCam = invCam * SIMD4<Float>(p.x, p.y, p.z, 1.0)
+      let d = -pCam.z
+      if d >= 0.4 && d <= 5.5 {
+        out.append(p)
+        if out.count >= maxCount { return out }
+      }
+    }
+    for cell in depthWallVoxels.values where cell.weight >= 3.0 {
+      let p = cell.position
+      let pCam = invCam * SIMD4<Float>(p.x, p.y, p.z, 1.0)
+      let d = -pCam.z
+      if d >= 0.4 && d <= 5.5 {
+        out.append(p)
+        if out.count >= maxCount { return out }
+      }
+    }
+    return out
+  }
+
+  private func voxelKey(for p: SIMD3<Float>) -> VoxelKey {
+    return VoxelKey(
+      x: Int32(floor(p.x / voxelSize)),
+      y: Int32(floor(p.y / voxelSize)),
+      z: Int32(floor(p.z / voxelSize))
+    )
+  }
+
+  private func accumulateVoxel(
+    in dict: inout [VoxelKey: VoxelCell],
+    key: VoxelKey,
+    pos: SIMD3<Float>,
+    normal: SIMD3<Float>,
+    weight: Float,
+    cap: Int
+  ) {
+    if var existing = dict[key] {
+      existing.sumPos += pos * weight
+      existing.sumNormal += normal * weight
+      existing.weight += weight
+      if pos.y > existing.maxY { existing.maxY = pos.y }
+      dict[key] = existing
+    } else if dict.count < cap {
+      dict[key] = VoxelCell(
+        sumPos: pos * weight,
+        sumNormal: normal * weight,
+        weight: weight,
+        maxY: pos.y
+      )
+    }
+  }
+
+  // MARK: - Full Architectural Room Reconstruction
+
+  func reconstruct(cameraTransform: simd_float4x4) -> ReconstructedRoomSnapshot {
+    let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+    let camPosXZ = SIMD2<Float>(camPos.x, camPos.z)
+    let rawFwd = SIMD2<Float>(-cameraTransform.columns.2.x, -cameraTransform.columns.2.z)
+    let fwdLen = simd_length(rawFwd)
+    let camDirXZ = fwdLen > 1e-4 ? (rawFwd / fwdLen) : SIMD2<Float>(0, -1)
+
+    let refCamY = hasCameraPose ? latestCameraY : camPos.y
+    let floorMaxY = min(refCamY - 0.35, minCameraY - 0.30)
+
+    // 1. Floor Y detection via 5 cm histogram (lowest significant surface wins; avoids tables/beds)
+    let (floorY, floorSupport) = estimateFloorElevation(floorMaxY: floorMaxY)
+
+    // Gather floor 2D footprint points near floorY
+    var floorPointsXZ: [(pos: SIMD2<Float>, weight: Float)] = []
+    for plane in planes.values where !plane.isVertical {
+      if abs(plane.center.y - floorY) <= 0.16 && (plane.width * plane.height) >= 0.08 {
+        for b in plane.worldBoundaryXZ {
+          floorPointsXZ.append((b, 2.0))
+        }
+        floorPointsXZ.append((SIMD2<Float>(plane.center.x, plane.center.z), 3.0))
+      }
+    }
+    for cell in depthFloorVoxels.values {
+      let p = cell.position
+      if abs(p.y - floorY) <= 0.18 {
+        floorPointsXZ.append((SIMD2<Float>(p.x, p.z), cell.weight))
+      }
+    }
+    for cell in slamVoxels.values {
+      let p = cell.position
+      if abs(p.y - floorY) <= 0.14 && cell.weight >= 1.2 {
+        floorPointsXZ.append((SIMD2<Float>(p.x, p.z), cell.weight * 0.4))
+      }
+    }
+
+    var floorSpread: Float = 0
+    if floorPointsXZ.count >= 2 {
+      var minFX = Float.greatestFiniteMagnitude
+      var maxFX = -Float.greatestFiniteMagnitude
+      var minFZ = Float.greatestFiniteMagnitude
+      var maxFZ = -Float.greatestFiniteMagnitude
+      for fp in floorPointsXZ {
+        minFX = min(minFX, fp.pos.x); maxFX = max(maxFX, fp.pos.x)
+        minFZ = min(minFZ, fp.pos.y); maxFZ = max(maxFZ, fp.pos.y)
+      }
+      floorSpread = hypot(maxFX - minFX, maxFZ - minFZ)
+    }
+    let floorLocked = floorSupport >= 10.0 && floorSpread >= 0.50
+
+    // 2. Ceiling height estimation
+    let ceilingHeight = estimateCeilingHeight(floorY: floorY, camY: refCamY)
+
+    // 3. Build 2D wall observation pool (vertical ARPlanes + depthWallVoxels + elevated SLAM points)
+    let wallObs = buildWallObservationPool(floorY: floorY)
+
+    // 4. Dominant room orientation angle theta0 in [0, pi/2)
+    let theta0 = estimateDominantOrientation(wallObs: wallObs, floorPoints: floorPointsXZ)
+    let axisU = SIMD2<Float>(cos(theta0), sin(theta0))
+    let axisV = SIMD2<Float>(-sin(theta0), cos(theta0))
+
+    // 5. Interior center from camera path + floor centroid
+    let interiorCenter = computeInteriorCenter(fallback: camPosXZ, floorPoints: floorPointsXZ)
+
+    // 6. Sequential 2D RANSAC wall line extraction
+    let detectedWalls = extractWallLines(
+      wallObs: wallObs,
+      axisU: axisU,
+      axisV: axisV,
+      interiorCenter: interiorCenter,
+      floorPoints: floorPointsXZ
+    )
+
+    // 7. Reconstruct clean architectural polygon (Manhattan frame + angled clip + L-notch carve)
+    let (polygon, wallsInferred, scannedWallCount, inferredWallCount) = buildArchitecturalPolygon(
+      walls: detectedWalls,
+      axisU: axisU,
+      axisV: axisV,
+      floorPoints: floorPointsXZ,
+      wallObs: wallObs,
+      floorLocked: floorLocked,
+      interiorCenter: interiorCenter
+    )
+
+    let areaSqm = Self.polygonArea(polygon)
+
+    // 8. Compute coverage, confidence, preview point cloud, and detected surfaces
+    let totalWalls = max(1, polygon.count)
+    let wallFraction = Float(scannedWallCount) / Float(totalWalls)
+    let coverageRaw = (floorLocked ? 22.0 : min(18.0, floorSupport * 1.5)) + wallFraction * 78.0
+    let coverage = max(0, min(100, Int(round(coverageRaw))))
+
+    let totalPointCount = depthFloorVoxels.count + depthWallVoxels.count + depthCeilingVoxels.count + depthSurfaceVoxels.count + slamVoxels.count
+    let baseConfidence = depthFrameCount > 0 ? 0.72 : 0.62
+    let confidence = min(0.95, baseConfidence + Double(coverage) * 0.0022)
+
+    let previewPoints = buildSubsampledPreviewPoints(maxTotal: 3200)
+    let placedSurfaces = extractPlacedSurfaces(floorY: floorY, polygon: polygon)
+
+    return ReconstructedRoomSnapshot(
+      polygon: polygon,
+      wallsInferred: wallsInferred,
+      areaSqm: areaSqm,
+      floorY: floorY,
+      floorLocked: floorLocked,
+      ceilingHeight: ceilingHeight,
+      scannedWallCount: scannedWallCount,
+      inferredWallCount: inferredWallCount,
+      coverage: coverage,
+      depthFrames: depthFrameCount,
+      pointCount: totalPointCount,
+      confidence: round(confidence * 100) / 100,
+      previewPoints: previewPoints,
+      placedSurfaces: placedSurfaces,
+      cameraPosXZ: camPosXZ,
+      cameraDirXZ: camDirXZ
+    )
+  }
+
+  // MARK: - Step 1: Floor Elevation
+
+  private func estimateFloorElevation(floorMaxY: Float) -> (floorY: Float, support: Float) {
+    let binSize: Float = 0.05
+    var bins: [Int: Float] = [:]
+    var samples: [(y: Float, w: Float)] = []
+
+    for plane in planes.values where !plane.isVertical {
+      let y = plane.center.y
+      guard y < floorMaxY else { continue }
+      let w = max(plane.width * plane.height, 0.1) * 40.0
+      let bin = Int(floor(y / binSize))
+      bins[bin, default: 0] += w
+      samples.append((y, w))
+    }
+
+    for cell in depthFloorVoxels.values {
+      let y = cell.position.y
+      guard y < floorMaxY else { continue }
+      let bin = Int(floor(y / binSize))
+      bins[bin, default: 0] += cell.weight
+      samples.append((y, cell.weight))
+    }
+
+    if bins.isEmpty {
+      for cell in slamVoxels.values where cell.weight >= 1.2 {
+        let y = cell.position.y
+        guard y < floorMaxY - 0.1 else { continue }
+        let bin = Int(floor(y / binSize))
+        bins[bin, default: 0] += cell.weight * 0.5
+        samples.append((y, cell.weight * 0.5))
+      }
+    }
+
+    guard let maxWeight = bins.values.max(), maxWeight > 0 else {
+      return (floorMaxY - 0.85, 0)
+    }
+
+    let threshold = max(6.0, maxWeight * 0.18)
+    let qualifying = bins.filter { $0.value >= threshold }.sorted { $0.key < $1.key }
+    let chosenBin = qualifying.first?.key ?? bins.max(by: { $0.value < $1.value })!.key
+    let approxY = (Float(chosenBin) + 0.5) * binSize
+
+    var sumYW: Float = 0
+    var sumW: Float = 0
+    for s in samples where abs(s.y - approxY) <= 0.12 {
+      sumYW += s.y * s.w
+      sumW += s.w
+    }
+
+    let refinedY = sumW > 0 ? (sumYW / sumW) : approxY
+    return (refinedY, sumW)
+  }
+
+  // MARK: - Step 2: Ceiling Height
+
+  private func estimateCeilingHeight(floorY: Float, camY: Float) -> Double {
+    var ceilSamples: [(h: Float, w: Float)] = []
+    var totalCeilWeight: Float = 0
+
+    for plane in planes.values where !plane.isVertical {
+      let h = plane.center.y - floorY
+      if h >= 1.95 && h <= 5.5 && plane.center.y > camY + 0.25 {
+        let w = max(plane.width * plane.height, 0.15) * 35.0
+        ceilSamples.append((h, w))
+        totalCeilWeight += w
+      }
+    }
+
+    for cell in depthCeilingVoxels.values {
+      let h = cell.position.y - floorY
+      if h >= 1.95 && h <= 5.5 {
+        ceilSamples.append((h, cell.weight))
+        totalCeilWeight += cell.weight
+      }
+    }
+
+    if totalCeilWeight >= 6.0 && !ceilSamples.isEmpty {
+      ceilSamples.sort { $0.h < $1.h }
+      var acc: Float = 0
+      let half = totalCeilWeight * 0.5
+      for s in ceilSamples {
+        acc += s.w
+        if acc >= half {
+          return max(2.0, min(5.5, Double(round(s.h * 100) / 100)))
+        }
+      }
+    }
+
+    var wallTops: [Float] = []
+    for plane in planes.values where plane.isVertical {
+      let topH = plane.maxY - floorY
+      if topH >= 2.0 && topH <= 5.5 {
+        wallTops.append(topH)
+      }
+    }
+    for cell in depthWallVoxels.values where cell.weight >= 1.5 {
+      let h = cell.maxY - floorY
+      if h >= 2.0 && h <= 5.5 {
+        wallTops.append(h)
+      }
+    }
+    if wallTops.count >= 6 {
+      wallTops.sort()
+      let p95 = wallTops[Int(Float(wallTops.count - 1) * 0.95)]
+      return max(2.1, min(5.5, Double(round(p95 * 100) / 100)))
+    }
+
+    return 2.7
+  }
+
+  // MARK: - Step 3: Wall Observation Pool
+
+  private func buildWallObservationPool(floorY: Float) -> [Wall2DObservation] {
+    var obs: [Wall2DObservation] = []
+
+    for plane in planes.values where plane.isVertical {
+      let major = max(plane.width, plane.height)
+      guard major >= 0.40 else { continue }
+      let centerXZ = SIMD2<Float>(plane.center.x, plane.center.z)
+      let n2 = SIMD2<Float>(plane.normalWorld.x, plane.normalWorld.z)
+      let nLen = simd_length(n2)
+      guard nLen > 1e-4 else { continue }
+      let unitN = n2 / nLen
+      let dir = SIMD2<Float>(-unitN.y, unitN.x)
+
+      var minT: Float = -max(0.2, plane.width * 0.5)
+      var maxT: Float = max(0.2, plane.width * 0.5)
+      if plane.worldBoundaryXZ.count >= 2 {
+        var bMin = Float.greatestFiniteMagnitude
+        var bMax = -Float.greatestFiniteMagnitude
+        for b in plane.worldBoundaryXZ {
+          let proj = simd_dot(b - centerXZ, dir)
+          if proj < bMin { bMin = proj }
+          if proj > bMax { bMax = proj }
+        }
+        if bMax - bMin >= 0.35 {
+          minT = bMin
+          maxT = bMax
+        }
+      }
+
+      let span = max(0.4, maxT - minT)
+      let steps = max(2, Int(ceil(span / 0.10)))
+      for i in 0...steps {
+        let t = minT + (Float(i) / Float(steps)) * (maxT - minT)
+        obs.append(Wall2DObservation(
+          pos: centerXZ + dir * t,
+          normal: unitN,
+          weight: 3.5,
+          maxY: plane.maxY
+        ))
+      }
+    }
+
+    let strongCount = depthWallVoxels.values.reduce(0) { $0 + ($1.weight >= 1.5 ? 1 : 0) }
+    let minWeight: Float = strongCount >= 30 ? 1.5 : 1.0
+    for cell in depthWallVoxels.values where cell.weight >= minWeight {
+      let p = cell.position
+      guard p.y >= floorY + 0.25 && p.y <= floorY + 3.5 else { continue }
+      let n3 = cell.normal
+      let n2 = SIMD2<Float>(n3.x, n3.z)
+      let nLen = simd_length(n2)
+      obs.append(Wall2DObservation(
+        pos: SIMD2<Float>(p.x, p.z),
+        normal: nLen > 0.2 ? (n2 / nLen) : nil,
+        weight: cell.weight,
+        maxY: cell.maxY
+      ))
+    }
+
+    for cell in slamVoxels.values where cell.weight >= 2.0 {
+      let p = cell.position
+      guard p.y >= floorY + 0.40 && p.y <= floorY + 2.5 else { continue }
+      obs.append(Wall2DObservation(
+        pos: SIMD2<Float>(p.x, p.z),
+        normal: nil,
+        weight: 0.7,
+        maxY: cell.maxY
+      ))
+    }
+
+    return obs
+  }
+
+  // MARK: - Step 4: Dominant Orientation (Manhattan Frame)
+
+  private func estimateDominantOrientation(
+    wallObs: [Wall2DObservation],
+    floorPoints: [(pos: SIMD2<Float>, weight: Float)]
+  ) -> Float {
+    var hist = [Float](repeating: 0, count: 90)
+    let halfPi = Float.pi * 0.5
+
+    for plane in planes.values where plane.isVertical && max(plane.width, plane.height) >= 0.40 {
+      let n = SIMD2<Float>(plane.normalWorld.x, plane.normalWorld.z)
+      guard simd_length(n) > 1e-4 else { continue }
+      var ang = atan2(n.y, n.x)
+      while ang < 0 { ang += halfPi }
+      while ang >= halfPi { ang -= halfPi }
+      let bin = min(89, max(0, Int(floor(ang * 180.0 / .pi))))
+      hist[bin] += plane.width * 20.0
+    }
+
+    for ob in wallObs {
+      guard let n = ob.normal else { continue }
+      var ang = atan2(n.y, n.x)
+      while ang < 0 { ang += halfPi }
+      while ang >= halfPi { ang -= halfPi }
+      let bin = min(89, max(0, Int(floor(ang * 180.0 / .pi))))
+      hist[bin] += ob.weight
+    }
+
+    let totalVotes = hist.reduce(0, +)
+    if totalVotes >= 5.0 {
+      let kernel: [Float] = [0.06, 0.24, 0.40, 0.24, 0.06]
+      var smoothed = [Float](repeating: 0, count: 90)
+      for i in 0..<90 {
+        var acc: Float = 0
+        for k in -2...2 {
+          let idx = (i + k + 90) % 90
+          acc += hist[idx] * kernel[k + 2]
+        }
+        smoothed[i] = acc
+      }
+      if let bestBin = smoothed.indices.max(by: { smoothed[$0] < smoothed[$1] }) {
+        return (Float(bestBin) + 0.5) * Float.pi / 180.0
+      }
+    }
+
+    // PCA fallback on floor or wall positions
+    let pts: [SIMD2<Float>] = !floorPoints.isEmpty ? floorPoints.map(\.pos) : wallObs.map(\.pos)
+    if pts.count >= 6 {
+      var mean = SIMD2<Float>(0, 0)
+      for p in pts { mean += p }
+      mean /= Float(pts.count)
+      var cxx: Float = 0, cxz: Float = 0, czz: Float = 0
+      for p in pts {
+        let d = p - mean
+        cxx += d.x * d.x
+        cxz += d.x * d.y
+        czz += d.y * d.y
+      }
+      var ang = 0.5 * atan2(2.0 * cxz, cxx - czz)
+      while ang < 0 { ang += halfPi }
+      while ang >= halfPi { ang -= halfPi }
+      return ang
+    }
+
+    return 0
+  }
+
+  private func computeInteriorCenter(
+    fallback: SIMD2<Float>,
+    floorPoints: [(pos: SIMD2<Float>, weight: Float)]
+  ) -> SIMD2<Float> {
+    if !cameraPathXZ.isEmpty {
+      var sum = SIMD2<Float>(0, 0)
+      for c in cameraPathXZ { sum += c }
+      return sum / Float(cameraPathXZ.count)
+    }
+    if !floorPoints.isEmpty {
+      var sum = SIMD2<Float>(0, 0)
+      var wSum: Float = 0
+      for fp in floorPoints {
+        sum += fp.pos * fp.weight
+        wSum += fp.weight
+      }
+      if wSum > 0 { return sum / wSum }
+    }
+    return fallback
+  }
+
+  // MARK: - Step 6: 2D Sequential Wall-Line RANSAC
+
+  private func extractWallLines(
+    wallObs: [Wall2DObservation],
+    axisU: SIMD2<Float>,
+    axisV: SIMD2<Float>,
+    interiorCenter: SIMD2<Float>,
+    floorPoints: [(pos: SIMD2<Float>, weight: Float)]
+  ) -> [DetectedWallLine] {
+    guard wallObs.count >= 8 else { return [] }
+
+    var remaining = wallObs
+    var found: [DetectedWallLine] = []
+    let snapCos = cos(Float(12.0 * .pi / 180.0))
+
+    for _ in 0..<8 {
+      let nRem = remaining.count
+      guard nRem >= 8 else { break }
+
+      var bestScore: Float = 0
+      var bestInliers: [Int] = []
+      var bestNormal = SIMD2<Float>(1, 0)
+      var bestOffset: Float = 0
+
+      let trials = min(70, nRem * (nRem - 1) / 2)
+      let stride1 = max(1, nRem / 19)
+      let stride2 = max(1, nRem / 11)
+
+      for t in 0..<trials {
+        let i1 = (t * stride1) % nRem
+        let i2 = (i1 + 1 + ((t * stride2) % max(1, nRem - 1))) % nRem
+        if i1 == i2 { continue }
+        let p1 = remaining[i1].pos
+        let p2 = remaining[i2].pos
+        let diff = p2 - p1
+        let dist = simd_length(diff)
+        guard dist >= 0.25 else { continue }
+        let tangent = diff / dist
+        let normal = SIMD2<Float>(-tangent.y, tangent.x)
+        let offset = simd_dot(normal, p1)
+
+        var score: Float = 0
+        var inliers: [Int] = []
+        inliers.reserveCapacity(nRem / 2)
+
+        for idx in 0..<nRem {
+          let ob = remaining[idx]
+          if abs(simd_dot(normal, ob.pos) - offset) <= 0.11 {
+            if let pn = ob.normal, abs(simd_dot(pn, normal)) < 0.72 {
+              continue
+            }
+            score += ob.weight
+            inliers.append(idx)
+          }
+        }
+
+        if score > bestScore {
+          bestScore = score
+          bestInliers = inliers
+          bestNormal = normal
+          bestOffset = offset
+        }
+      }
+
+      guard bestScore >= 8.0, bestInliers.count >= 6 else { break }
+
+      // Weighted 2D TLS/PCA refinement
+      var wSum: Float = 0
+      var mean = SIMD2<Float>(0, 0)
+      var maxY: Float = 0
+      for idx in bestInliers {
+        let ob = remaining[idx]
+        mean += ob.pos * ob.weight
+        wSum += ob.weight
+        if ob.maxY > maxY { maxY = ob.maxY }
+      }
+      guard wSum > 0 else { break }
+      mean /= wSum
+
+      var cxx: Float = 0, cxz: Float = 0, czz: Float = 0
+      for idx in bestInliers {
+        let ob = remaining[idx]
+        let d = ob.pos - mean
+        cxx += ob.weight * d.x * d.x
+        cxz += ob.weight * d.x * d.y
+        czz += ob.weight * d.y * d.y
+      }
+      let angle = 0.5 * atan2(2.0 * cxz, cxx - czz)
+      var tangent = SIMD2<Float>(cos(angle), sin(angle))
+      var normal = SIMD2<Float>(-tangent.y, tangent.x)
+
+      // Snap normal to Manhattan axes if within 12 deg
+      let axes = [axisU, -axisU, axisV, -axisV]
+      for ax in axes {
+        if simd_dot(normal, ax) >= snapCos {
+          normal = ax
+          tangent = SIMD2<Float>(-normal.y, normal.x)
+          break
+        }
+      }
+
+      // Orient inward toward room interior
+      var offset = simd_dot(normal, mean)
+      if simd_dot(normal, interiorCenter) < offset {
+        normal = -normal
+        tangent = -tangent
+        offset = -offset
+      }
+
+      // Re-gather inliers + verify contiguous span >= 0.60 m (allowing <= 0.50 m doorway gaps)
+      var refinedIndices: [Int] = []
+      var ts: [Float] = []
+      var refinedSupport: Float = 0
+      var hasPlaneEvidence = false
+
+      for idx in 0..<nRem {
+        let ob = remaining[idx]
+        if abs(simd_dot(normal, ob.pos) - offset) <= 0.12 {
+          if let pn = ob.normal, abs(simd_dot(pn, normal)) < 0.68 {
+            continue
+          }
+          refinedIndices.append(idx)
+          ts.append(simd_dot(tangent, ob.pos))
+          refinedSupport += ob.weight
+          if ob.weight >= 3.4 && ob.normal != nil {
+            hasPlaneEvidence = true
+          }
+        }
+      }
+
+      guard refinedSupport >= 8.0, ts.count >= 6 else {
+        // Consume candidates to avoid infinite loop
+        let dropSet = Set(bestInliers)
+        remaining = remaining.enumerated().compactMap { dropSet.contains($0.offset) ? nil : $0.element }
+        continue
+      }
+
+      ts.sort()
+      let (bestSegMinT, bestSegMaxT, bestSegSpan) = longestContiguousSpan(ts, maxGap: 0.50)
+
+      let removeSet = Set(refinedIndices)
+      remaining = remaining.enumerated().compactMap { removeSet.contains($0.offset) ? nil : $0.element }
+
+      guard bestSegSpan >= 0.60 else { continue }
+
+      // Merge with existing near-collinear wall if already found
+      if let mergeIdx = found.firstIndex(where: {
+        simd_dot($0.normal, normal) > 0.985 && abs($0.offset - offset) < 0.24
+      }) {
+        var existing = found[mergeIdx]
+        let totW = existing.support + refinedSupport
+        existing.offset = (existing.offset * existing.support + offset * refinedSupport) / totW
+        existing.support = totW
+        existing.minT = min(existing.minT, bestSegMinT)
+        existing.maxT = max(existing.maxT, bestSegMaxT)
+        existing.span = max(existing.span, existing.maxT - existing.minT)
+        existing.maxY = max(existing.maxY, maxY)
+        existing.hasVerticalPlane = existing.hasVerticalPlane || hasPlaneEvidence
+        found[mergeIdx] = existing
+      } else {
+        found.append(DetectedWallLine(
+          normal: normal,
+          offset: offset,
+          support: refinedSupport,
+          span: bestSegSpan,
+          minT: bestSegMinT,
+          maxT: bestSegMaxT,
+          maxY: maxY,
+          hasVerticalPlane: hasPlaneEvidence
+        ))
+      }
+    }
+
+    // Filter out obvious interior furniture lines unless they could belong to an L-notch
+    return found.filter { w in
+      let camBehind = cameraPathXZ.contains { simd_dot(w.normal, $0) < w.offset - 0.65 }
+      if camBehind { return false }
+      var behindFloorWeight: Float = 0
+      var inFrontFloorWeight: Float = 0
+      for fp in floorPoints {
+        let d = simd_dot(w.normal, fp.pos) - w.offset
+        if d < -0.65 {
+          behindFloorWeight += fp.weight
+        } else if d > 0.25 {
+          inFrontFloorWeight += fp.weight
+        }
+      }
+      // Keep if minimal floor behind, or if it's an interior wall candidate (possibly L-notch) with strong support
+      if behindFloorWeight > max(12.0, inFrontFloorWeight * 0.45) && !w.hasVerticalPlane && w.support < 24.0 {
+        return false
+      }
+      return true
+    }
+  }
+
+  private func longestContiguousSpan(_ sortedT: [Float], maxGap: Float) -> (minT: Float, maxT: Float, span: Float) {
+    guard let first = sortedT.first else { return (0, 0, 0) }
+    var segStart = first
+    var prev = first
+    var bestStart = first
+    var bestEnd = first
+    var bestSpan: Float = 0
+
+    for t in sortedT.dropFirst() {
+      if t - prev <= maxGap {
+        prev = t
+      } else {
+        if prev - segStart > bestSpan {
+          bestSpan = prev - segStart
+          bestStart = segStart
+          bestEnd = prev
+        }
+        segStart = t
+        prev = t
+      }
+    }
+    if prev - segStart > bestSpan {
+      bestSpan = prev - segStart
+      bestStart = segStart
+      bestEnd = prev
+    }
+    return (bestStart, bestEnd, bestSpan)
+  }
+
+  // MARK: - Step 7: Architectural Polygon Construction
+
+  private func buildArchitecturalPolygon(
+    walls: [DetectedWallLine],
+    axisU: SIMD2<Float>,
+    axisV: SIMD2<Float>,
+    floorPoints: [(pos: SIMD2<Float>, weight: Float)],
+    wallObs: [Wall2DObservation],
+    floorLocked: Bool,
+    interiorCenter: SIMD2<Float>
+  ) -> (polygon: [SIMD2<Float>], wallsInferred: [Bool], scannedCount: Int, inferredCount: Int) {
+
+    // Collect room footprint coordinates in (u, v) frame
+    var uVals: [Float] = []
+    var vVals: [Float] = []
+    for fp in floorPoints {
+      uVals.append(simd_dot(fp.pos, axisU))
+      vVals.append(simd_dot(fp.pos, axisV))
+    }
+    for ob in wallObs where ob.weight >= 1.2 {
+      uVals.append(simd_dot(ob.pos, axisU))
+      vVals.append(simd_dot(ob.pos, axisV))
+    }
+    for c in cameraPathXZ {
+      uVals.append(simd_dot(c, axisU))
+      vVals.append(simd_dot(c, axisV))
+    }
+
+    guard uVals.count >= 4, vVals.count >= 4 else {
+      return ([], [], 0, 0)
+    }
+
+    uVals.sort()
+    vVals.sort()
+
+    var uMin = percentile(uVals, 0.03)
+    var uMax = percentile(uVals, 0.97)
+    var vMin = percentile(vVals, 0.03)
+    var vMax = percentile(vVals, 0.97)
+
+    // Always contain camera walking path with 0.25 m margin
+    for c in cameraPathXZ {
+      let cu = simd_dot(c, axisU)
+      let cv = simd_dot(c, axisV)
+      uMin = min(uMin, cu - 0.25)
+      uMax = max(uMax, cu + 0.25)
+      vMin = min(vMin, cv - 0.25)
+      vMax = max(vMax, cv + 0.25)
+    }
+
+    // Match Manhattan perimeter walls to (-u, +u, -v, +v)
+    let alignCos = cos(Float(15.0 * .pi / 180.0))
+    let uNegCandidates = walls.filter { simd_dot($0.normal, axisU) >= alignCos }
+    let uPosCandidates = walls.filter { simd_dot($0.normal, -axisU) >= alignCos }
+    let vNegCandidates = walls.filter { simd_dot($0.normal, axisV) >= alignCos }
+    let vPosCandidates = walls.filter { simd_dot($0.normal, -axisV) >= alignCos }
+
+    var uNegScanned = false
+    var uPosScanned = false
+    var vNegScanned = false
+    var vPosScanned = false
+
+    // Outer perimeter wall along -U (normal ~ +axisU, offset = uMin)
+    if let best = uNegCandidates
+      .filter({ $0.offset <= uMin + 0.65 || ($0.offset < uMin + (uMax - uMin) * 0.28) })
+      .min(by: { $0.offset < $1.offset }) {
+      uMin = min(uMin, best.offset)
+      uNegScanned = true
+    }
+    if let best = uPosCandidates
+      .filter({ -$0.offset >= uMax - 0.65 || (-$0.offset > uMax - (uMax - uMin) * 0.28) })
+      .max(by: { -$0.offset < -$1.offset }) {
+      uMax = max(uMax, -best.offset)
+      uPosScanned = true
+    }
+    if let best = vNegCandidates
+      .filter({ $0.offset <= vMin + 0.65 || ($0.offset < vMin + (vMax - vMin) * 0.28) })
+      .min(by: { $0.offset < $1.offset }) {
+      vMin = min(vMin, best.offset)
+      vNegScanned = true
+    }
+    if let best = vPosCandidates
+      .filter({ -$0.offset >= vMax - 0.65 || (-$0.offset > vMax - (vMax - vMin) * 0.28) })
+      .max(by: { -$0.offset < -$1.offset }) {
+      vMax = max(vMax, -best.offset)
+      vPosScanned = true
+    }
+
+    let matchedAxisWalls = [uNegScanned, uPosScanned, vNegScanned, vPosScanned].filter { $0 }.count
+    guard (floorLocked || matchedAxisWalls >= 1 || !walls.isEmpty),
+          (uMax - uMin) >= 0.60,
+          (vMax - vMin) >= 0.60 else {
+      return ([], [], 0, 0)
+    }
+
+    // Start with CCW rectangle in (u, v) -> world XZ
+    // Note: in (x, z), cross(axisU, axisV) = cos^2 + sin^2 = +1.
+    // Let's keep CCW in (u, v): (uMin, vMin) -> (uMax, vMin) -> (uMax, vMax) -> (uMin, vMax)
+    // Edge 0: (uMin,vMin)->(uMax,vMin) lies on v = vMin (vNegScanned)
+    // Edge 1: (uMax,vMin)->(uMax,vMax) lies on u = uMax (uPosScanned)
+    // Edge 2: (uMax,vMax)->(uMin,vMax) lies on v = vMax (vPosScanned)
+    // Edge 3: (uMin,vMax)->(uMin,vMin) lies on u = uMin (uNegScanned)
+    var poly: [SIMD2<Float>] = [
+      axisU * uMin + axisV * vMin,
+      axisU * uMax + axisV * vMin,
+      axisU * uMax + axisV * vMax,
+      axisU * uMin + axisV * vMax
+    ]
+    var inferred: [Bool] = [
+      !vNegScanned,
+      !uPosScanned,
+      !vPosScanned,
+      !uNegScanned
+    ]
+
+    // 7B. Sutherland-Hodgman clipping for strong non-orthogonal walls (angled rooms / bay windows)
+    let orthoLimitCos = cos(Float(18.0 * .pi / 180.0))
+    let angledWalls = walls.filter { w in
+      let maxDot = max(abs(simd_dot(w.normal, axisU)), abs(simd_dot(w.normal, axisV)))
+      return maxDot < orthoLimitCos && w.span >= 0.90 && w.support >= 14.0 &&
+        (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.30
+    }
+    for aw in angledWalls {
+      let (clipped, clippedInf) = clipPolygonWithHalfPlane(
+        poly: poly,
+        inferred: inferred,
+        normal: aw.normal,
+        offset: aw.offset
+      )
+      if clipped.count >= 3 && Self.polygonArea(clipped) >= 0.85 {
+        poly = clipped
+        inferred = clippedInf
+      }
+    }
+
+    // 7C. L-Shaped Room Notch Detection (carves 90-degree cutout if two interior wall segments meet cleanly)
+    if poly.count == 4 {
+      let uSpan = uMax - uMin
+      let vSpan = vMax - vMin
+      if uSpan >= 2.2 && vSpan >= 2.2 {
+        let interiorUWalls = walls.filter { w in
+          let dU = abs(simd_dot(w.normal, axisU))
+          let cu = dU > alignCos ? (simd_dot(w.normal, axisU) > 0 ? w.offset : -w.offset) : Float.nan
+          return cu.isFinite && cu > uMin + 0.70 && cu < uMax - 0.70 && w.span >= 0.70 && w.support >= 10.0
+        }
+        let interiorVWalls = walls.filter { w in
+          let dV = abs(simd_dot(w.normal, axisV))
+          let cv = dV > alignCos ? (simd_dot(w.normal, axisV) > 0 ? w.offset : -w.offset) : Float.nan
+          return cv.isFinite && cv > vMin + 0.70 && cv < vMax - 0.70 && w.span >= 0.70 && w.support >= 10.0
+        }
+
+        if let uWall = interiorUWalls.max(by: { $0.support < $1.support }),
+           let vWall = interiorVWalls.max(by: { $0.support < $1.support }) {
+          let uCut = simd_dot(uWall.normal, axisU) > 0 ? uWall.offset : -uWall.offset
+          let vCut = simd_dot(vWall.normal, axisV) > 0 ? vWall.offset : -vWall.offset
+
+          // Determine which of the 4 outer corners is empty (cut away)
+          let quadrants: [(name: Int, uLo: Float, uHi: Float, vLo: Float, vHi: Float)] = [
+            (0, uMin, uCut, vMin, vCut), // near (uMin, vMin)
+            (1, uCut, uMax, vMin, vCut), // near (uMax, vMin)
+            (2, uCut, uMax, vCut, vMax), // near (uMax, vMax)
+            (3, uMin, uCut, vCut, vMax)  // near (uMin, vMax)
+          ]
+
+          let totalFloorW = max(1.0, floorPoints.reduce(Float(0)) { $0 + $1.weight })
+          for q in quadrants {
+            let notchArea = (q.uHi - q.uLo) * (q.vHi - q.vLo)
+            let totalArea = uSpan * vSpan
+            guard notchArea >= 0.75 && (totalArea - notchArea) >= 1.5 else { continue }
+
+            let camInsideNotch = cameraPathXZ.contains { c in
+              let cu = simd_dot(c, axisU)
+              let cv = simd_dot(c, axisV)
+              return cu >= q.uLo + 0.1 && cu <= q.uHi - 0.1 && cv >= q.vLo + 0.1 && cv <= q.vHi - 0.1
+            }
+            if camInsideNotch { continue }
+
+            let floorInNotch = floorPoints.reduce(Float(0)) { acc, fp in
+              let fu = simd_dot(fp.pos, axisU)
+              let fv = simd_dot(fp.pos, axisV)
+              if fu >= q.uLo + 0.12 && fu <= q.uHi - 0.12 && fv >= q.vLo + 0.12 && fv <= q.vHi - 0.12 {
+                return acc + fp.weight
+              }
+              return acc
+            }
+            if floorInNotch / totalFloorW > 0.02 { continue }
+
+            // Carve exact 6-corner CCW L-shape
+            let pt = { (u: Float, v: Float) in axisU * u + axisV * v }
+            switch q.name {
+            case 0: // cut (uMin..uCut, vMin..vCut)
+              poly = [pt(uCut, vMin), pt(uMax, vMin), pt(uMax, vMax), pt(uMin, vMax), pt(uMin, vCut), pt(uCut, vCut)]
+              inferred = [!vNegScanned, !uPosScanned, !vPosScanned, !uNegScanned, false, false]
+            case 1: // cut (uCut..uMax, vMin..vCut)
+              poly = [pt(uMin, vMin), pt(uCut, vMin), pt(uCut, vCut), pt(uMax, vCut), pt(uMax, vMax), pt(uMin, vMax)]
+              inferred = [!vNegScanned, false, false, !uPosScanned, !vPosScanned, !uNegScanned]
+            case 2: // cut (uCut..uMax, vCut..vMax)
+              poly = [pt(uMin, vMin), pt(uMax, vMin), pt(uMax, vCut), pt(uCut, vCut), pt(uCut, vMax), pt(uMin, vMax)]
+              inferred = [!vNegScanned, !uPosScanned, false, false, !vPosScanned, !uNegScanned]
+            default: // cut (uMin..uCut, vCut..vMax)
+              poly = [pt(uMin, vMin), pt(uMax, vMin), pt(uMax, vMax), pt(uCut, vMax), pt(uCut, vCut), pt(uMin, vCut)]
+              inferred = [!vNegScanned, !uPosScanned, !vPosScanned, false, false, !uNegScanned]
+            }
+            break
+          }
+        }
+      }
+    }
+
+    // 7D. Polygon hygiene: merge short edges (< 0.25 m) and enforce <= 16 corners
+    let (cleanPoly, cleanInf) = cleanPolygon(poly, inferred: inferred, minEdgeLen: 0.25)
+    let scannedCount = cleanInf.filter { !$0 }.count
+    let inferredCount = cleanInf.filter { $0 }.count
+    return (cleanPoly, cleanInf, scannedCount, inferredCount)
+  }
+
+  private func clipPolygonWithHalfPlane(
+    poly: [SIMD2<Float>],
+    inferred: [Bool],
+    normal: SIMD2<Float>,
+    offset: Float
+  ) -> ([SIMD2<Float>], [Bool]) {
+    guard poly.count >= 3 else { return (poly, inferred) }
+    var outPts: [SIMD2<Float>] = []
+    var enteringInf: [Bool] = []
+    let n = poly.count
+
+    func eval(_ p: SIMD2<Float>) -> Float {
+      return simd_dot(normal, p) - offset
+    }
+
+    func intersectEdge(_ a: SIMD2<Float>, _ b: SIMD2<Float>, _ da: Float, _ db: Float) -> SIMD2<Float> {
+      let denom = da - db
+      let t = abs(denom) > 1e-6 ? max(0.0, min(1.0, da / denom)) : 0.5
+      return a + (b - a) * t
+    }
+
+    for i in 0..<n {
+      let a = poly[i]
+      let b = poly[(i + 1) % n]
+      let edgeInf = i < inferred.count ? inferred[i] : false
+      let da = eval(a)
+      let db = eval(b)
+      let inA = da >= -1e-4
+      let inB = db >= -1e-4
+
+      if inA && inB {
+        outPts.append(b)
+        enteringInf.append(edgeInf)
+      } else if inA && !inB {
+        let inter = intersectEdge(a, b, da, db)
+        outPts.append(inter)
+        enteringInf.append(edgeInf)
+      } else if !inA && inB {
+        let inter = intersectEdge(a, b, da, db)
+        outPts.append(inter)
+        enteringInf.append(false)
+        outPts.append(b)
+        enteringInf.append(edgeInf)
+      }
+    }
+
+    guard outPts.count >= 3 else { return (outPts, []) }
+    let m = outPts.count
+    var edgeFlags: [Bool] = []
+    edgeFlags.reserveCapacity(m)
+    for i in 0..<m {
+      let p0 = outPts[i]
+      let p1 = outPts[(i + 1) % m]
+      if abs(eval(p0)) < 0.02 && abs(eval(p1)) < 0.02 {
+        edgeFlags.append(false)
+      } else {
+        edgeFlags.append(enteringInf[(i + 1) % m])
+      }
+    }
+    return (outPts, edgeFlags)
+  }
+
+  private func cleanPolygon(
+    _ poly: [SIMD2<Float>],
+    inferred: [Bool],
+    minEdgeLen: Float
+  ) -> ([SIMD2<Float>], [Bool]) {
+    var pts = poly
+    var inf = inferred
+    var changed = true
+    while changed && pts.count > 3 {
+      changed = false
+      for i in 0..<pts.count {
+        let next = (i + 1) % pts.count
+        if simd_distance(pts[i], pts[next]) < minEdgeLen {
+          pts.remove(at: next)
+          inf.remove(at: next)
+          changed = true
+          break
+        }
+      }
+    }
+    while pts.count > 16 {
+      var shortestIdx = 0
+      var shortestLen = Float.greatestFiniteMagnitude
+      for i in 0..<pts.count {
+        let len = simd_distance(pts[i], pts[(i + 1) % pts.count])
+        if len < shortestLen {
+          shortestLen = len
+          shortestIdx = (i + 1) % pts.count
+        }
+      }
+      pts.remove(at: shortestIdx)
+      inf.remove(at: shortestIdx)
+    }
+    return (pts, inf)
+  }
+
+  // MARK: - Subsampled Preview Points & Surfaces
+
+  private func buildSubsampledPreviewPoints(maxTotal: Int) -> [PreviewPoint] {
+    var result: [PreviewPoint] = []
+    result.reserveCapacity(maxTotal)
+
+    func appendFrom(_ dict: [VoxelKey: VoxelCell], kind: UInt8, budget: Int) {
+      guard !dict.isEmpty && budget > 0 else { return }
+      let strideStep = max(1, dict.count / budget)
+      var idx = 0
+      var added = 0
+      for cell in dict.values {
+        if idx % strideStep == 0 && added < budget {
+          result.append(PreviewPoint(position: cell.position, kind: kind))
+          added += 1
+        }
+        idx += 1
+      }
+    }
+
+    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, budget: 1500)
+    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, budget: 1100)
+    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, budget: 350)
+    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, budget: 250)
+
+    if result.count < 400 && !slamVoxels.isEmpty {
+      appendFrom(slamVoxels, kind: SurfaceKind.wall.rawValue, budget: 400 - result.count)
+    }
+
+    return result
+  }
+
+  private func extractPlacedSurfaces(floorY: Float, polygon: [SIMD2<Float>]) -> [[String: Any]] {
+    guard polygon.count >= 3 else { return [] }
+    let minX = polygon.map(\.x).min() ?? 0
+    let minZ = polygon.map(\.y).min() ?? 0
+
+    var placed: [[String: Any]] = []
+    for (idx, plane) in planes.values.prefix(12).enumerated() where !plane.isVertical {
+      let elev = plane.center.y - floorY
+      guard elev >= 0.35 && elev <= 1.35 && plane.width >= 0.45 && plane.height >= 0.35 else { continue }
+      let pos2 = SIMD2<Float>(plane.center.x, plane.center.z)
+      guard Self.pointInsidePolygon(pos2, polygon: polygon) else { continue }
+      let w = max(0.4, min(2.6, Double(round(plane.width * 100) / 100)))
+      let d = max(0.4, min(2.2, Double(round(plane.height * 100) / 100)))
+      let h = max(0.35, min(1.3, Double(round(elev * 100) / 100)))
+      placed.append([
+        "id": "ar-surf-\(idx)",
+        "name": elev > 0.65 ? "Table / Counter" : "Low Surface",
+        "position": [
+          "x": Double(round((plane.center.x - minX) * 100) / 100),
+          "y": 0.0,
+          "z": Double(round((plane.center.z - minZ) * 100) / 100)
+        ],
+        "rotation": 0.0,
+        "dimensions": [
+          "width": w,
+          "height": h,
+          "depth": d
+        ],
+        "color": "#a88b6d"
+      ])
+    }
+    return placed
+  }
+
+  // MARK: - Geometry Helpers
+
+  private func percentile(_ sorted: [Float], _ p: Float) -> Float {
+    guard !sorted.isEmpty else { return 0 }
+    let idx = max(0, min(sorted.count - 1, Int(round(Float(sorted.count - 1) * p))))
+    return sorted[idx]
+  }
+
+  static func polygonArea(_ poly: [SIMD2<Float>]) -> Double {
+    guard poly.count >= 3 else { return 0 }
+    var sum: Float = 0
+    for i in 0..<poly.count {
+      let a = poly[i]
+      let b = poly[(i + 1) % poly.count]
+      sum += a.x * b.y - b.x * a.y
+    }
+    return Double(abs(sum) * 0.5)
+  }
+
+  static func pointInsidePolygon(_ p: SIMD2<Float>, polygon: [SIMD2<Float>]) -> Bool {
+    guard polygon.count >= 3 else { return false }
+    var inside = false
+    var j = polygon.count - 1
+    for i in 0..<polygon.count {
+      let a = polygon[i]
+      let b = polygon[j]
+      if ((a.y > p.y) != (b.y > p.y)) &&
+          (p.x < (b.x - a.x) * (p.y - a.y) / ((b.y - a.y) + 1e-6) + a.x) {
+        inside.toggle()
+      }
+      j = i
+    }
+    return inside
+  }
+}

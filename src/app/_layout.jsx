@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
+import { Platform } from 'react-native';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { CartModal } from '@/components/CartModal';
+import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { useStoreAppearance } from '@/store/appearanceStore';
@@ -17,12 +19,13 @@ function RootNavigator() {
     scheme,
     colors
   } = useShopTheme();
+  const isIOS = Platform.OS === 'ios';
   const navTheme = scheme === 'dark' ? {
     ...DarkTheme,
     colors: {
       ...DarkTheme.colors,
       background: colors.background,
-      card: colors.tabBarBg,
+      card: colors.surface,
       text: colors.ink,
       border: colors.line,
       primary: colors.accent
@@ -32,7 +35,7 @@ function RootNavigator() {
     colors: {
       ...DefaultTheme.colors,
       background: colors.background,
-      card: colors.tabBarBg,
+      card: colors.surface,
       text: colors.ink,
       border: colors.line,
       primary: colors.accent
@@ -41,10 +44,24 @@ function RootNavigator() {
   return <ThemeProvider value={navTheme}>
       <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
       <Stack screenOptions={{
-      headerShown: false
+      headerShown: false,
+      contentStyle: {
+        backgroundColor: colors.background
+      }
     }}>
         <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="product/[id]" />
+        <Stack.Screen name="product/[id]" options={{
+        headerShown: true,
+        title: '',
+        headerTransparent: isIOS,
+        headerBlurEffect: isIOS && !hasLiquidGlass ? 'systemChromeMaterial' : undefined,
+        headerShadowVisible: false,
+        headerBackButtonDisplayMode: 'minimal',
+        headerTintColor: colors.accent,
+        headerStyle: isIOS ? undefined : {
+          backgroundColor: colors.background
+        }
+      }} />
         <Stack.Screen name="scanspace/scanner" />
         <Stack.Screen name="scanspace/review" />
         <Stack.Screen name="scanspace/editor" />

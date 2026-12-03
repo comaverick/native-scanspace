@@ -23,6 +23,37 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Download & compile Apple Depth Anything V2 CoreML model
+        run: |
+          MODEL_DIR="/tmp/coreml-models/DepthAnythingV2SmallF16.mlpackage"
+          COMPILED_DIR="/tmp/coreml-compiled"
+          rm -rf "$MODEL_DIR" "$COMPILED_DIR"
+          mkdir -p "$MODEL_DIR/Data/com.apple.CoreML/weights" "$COMPILED_DIR"
+
+          BASE_URL="https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage"
+          curl -fSL --retry 3 --retry-delay 5 \
+            "$BASE_URL/Manifest.json" \
+            -o "$MODEL_DIR/Manifest.json"
+          curl -fSL --retry 3 --retry-delay 5 \
+            "$BASE_URL/Data/com.apple.CoreML/model.mlmodel" \
+            -o "$MODEL_DIR/Data/com.apple.CoreML/model.mlmodel"
+          curl -fSL --retry 3 --retry-delay 5 \
+            "$BASE_URL/Data/com.apple.CoreML/weights/weight.bin" \
+            -o "$MODEL_DIR/Data/com.apple.CoreML/weights/weight.bin"
+
+          MODEL_BYTES=$(wc -c < "$MODEL_DIR/Data/com.apple.CoreML/model.mlmodel")
+          WEIGHT_BYTES=$(wc -c < "$MODEL_DIR/Data/com.apple.CoreML/weights/weight.bin")
+          echo "Downloaded model.mlmodel=${MODEL_BYTES}B weight.bin=${WEIGHT_BYTES}B"
+          if [ "$MODEL_BYTES" -le 300000 ] || [ "$WEIGHT_BYTES" -le 40000000 ]; then
+            echo "Error: Downloaded CoreML model files failed size verification."
+            exit 1
+          fi
+
+          xcrun coremlcompiler compile \
+            "$MODEL_DIR" \
+            "$COMPILED_DIR"
+          ls -lh "$COMPILED_DIR/DepthAnythingV2SmallF16.mlmodelc"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -90,6 +121,17 @@ jobs:
           rm -rf Payload AnchorHardware-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
+          PAYLOAD_APP=$(find Payload -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$PAYLOAD_APP" ]; then
+            echo "Error: Could not find copied .app bundle inside Payload/"
+            exit 1
+          fi
+          cp -R /tmp/coreml-compiled/DepthAnythingV2SmallF16.mlmodelc "$PAYLOAD_APP/DepthAnythingV2SmallF16.mlmodelc"
+          if [ ! -d "$PAYLOAD_APP/DepthAnythingV2SmallF16.mlmodelc" ]; then
+            echo "Error: Compiled CoreML model missing inside $PAYLOAD_APP"
+            exit 1
+          fi
+          du -sh "$PAYLOAD_APP/DepthAnythingV2SmallF16.mlmodelc"
           zip -qry AnchorHardware-unsigned.ipa Payload
           ls -lh AnchorHardware-unsigned.ipa
 

@@ -8,6 +8,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Polygon, Text as SvgText } from 'react-native-svg';
 import { getNativeARCapabilities, getNativeScanSpaceARView } from '@/modules/scanspace-arkit';
+import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { area, distance, material, normalizeRoom, placementValid } from '@/features/scanspace/core/domain';
@@ -177,7 +178,7 @@ export default function IPhoneScannerScreen() {
           start,
           end: safePolygon[(idx + 1) % safePolygon.length],
           height: safeCeiling,
-          inferred: false,
+          inferred: Boolean(payload.wallsInferred?.[idx]),
           openings: [],
           material: material({
             color: '#eee8dd',
@@ -187,14 +188,14 @@ export default function IPhoneScannerScreen() {
         placedProducts: validObjects,
         scanMetadata: {
           mode: payload.mode,
-          depthSupported: payload.mode === 'lidar',
+          depthSupported: payload.mode === 'lidar' || Boolean(payload.depthSupported),
           capturedColorSupported: true,
-          depthFrames: safePolygon.length * 16,
-          pointCount: safePolygon.length * 640,
-          confidence: payload.mode === 'lidar' ? 0.97 : 0.93,
-          partial: false,
-          coverage: 100,
-          inferredWallCount: 0,
+          depthFrames: Number.isFinite(payload.depthFrames) ? payload.depthFrames : safePolygon.length * 16,
+          pointCount: Number.isFinite(payload.pointCount) ? payload.pointCount : safePolygon.length * 640,
+          confidence: Number.isFinite(payload.confidence) ? payload.confidence : (payload.mode === 'lidar' ? 0.97 : 0.88),
+          partial: Boolean(payload.partial),
+          coverage: Number.isFinite(payload.coverage) ? payload.coverage : 100,
+          inferredWallCount: Number.isFinite(payload.inferredWallCount) ? payload.inferredWallCount : 0,
           deviceInfo: payload.deviceInfo || 'Apple ARKit'
         }
       });
@@ -304,6 +305,62 @@ export default function IPhoneScannerScreen() {
       x: c.x,
       z: c.z
     }));
+    const wallFlags = engineMode === 'native-arkit' ? nativeTelemetry?.wallsInferred || [] : [];
+    const camPose = engineMode === 'native-arkit' ? nativeTelemetry?.cameraPose : null;
+
+    if (engineMode === 'native-arkit' && camPose) {
+      const boxPts = [...pts, { x: camPose.x, z: camPose.z }];
+      const minX = Math.min(...boxPts.map(p => p.x));
+      const maxX = Math.max(...boxPts.map(p => p.x));
+      const minZ = Math.min(...boxPts.map(p => p.z));
+      const maxZ = Math.max(...boxPts.map(p => p.z));
+      const span = Math.max(2.2, maxX - minX, maxZ - minZ);
+      const midX = (minX + maxX) * 0.5;
+      const midZ = (minZ + maxZ) * 0.5;
+      const pad = 14;
+      const scale = (mapSize - pad * 2) / span;
+      const toMap = (x, z) => ({
+        mx: mapSize / 2 + (x - midX) * scale,
+        my: mapSize / 2 + (z - midZ) * scale
+      });
+      const polyStr = pts.map(c => {
+        const p = toMap(c.x, c.z);
+        return `${p.mx.toFixed(1)},${p.my.toFixed(1)}`;
+      }).join(' ');
+      const camPt = toMap(camPose.x, camPose.z);
+      const headLen = 14;
+      const headX = camPt.mx + (camPose.dirX || 0) * headLen;
+      const headY = camPt.my + (camPose.dirZ || -1) * headLen;
+      const scannedCount = nativeTelemetry?.wallCount || 0;
+
+      return <View style={styles.miniMap}>
+          <Svg width={mapSize} height={mapSize}>
+            {pts.length >= 3 && <Polygon points={polyStr} fill="rgba(255,156,114,0.20)" stroke="none" />}
+            {pts.length >= 2 && pts.map((c, idx) => {
+            const next = pts[(idx + 1) % pts.length];
+            const p1 = toMap(c.x, c.z);
+            const p2 = toMap(next.x, next.z);
+            const inferred = Boolean(wallFlags[idx]);
+            return <Line key={`e-${idx}`} x1={p1.mx} y1={p1.my} x2={p2.mx} y2={p2.my} stroke={inferred ? 'rgba(255,255,255,0.45)' : '#ff8a5b'} strokeWidth={inferred ? 1.5 : 2.2} strokeDasharray={inferred ? '3,3' : undefined} />;
+          })}
+            {pts.map((c, idx) => {
+            const p = toMap(c.x, c.z);
+            return <React.Fragment key={idx}>
+                  <Circle cx={p.mx} cy={p.my} r={3.5} fill="#ffffff" stroke="#bb471b" strokeWidth={1.4} />
+                  <SvgText x={p.mx} y={p.my - 6} fontSize={8.5} fontWeight="700" fill="#ffffff" textAnchor="middle">
+                    {idx + 1}
+                  </SvgText>
+                </React.Fragment>;
+          })}
+            <Line x1={camPt.mx} y1={camPt.my} x2={headX} y2={headY} stroke="#38bdf8" strokeWidth={2} strokeLinecap="round" />
+            <Circle cx={camPt.mx} cy={camPt.my} r={4} fill="#38bdf8" stroke="#ffffff" strokeWidth={1.2} />
+          </Svg>
+          <Text style={styles.miniMapCaption}>
+            {pts.length >= 3 ? `${scannedCount}/${pts.length} walls${liveArea > 0.5 ? ` · ${liveArea.toFixed(1)} m²` : ''}` : 'Scanning…'}
+          </Text>
+        </View>;
+    }
+
     const allPts = [{
       x: 0,
       z: 0
@@ -349,7 +406,9 @@ export default function IPhoneScannerScreen() {
     const sensorBadge = canUseNativeAR
       ? nativeCaps.roomPlanSupported
         ? 'Apple RoomPlan LiDAR + ARKit Active'
-        : 'Apple ARKit Live Auto-Scan Active'
+        : nativeCaps.neuralDepthAvailable
+          ? 'Apple ARKit + Neural Depth Active'
+          : 'Apple ARKit 3D Scan Active'
       : capabilities?.captureLabel || 'Expo Go Motion Fallback';
     return <View style={[styles.guideScreen, {
       backgroundColor: colors.background,
@@ -393,9 +452,11 @@ export default function IPhoneScannerScreen() {
         }]}>
             {canUseNativeAR
               ? nativeCaps.roomPlanSupported
-                ? 'Your iPhone supports Apple RoomPlan LiDAR auto-scan, ARKit Live Surface Auto-Scan, and ARKit Tap-to-Measure.'
-                : 'Your iPhone supports native Apple ARKit Live Surface Auto-Scan (pan walls & floor to paint a 3D mesh — no LiDAR required) plus Tap-to-Measure.'
-              : 'Running inside Expo Go (motion corner fallback). Install the free standalone .ipa via GitHub Actions + Sideloadly/SideStore to unlock native ARKit Live Auto-Scan on your iPhone.'}
+                ? 'Your iPhone supports Apple RoomPlan LiDAR auto-scan, ARKit + Neural Depth Live Scan, and ARKit Tap-to-Measure.'
+                : nativeCaps.neuralDepthAvailable
+                  ? 'Your iPhone runs Apple ARKit + on-device Neural Depth to scan walls and floors automatically in 3D — no LiDAR or manual tapping needed.'
+                  : 'Your iPhone uses ARKit 3D SLAM point clouds and plane reconstruction to scan rooms automatically without LiDAR.'
+              : 'Running inside Expo Go (motion corner fallback). Install the standalone .ipa via GitHub Actions + Sideloadly/SideStore to unlock hands-free ARKit + Neural Depth scanning on your iPhone.'}
           </Text>
 
           <View style={[styles.guideCard, {
@@ -405,20 +466,20 @@ export default function IPhoneScannerScreen() {
             <Text style={[styles.guideCardHeading, {
             color: colors.ink
           }]}>
-              {canUseNativeAR ? 'Live 3D scanning on your iPhone' : 'How scanning works'}
+              {canUseNativeAR ? 'Hands-free 3D room scanning' : 'How scanning works'}
             </Text>
             {[{
             icon: 'scan-outline',
             title: canUseNativeAR && nativeCaps.roomPlanSupported
               ? '1. LiDAR RoomPlan Auto-Scan (Pro)'
-              : '1. ARKit Live Auto-Scan (Works on non-LiDAR iPhones)',
+              : '1. Live 3D Auto-Scan (Works on iPhone 14 & non-LiDAR)',
             desc: canUseNativeAR && nativeCaps.roomPlanSupported
               ? 'Pan slowly around your room — LiDAR detects walls, doors, windows, and furniture automatically.'
-              : 'Pan slowly across your floor and walls in the standalone .ipa — ARKit paints a live green/orange 3D mesh over every surface.'
+              : 'Walk 1–2 slow steps while sweeping your floor and walls — Neural Depth + ARKit reconstructs straight walls and sharp corners automatically.'
           }, {
             icon: 'resize-outline',
-            title: '2. Precision Tap-to-Measure (Blank walls)',
-            desc: 'Optional corner-tapping mode for pure white featureless walls where camera-only surface tracking needs help.'
+            title: '2. Automatic Straight-Wall Fit',
+            desc: 'Live 3D points snap into straight walls and rectangular or L-shaped corners — even if you only scan part of the room.'
           }, {
             icon: 'cube-outline',
             title: '3. Customize in Three.js 3D',
@@ -514,7 +575,7 @@ export default function IPhoneScannerScreen() {
                   <Text style={[styles.primaryBtnText, {
                     color: colors.onAccent
                   }]}>
-                    Start ARKit Auto-Scan (Pan Room)
+                    Start Live 3D Room Scan
                   </Text>
                 </Pressable>
               )}
@@ -591,16 +652,20 @@ export default function IPhoneScannerScreen() {
       paddingTop: Math.max(insets.top, 12) + 4
     }]}>
         <View style={styles.hudTopLeft}>
-          <Pressable onPress={() => setPhase('guide')} style={styles.hudCloseBtn} accessibilityLabel="Exit scanner">
-            <Ionicons name="close" size={22} color="#ffffff" />
-          </Pressable>
+          <GlassSurface interactive colorScheme="dark" fallbackColor="rgba(18, 18, 22, 0.72)" style={styles.hudCloseBtn}>
+            <Pressable onPress={() => setPhase('guide')} style={styles.hudCloseTouch} accessibilityLabel="Exit scanner">
+              <Ionicons name="close" size={22} color="#ffffff" />
+            </Pressable>
+          </GlassSurface>
 
-          <View style={styles.hudStatusCard}>
+          <GlassSurface colorScheme="dark" fallbackColor="rgba(18, 18, 22, 0.72)" style={styles.hudStatusCard}>
             <Text style={styles.hudStageKicker}>
               {isRoomPlanLive
                 ? 'APPLE ROOMPLAN LIDAR'
                 : isAutoScanLive
-                  ? 'ARKIT LIVE SURFACE AUTO-SCAN'
+                  ? nativeTelemetry?.depthEngine === 'neural-depth'
+                    ? 'ARKIT + NEURAL DEPTH'
+                    : 'ARKIT 3D SLAM SCAN'
                   : phase === 'corners'
                     ? 'STEP 1 OF 2 · FLOOR CORNERS'
                     : 'STEP 2 OF 2 · CEILING HEIGHT'}
@@ -612,8 +677,8 @@ export default function IPhoneScannerScreen() {
                   ? activeWallCount > 0
                     ? `${activeWallCount} ${activeWallCount === 1 ? 'wall' : 'walls'} · ${liveArea.toFixed(1)} m² scanned`
                     : nativeTelemetry?.floorLocked
-                      ? 'Floor locked · pan walls'
-                      : 'Pan slowly across the floor'
+                      ? 'Floor locked · sweep walls'
+                      : 'Sweep floor & step slowly'
                   : phase === 'corners'
                     ? activeCornerCount < 3
                       ? `Mark corner ${activeCornerCount + 1} of 4+`
@@ -625,7 +690,7 @@ export default function IPhoneScannerScreen() {
             <Text style={styles.hudHint}>
               {engineMode === 'native-arkit' ? nativeTelemetry?.guidance || 'Initializing Apple ARKit…' : engineMode === 'simulator' ? 'Simulator mode active' : !sensorStreaming ? 'Calibrating iPhone gyroscope…' : phase === 'corners' ? floorReading.guidance : ceilingReading.guidance}
             </Text>
-          </View>
+          </GlassSurface>
         </View>
 
         {!isRoomPlanLive && renderMiniMap()}
@@ -642,18 +707,8 @@ export default function IPhoneScannerScreen() {
         {isAutoScanLive && (
           <View style={styles.hudMetaBar}>
             <Text style={styles.hudMetaText}>
-              {nativeTelemetry?.floorLocked ? 'Floor ✓' : 'Floor …'} · {activeWallCount} walls · {activeTriangles} mesh tris
+              {nativeTelemetry?.depthEngine === 'neural-depth' ? 'Neural Depth ✓' : 'SLAM Cloud'} · {nativeTelemetry?.floorLocked ? 'Floor ✓' : 'Floor …'} · {activeWallCount}/{Math.max(activeCornerCount, activeWallCount)} walls · {activeTriangles} pts · {nativeTelemetry?.coverage || 0}%
             </Text>
-            <Pressable
-              onPress={() => {
-                setError('');
-                setNativeTelemetry(null);
-                setNativeScanChoice('arkit-measure');
-                setPhase('corners');
-              }}
-              style={styles.hudMiniBtn}>
-              <Text style={styles.hudMiniBtnText}>Tap Corners</Text>
-            </Pressable>
           </View>
         )}
 
@@ -1002,17 +1057,19 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: Radii.pill,
-    backgroundColor: 'rgba(14,17,19,0.72)',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  hudCloseTouch: {
+    width: '100%',
+    height: '100%',
     alignItems: 'center',
     justifyContent: 'center'
   },
   hudStatusCard: {
-    backgroundColor: 'rgba(14,17,19,0.74)',
     padding: 12,
     borderRadius: 16,
-    gap: 3,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.14)'
+    gap: 3
   },
   hudStageKicker: {
     color: '#ff9c72',

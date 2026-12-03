@@ -1,9 +1,11 @@
 import React from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { GroupedSection, ListRow } from '@/components/ui/Grouped';
+import { Radii, Spacing, Type } from '@/constants/theme';
 import { STORE_BRANCHES } from '@/data/catalog';
-import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { haptics } from '@/lib/haptics';
 
 export function BranchPickerModal({
   visible,
@@ -12,165 +14,83 @@ export function BranchPickerModal({
   onSelect,
   onClose
 }) {
+  const insets = useSafeAreaInsets();
   const {
     colors
   } = useShopTheme();
-  return <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={[styles.backdrop, {
-      backgroundColor: colors.overlay
-    }]} onPress={onClose}>
-        <Pressable style={[styles.sheet, {
-        backgroundColor: colors.background,
-        borderColor: colors.line
-      }]} onPress={e => e.stopPropagation()}>
-          <View style={[styles.header, {
-          borderBottomColor: colors.line
-        }]}>
-            <View>
-              <Text style={[styles.kicker, {
-              color: colors.muted
-            }]}>
-                Branch stock &amp; pickup
-              </Text>
-              <Text style={[styles.title, {
-              color: colors.ink
-            }]}>
-                Choose a branch
-              </Text>
-            </View>
-            <Pressable onPress={onClose} accessibilityLabel="Close branch picker" style={[styles.closeBtn, {
-            backgroundColor: colors.surface
-          }]}>
-              <Ionicons name="close" size={20} color={colors.ink} />
-            </Pressable>
-          </View>
 
-          <ScrollView contentContainerStyle={styles.list}>
-            {allowEmpty && <Pressable onPress={() => {
-            onSelect('');
-            onClose();
-          }} style={[styles.branchRow, {
-            backgroundColor: !selectedBranchId ? colors.accentSoft : colors.surface,
-            borderColor: !selectedBranchId ? colors.accent : 'transparent'
-          }]}>
-                <View style={styles.branchCopy}>
-                  <Text style={[styles.branchName, {
-                color: colors.ink
-              }]}>
-                    All branches (browse catalog)
-                  </Text>
-                  <Text style={[styles.branchMeta, {
-                color: colors.muted
-              }]}>
-                    Select a specific branch to check live pickup stock.
-                  </Text>
-                </View>
-                {!selectedBranchId && <Ionicons name="checkmark-circle" size={22} color={colors.accent} />}
-              </Pressable>}
+  function pick(id) {
+    haptics.select();
+    onSelect(id);
+    onClose();
+  }
 
-            {STORE_BRANCHES.map(branch => {
-            const selected = selectedBranchId === branch._id;
-            return <Pressable key={branch._id} onPress={() => {
-              onSelect(branch._id);
-              onClose();
-            }} style={[styles.branchRow, {
-              backgroundColor: selected ? colors.accentSoft : colors.surface,
-              borderColor: selected ? colors.accent : 'transparent'
-            }]}>
-                  <View style={styles.branchCopy}>
-                    <Text style={[styles.branchName, {
-                  color: colors.ink
-                }]}>
-                      {branch.name}{' '}
-                      <Text style={{
-                    color: colors.muted,
-                    fontWeight: '500'
-                  }}>
-                        ({branch.code})
-                      </Text>
-                    </Text>
-                    <Text style={[styles.branchMeta, {
-                  color: colors.muted
-                }]}>
-                      {branch.address}
-                    </Text>
-                    <Text style={[styles.branchPhone, {
-                  color: colors.muted
-                }]}>
-                      {branch.phone}
-                    </Text>
-                  </View>
-                  {selected && <Ionicons name="checkmark-circle" size={22} color={colors.accent} />}
-                </Pressable>;
-          })}
-          </ScrollView>
-        </Pressable>
-      </Pressable>
+  return <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+      <View style={[styles.shell, {
+      backgroundColor: colors.background,
+      paddingTop: Platform.OS === 'ios' ? 10 : insets.top
+    }]}>
+        {Platform.OS === 'ios' && <View style={[styles.grabber, {
+        backgroundColor: colors.fillStrong
+      }]} />}
+
+        <View style={[styles.navBar, {
+        borderBottomColor: colors.line
+      }]}>
+          <View style={styles.navSide} />
+          <Text style={[Type.headline, {
+          color: colors.ink
+        }]}>Choose Branch</Text>
+          <Pressable onPress={onClose} hitSlop={10} style={[styles.navSide, styles.navRight]}>
+            <Text style={[Type.subhead, {
+            color: colors.accent,
+            fontWeight: '600'
+          }]}>Done</Text>
+          </Pressable>
+        </View>
+
+        <ScrollView contentContainerStyle={[styles.list, {
+        paddingBottom: Math.max(insets.bottom, 28)
+      }]} showsVerticalScrollIndicator={false}>
+          {allowEmpty ? <GroupedSection header="Catalog View" separatorInset={36}>
+              <ListRow sf="square.grid.2x2" icon="grid-outline" title="All Branches" subtitle="Browse all products without filtering by store stock." checked={!selectedBranchId} onPress={() => pick('')} />
+            </GroupedSection> : null}
+
+          <GroupedSection header="Store Locations" footer="Stock counts and pickup holds update immediately for your selected branch." separatorInset={36}>
+            {STORE_BRANCHES.map(branch => <ListRow key={branch._id} sf="mappin.and.ellipse" icon="location-outline" iconColor={selectedBranchId === branch._id ? colors.accent : colors.ink} title={branch.name} subtitle={`${branch.address}\n${branch.phone}`} value={branch.code} checked={selectedBranchId === branch._id} onPress={() => pick(branch._id)} />)}
+          </GroupedSection>
+        </ScrollView>
+      </View>
     </Modal>;
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    justifyContent: 'flex-end'
+  shell: {
+    flex: 1
   },
-  sheet: {
-    maxHeight: '80%',
-    borderTopLeftRadius: Radii.card,
-    borderTopRightRadius: Radii.card,
-    borderTopWidth: 1,
-    overflow: 'hidden'
+  grabber: {
+    alignSelf: 'center',
+    width: 36,
+    height: 4,
+    borderRadius: Radii.pill,
+    marginBottom: 6
   },
-  header: {
+  navBar: {
+    height: 48,
     paddingHorizontal: Spacing.xl,
-    paddingVertical: Spacing.lg,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between'
   },
-  kicker: {
-    fontSize: 12,
-    marginBottom: 2
+  navSide: {
+    width: 64
   },
-  title: {
-    fontSize: 20,
-    fontWeight: '600',
-    letterSpacing: -0.4
-  },
-  closeBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: Radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center'
+  navRight: {
+    alignItems: 'flex-end'
   },
   list: {
     padding: Spacing.xl,
-    gap: 10,
-    paddingBottom: 36
-  },
-  branchRow: {
-    padding: Spacing.lg,
-    borderRadius: Radii.cardSm,
-    borderWidth: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12
-  },
-  branchCopy: {
-    flex: 1,
-    gap: 4
-  },
-  branchName: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
-  branchMeta: {
-    fontSize: 13,
-    lineHeight: 18
-  },
-  branchPhone: {
-    fontSize: 12
+    gap: 26
   }
 });

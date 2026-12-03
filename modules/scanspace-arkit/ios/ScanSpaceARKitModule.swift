@@ -16,11 +16,13 @@ public class ScanSpaceARKitModule: Module {
         "arkitSupported": false,
         "lidarSupported": false,
         "roomPlanSupported": false,
+        "neuralDepthAvailable": false,
         "recommendedMode": "unsupported"
       ]
       #else
       let arkitSupported = ARWorldTrackingConfiguration.isSupported
       let lidarSupported = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+      let neuralDepthAvailable = NeuralDepthEstimator.isModelBundled()
       var roomPlanSupported = false
       #if canImport(RoomPlan)
       if #available(iOS 16.0, *) {
@@ -31,7 +33,7 @@ public class ScanSpaceARKitModule: Module {
       if roomPlanSupported {
         recommendedMode = "roomplan"
       } else if arkitSupported {
-        // Non-LiDAR iPhones (e.g. iPhone 14) default to live ARKit Pan Auto-Scan
+        // Non-LiDAR iPhones (e.g. iPhone 14) default to live ARKit + Neural Depth Auto-Scan
         recommendedMode = "arkit-autoscan"
       } else {
         recommendedMode = "unsupported"
@@ -41,6 +43,7 @@ public class ScanSpaceARKitModule: Module {
         "arkitSupported": arkitSupported,
         "lidarSupported": lidarSupported,
         "roomPlanSupported": roomPlanSupported,
+        "neuralDepthAvailable": neuralDepthAvailable,
         "recommendedMode": recommendedMode
       ]
       #endif

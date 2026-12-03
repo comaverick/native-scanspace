@@ -2,22 +2,11 @@ import ExpoModulesCore
 import UIKit
 import ARKit
 import SceneKit
+import simd
 
 #if canImport(RoomPlan) && !targetEnvironment(simulator)
 import RoomPlan
 #endif
-
-private struct DetectedPlaneSnapshot {
-  let id: UUID
-  let kind: String // "floor", "wall", "ceiling", "surface"
-  let center: SIMD3<Float>
-  let worldBoundaryXZ: [SIMD2<Float>]
-  let minY: Float
-  let maxY: Float
-  let width: Float
-  let height: Float
-  let triangleCount: Int
-}
 
 public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   let onTelemetry = EventDispatcher()
@@ -32,10 +21,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   // Shared ARKit scene view (used by both arkit-autoscan and arkit-measure)
   private var arSceneView: ARSCNView?
   private var lastTelemetryAt: TimeInterval = 0
-  private var latestCameraY: Float = 1.4
+  private var lastDepthAt: TimeInterval = 0
+  private var latestCameraY: Float = 0.0
 
-  // Tier 2A: ARKit Live Surface Auto-Scan state (non-LiDAR iPhones like iPhone 14)
-  private var detectedPlanes: [UUID: DetectedPlaneSnapshot] = [:]
+  // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
+  private let depthEstimator = NeuralDepthEstimator()
+  private let reconstructor = RoomReconstructor()
+  private let depthQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth", qos: .userInitiated)
+  private let reconQueue = DispatchQueue(label: "com.anchorhardware.scanspace.recon", qos: .userInitiated)
+  private let anchorLock = NSLock()
+  private var cachedPlanesForDepth: [PlaneAnchorSnapshot] = []
+  private var cachedAnchorsForDepth: [SIMD3<Float>] = []
+  private var pointCloudNode: SCNNode?
+  private var roomPreviewNode: SCNNode?
+  private var isReconstructingFrame = false
+  private var sessionGeneration: Int = 0
 
   // Tier 2B: ARKit 6-DoF SLAM Tap-to-Measure state (precision corner fallback)
   private var reticleNode: SCNNode?
@@ -150,13 +150,41 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
+  private func bumpSessionGeneration() -> Int {
+    anchorLock.lock()
+    sessionGeneration += 1
+    let gen = sessionGeneration
+    anchorLock.unlock()
+    return gen
+  }
+
+  private func currentSessionGeneration() -> Int {
+    anchorLock.lock()
+    let gen = sessionGeneration
+    anchorLock.unlock()
+    return gen
+  }
+
   private func stopAllSessions() {
+    _ = bumpSessionGeneration()
     arSceneView?.session.pause()
     arSceneView?.removeFromSuperview()
     arSceneView = nil
     reticleNode = nil
     ceilingGuideNode = nil
-    detectedPlanes.removeAll()
+    pointCloudNode = nil
+    roomPreviewNode = nil
+    isReconstructingFrame = false
+    depthEstimator.resetSessionFlag()
+
+    anchorLock.lock()
+    cachedPlanesForDepth.removeAll()
+    cachedAnchorsForDepth.removeAll()
+    anchorLock.unlock()
+
+    reconQueue.async { [weak self] in
+      self?.reconstructor.reset()
+    }
 
     #if canImport(RoomPlan) && !targetEnvironment(simulator)
     if #available(iOS 16.0, *), let rcView = roomCaptureViewObj as? RoomCaptureView {
@@ -301,12 +329,26 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   }
   #endif
 
-  // MARK: - Tier 2A: ARKit Live Surface Auto-Scan (Non-LiDAR iPhones e.g. iPhone 14)
+  // MARK: - Tier 2A: ARKit + CoreML Neural Depth + SLAM Room Scanner (Non-LiDAR iPhones e.g. iPhone 14)
 
   private func startARKitAutoScanSession() {
-    detectedPlanes.removeAll()
+    _ = bumpSessionGeneration()
     detectedFloorY = nil
-    latestCameraY = 1.4
+    latestCameraY = 0.0
+    lastTelemetryAt = 0
+    lastDepthAt = 0
+    isReconstructingFrame = false
+    depthEstimator.resetSessionFlag()
+    depthEstimator.loadModelAsync(on: depthQueue)
+
+    anchorLock.lock()
+    cachedPlanesForDepth.removeAll()
+    cachedAnchorsForDepth.removeAll()
+    anchorLock.unlock()
+
+    reconQueue.async { [weak self] in
+      self?.reconstructor.reset()
+    }
 
     let sceneView = ARSCNView(frame: bounds)
     sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -315,81 +357,49 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.session.delegateQueue = DispatchQueue.main
     sceneView.automaticallyUpdatesLighting = true
     sceneView.antialiasingMode = .multisampling4X
-    sceneView.debugOptions = [ARSCNDebugOptions.showFeaturePoints]
     addSubview(sceneView)
     arSceneView = sceneView
 
+    let cloudNode = SCNNode()
+    cloudNode.name = "scanspace-point-cloud"
+    sceneView.scene.rootNode.addChildNode(cloudNode)
+    pointCloudNode = cloudNode
+
+    let previewNode = SCNNode()
+    previewNode.name = "scanspace-room-preview"
+    sceneView.scene.rootNode.addChildNode(previewNode)
+    roomPreviewNode = previewNode
+
     let config = ARWorldTrackingConfiguration()
     config.planeDetection = [.horizontal, .vertical]
+    config.environmentTexturing = .automatic
     if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
       config.frameSemantics.insert(.sceneDepth)
     }
     sceneView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
+    let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
     onTelemetry([
       "mode": "arkit-autoscan",
+      "depthEngine": depthEngine,
       "trackingState": "limited",
       "floorLocked": false,
       "liveDistance": 0,
       "liveCeilingHeight": 2.7,
       "cornerCount": 0,
       "wallCount": 0,
+      "inferredWallCount": 0,
+      "coverage": 0,
       "surfaceTriangles": 0,
       "estimatedArea": 0,
       "corners": [],
-      "guidance": "Slowly pan your iPhone across the floor first, then sweep around each wall."
+      "wallsInferred": [],
+      "cameraPose": ["x": 0.0, "z": 0.0, "dirX": 0.0, "dirZ": -1.0],
+      "guidance": "Point slightly down at the floor and take 1–2 slow steps while sweeping around the room."
     ])
   }
 
-  private func classifyPlane(_ planeAnchor: ARPlaneAnchor) -> String {
-    if planeAnchor.alignment == .vertical {
-      return "wall"
-    }
-    let y = planeAnchor.transform.columns.3.y
-    if y > latestCameraY + 0.35 {
-      return "ceiling"
-    }
-    if let existingFloorY = detectedFloorY {
-      if abs(y - existingFloorY) <= 0.28 {
-        return "floor"
-      }
-      if y < existingFloorY - 0.15 {
-        return "floor"
-      }
-      return "surface"
-    }
-    if y < latestCameraY - 0.55 {
-      return "floor"
-    }
-    return "surface"
-  }
-
-  private func colorsForPlaneKind(_ kind: String) -> (fill: UIColor, wire: UIColor) {
-    switch kind {
-    case "wall":
-      return (
-        UIColor(red: 0.91, green: 0.42, blue: 0.20, alpha: 0.24),
-        UIColor(red: 1.0, green: 0.62, blue: 0.42, alpha: 0.88)
-      )
-    case "floor":
-      return (
-        UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 0.20),
-        UIColor(red: 0.48, green: 0.96, blue: 0.66, alpha: 0.85)
-      )
-    case "ceiling":
-      return (
-        UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.16),
-        UIColor(red: 0.49, green: 0.83, blue: 0.99, alpha: 0.80)
-      )
-    default:
-      return (
-        UIColor(red: 0.65, green: 0.55, blue: 0.98, alpha: 0.18),
-        UIColor(red: 0.77, green: 0.71, blue: 0.99, alpha: 0.78)
-      )
-    }
-  }
-
-  private func buildPlaneSnapshot(from planeAnchor: ARPlaneAnchor, kind: String) -> DetectedPlaneSnapshot {
+  private func buildPlaneAnchorSnapshot(from planeAnchor: ARPlaneAnchor) -> PlaneAnchorSnapshot {
     let t = planeAnchor.transform
     let boundary = planeAnchor.geometry.boundaryVertices
     var worldXZ: [SIMD2<Float>] = []
@@ -404,335 +414,245 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       if world.y > maxY { maxY = world.y }
     }
 
+    let c4 = t * SIMD4<Float>(planeAnchor.center.x, planeAnchor.center.y, planeAnchor.center.z, 1.0)
+    let center = SIMD3<Float>(c4.x, c4.y, c4.z)
     if minY == Float.greatestFiniteMagnitude {
-      minY = t.columns.3.y
-      maxY = t.columns.3.y
+      minY = center.y
+      maxY = center.y
     }
 
-    let extentW: Float
-    let extentH: Float
-    if #available(iOS 16.0, *) {
-      extentW = planeAnchor.planeExtent.width
-      extentH = planeAnchor.planeExtent.height
-    } else {
-      extentW = planeAnchor.extent.x
-      extentH = planeAnchor.extent.z
-    }
+    let extentW = planeAnchor.planeExtent.width
+    let extentH = planeAnchor.planeExtent.height
+    let rotY = simd_float4x4(simd_quatf(angle: planeAnchor.planeExtent.rotationOnYAxis, axis: SIMD3<Float>(0, 1, 0)))
+    let orientedTransform = t * rotY
 
-    let center = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-    return DetectedPlaneSnapshot(
+    var centeredTransform = orientedTransform
+    centeredTransform.columns.3 = c4
+
+    let n4 = orientedTransform * SIMD4<Float>(0, 1, 0, 0)
+    let n3 = SIMD3<Float>(n4.x, n4.y, n4.z)
+    let nLen = simd_length(n3)
+    let normalWorld = nLen > 1e-4 ? (n3 / nLen) : SIMD3<Float>(0, 1, 0)
+
+    return PlaneAnchorSnapshot(
       id: planeAnchor.identifier,
-      kind: kind,
+      isVertical: planeAnchor.alignment == .vertical,
+      transform: centeredTransform,
       center: center,
+      normalWorld: normalWorld,
+      width: extentW,
+      height: extentH,
       worldBoundaryXZ: worldXZ,
       minY: minY,
       maxY: maxY,
-      width: extentW,
-      height: extentH,
       triangleCount: planeAnchor.geometry.triangleCount
     )
   }
 
   public func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
-    guard activeMode == "arkit-autoscan",
-          let planeAnchor = anchor as? ARPlaneAnchor,
-          let device = renderer.device,
-          let fillGeo = ARSCNPlaneGeometry(device: device),
-          let wireGeo = ARSCNPlaneGeometry(device: device) else {
-      return
-    }
-
-    let kind = classifyPlane(planeAnchor)
-    let palette = colorsForPlaneKind(kind)
-
-    fillGeo.update(from: planeAnchor.geometry)
-    let fillMat = SCNMaterial()
-    fillMat.diffuse.contents = palette.fill
-    fillMat.isDoubleSided = true
-    fillMat.lightingModel = .constant
-    fillMat.fillMode = .fill
-    fillGeo.materials = [fillMat]
-    let fillNode = SCNNode(geometry: fillGeo)
-    fillNode.name = "scan-fill"
-    node.addChildNode(fillNode)
-
-    wireGeo.update(from: planeAnchor.geometry)
-    let wireMat = SCNMaterial()
-    wireMat.diffuse.contents = palette.wire
-    wireMat.isDoubleSided = true
-    wireMat.lightingModel = .constant
-    wireMat.fillMode = .lines
-    wireGeo.materials = [wireMat]
-    let wireNode = SCNNode(geometry: wireGeo)
-    wireNode.name = "scan-wire"
-    wireNode.renderingOrder = 2
-    node.addChildNode(wireNode)
-
-    let snapshot = buildPlaneSnapshot(from: planeAnchor, kind: kind)
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self, self.activeMode == "arkit-autoscan" else { return }
-      if snapshot.kind == "floor" {
-        if let cur = self.detectedFloorY {
-          self.detectedFloorY = min(cur, snapshot.minY)
-        } else {
-          self.detectedFloorY = snapshot.minY
-        }
-      }
-      self.detectedPlanes[snapshot.id] = snapshot
+    guard activeMode == "arkit-autoscan", let planeAnchor = anchor as? ARPlaneAnchor else { return }
+    let snapshot = buildPlaneAnchorSnapshot(from: planeAnchor)
+    reconQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.reconstructor.ingestPlane(snapshot)
+      let allPlanes = self.reconstructor.getPlaneSnapshots()
+      self.anchorLock.lock()
+      self.cachedPlanesForDepth = allPlanes
+      self.anchorLock.unlock()
     }
   }
 
   public func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
     guard activeMode == "arkit-autoscan", let planeAnchor = anchor as? ARPlaneAnchor else { return }
-    let kind = classifyPlane(planeAnchor)
-    let palette = colorsForPlaneKind(kind)
-
-    if let fillNode = node.childNode(withName: "scan-fill", recursively: false),
-       let fillGeo = fillNode.geometry as? ARSCNPlaneGeometry {
-      fillGeo.update(from: planeAnchor.geometry)
-      fillGeo.firstMaterial?.diffuse.contents = palette.fill
-    }
-    if let wireNode = node.childNode(withName: "scan-wire", recursively: false),
-       let wireGeo = wireNode.geometry as? ARSCNPlaneGeometry {
-      wireGeo.update(from: planeAnchor.geometry)
-      wireGeo.firstMaterial?.diffuse.contents = palette.wire
-    }
-
-    let snapshot = buildPlaneSnapshot(from: planeAnchor, kind: kind)
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self, self.activeMode == "arkit-autoscan" else { return }
-      if snapshot.kind == "floor" {
-        if let cur = self.detectedFloorY {
-          self.detectedFloorY = min(cur, snapshot.minY)
-        } else {
-          self.detectedFloorY = snapshot.minY
-        }
-      }
-      self.detectedPlanes[snapshot.id] = snapshot
+    let snapshot = buildPlaneAnchorSnapshot(from: planeAnchor)
+    reconQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.reconstructor.ingestPlane(snapshot)
+      let allPlanes = self.reconstructor.getPlaneSnapshots()
+      self.anchorLock.lock()
+      self.cachedPlanesForDepth = allPlanes
+      self.anchorLock.unlock()
     }
   }
 
   public func renderer(_ renderer: SCNSceneRenderer, didRemove node: SCNNode, for anchor: ARAnchor) {
     guard activeMode == "arkit-autoscan", let planeAnchor = anchor as? ARPlaneAnchor else { return }
     let id = planeAnchor.identifier
-    DispatchQueue.main.async { [weak self] in
-      self?.detectedPlanes.removeValue(forKey: id)
+    reconQueue.async { [weak self] in
+      guard let self = self else { return }
+      self.reconstructor.removePlane(id: id)
+      let allPlanes = self.reconstructor.getPlaneSnapshots()
+      self.anchorLock.lock()
+      self.cachedPlanesForDepth = allPlanes
+      self.anchorLock.unlock()
     }
   }
 
-  private func computeConvexHull(_ points: [SIMD2<Float>]) -> [SIMD2<Float>] {
-    guard points.count >= 3 else { return points }
-    let sorted = points.sorted { a, b in
-      if abs(a.x - b.x) > 0.001 { return a.x < b.x }
-      return a.y < b.y
-    }
+  private func updateAutoScanScenePreview(_ snapshot: ReconstructedRoomSnapshot) {
+    if let cloudNode = pointCloudNode {
+      let pts = snapshot.previewPoints
+      if pts.isEmpty {
+        cloudNode.geometry = nil
+      } else {
+        var positions: [SCNVector3] = []
+        positions.reserveCapacity(pts.count)
+        var colorFloats: [Float] = []
+        colorFloats.reserveCapacity(pts.count * 4)
+        var indices: [Int32] = []
+        indices.reserveCapacity(pts.count)
 
-    func cross(_ o: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
-      return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-    }
-
-    var lower: [SIMD2<Float>] = []
-    for p in sorted {
-      while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
-        lower.removeLast()
-      }
-      lower.append(p)
-    }
-
-    var upper: [SIMD2<Float>] = []
-    for p in sorted.reversed() {
-      while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
-        upper.removeLast()
-      }
-      upper.append(p)
-    }
-
-    lower.removeLast()
-    upper.removeLast()
-    return lower + upper
-  }
-
-  private func simplifyPolygon(_ hull: [SIMD2<Float>]) -> [SIMD2<Float>] {
-    guard hull.count > 4 else { return hull }
-    // Merge very close vertices first (< 0.22 m)
-    var pts: [SIMD2<Float>] = []
-    for p in hull {
-      if let last = pts.last, simd_distance(last, p) < 0.22 {
-        continue
-      }
-      pts.append(p)
-    }
-    if pts.count > 3, let first = pts.first, let last = pts.last, simd_distance(first, last) < 0.22 {
-      pts.removeLast()
-    }
-    guard pts.count > 3 else { return pts }
-
-    // Remove nearly collinear vertices (turn angle < 14 degrees)
-    var simplified: [SIMD2<Float>] = []
-    let n = pts.count
-    for i in 0..<n {
-      let prev = pts[(i - 1 + n) % n]
-      let curr = pts[i]
-      let next = pts[(i + 1) % n]
-      let d1 = curr - prev
-      let d2 = next - curr
-      let l1 = simd_length(d1)
-      let l2 = simd_length(d2)
-      guard l1 > 0.001 && l2 > 0.001 else { continue }
-      let v1 = d1 / l1
-      let v2 = d2 / l2
-      let dot = max(-1.0, min(1.0, simd_dot(v1, v2)))
-      let turnDeg = acos(dot) * 180.0 / .pi
-      if turnDeg >= 14.0 || n <= 4 {
-        simplified.append(curr)
-      }
-    }
-    return simplified.count >= 3 ? simplified : pts
-  }
-
-  private func extractAutoScanRoomGeometry() -> (polygon: [SIMD2<Float>], areaSqm: Double, ceilingHeight: Double, wallCount: Int, floorLocked: Bool, triangles: Int, surfaces: [[String: Any]]) {
-    var footprintPts: [SIMD2<Float>] = []
-    var significantWalls = 0
-    var floorLocked = false
-    var totalTriangles = 0
-    var lowestFloorY: Float? = detectedFloorY
-    var ceilingY: Float? = nil
-    var tallestWallTopY: Float? = nil
-    var surfaceSnapshots: [DetectedPlaneSnapshot] = []
-
-    for plane in detectedPlanes.values {
-      totalTriangles += plane.triangleCount
-      let majorDim = max(plane.width, plane.height)
-
-      if plane.kind == "floor" {
-        if plane.width * plane.height >= 0.20 {
-          floorLocked = true
-          footprintPts.append(contentsOf: plane.worldBoundaryXZ)
-          if let cur = lowestFloorY {
-            lowestFloorY = min(cur, plane.minY)
-          } else {
-            lowestFloorY = plane.minY
+        for (idx, pt) in pts.enumerated() {
+          positions.append(SCNVector3(pt.position.x, pt.position.y, pt.position.z))
+          indices.append(Int32(idx))
+          switch pt.kind {
+          case SurfaceKind.floor.rawValue:
+            colorFloats.append(contentsOf: [0.25, 0.88, 0.52, 0.90])
+          case SurfaceKind.wall.rawValue:
+            colorFloats.append(contentsOf: [0.96, 0.48, 0.24, 0.92])
+          case SurfaceKind.ceiling.rawValue:
+            colorFloats.append(contentsOf: [0.26, 0.76, 0.98, 0.80])
+          default:
+            colorFloats.append(contentsOf: [0.68, 0.58, 0.98, 0.82])
           }
         }
-      } else if plane.kind == "wall" {
-        if majorDim >= 0.45 {
-          significantWalls += 1
-          footprintPts.append(contentsOf: plane.worldBoundaryXZ)
-          if let curTop = tallestWallTopY {
-            tallestWallTopY = max(curTop, plane.maxY)
-          } else {
-            tallestWallTopY = plane.maxY
-          }
-          if lowestFloorY == nil {
-            lowestFloorY = plane.minY
-          }
-        }
-      } else if plane.kind == "ceiling" {
-        if plane.width * plane.height >= 0.25 {
-          ceilingY = plane.center.y
-        }
-      } else if plane.kind == "surface" {
-        if plane.width >= 0.45 && plane.height >= 0.35 {
-          surfaceSnapshots.append(plane)
-        }
+
+        let posSource = SCNGeometrySource(vertices: positions)
+        let colorData = colorFloats.withUnsafeBufferPointer { Data(buffer: $0) }
+        let colorSource = SCNGeometrySource(
+          data: colorData,
+          semantic: .color,
+          vectorCount: pts.count,
+          usesFloatComponents: true,
+          componentsPerVector: 4,
+          bytesPerComponent: MemoryLayout<Float>.size,
+          dataOffset: 0,
+          dataStride: 4 * MemoryLayout<Float>.size
+        )
+        let element = SCNGeometryElement(indices: indices, primitiveType: .point)
+        element.pointSize = 0.04
+        element.minimumPointScreenSpaceRadius = 2.0
+        element.maximumPointScreenSpaceRadius = 6.0
+
+        let geo = SCNGeometry(sources: [posSource, colorSource], elements: [element])
+        let mat = SCNMaterial()
+        mat.diffuse.contents = UIColor.white
+        mat.lightingModel = .constant
+        geo.materials = [mat]
+        cloudNode.geometry = geo
       }
     }
 
-    let rawHull = computeConvexHull(footprintPts)
-    let polygon = simplifyPolygon(rawHull)
+    if let previewNode = roomPreviewNode {
+      previewNode.childNodes.forEach { $0.removeFromParentNode() }
+      let poly = snapshot.polygon
+      guard poly.count >= 3 else { return }
 
-    var areaSqm: Double = 0
-    if polygon.count >= 3 {
-      var sum: Float = 0
-      for i in 0..<polygon.count {
-        let a = polygon[i]
-        let b = polygon[(i + 1) % polygon.count]
-        sum += a.x * b.y - b.x * a.y
+      let floorY = snapshot.floorY
+      let wallH = Float(snapshot.ceilingHeight)
+
+      for i in 0..<poly.count {
+        let a2 = poly[i]
+        let b2 = poly[(i + 1) % poly.count]
+        let isInferred = i < snapshot.wallsInferred.count ? snapshot.wallsInferred[i] : false
+
+        let a = SIMD3<Float>(a2.x, floorY, a2.y)
+        let b = SIMD3<Float>(b2.x, floorY, b2.y)
+        let diff = b - a
+        let len = simd_length(diff)
+        guard len > 0.08 else { continue }
+        let mid = (a + b) * 0.5
+        let yaw = -atan2(diff.z, diff.x)
+
+        // Floor perimeter edge
+        let lineGeo = SCNBox(width: CGFloat(len), height: 0.014, length: 0.018, chamferRadius: 0.004)
+        let lineMat = SCNMaterial()
+        lineMat.diffuse.contents = isInferred
+          ? UIColor(white: 1.0, alpha: 0.42)
+          : UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 0.94)
+        lineMat.lightingModel = .constant
+        lineGeo.materials = [lineMat]
+        let lineNode = SCNNode(geometry: lineGeo)
+        lineNode.simdPosition = SIMD3<Float>(mid.x, floorY + 0.012, mid.z)
+        lineNode.eulerAngles = SCNVector3(0, yaw, 0)
+        previewNode.addChildNode(lineNode)
+
+        // Translucent architectural wall panel
+        let wallGeo = SCNPlane(width: CGFloat(len), height: CGFloat(wallH))
+        let wallMat = SCNMaterial()
+        wallMat.diffuse.contents = isInferred
+          ? UIColor(white: 0.85, alpha: 0.04)
+          : UIColor(red: 0.94, green: 0.45, blue: 0.22, alpha: 0.14)
+        wallMat.isDoubleSided = true
+        wallMat.lightingModel = .constant
+        wallGeo.materials = [wallMat]
+        let wallNode = SCNNode(geometry: wallGeo)
+        wallNode.simdPosition = SIMD3<Float>(mid.x, floorY + wallH * 0.5, mid.z)
+        wallNode.eulerAngles = SCNVector3(0, yaw, 0)
+        previewNode.addChildNode(wallNode)
+
+        // Corner post
+        let postGeo = SCNCylinder(radius: 0.014, height: CGFloat(wallH))
+        let postMat = SCNMaterial()
+        postMat.diffuse.contents = UIColor(red: 1.0, green: 0.68, blue: 0.48, alpha: 0.78)
+        postMat.lightingModel = .constant
+        postGeo.materials = [postMat]
+        let postNode = SCNNode(geometry: postGeo)
+        postNode.simdPosition = SIMD3<Float>(a.x, floorY + wallH * 0.5, a.z)
+        previewNode.addChildNode(postNode)
       }
-      areaSqm = Double(abs(sum) * 0.5)
     }
-
-    let floorY = lowestFloorY ?? 0
-    var estCeiling = 2.7
-    if let ceilY = ceilingY, Double(ceilY - floorY) >= 2.0 {
-      estCeiling = max(2.0, min(5.5, Double(round((ceilY - floorY) * 100) / 100)))
-    } else if let topY = tallestWallTopY, Double(topY - floorY) >= 1.95 {
-      estCeiling = max(2.1, min(5.5, Double(round((topY - floorY) * 100) / 100)))
-    }
-
-    let minX = polygon.map(\.x).min() ?? 0
-    let minZ = polygon.map(\.y).min() ?? 0
-    var placedSurfaces: [[String: Any]] = []
-    for (idx, surf) in surfaceSnapshots.prefix(12).enumerated() {
-      let elev = surf.center.y - floorY
-      if elev >= 0.32 && elev <= 1.35 {
-        placedSurfaces.append([
-          "id": "ar-surf-\(idx)",
-          "name": elev > 0.65 ? "Table / Counter" : "Low Surface",
-          "position": [
-            "x": Double(round((surf.center.x - minX) * 100) / 100),
-            "y": 0.0,
-            "z": Double(round((surf.center.z - minZ) * 100) / 100)
-          ],
-          "rotation": 0.0,
-          "dimensions": [
-            "width": max(0.4, min(3.2, Double(round(surf.width * 100) / 100))),
-            "height": max(0.35, min(1.3, Double(round(elev * 100) / 100))),
-            "depth": max(0.4, min(2.4, Double(round(surf.height * 100) / 100)))
-          ],
-          "color": "#a88b6d"
-        ])
-      }
-    }
-
-    return (polygon, areaSqm, estCeiling, significantWalls, floorLocked, totalTriangles, placedSurfaces)
   }
 
-  private func emitAutoScanTelemetry(frame: ARFrame) {
-    let trackingStr: String
-    switch frame.camera.trackingState {
-    case .normal:
-      trackingStr = "normal"
-    case .limited:
-      trackingStr = "limited"
-    case .notAvailable:
-      trackingStr = "unavailable"
-    }
-
-    let extracted = extractAutoScanRoomGeometry()
-    let minX = extracted.polygon.map(\.x).min() ?? 0
-    let minZ = extracted.polygon.map(\.y).min() ?? 0
-    let mappedCorners = extracted.polygon.map { pt -> [String: Double] in
+  private func emitAutoScanTelemetry(trackingStr: String, snapshot: ReconstructedRoomSnapshot) {
+    let minX = snapshot.polygon.map(\.x).min() ?? 0
+    let minZ = snapshot.polygon.map(\.y).min() ?? 0
+    let mappedCorners = snapshot.polygon.map { pt -> [String: Double] in
       [
         "x": Double(round((pt.x - minX) * 100) / 100),
         "z": Double(round((pt.y - minZ) * 100) / 100)
       ]
     }
+    let cameraPose: [String: Double] = [
+      "x": Double(round((snapshot.cameraPosXZ.x - minX) * 100) / 100),
+      "z": Double(round((snapshot.cameraPosXZ.y - minZ) * 100) / 100),
+      "dirX": Double(round(snapshot.cameraDirXZ.x * 1000) / 1000),
+      "dirZ": Double(round(snapshot.cameraDirXZ.y * 1000) / 1000)
+    ]
+
+    let depthEngine = depthEstimator.hasProducedDepth
+      ? "neural-depth"
+      : (NeuralDepthEstimator.isModelBundled() ? "neural-initializing" : "slam-cloud")
 
     let guidance: String
     if trackingStr != "normal" {
       guidance = "Move your iPhone slowly side-to-side in good lighting to lock AR tracking."
-    } else if !extracted.floorLocked {
-      guidance = "Point down at the floor and sweep slowly until the green 3D floor mesh appears."
-    } else if extracted.wallCount < 2 {
-      guidance = "Floor locked! Slowly pan across your walls until orange 3D wall meshes cover them."
-    } else if extracted.wallCount < 4 {
-      guidance = "\(extracted.wallCount) walls locked (\(String(format: "%.1f", extracted.areaSqm)) m²). Keep panning or tap Finish Scan."
+    } else if !snapshot.floorLocked {
+      guidance = "Point slightly down at the floor and take 1–2 slow steps until green floor points lock."
+    } else if snapshot.scannedWallCount < 2 {
+      guidance = "Floor locked! Slowly pan across your walls as orange 3D wall planes snap in."
+    } else if snapshot.inferredWallCount > 0 {
+      guidance = "\(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²). Sweep remaining walls or tap Finish."
     } else {
-      guidance = "\(extracted.wallCount) walls & floor scanned (\(String(format: "%.1f", extracted.areaSqm)) m²) — ready to build 3D room!"
+      guidance = "All \(snapshot.scannedWallCount) walls & floor scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²) — ready to build 3D room!"
     }
 
     onTelemetry([
       "mode": "arkit-autoscan",
+      "depthEngine": depthEngine,
       "trackingState": trackingStr,
-      "floorLocked": extracted.floorLocked,
+      "floorLocked": snapshot.floorLocked,
       "liveDistance": 0,
-      "liveCeilingHeight": extracted.ceilingHeight,
+      "liveCeilingHeight": snapshot.ceilingHeight,
       "cornerCount": mappedCorners.count,
-      "wallCount": extracted.wallCount,
-      "surfaceTriangles": extracted.triangles,
-      "estimatedArea": round(extracted.areaSqm * 10) / 10,
+      "wallCount": snapshot.scannedWallCount,
+      "inferredWallCount": snapshot.inferredWallCount,
+      "coverage": snapshot.coverage,
+      "surfaceTriangles": snapshot.pointCount,
+      "depthFrames": snapshot.depthFrames,
+      "estimatedArea": round(snapshot.areaSqm * 10) / 10,
       "corners": mappedCorners,
+      "wallsInferred": snapshot.wallsInferred,
+      "cameraPose": cameraPose,
       "guidance": guidance
     ])
   }
@@ -783,9 +703,90 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     let now = frame.timestamp
 
     if activeMode == "arkit-autoscan" {
-      if now - lastTelemetryAt >= 0.15 {
+      let trackingStr: String
+      switch frame.camera.trackingState {
+      case .normal:
+        trackingStr = "normal"
+      case .limited:
+        trackingStr = "limited"
+      case .notAvailable:
+        trackingStr = "unavailable"
+      }
+
+      let currentGen = currentSessionGeneration()
+
+      if trackingStr == "normal",
+         now - lastDepthAt >= 0.22,
+         depthEstimator.isReady,
+         !depthEstimator.isBusy {
+        anchorLock.lock()
+        let planesSnapshot = cachedPlanesForDepth
+        let anchorsSnapshot = cachedAnchorsForDepth
+        anchorLock.unlock()
+
+        if let packet = depthEstimator.tryPreparePacket(
+          from: frame,
+          planeSnapshots: planesSnapshot,
+          anchorPoints: anchorsSnapshot
+        ) {
+          lastDepthAt = now
+          depthQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let batch = self.depthEstimator.processPacket(packet) {
+              self.reconQueue.async { [weak self] in
+                guard let self = self, self.currentSessionGeneration() == currentGen else { return }
+                self.reconstructor.ingestDepthBatch(batch)
+              }
+            }
+          }
+        }
+      }
+
+      if now - lastTelemetryAt >= 0.16 && !isReconstructingFrame {
         lastTelemetryAt = now
-        emitAutoScanTelemetry(frame: frame)
+        isReconstructingFrame = true
+        let camTransform = frame.camera.transform
+        var sampledFeatures: [SIMD3<Float>] = []
+        if let raw = frame.rawFeaturePoints?.points, !raw.isEmpty {
+          let strideStep = max(1, raw.count / 420)
+          sampledFeatures.reserveCapacity(min(raw.count, 420))
+          var idx = 0
+          while idx < raw.count {
+            sampledFeatures.append(raw[idx])
+            idx += strideStep
+          }
+        }
+
+        reconQueue.async { [weak self] in
+          guard let self = self, self.currentSessionGeneration() == currentGen else {
+            DispatchQueue.main.async { [weak self] in
+              self?.isReconstructingFrame = false
+            }
+            return
+          }
+          self.reconstructor.ingestCameraAndFeatures(
+            transform: camTransform,
+            featurePoints: sampledFeatures
+          )
+          let snapshot = self.reconstructor.reconstruct(cameraTransform: camTransform)
+          let anchors = self.reconstructor.getVisibleAnchorPoints(cameraTransform: camTransform, maxCount: 200)
+          let allPlanes = self.reconstructor.getPlaneSnapshots()
+
+          self.anchorLock.lock()
+          self.cachedAnchorsForDepth = anchors
+          self.cachedPlanesForDepth = allPlanes
+          self.anchorLock.unlock()
+
+          DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.isReconstructingFrame = false
+            guard self.currentSessionGeneration() == currentGen,
+                  self.activeMode == "arkit-autoscan",
+                  self.isRunning else { return }
+            self.updateAutoScanScenePreview(snapshot)
+            self.emitAutoScanTelemetry(trackingStr: trackingStr, snapshot: snapshot)
+          }
+        }
       }
       return
     }
@@ -860,14 +861,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       if let floorY = detectedFloorY {
         return SIMD3<Float>(pos.x, floorY, pos.z)
       }
-      detectedFloorY = pos.y
-      return pos
+      if pos.y < latestCameraY - 0.45 {
+        detectedFloorY = pos.y
+        return pos
+      }
+      return nil
     }
     if let query = sceneView.raycastQuery(from: point, allowing: .estimatedPlane, alignment: .horizontal),
        let hit = sceneView.session.raycast(query).first {
       let pos = SIMD3<Float>(hit.worldTransform.columns.3.x, hit.worldTransform.columns.3.y, hit.worldTransform.columns.3.z)
-      let y = detectedFloorY ?? pos.y
-      return SIMD3<Float>(pos.x, y, pos.z)
+      if let floorY = detectedFloorY {
+        return SIMD3<Float>(pos.x, floorY, pos.z)
+      }
+      if pos.y < latestCameraY - 0.45 {
+        return pos
+      }
     }
     return nil
   }
@@ -1030,26 +1038,65 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
 
     if activeMode == "arkit-autoscan" {
-      let extracted = extractAutoScanRoomGeometry()
-      guard extracted.polygon.count >= 3 && extracted.areaSqm >= 0.4 else {
-        onError(["message": "Pan slowly across your floor and walls until the green/orange 3D mesh covers your room, then tap Finish Scan."])
+      let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
+      let snapshot: ReconstructedRoomSnapshot = reconQueue.sync {
+        return reconstructor.reconstruct(cameraTransform: camTransform)
+      }
+
+      guard snapshot.polygon.count >= 3 && snapshot.areaSqm >= 1.0 else {
+        onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
         return
       }
-      let minX = extracted.polygon.map(\.x).min() ?? 0
-      let minZ = extracted.polygon.map(\.y).min() ?? 0
-      let shifted = extracted.polygon.map { pt -> [String: Double] in
-        [
-          "x": Double(round((pt.x - minX) * 100) / 100),
-          "z": Double(round((pt.y - minZ) * 100) / 100)
-        ]
+
+      let minX = snapshot.polygon.map(\.x).min() ?? 0
+      let minZ = snapshot.polygon.map(\.y).min() ?? 0
+      var roundedPts: [SIMD2<Float>] = []
+      var roundedInferred: [Bool] = []
+
+      for (idx, pt) in snapshot.polygon.enumerated() {
+        let sx = Float(round((pt.x - minX) * 100) / 100)
+        let sz = Float(round((pt.y - minZ) * 100) / 100)
+        let candidate = SIMD2<Float>(sx, sz)
+        let inf = idx < snapshot.wallsInferred.count ? snapshot.wallsInferred[idx] : false
+        if let last = roundedPts.last, simd_distance(last, candidate) < 0.22 {
+          continue
+        }
+        roundedPts.append(candidate)
+        roundedInferred.append(inf)
       }
+      while roundedPts.count > 3,
+            let first = roundedPts.first,
+            let last = roundedPts.last,
+            simd_distance(first, last) < 0.22 {
+        roundedPts.removeLast()
+        roundedInferred.removeLast()
+      }
+
+      let finalArea = RoomReconstructor.polygonArea(roundedPts)
+      guard roundedPts.count >= 3 && roundedPts.count <= 32 && finalArea >= 1.0 else {
+        onError(["message": "Room outline too small or incomplete. Sweep a bit wider across the room before finishing."])
+        return
+      }
+
+      let shifted = roundedPts.map { pt -> [String: Double] in
+        ["x": Double(pt.x), "z": Double(pt.y)]
+      }
+      let usedNeuralDepth = depthEstimator.hasProducedDepth
       onRoomCaptured([
         "mode": "iphone-ar",
         "floorPolygon": shifted,
-        "ceilingHeight": extracted.ceilingHeight,
-        "placedProducts": extracted.surfaces,
+        "wallsInferred": roundedInferred,
+        "ceilingHeight": snapshot.ceilingHeight,
+        "placedProducts": snapshot.placedSurfaces,
         "openingCount": 0,
-        "deviceInfo": "Apple ARKit Live Surface Auto-Scan"
+        "depthSupported": usedNeuralDepth,
+        "depthFrames": snapshot.depthFrames,
+        "pointCount": snapshot.pointCount,
+        "coverage": snapshot.coverage,
+        "inferredWallCount": roundedInferred.filter { $0 }.count,
+        "confidence": snapshot.confidence,
+        "partial": roundedInferred.contains(true),
+        "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud"
       ])
       return
     }
@@ -1079,7 +1126,15 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   }
 
   func resetScan() {
-    detectedPlanes.removeAll()
+    reconQueue.async { [weak self] in
+      self?.reconstructor.reset()
+    }
+    anchorLock.lock()
+    cachedPlanesForDepth.removeAll()
+    cachedAnchorsForDepth.removeAll()
+    anchorLock.unlock()
+    depthEstimator.resetSessionFlag()
+
     cornerPoints.removeAll()
     cornerNodes.forEach { $0.removeFromParentNode() }
     cornerNodes.removeAll()

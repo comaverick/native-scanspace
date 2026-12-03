@@ -3,6 +3,7 @@ import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GLView } from 'expo-gl';
 import { Ionicons } from '@expo/vector-icons';
 import * as THREE from 'three';
+import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, placementValid, roomCenter, signedArea, walkable } from '../core/domain';
@@ -751,10 +752,7 @@ export function RoomViewport3D({
 
       {/* Top View Mode Bar */}
       <View style={styles.topOverlay}>
-        <View style={[styles.modePill, {
-        backgroundColor: colors.glass,
-        borderColor: colors.line
-      }]}>
+        <GlassSurface style={styles.modePill}>
           {[['orbit', 'Dollhouse'], ['top', 'Top down'], ['first', 'Walk']].map(([id, label]) => {
           const active = mode === id;
           return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
@@ -767,37 +765,31 @@ export function RoomViewport3D({
                 </Text>
               </Pressable>;
         })}
-        </View>
+        </GlassSurface>
 
         <View style={styles.topRightBtns}>
           {mode !== 'first' && <>
-              <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={[styles.smallRoundBtn, {
-            backgroundColor: colors.glass,
-            borderColor: colors.line
-          }]}>
-                <Ionicons name="add" size={16} color={colors.ink} />
-              </Pressable>
-              <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={[styles.smallRoundBtn, {
-            backgroundColor: colors.glass,
-            borderColor: colors.line
-          }]}>
-                <Ionicons name="remove" size={16} color={colors.ink} />
-              </Pressable>
+              <GlassSurface interactive style={styles.smallRoundBtn}>
+                <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.fillBtn}>
+                  <Ionicons name="add" size={16} color={colors.ink} />
+                </Pressable>
+              </GlassSurface>
+              <GlassSurface interactive style={styles.smallRoundBtn}>
+                <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.fillBtn}>
+                  <Ionicons name="remove" size={16} color={colors.ink} />
+                </Pressable>
+              </GlassSurface>
             </>}
-          <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={[styles.smallRoundBtn, {
-          backgroundColor: colors.glass,
-          borderColor: colors.line
-        }]}>
-            <Ionicons name="refresh" size={15} color={colors.ink} />
-          </Pressable>
+          <GlassSurface interactive style={styles.smallRoundBtn}>
+            <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.fillBtn}>
+              <Ionicons name="refresh" size={15} color={colors.ink} />
+            </Pressable>
+          </GlassSurface>
         </View>
       </View>
 
       {/* Walk-Inside D-Pad */}
-      {mode === 'first' && <View style={[styles.walkPad, {
-      backgroundColor: colors.glass,
-      borderColor: colors.line
-    }]}>
+      {mode === 'first' && <GlassSurface style={styles.walkPad}>
           <Pressable onPress={() => walkStep(1, 0)} style={styles.walkBtn} accessibilityLabel="Walk forward">
             <Ionicons name="chevron-up" size={18} color={colors.ink} />
           </Pressable>
@@ -812,32 +804,38 @@ export function RoomViewport3D({
               <Ionicons name="chevron-forward" size={18} color={colors.ink} />
             </Pressable>
           </View>
-        </View>}
+        </GlassSurface>}
 
       {/* Bottom Controls */}
       <View style={styles.bottomOverlay}>
-        <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
-        backgroundColor: before ? colors.ink : colors.glass,
-        borderColor: before ? colors.ink : colors.line
+        {before ? <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
+        backgroundColor: colors.ink,
+        borderColor: colors.ink
       }]}>
-          <Ionicons name="eye-outline" size={15} color={before ? colors.background : colors.ink} />
-          <Text style={[styles.beforeText, {
-          color: before ? colors.background : colors.ink
+            <Ionicons name="eye-outline" size={15} color={colors.background} />
+            <Text style={[styles.beforeText, {
+          color: colors.background
         }]}>
-            {before ? 'Viewing original' : 'Before & after'}
-          </Text>
-        </Pressable>
+              Viewing original
+            </Text>
+          </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
+            <Pressable onPress={onToggleBefore} style={styles.beforeBtnInner}>
+              <Ionicons name="eye-outline" size={15} color={colors.ink} />
+              <Text style={[styles.beforeText, {
+            color: colors.ink
+          }]}>
+                Before &amp; after
+              </Text>
+            </Pressable>
+          </GlassSurface>}
 
-        <View style={[styles.hintPill, {
-        backgroundColor: colors.glass,
-        borderColor: colors.line
-      }]}>
+        <GlassSurface style={styles.hintPill}>
           <Text style={[styles.hintText, {
           color: colors.muted
         }]}>
             {mode === 'first' ? 'Drag to look · Arrows to walk' : mode === 'top' ? 'Drag objects · Tap walls' : '3D Three.js · Drag to orbit'}
           </Text>
-        </View>
+        </GlassSurface>
       </View>
     </View>;
 }
@@ -879,7 +877,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     padding: 3,
     borderRadius: Radii.pill,
-    borderWidth: 1,
     gap: 2
   },
   modeBtn: {
@@ -896,10 +893,15 @@ const styles = StyleSheet.create({
     gap: 6
   },
   smallRoundBtn: {
-    width: 32,
-    height: 32,
+    width: 34,
+    height: 34,
     borderRadius: Radii.pill,
-    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  fillBtn: {
+    width: '100%',
+    height: '100%',
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -909,7 +911,6 @@ const styles = StyleSheet.create({
     bottom: 46,
     padding: 4,
     borderRadius: 16,
-    borderWidth: 1,
     alignItems: 'center'
   },
   walkMidRow: {
@@ -940,6 +941,16 @@ const styles = StyleSheet.create({
     borderRadius: Radii.pill,
     borderWidth: 1
   },
+  beforeGlass: {
+    borderRadius: Radii.pill
+  },
+  beforeBtnInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 7
+  },
   beforeText: {
     fontSize: 12,
     fontWeight: '600'
@@ -947,8 +958,7 @@ const styles = StyleSheet.create({
   hintPill: {
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: Radii.pill,
-    borderWidth: 1
+    borderRadius: Radii.pill
   },
   hintText: {
     fontSize: 11

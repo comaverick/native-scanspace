@@ -14,6 +14,7 @@ export function getNativeARCapabilities() {
       arkitSupported: false,
       lidarSupported: false,
       roomPlanSupported: false,
+      neuralDepthAvailable: false,
       recommendedMode: 'unsupported'
     };
   }
@@ -25,6 +26,7 @@ export function getNativeARCapabilities() {
       arkitSupported: false,
       lidarSupported: false,
       roomPlanSupported: false,
+      neuralDepthAvailable: false,
       recommendedMode: 'unsupported'
     };
   }

@@ -32,7 +32,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private let anchorLock = NSLock()
   private var cachedPlanesForDepth: [PlaneAnchorSnapshot] = []
   private var cachedAnchorsForDepth: [SIMD3<Float>] = []
-  private var pointCloudNode: SCNNode?
+  private var scannedMaskNode: SCNNode?
+  private var unscannedVeilNode: SCNNode?
+  private var scannedWireNode: SCNNode?
   private var roomPreviewNode: SCNNode?
   private var isReconstructingFrame = false
   private var sessionGeneration: Int = 0
@@ -172,7 +174,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     arSceneView = nil
     reticleNode = nil
     ceilingGuideNode = nil
-    pointCloudNode = nil
+    scannedMaskNode = nil
+    unscannedVeilNode?.removeFromParentNode()
+    unscannedVeilNode = nil
+    scannedWireNode = nil
     roomPreviewNode = nil
     isReconstructingFrame = false
     depthEstimator.resetSessionFlag()
@@ -360,13 +365,37 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     addSubview(sceneView)
     arSceneView = sceneView
 
-    let cloudNode = SCNNode()
-    cloudNode.name = "scanspace-point-cloud"
-    sceneView.scene.rootNode.addChildNode(cloudNode)
-    pointCloudNode = cloudNode
+    let maskNode = SCNNode()
+    maskNode.name = "scanspace-scanned-mask"
+    maskNode.renderingOrder = -10
+    sceneView.scene.rootNode.addChildNode(maskNode)
+    scannedMaskNode = maskNode
+
+    let veilGeo = SCNPlane(width: 60.0, height: 60.0)
+    let veilMat = SCNMaterial()
+    veilMat.diffuse.contents = UIColor(red: 0.16, green: 0.27, blue: 0.88, alpha: 0.50)
+    veilMat.lightingModel = .constant
+    veilMat.readsFromDepthBuffer = true
+    veilMat.writesToDepthBuffer = false
+    veilMat.isDoubleSided = true
+    veilGeo.materials = [veilMat]
+    let veilNode = SCNNode(geometry: veilGeo)
+    veilNode.name = "scanspace-unscanned-veil"
+    veilNode.position = SCNVector3(0, 0, -12.0)
+    veilNode.renderingOrder = 0
+    veilNode.isHidden = true
+    sceneView.pointOfView?.addChildNode(veilNode)
+    unscannedVeilNode = veilNode
+
+    let wireNode = SCNNode()
+    wireNode.name = "scanspace-scanned-wire"
+    wireNode.renderingOrder = 10
+    sceneView.scene.rootNode.addChildNode(wireNode)
+    scannedWireNode = wireNode
 
     let previewNode = SCNNode()
     previewNode.name = "scanspace-room-preview"
+    previewNode.renderingOrder = 20
     sceneView.scene.rootNode.addChildNode(previewNode)
     roomPreviewNode = previewNode
 
@@ -386,6 +415,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "floorLocked": false,
       "liveDistance": 0,
       "liveCeilingHeight": 2.7,
+      "roomWidth": 0,
+      "roomLength": 0,
+      "scannedSurfelCount": 0,
       "cornerCount": 0,
       "wallCount": 0,
       "inferredWallCount": 0,
@@ -395,7 +427,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "corners": [],
       "wallsInferred": [],
       "cameraPose": ["x": 0.0, "z": 0.0, "dirX": 0.0, "dirZ": -1.0],
-      "guidance": "Point slightly down at the floor and take 1–2 slow steps while sweeping around the room."
+      "guidance": "Move your iPhone slowly to start scanning."
     ])
   }
 
@@ -488,57 +520,94 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
-  private func updateAutoScanScenePreview(_ snapshot: ReconstructedRoomSnapshot) {
-    if let cloudNode = pointCloudNode {
-      let pts = snapshot.previewPoints
-      if pts.isEmpty {
-        cloudNode.geometry = nil
-      } else {
-        var positions: [SCNVector3] = []
-        positions.reserveCapacity(pts.count)
-        var colorFloats: [Float] = []
-        colorFloats.reserveCapacity(pts.count * 4)
-        var indices: [Int32] = []
-        indices.reserveCapacity(pts.count)
+  private func updateAutoScanScenePreview(_ snapshot: ReconstructedRoomSnapshot, trackingStr: String) {
+    if let veilNode = unscannedVeilNode {
+      if veilNode.parent == nil {
+        arSceneView?.pointOfView?.addChildNode(veilNode)
+      }
+      veilNode.isHidden = (trackingStr != "normal")
+    }
 
-        for (idx, pt) in pts.enumerated() {
-          positions.append(SCNVector3(pt.position.x, pt.position.y, pt.position.z))
-          indices.append(Int32(idx))
-          switch pt.kind {
-          case SurfaceKind.floor.rawValue:
-            colorFloats.append(contentsOf: [0.25, 0.88, 0.52, 0.90])
-          case SurfaceKind.wall.rawValue:
-            colorFloats.append(contentsOf: [0.96, 0.48, 0.24, 0.92])
-          case SurfaceKind.ceiling.rawValue:
-            colorFloats.append(contentsOf: [0.26, 0.76, 0.98, 0.80])
-          default:
-            colorFloats.append(contentsOf: [0.68, 0.58, 0.98, 0.82])
-          }
-        }
+    let surfels = snapshot.previewSurfels
+    if surfels.isEmpty {
+      scannedMaskNode?.geometry = nil
+      scannedWireNode?.geometry = nil
+    } else {
+      let halfMask: Float = 0.068
+      let halfWire: Float = 0.048
+      let wireOffset: Float = 0.004
 
-        let posSource = SCNGeometrySource(vertices: positions)
-        let colorData = colorFloats.withUnsafeBufferPointer { Data(buffer: $0) }
-        let colorSource = SCNGeometrySource(
-          data: colorData,
-          semantic: .color,
-          vectorCount: pts.count,
-          usesFloatComponents: true,
-          componentsPerVector: 4,
-          bytesPerComponent: MemoryLayout<Float>.size,
-          dataOffset: 0,
-          dataStride: 4 * MemoryLayout<Float>.size
-        )
-        let element = SCNGeometryElement(indices: indices, primitiveType: .point)
-        element.pointSize = 0.04
-        element.minimumPointScreenSpaceRadius = 2.0
-        element.maximumPointScreenSpaceRadius = 6.0
+      var maskVerts: [SCNVector3] = []
+      maskVerts.reserveCapacity(surfels.count * 4)
+      var maskIndices: [Int32] = []
+      maskIndices.reserveCapacity(surfels.count * 6)
 
-        let geo = SCNGeometry(sources: [posSource, colorSource], elements: [element])
-        let mat = SCNMaterial()
-        mat.diffuse.contents = UIColor.white
-        mat.lightingModel = .constant
-        geo.materials = [mat]
-        cloudNode.geometry = geo
+      var wireVerts: [SCNVector3] = []
+      wireVerts.reserveCapacity(surfels.count * 4)
+      var wireIndices: [Int32] = []
+      wireIndices.reserveCapacity(surfels.count * 8)
+
+      for (idx, s) in surfels.enumerated() {
+        let nLen = simd_length(s.normal)
+        let n = nLen > 1e-4 ? (s.normal / nLen) : SIMD3<Float>(0, 1, 0)
+        let ref = abs(n.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+        let t1 = simd_normalize(simd_cross(ref, n))
+        let t2 = simd_normalize(simd_cross(n, t1))
+
+        let p = s.position
+        let m0 = p - t1 * halfMask - t2 * halfMask
+        let m1 = p + t1 * halfMask - t2 * halfMask
+        let m2 = p + t1 * halfMask + t2 * halfMask
+        let m3 = p - t1 * halfMask + t2 * halfMask
+        let base = Int32(idx * 4)
+        maskVerts.append(SCNVector3(m0.x, m0.y, m0.z))
+        maskVerts.append(SCNVector3(m1.x, m1.y, m1.z))
+        maskVerts.append(SCNVector3(m2.x, m2.y, m2.z))
+        maskVerts.append(SCNVector3(m3.x, m3.y, m3.z))
+        maskIndices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+
+        let wp = p + n * wireOffset
+        let w0 = wp - t1 * halfWire - t2 * halfWire
+        let w1 = wp + t1 * halfWire - t2 * halfWire
+        let w2 = wp + t1 * halfWire + t2 * halfWire
+        let w3 = wp - t1 * halfWire + t2 * halfWire
+        wireVerts.append(SCNVector3(w0.x, w0.y, w0.z))
+        wireVerts.append(SCNVector3(w1.x, w1.y, w1.z))
+        wireVerts.append(SCNVector3(w2.x, w2.y, w2.z))
+        wireVerts.append(SCNVector3(w3.x, w3.y, w3.z))
+        wireIndices.append(contentsOf: [
+          base, base + 1,
+          base + 1, base + 2,
+          base + 2, base + 3,
+          base + 3, base
+        ])
+      }
+
+      if let maskNode = scannedMaskNode {
+        let mSrc = SCNGeometrySource(vertices: maskVerts)
+        let mElem = SCNGeometryElement(indices: maskIndices, primitiveType: .triangles)
+        let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
+        let mMat = SCNMaterial()
+        mMat.colorBufferWriteMask = []
+        mMat.writesToDepthBuffer = true
+        mMat.readsFromDepthBuffer = true
+        mMat.isDoubleSided = true
+        mMat.lightingModel = .constant
+        mGeo.materials = [mMat]
+        maskNode.geometry = mGeo
+      }
+
+      if let wireNode = scannedWireNode {
+        let wSrc = SCNGeometrySource(vertices: wireVerts)
+        let wElem = SCNGeometryElement(indices: wireIndices, primitiveType: .line)
+        let wGeo = SCNGeometry(sources: [wSrc], elements: [wElem])
+        let wMat = SCNMaterial()
+        wMat.diffuse.contents = UIColor(white: 1.0, alpha: 0.36)
+        wMat.lightingModel = .constant
+        wMat.readsFromDepthBuffer = true
+        wMat.writesToDepthBuffer = false
+        wGeo.materials = [wMat]
+        wireNode.geometry = wGeo
       }
     }
 
@@ -563,11 +632,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         let mid = (a + b) * 0.5
         let yaw = -atan2(diff.z, diff.x)
 
-        // Floor perimeter edge
+        // Crisp baseboard perimeter line
         let lineGeo = SCNBox(width: CGFloat(len), height: 0.014, length: 0.018, chamferRadius: 0.004)
         let lineMat = SCNMaterial()
         lineMat.diffuse.contents = isInferred
-          ? UIColor(white: 1.0, alpha: 0.42)
+          ? UIColor(white: 1.0, alpha: 0.38)
           : UIColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 0.94)
         lineMat.lightingModel = .constant
         lineGeo.materials = [lineMat]
@@ -576,24 +645,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         lineNode.eulerAngles = SCNVector3(0, yaw, 0)
         previewNode.addChildNode(lineNode)
 
-        // Translucent architectural wall panel
-        let wallGeo = SCNPlane(width: CGFloat(len), height: CGFloat(wallH))
-        let wallMat = SCNMaterial()
-        wallMat.diffuse.contents = isInferred
-          ? UIColor(white: 0.85, alpha: 0.04)
-          : UIColor(red: 0.94, green: 0.45, blue: 0.22, alpha: 0.14)
-        wallMat.isDoubleSided = true
-        wallMat.lightingModel = .constant
-        wallGeo.materials = [wallMat]
-        let wallNode = SCNNode(geometry: wallGeo)
-        wallNode.simdPosition = SIMD3<Float>(mid.x, floorY + wallH * 0.5, mid.z)
-        wallNode.eulerAngles = SCNVector3(0, yaw, 0)
-        previewNode.addChildNode(wallNode)
-
         // Corner post
-        let postGeo = SCNCylinder(radius: 0.014, height: CGFloat(wallH))
+        let postGeo = SCNCylinder(radius: 0.012, height: CGFloat(wallH))
         let postMat = SCNMaterial()
-        postMat.diffuse.contents = UIColor(red: 1.0, green: 0.68, blue: 0.48, alpha: 0.78)
+        postMat.diffuse.contents = UIColor(white: 1.0, alpha: 0.45)
         postMat.lightingModel = .constant
         postGeo.materials = [postMat]
         let postNode = SCNNode(geometry: postGeo)
@@ -625,15 +680,15 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     let guidance: String
     if trackingStr != "normal" {
-      guidance = "Move your iPhone slowly side-to-side in good lighting to lock AR tracking."
+      guidance = "Move your iPhone slowly to start scanning."
     } else if !snapshot.floorLocked {
-      guidance = "Point slightly down at the floor and take 1–2 slow steps until green floor points lock."
+      guidance = "Sweep slowly across the floor and walls to clear the blue areas into 3D mesh."
     } else if snapshot.scannedWallCount < 2 {
-      guidance = "Floor locked! Slowly pan across your walls as orange 3D wall planes snap in."
+      guidance = "Floor locked! Sweep across each wall to replace the blue tint with white 3D mesh."
     } else if snapshot.inferredWallCount > 0 {
-      guidance = "\(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²). Sweep remaining walls or tap Finish."
+      guidance = "\(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²). Sweep remaining blue walls or tap Finish."
     } else {
-      guidance = "All \(snapshot.scannedWallCount) walls & floor scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²) — ready to build 3D room!"
+      guidance = "All \(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²) — ready to build 3D room!"
     }
 
     onTelemetry([
@@ -643,6 +698,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "floorLocked": snapshot.floorLocked,
       "liveDistance": 0,
       "liveCeilingHeight": snapshot.ceilingHeight,
+      "roomWidth": snapshot.roomWidth,
+      "roomLength": snapshot.roomLength,
+      "scannedSurfelCount": snapshot.previewSurfels.count,
       "cornerCount": mappedCorners.count,
       "wallCount": snapshot.scannedWallCount,
       "inferredWallCount": snapshot.inferredWallCount,
@@ -783,7 +841,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             guard self.currentSessionGeneration() == currentGen,
                   self.activeMode == "arkit-autoscan",
                   self.isRunning else { return }
-            self.updateAutoScanScenePreview(snapshot)
+            self.updateAutoScanScenePreview(snapshot, trackingStr: trackingStr)
             self.emitAutoScanTelemetry(trackingStr: trackingStr, snapshot: snapshot)
           }
         }
@@ -1081,6 +1139,12 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       let shifted = roundedPts.map { pt -> [String: Double] in
         ["x": Double(pt.x), "z": Double(pt.y)]
       }
+      let capturedMesh = reconstructor.exportCapturedMesh(
+        snapshot: snapshot,
+        minX: minX,
+        minZ: minZ,
+        maxCount: 1100
+      )
       let usedNeuralDepth = depthEstimator.hasProducedDepth
       onRoomCaptured([
         "mode": "iphone-ar",
@@ -1088,6 +1152,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         "wallsInferred": roundedInferred,
         "ceilingHeight": snapshot.ceilingHeight,
         "placedProducts": snapshot.placedSurfaces,
+        "sampledWallColor": snapshot.sampledWallColor,
+        "sampledFloorColor": snapshot.sampledFloorColor,
+        "capturedMesh": capturedMesh,
         "openingCount": 0,
         "depthSupported": usedNeuralDepth,
         "depthFrames": snapshot.depthFrames,

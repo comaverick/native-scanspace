@@ -274,6 +274,29 @@ final class NeuralDepthEstimator {
     CVPixelBufferLockBaseAddress(depthBuf, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(depthBuf, .readOnly) }
 
+    CVPixelBufferLockBaseAddress(inputBuf, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(inputBuf, .readOnly) }
+
+    let rgbBase = CVPixelBufferGetBaseAddress(inputBuf)
+    let rgbW = CVPixelBufferGetWidth(inputBuf)
+    let rgbH = CVPixelBufferGetHeight(inputBuf)
+    let rgbBpr = CVPixelBufferGetBytesPerRow(inputBuf)
+
+    @inline(__always)
+    func sampleRGB(mx: Float, my: Float) -> SIMD3<Float> {
+      guard let rgbBase = rgbBase, rgbW > 0, rgbH > 0 else {
+        return SIMD3<Float>(0.85, 0.83, 0.80)
+      }
+      let px = max(0, min(rgbW - 1, Int(round(mx))))
+      let py = max(0, min(rgbH - 1, Int(round(my))))
+      let ptr = rgbBase.advanced(by: py * rgbBpr).assumingMemoryBound(to: UInt8.self)
+      let off = px * 4
+      let b = Float(ptr[off]) / 255.0
+      let g = Float(ptr[off + 1]) / 255.0
+      let r = Float(ptr[off + 2]) / 255.0
+      return SIMD3<Float>(r, g, b)
+    }
+
     guard let baseAddr = CVPixelBufferGetBaseAddress(depthBuf) else { return nil }
     let outW = CVPixelBufferGetWidth(depthBuf)
     let outH = CVPixelBufferGetHeight(depthBuf)
@@ -505,6 +528,7 @@ final class NeuralDepthEstimator {
         samples.append(DepthPointSample(
           position: cRes.world,
           normal: normal,
+          color: sampleRGB(mx: mx, my: my),
           kind: kind,
           confidence: conf
         ))

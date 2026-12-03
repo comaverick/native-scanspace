@@ -25,6 +25,7 @@ struct PlaneAnchorSnapshot {
 struct DepthPointSample {
   let position: SIMD3<Float>
   let normal: SIMD3<Float>
+  let color: SIMD3<Float>
   let kind: SurfaceKind
   let confidence: Float
 }
@@ -35,8 +36,10 @@ struct CalibratedDepthBatch {
   let inlierCount: Int
 }
 
-struct PreviewPoint {
+struct PreviewSurfel {
   let position: SIMD3<Float>
+  let normal: SIMD3<Float>
+  let color: SIMD3<Float>
   let kind: UInt8
 }
 
@@ -44,6 +47,8 @@ struct ReconstructedRoomSnapshot {
   let polygon: [SIMD2<Float>]
   let wallsInferred: [Bool]
   let areaSqm: Double
+  let roomWidth: Double
+  let roomLength: Double
   let floorY: Float
   let floorLocked: Bool
   let ceilingHeight: Double
@@ -53,7 +58,9 @@ struct ReconstructedRoomSnapshot {
   let depthFrames: Int
   let pointCount: Int
   let confidence: Double
-  let previewPoints: [PreviewPoint]
+  let previewSurfels: [PreviewSurfel]
+  let sampledWallColor: String
+  let sampledFloorColor: String
   let placedSurfaces: [[String: Any]]
   let cameraPosXZ: SIMD2<Float>
   let cameraDirXZ: SIMD2<Float>
@@ -68,6 +75,7 @@ private struct VoxelKey: Hashable {
 private struct VoxelCell {
   var sumPos: SIMD3<Float>
   var sumNormal: SIMD3<Float>
+  var sumColor: SIMD3<Float>
   var weight: Float
   var maxY: Float
 
@@ -78,6 +86,10 @@ private struct VoxelCell {
   var normal: SIMD3<Float> {
     let len = simd_length(sumNormal)
     return len > 1e-4 ? (sumNormal / len) : SIMD3<Float>(0, 1, 0)
+  }
+
+  var color: SIMD3<Float> {
+    sumColor / max(weight, 1e-4)
   }
 }
 
@@ -169,6 +181,7 @@ final class RoomReconstructor {
         key: key,
         pos: pt,
         normal: SIMD3<Float>(0, 1, 0),
+        color: SIMD3<Float>(0.82, 0.80, 0.77),
         weight: 0.65,
         cap: 4500
       )
@@ -181,13 +194,13 @@ final class RoomReconstructor {
       let key = voxelKey(for: s.position)
       switch s.kind {
       case .floor:
-        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 3500)
+        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 3500)
       case .wall:
-        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 5000)
+        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 5000)
       case .ceiling:
-        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 1500)
+        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 1500)
       case .surface:
-        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, weight: s.confidence, cap: 1500)
+        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 1500)
       }
     }
   }
@@ -231,12 +244,14 @@ final class RoomReconstructor {
     key: VoxelKey,
     pos: SIMD3<Float>,
     normal: SIMD3<Float>,
+    color: SIMD3<Float>,
     weight: Float,
     cap: Int
   ) {
     if var existing = dict[key] {
       existing.sumPos += pos * weight
       existing.sumNormal += normal * weight
+      existing.sumColor += color * weight
       existing.weight += weight
       if pos.y > existing.maxY { existing.maxY = pos.y }
       dict[key] = existing
@@ -244,6 +259,7 @@ final class RoomReconstructor {
       dict[key] = VoxelCell(
         sumPos: pos * weight,
         sumNormal: normal * weight,
+        sumColor: color * weight,
         weight: weight,
         maxY: pos.y
       )
@@ -338,7 +354,28 @@ final class RoomReconstructor {
 
     let areaSqm = Self.polygonArea(polygon)
 
-    // 8. Compute coverage, confidence, preview point cloud, and detected surfaces
+    var roomWidth: Double = 0
+    var roomLength: Double = 0
+    if polygon.count >= 3 {
+      var uMinP = Float.greatestFiniteMagnitude
+      var uMaxP = -Float.greatestFiniteMagnitude
+      var vMinP = Float.greatestFiniteMagnitude
+      var vMaxP = -Float.greatestFiniteMagnitude
+      for pt in polygon {
+        let u = simd_dot(pt, axisU)
+        let v = simd_dot(pt, axisV)
+        if u < uMinP { uMinP = u }
+        if u > uMaxP { uMaxP = u }
+        if v < vMinP { vMinP = v }
+        if v > vMaxP { vMaxP = v }
+      }
+      let spanU = Double(max(0, uMaxP - uMinP))
+      let spanV = Double(max(0, vMaxP - vMinP))
+      roomWidth = round(min(spanU, spanV) * 10) / 10
+      roomLength = round(max(spanU, spanV) * 10) / 10
+    }
+
+    // 8. Compute coverage, confidence, surfels, sampled surface colors, and detected surfaces
     let totalWalls = max(1, polygon.count)
     let wallFraction = Float(scannedWallCount) / Float(totalWalls)
     let coverageRaw = (floorLocked ? 22.0 : min(18.0, floorSupport * 1.5)) + wallFraction * 78.0
@@ -348,13 +385,17 @@ final class RoomReconstructor {
     let baseConfidence = depthFrameCount > 0 ? 0.72 : 0.62
     let confidence = min(0.95, baseConfidence + Double(coverage) * 0.0022)
 
-    let previewPoints = buildSubsampledPreviewPoints(maxTotal: 3200)
+    let previewSurfels = buildSubsampledPreviewSurfels(maxTotal: 2600)
+    let sampledWallColor = computeDominantHexColor(from: depthWallVoxels, minWeight: 1.2, minCount: 15, fallback: "#eee8dd")
+    let sampledFloorColor = computeDominantHexColor(from: depthFloorVoxels, minWeight: 1.0, minCount: 15, fallback: "#b99d7a")
     let placedSurfaces = extractPlacedSurfaces(floorY: floorY, polygon: polygon)
 
     return ReconstructedRoomSnapshot(
       polygon: polygon,
       wallsInferred: wallsInferred,
       areaSqm: areaSqm,
+      roomWidth: roomWidth,
+      roomLength: roomLength,
       floorY: floorY,
       floorLocked: floorLocked,
       ceilingHeight: ceilingHeight,
@@ -364,7 +405,9 @@ final class RoomReconstructor {
       depthFrames: depthFrameCount,
       pointCount: totalPointCount,
       confidence: round(confidence * 100) / 100,
-      previewPoints: previewPoints,
+      previewSurfels: previewSurfels,
+      sampledWallColor: sampledWallColor,
+      sampledFloorColor: sampledFloorColor,
       placedSurfaces: placedSurfaces,
       cameraPosXZ: camPosXZ,
       cameraDirXZ: camDirXZ
@@ -1182,10 +1225,10 @@ final class RoomReconstructor {
     return (pts, inf)
   }
 
-  // MARK: - Subsampled Preview Points & Surfaces
+  // MARK: - Subsampled Preview Surfels, Colors & Captured Mesh Export
 
-  private func buildSubsampledPreviewPoints(maxTotal: Int) -> [PreviewPoint] {
-    var result: [PreviewPoint] = []
+  private func buildSubsampledPreviewSurfels(maxTotal: Int) -> [PreviewSurfel] {
+    var result: [PreviewSurfel] = []
     result.reserveCapacity(maxTotal)
 
     func appendFrom(_ dict: [VoxelKey: VoxelCell], kind: UInt8, budget: Int) {
@@ -1195,23 +1238,105 @@ final class RoomReconstructor {
       var added = 0
       for cell in dict.values {
         if idx % strideStep == 0 && added < budget {
-          result.append(PreviewPoint(position: cell.position, kind: kind))
+          result.append(PreviewSurfel(
+            position: cell.position,
+            normal: cell.normal,
+            color: cell.color,
+            kind: kind
+          ))
           added += 1
         }
         idx += 1
       }
     }
 
-    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, budget: 1500)
-    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, budget: 1100)
-    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, budget: 350)
-    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, budget: 250)
+    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, budget: 1200)
+    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, budget: 800)
+    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, budget: 300)
+    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, budget: 300)
 
-    if result.count < 400 && !slamVoxels.isEmpty {
-      appendFrom(slamVoxels, kind: SurfaceKind.wall.rawValue, budget: 400 - result.count)
+    // Synthesize oriented surfels from ARPlaneAnchors if neural depth hasn't populated enough yet
+    if result.count < 150 && !planes.isEmpty {
+      for plane in planes.values {
+        guard result.count < maxTotal else { break }
+        let halfX = min(2.2, max(0.2, plane.width * 0.45))
+        let halfZ = min(2.2, max(0.2, plane.height * 0.45))
+        let step: Float = 0.16
+        let kind: UInt8 = plane.isVertical ? SurfaceKind.wall.rawValue : SurfaceKind.floor.rawValue
+        let defaultColor = plane.isVertical
+          ? SIMD3<Float>(0.88, 0.85, 0.80)
+          : SIMD3<Float>(0.73, 0.62, 0.48)
+        var lx = -halfX
+        while lx <= halfX && result.count < maxTotal {
+          var lz = -halfZ
+          while lz <= halfZ && result.count < maxTotal {
+            let p4 = plane.transform * SIMD4<Float>(lx, 0, lz, 1.0)
+            result.append(PreviewSurfel(
+              position: SIMD3<Float>(p4.x, p4.y, p4.z),
+              normal: plane.normalWorld,
+              color: defaultColor,
+              kind: kind
+            ))
+            lz += step
+          }
+          lx += step
+        }
+      }
     }
 
     return result
+  }
+
+  private func computeDominantHexColor(
+    from dict: [VoxelKey: VoxelCell],
+    minWeight: Float,
+    minCount: Int,
+    fallback: String
+  ) -> String {
+    var sumRGB = SIMD3<Float>(0, 0, 0)
+    var sumW: Float = 0
+    var count = 0
+    for cell in dict.values where cell.weight >= minWeight {
+      sumRGB += cell.color * cell.weight
+      sumW += cell.weight
+      count += 1
+    }
+    guard count >= minCount && sumW > 0 else { return fallback }
+    let avg = sumRGB / sumW
+    let r = Int(round(max(0.12, min(0.96, avg.x)) * 255.0))
+    let g = Int(round(max(0.12, min(0.96, avg.y)) * 255.0))
+    let b = Int(round(max(0.12, min(0.96, avg.z)) * 255.0))
+    return String(format: "#%02x%02x%02x", r, g, b)
+  }
+
+  func exportCapturedMesh(
+    snapshot: ReconstructedRoomSnapshot,
+    minX: Float,
+    minZ: Float,
+    maxCount: Int = 1100
+  ) -> [[Double]] {
+    let surfels = snapshot.previewSurfels
+    guard !surfels.isEmpty else { return [] }
+    let strideStep = max(1, surfels.count / maxCount)
+    var out: [[Double]] = []
+    out.reserveCapacity(min(surfels.count, maxCount))
+
+    var idx = 0
+    while idx < surfels.count && out.count < maxCount {
+      let s = surfels[idx]
+      let rx = Double(round((s.position.x - minX) * 100) / 100)
+      let ry = Double(round(max(0, s.position.y - snapshot.floorY) * 100) / 100)
+      let rz = Double(round((s.position.z - minZ) * 100) / 100)
+      let nx = Double(round(s.normal.x * 1000) / 1000)
+      let ny = Double(round(s.normal.y * 1000) / 1000)
+      let nz = Double(round(s.normal.z * 1000) / 1000)
+      let r = Double(round(max(0, min(1, s.color.x)) * 1000) / 1000)
+      let g = Double(round(max(0, min(1, s.color.y)) * 1000) / 1000)
+      let b = Double(round(max(0, min(1, s.color.z)) * 1000) / 1000)
+      out.append([rx, ry, rz, nx, ny, nz, r, g, b])
+      idx += strideStep
+    }
+    return out
   }
 
   private func extractPlacedSurfaces(floorY: Float, polygon: [SIMD2<Float>]) -> [[String: Any]] {

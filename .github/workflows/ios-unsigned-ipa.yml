@@ -2,6 +2,20 @@ name: Build Standalone iOS IPA (Unsigned)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'modules/scanspace-arkit/**'
+      - 'src/app/scanspace/**'
+      - 'src/features/scanspace/**'
+      - 'app.json'
+      - 'package.json'
+      - '.github/workflows/ios-unsigned-ipa.yml'
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-ios-ipa:

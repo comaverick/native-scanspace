@@ -150,6 +150,85 @@ function buildFurnitureGroup(item, isSelected) {
   return group;
 }
 
+function buildCapturedScanMeshGroup(capturedMesh) {
+  const count = Math.min(capturedMesh.length, 1500);
+  const positions = new Float32Array(count * 4 * 3);
+  const colors = new Float32Array(count * 4 * 3);
+  const indices = new Uint16Array(count * 6);
+  const half = 0.058;
+  const nudge = 0.015;
+
+  for (let i = 0; i < count; i++) {
+    const [px, py, pz, rnx, rny, rnz, cr, cg, cb] = capturedMesh[i];
+    const nLen = Math.hypot(rnx, rny, rnz) || 1;
+    const nx = rnx / nLen;
+    const ny = rny / nLen;
+    const nz = rnz / nLen;
+
+    const rx = Math.abs(ny) < 0.9 ? 0 : 1;
+    const ry = Math.abs(ny) < 0.9 ? 1 : 0;
+    const rz = 0;
+
+    // t1 = normalize(cross(ref, n))
+    let t1x = ry * nz - rz * ny;
+    let t1y = rz * nx - rx * nz;
+    let t1z = rx * ny - ry * nx;
+    const t1Len = Math.hypot(t1x, t1y, t1z) || 1;
+    t1x /= t1Len;
+    t1y /= t1Len;
+    t1z /= t1Len;
+
+    // t2 = normalize(cross(n, t1))
+    let t2x = ny * t1z - nz * t1y;
+    let t2y = nz * t1x - nx * t1z;
+    let t2z = nx * t1y - ny * t1x;
+    const t2Len = Math.hypot(t2x, t2y, t2z) || 1;
+    t2x /= t2Len;
+    t2y /= t2Len;
+    t2z /= t2Len;
+
+    const cx = px + nx * nudge;
+    const cy = py + ny * nudge;
+    const cz = pz + nz * nudge;
+    const corners = [
+      [-1, -1],
+      [1, -1],
+      [1, 1],
+      [-1, 1]
+    ];
+
+    for (let k = 0; k < 4; k++) {
+      const [sx, sy] = corners[k];
+      const vOff = (i * 4 + k) * 3;
+      positions[vOff] = cx + (sx * t1x + sy * t2x) * half;
+      positions[vOff + 1] = cy + (sx * t1y + sy * t2y) * half;
+      positions[vOff + 2] = cz + (sx * t1z + sy * t2z) * half;
+      colors[vOff] = cr;
+      colors[vOff + 1] = cg;
+      colors[vOff + 2] = cb;
+    }
+
+    const base = i * 4;
+    const iOff = i * 6;
+    indices[iOff] = base;
+    indices[iOff + 1] = base + 1;
+    indices[iOff + 2] = base + 2;
+    indices[iOff + 3] = base;
+    indices[iOff + 4] = base + 2;
+    indices[iOff + 5] = base + 3;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  const mat = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    side: THREE.DoubleSide
+  });
+  return new THREE.Mesh(geo, mat);
+}
+
 function disposeObject3D(root) {
   root.traverse(node => {
     const mesh = node;
@@ -185,6 +264,8 @@ export function RoomViewport3D({
   });
   const [glError, setGlError] = useState(false);
   const [pbrVersion, setPbrVersion] = useState(0);
+  const [showScanMesh, setShowScanMesh] = useState(false);
+  const hasCapturedMesh = Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0;
   const center = useMemo(() => {
     const poly = room.floorPolygon;
     return {
@@ -451,7 +532,12 @@ export function RoomViewport3D({
       const furniture = buildFurnitureGroup(item, selected === item.id);
       roomGroup.add(furniture);
     });
-  }, [room, selected, mode, isDark, contextReady, pbrVersion]);
+
+    // 4. Optional captured 3D surface surfels from live scan
+    if (showScanMesh && Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0) {
+      roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
+    }
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, showScanMesh]);
 
   // Clean up animation frame on unmount
   useEffect(() => {
@@ -808,26 +894,49 @@ export function RoomViewport3D({
 
       {/* Bottom Controls */}
       <View style={styles.bottomOverlay}>
-        {before ? <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
-        backgroundColor: colors.ink,
-        borderColor: colors.ink
-      }]}>
-            <Ionicons name="eye-outline" size={15} color={colors.background} />
-            <Text style={[styles.beforeText, {
-          color: colors.background
+        <View style={styles.bottomLeftRow}>
+          {before ? <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
+          backgroundColor: colors.ink,
+          borderColor: colors.ink
         }]}>
-              Viewing original
-            </Text>
-          </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
-            <Pressable onPress={onToggleBefore} style={styles.beforeBtnInner}>
-              <Ionicons name="eye-outline" size={15} color={colors.ink} />
+              <Ionicons name="eye-outline" size={15} color={colors.background} />
               <Text style={[styles.beforeText, {
-            color: colors.ink
+            color: colors.background
           }]}>
-                Before &amp; after
+                Viewing original
               </Text>
-            </Pressable>
-          </GlassSurface>}
+            </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
+              <Pressable onPress={onToggleBefore} style={styles.beforeBtnInner}>
+                <Ionicons name="eye-outline" size={15} color={colors.ink} />
+                <Text style={[styles.beforeText, {
+              color: colors.ink
+            }]}>
+                  Before &amp; after
+                </Text>
+              </Pressable>
+            </GlassSurface>}
+
+          {hasCapturedMesh && (showScanMesh ? <Pressable onPress={() => setShowScanMesh(false)} style={[styles.beforeBtn, {
+          backgroundColor: colors.accent,
+          borderColor: colors.accent
+        }]}>
+              <Ionicons name="cube-outline" size={15} color={colors.onAccent} />
+              <Text style={[styles.beforeText, {
+            color: colors.onAccent
+          }]}>
+                3D Scan
+              </Text>
+            </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
+              <Pressable onPress={() => setShowScanMesh(true)} style={styles.beforeBtnInner}>
+                <Ionicons name="cube-outline" size={15} color={colors.ink} />
+                <Text style={[styles.beforeText, {
+              color: colors.ink
+            }]}>
+                  3D Scan
+                </Text>
+              </Pressable>
+            </GlassSurface>)}
+        </View>
 
         <GlassSurface style={styles.hintPill}>
           <Text style={[styles.hintText, {
@@ -931,6 +1040,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8
+  },
+  bottomLeftRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
   },
   beforeBtn: {
     flexDirection: 'row',

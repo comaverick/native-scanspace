@@ -254,6 +254,27 @@ export function normalizeRoom(input) {
   }
   const sm = input.scanMetadata || {};
   const validModes = ['iphone-ar', 'lidar', 'depth', 'assisted', 'manual', 'sample'];
+  const capturedMesh = Array.isArray(input.capturedMesh)
+    ? input.capturedMesh.slice(0, 1500).filter(entry =>
+        Array.isArray(entry) &&
+        entry.length === 9 &&
+        entry.every(v => typeof v === 'number' && Number.isFinite(v)) &&
+        Math.abs(entry[0]) <= 60 &&
+        entry[1] >= -5 &&
+        entry[1] <= 15 &&
+        Math.abs(entry[2]) <= 60
+      ).map(entry => [
+        entry[0],
+        entry[1],
+        entry[2],
+        entry[3],
+        entry[4],
+        entry[5],
+        Math.max(0, Math.min(1, entry[6])),
+        Math.max(0, Math.min(1, entry[7])),
+        Math.max(0, Math.min(1, entry[8]))
+      ])
+    : [];
   return {
     version: 1,
     name: sanitizeText(input.name) || 'My room',
@@ -264,6 +285,7 @@ export function normalizeRoom(input) {
     floorMaterial: material(input.floorMaterial),
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
+    capturedMesh,
     scanMetadata: {
       mode: sm.mode && validModes.includes(sm.mode) ? sm.mode : 'manual',
       depthSupported: sm.depthSupported === true,

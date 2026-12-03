@@ -164,13 +164,19 @@ export default function IPhoneScannerScreen() {
         rotation: o.rotation || 0,
         dimensions: o.dimensions
       })).filter(obj => placementValid(obj, safePolygon) && obj.position.y + obj.dimensions.height <= safeCeiling);
+      const wallColor = typeof payload.sampledWallColor === 'string' && /^#[0-9a-f]{6}$/i.test(payload.sampledWallColor)
+        ? payload.sampledWallColor
+        : '#eee8dd';
+      const floorColor = typeof payload.sampledFloorColor === 'string' && /^#[0-9a-f]{6}$/i.test(payload.sampledFloorColor)
+        ? payload.sampledFloorColor
+        : '#b99d7a';
       const built = normalizeRoom({
         name: payload.mode === 'lidar' ? 'RoomPlan LiDAR Scan' : 'ARKit Scanned Room',
         floorPolygon: safePolygon,
         ceilingHeight: safeCeiling,
         floorMaterial: material({
           kind: 'wood',
-          color: '#b99d7a',
+          color: floorColor,
           tileSize: 0.22
         }),
         walls: safePolygon.map((start, idx) => ({
@@ -181,11 +187,12 @@ export default function IPhoneScannerScreen() {
           inferred: Boolean(payload.wallsInferred?.[idx]),
           openings: [],
           material: material({
-            color: '#eee8dd',
+            color: wallColor,
             kind: 'paint'
           })
         })),
         placedProducts: validObjects,
+        capturedMesh: Array.isArray(payload.capturedMesh) ? payload.capturedMesh : [],
         scanMetadata: {
           mode: payload.mode,
           depthSupported: payload.mode === 'lidar' || Boolean(payload.depthSupported),
@@ -631,6 +638,16 @@ export default function IPhoneScannerScreen() {
           </Text>
         </View> : <CameraView style={StyleSheet.absoluteFill} facing="back" />}
 
+      {/* Polycam-style Move Device Prompt (visible until tracking & initial 3D grid lock) */}
+      {isAutoScanLive && (nativeTelemetry?.trackingState !== 'normal' || (nativeTelemetry?.scannedSurfelCount || 0) < 12) && (
+        <View pointerEvents="none" style={styles.moveStartOverlay}>
+          <MaterialCommunityIcons name="cellphone-screenshot" size={44} color="rgba(255,255,255,0.9)" />
+          <Text style={styles.moveStartText}>
+            {nativeTelemetry?.trackingState !== 'normal' ? 'Move device slowly to start' : 'Sweep floor & walls to build 3D mesh'}
+          </Text>
+        </View>
+      )}
+
       {/* Center Reticle (hidden during RoomPlan and ARKit Auto-Scan pan modes) */}
       {!isPanScanMode && <View pointerEvents="none" style={styles.reticleWrap}>
           <View style={[styles.reticleRing, {
@@ -674,11 +691,13 @@ export default function IPhoneScannerScreen() {
               {isRoomPlanLive
                 ? 'Pan slowly around your room'
                 : isAutoScanLive
-                  ? activeWallCount > 0
-                    ? `${activeWallCount} ${activeWallCount === 1 ? 'wall' : 'walls'} · ${liveArea.toFixed(1)} m² scanned`
-                    : nativeTelemetry?.floorLocked
-                      ? 'Floor locked · sweep walls'
-                      : 'Sweep floor & step slowly'
+                  ? (nativeTelemetry?.roomWidth > 0 && nativeTelemetry?.roomLength > 0)
+                    ? `${nativeTelemetry.roomWidth.toFixed(1)} × ${nativeTelemetry.roomLength.toFixed(1)} m · ${liveArea.toFixed(1)} m²`
+                    : activeWallCount > 0
+                      ? `${activeWallCount} ${activeWallCount === 1 ? 'wall' : 'walls'} · ${liveArea.toFixed(1)} m²`
+                      : nativeTelemetry?.floorLocked
+                        ? 'Floor locked · sweep walls'
+                        : 'Sweep floor & walls'
                   : phase === 'corners'
                     ? activeCornerCount < 3
                       ? `Mark corner ${activeCornerCount + 1} of 4+`
@@ -1001,6 +1020,26 @@ const styles = StyleSheet.create({
     color: 'rgba(255,255,255,0.45)',
     fontSize: 13,
     textAlign: 'center'
+  },
+  moveStartOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    paddingHorizontal: 32
+  },
+  moveStartText: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '600',
+    textAlign: 'center',
+    textShadowColor: 'rgba(0,0,0,0.75)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 6
   },
   reticleWrap: {
     position: 'absolute',

@@ -271,7 +271,7 @@ export default function RoomEditorScreen() {
       </View>
 
       {/* Interactive 3D / Top-Down / Walk Viewport */}
-      <RoomViewport3D room={shownRoom} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+      <RoomViewport3D room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
       select(id);
       if (activeRoom.placedProducts.some(o => o.id === id)) {
         setTab('objects');

@@ -34,6 +34,19 @@ struct CalibratedDepthBatch {
   let samples: [DepthPointSample]
   let calibrationError: Float
   let inlierCount: Int
+  let keyframe: CapturedDepthKeyframe?
+
+  init(
+    samples: [DepthPointSample],
+    calibrationError: Float,
+    inlierCount: Int,
+    keyframe: CapturedDepthKeyframe? = nil
+  ) {
+    self.samples = samples
+    self.calibrationError = calibrationError
+    self.inlierCount = inlierCount
+    self.keyframe = keyframe
+  }
 }
 
 struct PreviewSurfel {
@@ -126,6 +139,7 @@ final class RoomReconstructor {
   private var minCameraY: Float = 0.0
   private var hasCameraPose = false
   private var depthFrameCount: Int = 0
+  private let scanMeshBuilder = ScanMeshBuilder()
 
   func reset() {
     planes.removeAll()
@@ -139,6 +153,7 @@ final class RoomReconstructor {
     minCameraY = 0.0
     hasCameraPose = false
     depthFrameCount = 0
+    scanMeshBuilder.reset()
   }
 
   func ingestPlane(_ snapshot: PlaneAnchorSnapshot) {
@@ -190,6 +205,9 @@ final class RoomReconstructor {
 
   func ingestDepthBatch(_ batch: CalibratedDepthBatch) {
     depthFrameCount += 1
+    if let kf = batch.keyframe {
+      scanMeshBuilder.addKeyframe(kf)
+    }
     for s in batch.samples {
       let key = voxelKey(for: s.position)
       switch s.kind {
@@ -203,6 +221,24 @@ final class RoomReconstructor {
         accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 1500)
       }
     }
+  }
+
+  func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
+    return scanMeshBuilder.shouldCaptureKeyframe(cameraTransform: cameraTransform)
+  }
+
+  func exportTexturedScanMesh(
+    snapshot: ReconstructedRoomSnapshot,
+    minX: Float,
+    minZ: Float
+  ) -> [String: Any]? {
+    return scanMeshBuilder.buildAndSaveScanMesh(
+      polygon: snapshot.polygon,
+      floorY: snapshot.floorY,
+      ceilingHeight: snapshot.ceilingHeight,
+      minX: minX,
+      minZ: minZ
+    )
   }
 
   func getVisibleAnchorPoints(cameraTransform: simd_float4x4, maxCount: Int = 200) -> [SIMD3<Float>] {

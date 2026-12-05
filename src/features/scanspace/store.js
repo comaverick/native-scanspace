@@ -278,7 +278,7 @@ export const useScanSpaceStore = create((set, get) => ({
       history: [],
       future: [],
       selected: 'wall-0',
-      mode: 'orbit',
+      mode: normalized.scanMesh ? 'first' : 'orbit',
       before: false
     });
   },

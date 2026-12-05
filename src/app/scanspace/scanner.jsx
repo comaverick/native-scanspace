@@ -179,20 +179,25 @@ export default function IPhoneScannerScreen() {
           color: floorColor,
           tileSize: 0.22
         }),
-        walls: safePolygon.map((start, idx) => ({
-          id: `wall-${idx}`,
-          start,
-          end: safePolygon[(idx + 1) % safePolygon.length],
-          height: safeCeiling,
-          inferred: Boolean(payload.wallsInferred?.[idx]),
-          openings: [],
-          material: material({
-            color: wallColor,
-            kind: 'paint'
-          })
-        })),
+        walls: safePolygon.map((start, idx) => {
+          const baseCol = payload.scanMesh?.wallBaseColors?.[idx];
+          const perWallColor = typeof baseCol === 'string' && /^#[0-9a-f]{6}$/i.test(baseCol) ? baseCol : wallColor;
+          return {
+            id: `wall-${idx}`,
+            start,
+            end: safePolygon[(idx + 1) % safePolygon.length],
+            height: safeCeiling,
+            inferred: Boolean(payload.wallsInferred?.[idx]),
+            openings: [],
+            material: material({
+              color: perWallColor,
+              kind: 'paint'
+            })
+          };
+        }),
         placedProducts: validObjects,
         capturedMesh: Array.isArray(payload.capturedMesh) ? payload.capturedMesh : [],
+        scanMesh: payload.scanMesh || null,
         scanMetadata: {
           mode: payload.mode,
           depthSupported: payload.mode === 'lidar' || Boolean(payload.depthSupported),

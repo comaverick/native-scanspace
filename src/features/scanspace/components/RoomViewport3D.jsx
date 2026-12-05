@@ -8,6 +8,63 @@ import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, placementValid, roomCenter, signedArea, walkable } from '../core/domain';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
+import { loadScanMeshAssets } from '../core/scanMeshLoader';
+
+const SCAN_VERTEX_SHADER = `
+precision highp float;
+attribute float aPaintMask;
+attribute float aWallIndex;
+attribute float aWallLuma;
+varying vec2 vUv;
+varying float vPaintMask;
+varying float vWallIndex;
+varying float vWallLuma;
+void main() {
+  vUv = uv;
+  vPaintMask = aPaintMask;
+  vWallIndex = aWallIndex;
+  vWallLuma = aWallLuma;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const SCAN_FRAGMENT_SHADER = `
+precision highp float;
+uniform sampler2D uMap;
+uniform sampler2D uWallPalette;
+uniform float uShowPaint;
+uniform float uSheenStrength;
+varying vec2 vUv;
+varying float vPaintMask;
+varying float vWallIndex;
+varying float vWallLuma;
+void main() {
+  vec3 tex = texture2D(uMap, vUv).rgb;
+  vec3 outCol = tex;
+  if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
+    float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);
+    vec4 pal = texture2D(uWallPalette, vec2(slot, 0.5));
+    if (pal.a > 0.5) {
+      float texLuma = dot(tex, vec3(0.299, 0.587, 0.114));
+      float lighting = clamp(texLuma / max(vWallLuma, 0.25), 0.35, 1.45);
+      vec3 shadedPaint = clamp(pal.rgb * lighting + uSheenStrength * (lighting - 0.85), 0.0, 1.0);
+      float blend = clamp(vPaintMask * pal.a, 0.0, 1.0);
+      outCol = mix(tex, shadedPaint, blend);
+    }
+  }
+  gl_FragColor = vec4(outCol, 1.0);
+}
+`;
+
+function parseHexBytes(hex) {
+  const clean = typeof hex === 'string' ? hex.replace('#', '') : '';
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return [238, 232, 221];
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16)
+  ];
+}
 
 function createExpoRenderer(gl) {
   const width = gl.drawingBufferWidth || 1;
@@ -229,6 +286,50 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   return new THREE.Mesh(geo, mat);
 }
 
+function buildTexturedScanGroup(assets, paletteTex, showPaint) {
+  const group = new THREE.Group();
+  const materials = [];
+  for (const chunk of assets.chunks) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
+    geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
+    geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
+    geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
+    geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: {
+          value: chunk.texture
+        },
+        uWallPalette: {
+          value: paletteTex
+        },
+        uShowPaint: {
+          value: showPaint ? 1.0 : 0.0
+        },
+        uSheenStrength: {
+          value: 0.04
+        }
+      },
+      vertexShader: SCAN_VERTEX_SHADER,
+      fragmentShader: SCAN_FRAGMENT_SHADER,
+      side: THREE.FrontSide
+    });
+    materials.push(mat);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.userData = {
+      isScanKeyframe: true,
+      wallIndices: chunk.wallIndices
+    };
+    group.add(mesh);
+  }
+  return {
+    group,
+    materials
+  };
+}
+
 function disposeObject3D(root) {
   root.traverse(node => {
     const mesh = node;
@@ -244,6 +345,7 @@ function disposeObject3D(root) {
 
 export function RoomViewport3D({
   room,
+  originalRoom,
   mode,
   selected,
   before,
@@ -264,8 +366,20 @@ export function RoomViewport3D({
   });
   const [glError, setGlError] = useState(false);
   const [pbrVersion, setPbrVersion] = useState(0);
-  const [showScanMesh, setShowScanMesh] = useState(false);
+  const [scanMeshVersion, setScanMeshVersion] = useState(0);
+  const hasTexturedScan = Boolean(room.scanMesh?.meshUri && room.scanMesh?.keyframes?.length);
   const hasCapturedMesh = Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0;
+  const hasAnyScan = hasTexturedScan || hasCapturedMesh;
+  const scanUriKey = room.scanMesh?.meshUri || '';
+  const [scanOverride, setScanOverride] = useState({
+    key: '',
+    value: null
+  });
+  const showScanMesh = scanOverride.key === scanUriKey && scanOverride.value !== null ? scanOverride.value : hasTexturedScan;
+  const [joyKnob, setJoyKnob] = useState({
+    x: 0,
+    y: 0
+  });
   const center = useMemo(() => {
     const poly = room.floorPolygon;
     return {
@@ -289,6 +403,15 @@ export function RoomViewport3D({
   const rafRef = useRef(null);
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
+  const scanMeshAssetsRef = useRef(null);
+  const paletteDataRef = useRef(new Uint8Array(16 * 4));
+  const paletteTexRef = useRef(null);
+  const scanShaderMatsRef = useRef([]);
+  const roomRef = useRef(room);
+  const joyOriginRef = useRef({
+    x: 0,
+    y: 0
+  });
 
   // Camera state refs for 60fps loop without triggering React rerenders on every drag pixel
   const cameraStateRef = useRef({
@@ -296,9 +419,14 @@ export function RoomViewport3D({
     orbitPitch: 0.56,
     orbitDist: 1.0,
     fpX: defaultFpStart.x,
+    fpY: 1.45,
     fpZ: defaultFpStart.z,
     fpYaw: 0.4,
     fpPitch: -0.08,
+    joyX: 0,
+    joyY: 0,
+    elevVel: 0,
+    lastFrameMs: 0,
     orthoZoom: 1.0,
     mode: mode,
     centerX: center.x,
@@ -306,7 +434,7 @@ export function RoomViewport3D({
     extent: roomExtent,
     ceilingHeight: room.ceilingHeight,
     isDark,
-    showScanMesh: false
+    ghostForSurfels: false
   });
 
   // Gesture tracking ref
@@ -327,13 +455,14 @@ export function RoomViewport3D({
   // Sync scalar props into camera ref via effect (React Compiler safe)
   useEffect(() => {
     const cam = cameraStateRef.current;
+    roomRef.current = room;
     cam.mode = mode;
     cam.centerX = center.x;
     cam.centerZ = center.z;
     cam.extent = roomExtent;
     cam.ceilingHeight = room.ceilingHeight;
     cam.isDark = isDark;
-    cam.showScanMesh = showScanMesh && hasCapturedMesh;
+    cam.ghostForSurfels = showScanMesh && !hasTexturedScan && hasCapturedMesh;
     if (!walkable({
       x: cam.fpX,
       z: cam.fpZ
@@ -344,7 +473,64 @@ export function RoomViewport3D({
     if (sceneRef.current) {
       sceneRef.current.background = new THREE.Color(isDark ? '#1a2022' : '#edf0ef');
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, isDark, showScanMesh, hasCapturedMesh]);
+  }, [mode, center, roomExtent, room, defaultFpStart, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
+
+  // Load binary textured scan mesh + JPEG textures asynchronously
+  useEffect(() => {
+    let active = true;
+    const prev = scanMeshAssetsRef.current;
+    scanMeshAssetsRef.current = null;
+    if (prev) prev.dispose();
+    const manifest = room.scanMesh;
+    if (!manifest?.meshUri || !manifest?.keyframes?.length) {
+      return () => {
+        active = false;
+      };
+    }
+    void loadScanMeshAssets(manifest).then(assets => {
+      if (!active) {
+        assets?.dispose();
+        return;
+      }
+      scanMeshAssetsRef.current = assets;
+      setScanMeshVersion(v => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [room.scanMesh]);
+
+  // Update 16x1 wall paint palette texture & sheen uniforms reactively without geometry rebuild
+  useEffect(() => {
+    const data = paletteDataRef.current;
+    for (let i = 0; i < 16; i++) {
+      const wall = room.walls[i];
+      const origWall = originalRoom?.walls?.[i];
+      const off = i * 4;
+      if (wall) {
+        const applied = !before && (Boolean(wall.material.productId) || (origWall && wall.material.color.toLowerCase() !== origWall.material.color.toLowerCase()));
+        const [r, g, b] = parseHexBytes(wall.material.color);
+        data[off] = r;
+        data[off + 1] = g;
+        data[off + 2] = b;
+        data[off + 3] = applied ? 255 : 0;
+      } else {
+        data[off] = 238;
+        data[off + 1] = 232;
+        data[off + 2] = 221;
+        data[off + 3] = 0;
+      }
+    }
+    if (paletteTexRef.current) {
+      paletteTexRef.current.needsUpdate = true;
+    }
+    const showPaintVal = before ? 0.0 : 1.0;
+    for (const mat of scanShaderMatsRef.current) {
+      if (mat.uniforms?.uShowPaint) {
+        mat.uniforms.uShowPaint.value = showPaintVal;
+      }
+    }
+  }, [room.walls, originalRoom, before, scanMeshVersion, showScanMesh, contextReady]);
 
   // Preload 1K PBR wood & stone flooring textures asynchronously
   useEffect(() => {
@@ -367,7 +553,7 @@ export function RoomViewport3D({
     };
   }, []);
 
-  // Rebuild Three.js room meshes whenever room, selection, mode, or loaded PBR textures change
+  // Rebuild Three.js room meshes whenever room, selection, mode, or loaded textures change
   useEffect(() => {
     const roomGroup = roomGroupRef.current;
     if (!roomGroup) return;
@@ -377,8 +563,12 @@ export function RoomViewport3D({
       disposeObject3D(child);
     }
     wallCutawayEntriesRef.current = [];
+    scanShaderMatsRef.current = [];
 
-    // 1. Floor polygon
+    const showingTexturedScan = Boolean(showScanMesh && hasTexturedScan && scanMeshAssetsRef.current);
+    const ghostForSurfels = Boolean(showScanMesh && !showingTexturedScan && hasCapturedMesh);
+
+    // 1. Floor polygon (stays crisp & opaque beneath textured scan)
     const floorShape = new THREE.Shape();
     room.floorPolygon.forEach((p, idx) => idx === 0 ? floorShape.moveTo(p.x, -p.z) : floorShape.lineTo(p.x, -p.z));
     floorShape.closePath();
@@ -415,7 +605,7 @@ export function RoomViewport3D({
         metalness: 0
       });
     }
-    if (showScanMesh && hasCapturedMesh) {
+    if (ghostForSurfels) {
       floorMat.transparent = true;
       floorMat.opacity = 0.32;
     }
@@ -436,15 +626,15 @@ export function RoomViewport3D({
 
     // Subtle ground plane outside room
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({
-      color: isDark ? '#1e2427' : '#e3e8e6',
+      color: isDark ? '#1a2022' : '#e3e8e6',
       roughness: 1
     }));
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.04;
     roomGroup.add(ground);
 
-    // Optional ceiling in Walk-Inside mode
-    if (mode === 'first') {
+    // Optional ceiling in clean parametric Walk-Inside mode
+    if (mode === 'first' && !showingTexturedScan) {
       const ceilGeo = floorGeo.clone();
       if (ceilGeo.index) {
         const idx = ceilGeo.index;
@@ -464,13 +654,26 @@ export function RoomViewport3D({
       roomGroup.add(ceilMesh);
     }
 
-    // 2. Walls with real cutout doors & windows
+    // 2. Walls (recessed outward behind textured scan as gap-free backing + baseboard trim)
     const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
     const flip = polySign < 0;
+    const trimMat = showingTexturedScan ? new THREE.MeshStandardMaterial({
+      color: '#ebe7e0',
+      roughness: 0.72,
+      metalness: 0.02
+    }) : null;
+
     room.walls.forEach(wall => {
+      const dx = wall.end.x - wall.start.x;
+      const dz = wall.end.z - wall.start.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const inNx = -dz / len * polySign;
+      const inNz = dx / len * polySign;
+      const angle = -Math.atan2(dz, dx);
+
       const wallGroup = new THREE.Group();
-      const angle = -Math.atan2(wall.end.z - wall.start.z, wall.end.x - wall.start.x);
-      wallGroup.position.set(wall.start.x, 0, wall.start.z);
+      const backOut = showingTexturedScan ? 0.022 : 0;
+      wallGroup.position.set(wall.start.x - inNx * backOut, 0, wall.start.z - inNz * backOut);
       wallGroup.rotation.set(0, angle, 0);
       const wallGeo = buildWallGeometry(wall, flip);
       const wallTex = createProceduralSurfaceTexture(wall.material);
@@ -480,22 +683,19 @@ export function RoomViewport3D({
         metalness: 0,
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: showScanMesh && hasCapturedMesh ? 0.16 : 1,
-        depthWrite: !(showScanMesh && hasCapturedMesh)
+        opacity: ghostForSurfels ? 0.16 : 1,
+        depthWrite: !ghostForSurfels
       });
       const wallMesh = new THREE.Mesh(wallGeo, wallMat);
       wallMesh.userData = {
         selectId: wall.id
       };
       wallGroup.add(wallMesh);
-      const dx = wall.end.x - wall.start.x;
-      const dz = wall.end.z - wall.start.z;
-      const len = Math.hypot(dx, dz) || 1;
       wallCutawayEntriesRef.current.push({
         midX: (wall.start.x + wall.end.x) / 2,
         midZ: (wall.start.z + wall.end.z) / 2,
-        nx: -dz / len * polySign,
-        nz: dx / len * polySign,
+        nx: inNx,
+        nz: inNz,
         material: wallMat
       });
       if (selected === wall.id) {
@@ -532,6 +732,17 @@ export function RoomViewport3D({
         wallGroup.add(openingGroup);
       });
       roomGroup.add(wallGroup);
+
+      // Seal bottom wall-floor seam with clean baseboard molding in textured scan view
+      if (showingTexturedScan && trimMat) {
+        const baseboard = new THREE.Mesh(new THREE.BoxGeometry(len, 0.075, 0.018), trimMat);
+        baseboard.position.set((wall.start.x + wall.end.x) / 2 + inNx * 0.008, 0.0375, (wall.start.z + wall.end.z) / 2 + inNz * 0.008);
+        baseboard.rotation.set(0, angle, 0);
+        baseboard.userData = {
+          selectId: wall.id
+        };
+        roomGroup.add(baseboard);
+      }
     });
 
     // 3. Placed 3D furniture & hardware fixtures
@@ -540,13 +751,20 @@ export function RoomViewport3D({
       roomGroup.add(furniture);
     });
 
-    // 4. Optional captured 3D surface surfels from live scan
-    if (showScanMesh && hasCapturedMesh) {
+    // 4. Realistic photo-textured RGB-D scan mesh OR surfel fallback
+    if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
+      const {
+        group,
+        materials
+      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before);
+      scanShaderMatsRef.current = materials;
+      roomGroup.add(group);
+    } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
-  }, [room, selected, mode, isDark, contextReady, pbrVersion, showScanMesh, hasCapturedMesh]);
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before]);
 
-  // Clean up animation frame on unmount
+  // Clean up animation frame & GPU assets on unmount
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) {
@@ -556,6 +774,10 @@ export function RoomViewport3D({
       if (roomGroupRef.current) {
         disposeObject3D(roomGroupRef.current);
       }
+      scanMeshAssetsRef.current?.dispose();
+      scanMeshAssetsRef.current = null;
+      paletteTexRef.current?.dispose();
+      paletteTexRef.current = null;
       rendererRef.current?.dispose();
     };
   }, []);
@@ -574,6 +796,15 @@ export function RoomViewport3D({
       const dir = new THREE.DirectionalLight('#fffaf0', 1.65);
       dir.position.set(4, 9, 5);
       scene.add(dir);
+      if (!paletteTexRef.current) {
+        const palTex = new THREE.DataTexture(paletteDataRef.current, 16, 1, THREE.RGBAFormat);
+        palTex.colorSpace = THREE.NoColorSpace;
+        palTex.minFilter = THREE.NearestFilter;
+        palTex.magFilter = THREE.NearestFilter;
+        palTex.generateMipmaps = false;
+        palTex.needsUpdate = true;
+        paletteTexRef.current = palTex;
+      }
       const roomGroup = new THREE.Group();
       scene.add(roomGroup);
       roomGroupRef.current = roomGroup;
@@ -587,6 +818,9 @@ export function RoomViewport3D({
         const pCam = perspCamRef.current;
         const oCam = orthoCamRef.current;
         if (!pCam || !oCam) return;
+        const nowMs = Date.now();
+        const dt = state.lastFrameMs ? Math.min(0.05, (nowMs - state.lastFrameMs) / 1000) : 0.016;
+        state.lastFrameMs = nowMs;
         const w = gl.drawingBufferWidth || 1;
         const h = Math.max(1, gl.drawingBufferHeight || 1);
         const currentAspect = w / h;
@@ -602,20 +836,41 @@ export function RoomViewport3D({
           oCam.updateProjectionMatrix();
           activeCamera = oCam;
           wallCutawayEntriesRef.current.forEach(entry => {
-            entry.material.opacity = state.showScanMesh ? 0.16 : 1;
-            entry.material.depthWrite = !state.showScanMesh;
+            entry.material.opacity = state.ghostForSurfels ? 0.16 : 1;
+            entry.material.depthWrite = !state.ghostForSurfels;
           });
         } else if (state.mode === 'first') {
+          if (Math.abs(state.joyX) > 0.04 || Math.abs(state.joyY) > 0.04) {
+            const speed = 1.85 * dt;
+            const dx = (Math.cos(state.fpYaw) * state.joyX - Math.sin(state.fpYaw) * state.joyY) * speed;
+            const dz = (-Math.sin(state.fpYaw) * state.joyX - Math.cos(state.fpYaw) * state.joyY) * speed;
+            if (walkable({
+              x: state.fpX + dx,
+              z: state.fpZ
+            }, roomRef.current)) {
+              state.fpX += dx;
+            }
+            if (walkable({
+              x: state.fpX,
+              z: state.fpZ + dz
+            }, roomRef.current)) {
+              state.fpZ += dz;
+            }
+          }
+          if (state.elevVel !== 0) {
+            const maxH = Math.max(1.2, state.ceilingHeight - 0.25);
+            state.fpY = Math.max(0.75, Math.min(maxH, state.fpY + state.elevVel * dt));
+          }
           pCam.fov = 66;
           pCam.aspect = currentAspect;
-          pCam.position.set(state.fpX, Math.min(1.6, state.ceilingHeight - 0.15), state.fpZ);
+          pCam.position.set(state.fpX, Math.min(state.fpY, state.ceilingHeight - 0.15), state.fpZ);
           pCam.rotation.order = 'YXZ';
           pCam.rotation.set(state.fpPitch, state.fpYaw, 0);
           pCam.updateProjectionMatrix();
           activeCamera = pCam;
           wallCutawayEntriesRef.current.forEach(entry => {
-            entry.material.opacity = state.showScanMesh ? 0.16 : 1;
-            entry.material.depthWrite = !state.showScanMesh;
+            entry.material.opacity = state.ghostForSurfels ? 0.16 : 1;
+            entry.material.depthWrite = !state.ghostForSurfels;
           });
         } else {
           pCam.fov = 42;
@@ -627,9 +882,9 @@ export function RoomViewport3D({
           pCam.updateProjectionMatrix();
           activeCamera = pCam;
 
-          // Dollhouse cutaway: walls facing away from camera become translucent (or all walls when 3D Scan is active)
+          // Dollhouse cutaway: walls facing away from camera become translucent (or all walls when surfel cloud is active)
           wallCutawayEntriesRef.current.forEach(entry => {
-            if (state.showScanMesh) {
+            if (state.ghostForSurfels) {
               entry.material.opacity = 0.16;
               entry.material.depthWrite = false;
             } else {
@@ -670,6 +925,13 @@ export function RoomViewport3D({
     raycaster.setFromCamera(ndc, cam);
     const hits = raycaster.intersectObjects(group.children, true);
     for (const hit of hits) {
+      if (hit.object.userData?.isScanKeyframe && hit.face && hit.object.userData?.wallIndices) {
+        const wIdx = Math.round(hit.object.userData.wallIndices[hit.face.a] ?? -1);
+        if (wIdx >= 0 && wIdx < room.walls.length) {
+          return room.walls[wIdx].id;
+        }
+        continue;
+      }
       const id = hit.object.userData?.selectId;
       if (id) return id;
     }
@@ -794,9 +1056,17 @@ export function RoomViewport3D({
     cameraStateRef.current.orbitDist = 1.0;
     cameraStateRef.current.orthoZoom = 1.0;
     cameraStateRef.current.fpX = defaultFpStart.x;
+    cameraStateRef.current.fpY = 1.45;
     cameraStateRef.current.fpZ = defaultFpStart.z;
     cameraStateRef.current.fpYaw = 0.4;
     cameraStateRef.current.fpPitch = -0.08;
+    cameraStateRef.current.joyX = 0;
+    cameraStateRef.current.joyY = 0;
+    cameraStateRef.current.elevVel = 0;
+    setJoyKnob({
+      x: 0,
+      y: 0
+    });
   }
   function adjustZoom(delta) {
     if (mode === 'top') {
@@ -805,23 +1075,43 @@ export function RoomViewport3D({
       cameraStateRef.current.orbitDist = Math.max(0.55, Math.min(1.9, cameraStateRef.current.orbitDist - delta * 0.14));
     }
   }
-  function walkStep(forward, right) {
-    const step = 0.45;
-    const state = cameraStateRef.current;
-    const dx = (Math.cos(state.fpYaw) * right - Math.sin(state.fpYaw) * forward) * step;
-    const dz = (-Math.sin(state.fpYaw) * right - Math.cos(state.fpYaw) * forward) * step;
-    if (walkable({
-      x: state.fpX + dx,
-      z: state.fpZ
-    }, room)) {
-      state.fpX += dx;
+  function handleJoystickGrant(event) {
+    const {
+      pageX,
+      pageY
+    } = event.nativeEvent;
+    joyOriginRef.current = {
+      x: pageX,
+      y: pageY
+    };
+  }
+  function handleJoystickMove(event) {
+    const {
+      pageX,
+      pageY
+    } = event.nativeEvent;
+    const maxR = 22;
+    let dx = pageX - joyOriginRef.current.x;
+    let dy = pageY - joyOriginRef.current.y;
+    const mag = Math.hypot(dx, dy);
+    if (mag > maxR) {
+      dx = dx / mag * maxR;
+      dy = dy / mag * maxR;
     }
-    if (walkable({
-      x: state.fpX,
-      z: state.fpZ + dz
-    }, room)) {
-      state.fpZ += dz;
-    }
+    cameraStateRef.current.joyX = dx / maxR;
+    cameraStateRef.current.joyY = -dy / maxR;
+    setJoyKnob({
+      x: dx,
+      y: dy
+    });
+  }
+  function handleJoystickRelease() {
+    cameraStateRef.current.joyX = 0;
+    cameraStateRef.current.joyY = 0;
+    setJoyKnob({
+      x: 0,
+      y: 0
+    });
   }
   function handleLayout(event) {
     const {
@@ -834,6 +1124,7 @@ export function RoomViewport3D({
     });
   }
   return <View style={[styles.container, {
+    height: hasTexturedScan ? 330 : 290,
     borderBottomColor: colors.line
   }]}>
       <View style={styles.canvasWrap} onLayout={handleLayout} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={handleResponderGrant} onResponderMove={handleResponderMove} onResponderRelease={handleResponderRelease} onResponderTerminate={handleResponderRelease}>
@@ -886,23 +1177,47 @@ export function RoomViewport3D({
         </View>
       </View>
 
-      {/* Walk-Inside D-Pad */}
-      {mode === 'first' && <GlassSurface style={styles.walkPad}>
-          <Pressable onPress={() => walkStep(1, 0)} style={styles.walkBtn} accessibilityLabel="Walk forward">
-            <Ionicons name="chevron-up" size={18} color={colors.ink} />
-          </Pressable>
-          <View style={styles.walkMidRow}>
-            <Pressable onPress={() => walkStep(0, -1)} style={styles.walkBtn} accessibilityLabel="Step left">
-              <Ionicons name="chevron-back" size={18} color={colors.ink} />
-            </Pressable>
-            <Pressable onPress={() => walkStep(-1, 0)} style={styles.walkBtn} accessibilityLabel="Step backward">
-              <Ionicons name="chevron-down" size={18} color={colors.ink} />
-            </Pressable>
-            <Pressable onPress={() => walkStep(0, 1)} style={styles.walkBtn} accessibilityLabel="Step right">
-              <Ionicons name="chevron-forward" size={18} color={colors.ink} />
-            </Pressable>
+      {/* Walk-Inside Virtual Move Joystick + Up / Down Elevation */}
+      {mode === 'first' && <>
+          <View style={styles.joyWrap}>
+            <View style={styles.joyCircle} hitSlop={10} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={handleJoystickGrant} onResponderMove={handleJoystickMove} onResponderRelease={handleJoystickRelease} onResponderTerminate={handleJoystickRelease}>
+              <View style={[styles.joyKnob, {
+            transform: [{
+              translateX: joyKnob.x
+            }, {
+              translateY: joyKnob.y
+            }]
+          }]} />
+            </View>
+            <Text style={styles.joyLabel}>Move</Text>
           </View>
-        </GlassSurface>}
+
+          <GlassSurface style={styles.elevPill}>
+            <Pressable onPressIn={() => {
+          cameraStateRef.current.elevVel = 0.9;
+        }} onPressOut={() => {
+          cameraStateRef.current.elevVel = 0;
+        }} style={styles.elevBtn} accessibilityLabel="Move camera up">
+              <Ionicons name="arrow-up" size={14} color={colors.ink} />
+              <Text style={[styles.elevText, {
+            color: colors.ink
+          }]}>Up</Text>
+            </Pressable>
+            <View style={[styles.elevDivider, {
+          backgroundColor: colors.line
+        }]} />
+            <Pressable onPressIn={() => {
+          cameraStateRef.current.elevVel = -0.9;
+        }} onPressOut={() => {
+          cameraStateRef.current.elevVel = 0;
+        }} style={styles.elevBtn} accessibilityLabel="Move camera down">
+              <Ionicons name="arrow-down" size={14} color={colors.ink} />
+              <Text style={[styles.elevText, {
+            color: colors.ink
+          }]}>Down</Text>
+            </Pressable>
+          </GlassSurface>
+        </>}
 
       {/* Bottom Controls */}
       <View style={styles.bottomOverlay}>
@@ -923,12 +1238,15 @@ export function RoomViewport3D({
                 <Text style={[styles.beforeText, {
               color: colors.ink
             }]} numberOfLines={1}>
-                  {hasCapturedMesh ? 'Before/after' : 'Before & after'}
+                  {hasAnyScan ? 'Before/after' : 'Before & after'}
                 </Text>
               </Pressable>
             </GlassSurface>}
 
-          {hasCapturedMesh && (showScanMesh ? <Pressable onPress={() => setShowScanMesh(false)} style={[styles.beforeBtn, {
+          {hasAnyScan && (showScanMesh ? <Pressable onPress={() => setScanOverride({
+          key: scanUriKey,
+          value: false
+        })} style={[styles.beforeBtn, {
           backgroundColor: colors.accent,
           borderColor: colors.accent
         }]}>
@@ -939,7 +1257,10 @@ export function RoomViewport3D({
                 3D Scan
               </Text>
             </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
-              <Pressable onPress={() => setShowScanMesh(true)} style={styles.beforeBtnInner}>
+              <Pressable onPress={() => setScanOverride({
+            key: scanUriKey,
+            value: true
+          })} style={styles.beforeBtnInner}>
                 <Ionicons name="cube-outline" size={14} color={colors.ink} />
                 <Text style={[styles.beforeText, {
               color: colors.ink
@@ -954,7 +1275,7 @@ export function RoomViewport3D({
           <Text style={[styles.hintText, {
           color: colors.muted
         }]} numberOfLines={1}>
-            {mode === 'first' ? 'Drag · Walk' : mode === 'top' ? 'Drag · Tap walls' : 'Drag to orbit'}
+            {mode === 'first' ? 'Drag · Joystick' : mode === 'top' ? 'Drag · Tap' : 'Drag to orbit'}
           </Text>
         </GlassSurface>
       </View>
@@ -963,7 +1284,6 @@ export function RoomViewport3D({
 
 const styles = StyleSheet.create({
   container: {
-    height: 290,
     borderBottomWidth: 1,
     position: 'relative',
     overflow: 'hidden'
@@ -1026,22 +1346,54 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center'
   },
-  walkPad: {
+  joyWrap: {
     position: 'absolute',
-    right: 10,
-    bottom: 46,
-    padding: 4,
-    borderRadius: 16,
-    alignItems: 'center'
+    left: 12,
+    bottom: 50,
+    alignItems: 'center',
+    gap: 3
   },
-  walkMidRow: {
-    flexDirection: 'row'
-  },
-  walkBtn: {
-    width: 32,
-    height: 30,
+  joyCircle: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    backgroundColor: 'rgba(18, 22, 24, 0.56)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.36)',
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  joyKnob: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: '#ffffff'
+  },
+  joyLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: 'rgba(255, 255, 255, 0.86)'
+  },
+  elevPill: {
+    position: 'absolute',
+    right: 12,
+    bottom: 52,
+    borderRadius: 14,
+    overflow: 'hidden'
+  },
+  elevBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8
+  },
+  elevDivider: {
+    height: 1
+  },
+  elevText: {
+    fontSize: 11,
+    fontWeight: '600'
   },
   bottomOverlay: {
     position: 'absolute',

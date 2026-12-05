@@ -1,0 +1,94 @@
+import { File } from 'expo-file-system';
+import { Platform } from 'react-native';
+import * as THREE from 'three';
+import { parseScanMeshBinary } from './scanMeshBinary';
+
+export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
+
+function loadKeyframeTexture(textureUri, width, height) {
+  if (Platform.OS === 'web') {
+    return new Promise(resolve => {
+      new THREE.TextureLoader().load(
+        textureUri,
+        tex => {
+          tex.colorSpace = THREE.NoColorSpace;
+          tex.flipY = false;
+          tex.generateMipmaps = false;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.wrapS = THREE.ClampToEdgeWrapping;
+          tex.wrapT = THREE.ClampToEdgeWrapping;
+          tex.needsUpdate = true;
+          resolve(tex);
+        },
+        undefined,
+        () => resolve(null)
+      );
+    });
+  }
+
+  const tex = new THREE.Texture({
+    localUri: textureUri,
+    width: width || 392,
+    height: height || 392
+  });
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.flipY = false;
+  tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return Promise.resolve(tex);
+}
+
+/**
+ * Loads binary `mesh.bin` geometry & per-keyframe JPEG textures from local disk.
+ * Returns null gracefully if local scan files were cleaned up or unavailable.
+ */
+export async function loadScanMeshAssets(manifest) {
+  if (!manifest?.meshUri || !Array.isArray(manifest?.keyframes) || manifest.keyframes.length === 0) {
+    return null;
+  }
+
+  try {
+    let bytes;
+    if (Platform.OS === 'web') {
+      const resp = await fetch(manifest.meshUri);
+      if (!resp.ok) return null;
+      bytes = await resp.arrayBuffer();
+    } else {
+      const file = new File(manifest.meshUri);
+      bytes = await file.bytes();
+    }
+
+    const parsed = parseScanMeshBinary(bytes, manifest);
+    if (!parsed.chunks.length) return null;
+
+    const loadedChunks = [];
+    for (const chunk of parsed.chunks) {
+      const texture = await loadKeyframeTexture(chunk.textureUri, chunk.width, chunk.height);
+      if (!texture) continue;
+      loadedChunks.push({
+        ...chunk,
+        texture
+      });
+    }
+
+    if (!loadedChunks.length) return null;
+
+    return {
+      totalVerts: parsed.totalVerts,
+      totalIndices: parsed.totalIndices,
+      chunks: loadedChunks,
+      dispose() {
+        for (const c of loadedChunks) {
+          c.texture?.dispose();
+        }
+      }
+    };
+  } catch {
+    return null;
+  }
+}

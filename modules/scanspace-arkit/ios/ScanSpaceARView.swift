@@ -32,6 +32,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private let anchorLock = NSLock()
   private var cachedPlanesForDepth: [PlaneAnchorSnapshot] = []
   private var cachedAnchorsForDepth: [SIMD3<Float>] = []
+  private var wantKeyframeForDepth: Bool = true
   private var scannedMaskNode: SCNNode?
   private var unscannedVeilNode: SCNNode?
   private var scannedWireNode: SCNNode?
@@ -206,6 +207,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     anchorLock.lock()
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
+    wantKeyframeForDepth = true
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -370,6 +372,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     anchorLock.lock()
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
+    wantKeyframeForDepth = true
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -812,12 +815,17 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         anchorLock.lock()
         let planesSnapshot = cachedPlanesForDepth
         let anchorsSnapshot = cachedAnchorsForDepth
+        let wantKf = wantKeyframeForDepth
+        if wantKf {
+          wantKeyframeForDepth = false
+        }
         anchorLock.unlock()
 
         if let packet = depthEstimator.tryPreparePacket(
           from: frame,
           planeSnapshots: planesSnapshot,
-          anchorPoints: anchorsSnapshot
+          anchorPoints: anchorsSnapshot,
+          captureKeyframe: wantKf
         ) {
           lastDepthAt = now
           depthQueue.async { [weak self] in
@@ -826,9 +834,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
               self.reconQueue.async { [weak self] in
                 guard let self = self, self.currentSessionGeneration() == currentGen else { return }
                 self.reconstructor.ingestDepthBatch(batch)
+                let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
+                self.anchorLock.lock()
+                self.wantKeyframeForDepth = nextNeedKf
+                self.anchorLock.unlock()
               }
+            } else if wantKf {
+              self.anchorLock.lock()
+              self.wantKeyframeForDepth = true
+              self.anchorLock.unlock()
             }
           }
+        } else if wantKf {
+          anchorLock.lock()
+          wantKeyframeForDepth = true
+          anchorLock.unlock()
         }
       }
 
@@ -861,10 +881,12 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let snapshot = self.reconstructor.reconstruct(cameraTransform: camTransform)
           let anchors = self.reconstructor.getVisibleAnchorPoints(cameraTransform: camTransform, maxCount: 200)
           let allPlanes = self.reconstructor.getPlaneSnapshots()
+          let needKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: camTransform)
 
           self.anchorLock.lock()
           self.cachedAnchorsForDepth = anchors
           self.cachedPlanesForDepth = allPlanes
+          self.wantKeyframeForDepth = needKf
           self.anchorLock.unlock()
 
           DispatchQueue.main.async { [weak self] in
@@ -1129,20 +1151,25 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     if activeMode == "arkit-autoscan" {
       let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
-      let result: (snapshot: ReconstructedRoomSnapshot, minX: Float, minZ: Float, capturedMesh: [[Double]]) = reconQueue.sync {
+      let result: (snapshot: ReconstructedRoomSnapshot, minX: Float, minZ: Float, capturedMesh: [[Double]], scanMesh: [String: Any]?) = reconQueue.sync {
         let snap = reconstructor.reconstruct(cameraTransform: camTransform)
         let mx = snap.polygon.map(\.x).min() ?? 0
         let mz = snap.polygon.map(\.y).min() ?? 0
-        let mesh = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
+        let valid = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
+        let mesh = valid
           ? reconstructor.exportCapturedMesh(snapshot: snap, minX: mx, minZ: mz, maxCount: 1400)
           : []
-        return (snap, mx, mz, mesh)
+        let textured = valid
+          ? reconstructor.exportTexturedScanMesh(snapshot: snap, minX: mx, minZ: mz)
+          : nil
+        return (snap, mx, mz, mesh, textured)
       }
 
       let snapshot = result.snapshot
       let minX = result.minX
       let minZ = result.minZ
       let capturedMesh = result.capturedMesh
+      let scanMeshManifest = result.scanMesh
 
       guard snapshot.polygon.count >= 3 && snapshot.areaSqm >= 1.0 else {
         onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
@@ -1181,7 +1208,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         ["x": Double(pt.x), "z": Double(pt.y)]
       }
       let usedNeuralDepth = depthEstimator.hasProducedDepth
-      onRoomCaptured([
+      var payload: [String: Any] = [
         "mode": "iphone-ar",
         "floorPolygon": shifted,
         "wallsInferred": roundedInferred,
@@ -1199,7 +1226,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         "confidence": snapshot.confidence,
         "partial": roundedInferred.contains(true),
         "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud"
-      ])
+      ]
+      if let scanMeshManifest = scanMeshManifest {
+        payload["scanMesh"] = scanMeshManifest
+      }
+      onRoomCaptured(payload)
       return
     }
 
@@ -1234,6 +1265,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     anchorLock.lock()
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
+    wantKeyframeForDepth = true
     anchorLock.unlock()
     depthEstimator.resetSessionFlag()
 

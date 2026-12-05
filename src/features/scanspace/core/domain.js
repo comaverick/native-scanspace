@@ -23,6 +23,64 @@ function assetUrl(value) {
   return value;
 }
 
+function sanitizeLocalUri(value) {
+  if (typeof value !== 'string' || value.length > 2048) return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('<') || trimmed.includes('>')) return '';
+  return /^(file:\/\/\/[^\r\n]+|\/(?!\/)[^\r\n]*)$/.test(trimmed) ? trimmed : '';
+}
+
+function sanitizeScanMesh(raw) {
+  if (!raw || typeof raw !== 'object' || raw.version !== 1) return null;
+  const meshUri = sanitizeLocalUri(raw.meshUri);
+  if (!meshUri || !Array.isArray(raw.keyframes) || raw.keyframes.length === 0) return null;
+  const keyframes = raw.keyframes.slice(0, 24).map((kf, idx) => {
+    if (!kf || typeof kf !== 'object') return null;
+    const textureUri = sanitizeLocalUri(kf.textureUri);
+    if (!textureUri) return null;
+    const width = Math.round(Number(kf.width));
+    const height = Math.round(Number(kf.height));
+    const vertexOffset = Math.round(Number(kf.vertexOffset));
+    const vertexCount = Math.round(Number(kf.vertexCount));
+    const indexOffset = Math.round(Number(kf.indexOffset));
+    const indexCount = Math.round(Number(kf.indexCount));
+    if (
+      !Number.isFinite(width) || width < 16 || width > 4096 ||
+      !Number.isFinite(height) || height < 16 || height > 4096 ||
+      !Number.isFinite(vertexOffset) || vertexOffset < 0 ||
+      !Number.isFinite(vertexCount) || vertexCount < 3 || vertexCount > 65535 ||
+      !Number.isFinite(indexOffset) || indexOffset < 0 ||
+      !Number.isFinite(indexCount) || indexCount < 3
+    ) {
+      return null;
+    }
+    return {
+      id: sanitizeText(kf.id || `kf-${idx}`, 40),
+      textureUri,
+      width,
+      height,
+      vertexOffset,
+      vertexCount,
+      indexOffset,
+      indexCount
+    };
+  }).filter(Boolean);
+  if (keyframes.length === 0) return null;
+  const wallBaseColors = Array.isArray(raw.wallBaseColors)
+    ? raw.wallBaseColors.slice(0, 32).map(c => (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c) ? c.toLowerCase() : '#e2ddd5'))
+    : [];
+  const triangleCount = Math.max(0, Math.round(Number(raw.triangleCount) || 0));
+  const vertexCount = Math.max(0, Math.round(Number(raw.vertexCount) || 0));
+  return {
+    version: 1,
+    meshUri,
+    triangleCount,
+    vertexCount,
+    wallBaseColors,
+    keyframes
+  };
+}
+
 export function material(value = {}) {
   const color = value.color || '#e6e1d8';
   if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('Invalid surface color.');
@@ -286,6 +344,7 @@ export function normalizeRoom(input) {
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
     capturedMesh,
+    scanMesh: sanitizeScanMesh(input.scanMesh),
     scanMetadata: {
       mode: sm.mode && validModes.includes(sm.mode) ? sm.mode : 'manual',
       depthSupported: sm.depthSupported === true,

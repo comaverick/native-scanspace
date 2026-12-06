@@ -352,6 +352,9 @@ export function RoomViewport3D({
   snap,
   snapWall,
   fullScreen = false,
+  topOffset = 10,
+  bottomOffset = 10,
+  controlsHidden = false,
   onSelect,
   onModeChange,
   onToggleBefore,
@@ -393,6 +396,29 @@ export function RoomViewport3D({
     return maxR * 2;
   }, [room.floorPolygon, center]);
   const defaultFpStart = useMemo(() => roomCenter(room), [room]);
+  const defaultFpYaw = useMemo(() => {
+    let bestYaw = 0.4;
+    let bestDist = -1;
+    const pts = room.floorPolygon;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const next = pts[(i + 1) % pts.length];
+      const candidates = [p, {
+        x: (p.x + next.x) * 0.5,
+        z: (p.z + next.z) * 0.5
+      }];
+      for (const c of candidates) {
+        const dx = c.x - defaultFpStart.x;
+        const dz = c.z - defaultFpStart.z;
+        const d = Math.hypot(dx, dz);
+        if (d > bestDist) {
+          bestDist = d;
+          bestYaw = Math.atan2(-dx, -dz);
+        }
+      }
+    }
+    return bestYaw;
+  }, [room.floorPolygon, defaultFpStart]);
 
   // Mutable Three.js scene references (accessed only inside GL lifecycle & gesture handlers)
   const glRef = useRef(null);
@@ -409,10 +435,13 @@ export function RoomViewport3D({
   const paletteTexRef = useRef(null);
   const scanShaderMatsRef = useRef([]);
   const roomRef = useRef(room);
+  const lastRoomKeyRef = useRef('');
   const joyOriginRef = useRef({
     x: 0,
     y: 0
   });
+  const joyTouchIdRef = useRef(null);
+  const lookTouchIdRef = useRef(null);
 
   // Camera state refs for 60fps loop without triggering React rerenders on every drag pixel
   const cameraStateRef = useRef({
@@ -422,7 +451,7 @@ export function RoomViewport3D({
     fpX: defaultFpStart.x,
     fpY: 1.45,
     fpZ: defaultFpStart.z,
-    fpYaw: 0.4,
+    fpYaw: defaultFpYaw,
     fpPitch: -0.08,
     joyX: 0,
     joyY: 0,
@@ -464,7 +493,14 @@ export function RoomViewport3D({
     cam.ceilingHeight = room.ceilingHeight;
     cam.isDark = isDark;
     cam.ghostForSurfels = showScanMesh && !hasTexturedScan && hasCapturedMesh;
-    if (!walkable({
+    const roomKey = `${room.name}|${room.floorPolygon.map(p => `${p.x},${p.z}`).join(';')}`;
+    if (lastRoomKeyRef.current !== roomKey) {
+      lastRoomKeyRef.current = roomKey;
+      cam.fpX = defaultFpStart.x;
+      cam.fpZ = defaultFpStart.z;
+      cam.fpYaw = defaultFpYaw;
+      cam.fpPitch = -0.08;
+    } else if (!walkable({
       x: cam.fpX,
       z: cam.fpZ
     }, room)) {
@@ -475,7 +511,7 @@ export function RoomViewport3D({
       const bg = showScanMesh && hasTexturedScan ? '#14181a' : isDark ? '#1a2022' : '#edf0ef';
       sceneRef.current.background = new THREE.Color(bg);
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
+  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
 
   // Load binary textured scan mesh + JPEG textures asynchronously
   useEffect(() => {
@@ -936,13 +972,7 @@ export function RoomViewport3D({
     }
     return null;
   }
-  function handleResponderGrant(event) {
-    const {
-      pageX,
-      pageY,
-      locationX,
-      locationY
-    } = event.nativeEvent;
+  function beginCanvasDrag(pageX, pageY, locationX, locationY) {
     const g = gestureRef.current;
     g.startX = pageX;
     g.startY = pageY;
@@ -969,13 +999,7 @@ export function RoomViewport3D({
       }
     }
   }
-  function handleResponderMove(event) {
-    const {
-      pageX,
-      pageY,
-      locationX,
-      locationY
-    } = event.nativeEvent;
+  function updateCanvasDrag(pageX, pageY, locationX, locationY) {
     const g = gestureRef.current;
     const dx = pageX - g.startX;
     const dy = pageY - g.startY;
@@ -1037,17 +1061,52 @@ export function RoomViewport3D({
       }
     }
   }
-  function handleResponderRelease(event) {
+  function endCanvasDrag(locationX, locationY) {
     const g = gestureRef.current;
     if (g.dragObjectId && g.latestPos) {
       onMoveObject(g.dragObjectId, g.latestPos);
     } else if (!g.moved && !before) {
-      const hitId = raycastSelectId(event.nativeEvent.locationX, event.nativeEvent.locationY);
+      const hitId = raycastSelectId(locationX, locationY);
       if (hitId) onSelect(hitId);
     }
     g.dragObjectId = null;
     g.dragObjectMesh = null;
     g.latestPos = null;
+  }
+  function handleCanvasTouchStart(event) {
+    if (lookTouchIdRef.current !== null) return;
+    const changed = event.nativeEvent.changedTouches || [];
+    const touch = changed.find(t => t.identifier !== joyTouchIdRef.current);
+    if (!touch) return;
+    lookTouchIdRef.current = touch.identifier;
+    beginCanvasDrag(touch.pageX, touch.pageY, touch.locationX, touch.locationY);
+  }
+  function handleCanvasTouchMove(event) {
+    if (lookTouchIdRef.current === null) return;
+    const touches = event.nativeEvent.touches || event.nativeEvent.changedTouches || [];
+    const touch = touches.find(t => t.identifier === lookTouchIdRef.current);
+    if (!touch) return;
+    updateCanvasDrag(touch.pageX, touch.pageY, touch.locationX, touch.locationY);
+  }
+  function handleCanvasTouchEnd(event) {
+    if (lookTouchIdRef.current === null) return;
+    const changed = event.nativeEvent.changedTouches || [];
+    const touch = changed.find(t => t.identifier === lookTouchIdRef.current);
+    if (!touch) return;
+    lookTouchIdRef.current = null;
+    endCanvasDrag(touch.locationX, touch.locationY);
+  }
+  function handleResponderGrant(event) {
+    const n = event.nativeEvent;
+    beginCanvasDrag(n.pageX, n.pageY, n.locationX, n.locationY);
+  }
+  function handleResponderMove(event) {
+    const n = event.nativeEvent;
+    updateCanvasDrag(n.pageX, n.pageY, n.locationX, n.locationY);
+  }
+  function handleResponderRelease(event) {
+    const n = event.nativeEvent;
+    endCanvasDrag(n.locationX, n.locationY);
   }
   function resetCamera() {
     cameraStateRef.current.orbitYaw = 0.72;
@@ -1057,11 +1116,13 @@ export function RoomViewport3D({
     cameraStateRef.current.fpX = defaultFpStart.x;
     cameraStateRef.current.fpY = 1.45;
     cameraStateRef.current.fpZ = defaultFpStart.z;
-    cameraStateRef.current.fpYaw = 0.4;
+    cameraStateRef.current.fpYaw = defaultFpYaw;
     cameraStateRef.current.fpPitch = -0.08;
     cameraStateRef.current.joyX = 0;
     cameraStateRef.current.joyY = 0;
     cameraStateRef.current.elevVel = 0;
+    joyTouchIdRef.current = null;
+    lookTouchIdRef.current = null;
     setJoyKnob({
       x: 0,
       y: 0
@@ -1074,21 +1135,13 @@ export function RoomViewport3D({
       cameraStateRef.current.orbitDist = Math.max(0.55, Math.min(1.9, cameraStateRef.current.orbitDist - delta * 0.14));
     }
   }
-  function handleJoystickGrant(event) {
-    const {
-      pageX,
-      pageY
-    } = event.nativeEvent;
+  function beginJoystick(pageX, pageY) {
     joyOriginRef.current = {
       x: pageX,
       y: pageY
     };
   }
-  function handleJoystickMove(event) {
-    const {
-      pageX,
-      pageY
-    } = event.nativeEvent;
+  function updateJoystick(pageX, pageY) {
     const maxR = 22;
     let dx = pageX - joyOriginRef.current.x;
     let dy = pageY - joyOriginRef.current.y;
@@ -1104,13 +1157,40 @@ export function RoomViewport3D({
       y: dy
     });
   }
-  function handleJoystickRelease() {
+  function endJoystick() {
     cameraStateRef.current.joyX = 0;
     cameraStateRef.current.joyY = 0;
     setJoyKnob({
       x: 0,
       y: 0
     });
+  }
+  function handleJoyTouchStart(event) {
+    if (joyTouchIdRef.current !== null) return;
+    const touch = event.nativeEvent.changedTouches?.[0];
+    if (!touch) return;
+    joyTouchIdRef.current = touch.identifier;
+    beginJoystick(touch.pageX, touch.pageY);
+  }
+  function handleJoyTouchMove(event) {
+    if (joyTouchIdRef.current === null) return;
+    const touches = event.nativeEvent.touches || event.nativeEvent.changedTouches || [];
+    const touch = touches.find(t => t.identifier === joyTouchIdRef.current);
+    if (!touch) return;
+    updateJoystick(touch.pageX, touch.pageY);
+  }
+  function handleJoyTouchEnd(event) {
+    if (joyTouchIdRef.current === null) return;
+    const changed = event.nativeEvent.changedTouches || [];
+    if (!changed.some(t => t.identifier === joyTouchIdRef.current)) return;
+    joyTouchIdRef.current = null;
+    endJoystick();
+  }
+  function handleJoystickGrant(event) {
+    beginJoystick(event.nativeEvent.pageX, event.nativeEvent.pageY);
+  }
+  function handleJoystickMove(event) {
+    updateJoystick(event.nativeEvent.pageX, event.nativeEvent.pageY);
   }
   function handleLayout(event) {
     const {
@@ -1122,11 +1202,37 @@ export function RoomViewport3D({
       height
     });
   }
+  const canvasTouchHandlers = Platform.OS === 'web' ? {
+    onStartShouldSetResponder: () => true,
+    onMoveShouldSetResponder: () => true,
+    onResponderGrant: handleResponderGrant,
+    onResponderMove: handleResponderMove,
+    onResponderRelease: handleResponderRelease,
+    onResponderTerminate: handleResponderRelease
+  } : {
+    onTouchStart: handleCanvasTouchStart,
+    onTouchMove: handleCanvasTouchMove,
+    onTouchEnd: handleCanvasTouchEnd,
+    onTouchCancel: handleCanvasTouchEnd
+  };
+  const joyTouchHandlers = Platform.OS === 'web' ? {
+    onStartShouldSetResponder: () => true,
+    onMoveShouldSetResponder: () => true,
+    onResponderGrant: handleJoystickGrant,
+    onResponderMove: handleJoystickMove,
+    onResponderRelease: endJoystick,
+    onResponderTerminate: endJoystick
+  } : {
+    onTouchStart: handleJoyTouchStart,
+    onTouchMove: handleJoyTouchMove,
+    onTouchEnd: handleJoyTouchEnd,
+    onTouchCancel: handleJoyTouchEnd
+  };
   return <View style={[styles.container, fullScreen ? styles.containerFullScreen : {
     height: hasTexturedScan ? 330 : 290,
     borderBottomColor: colors.line
   }]}>
-      <View style={styles.canvasWrap} onLayout={handleLayout} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={handleResponderGrant} onResponderMove={handleResponderMove} onResponderRelease={handleResponderRelease} onResponderTerminate={handleResponderRelease}>
+      <View style={styles.canvasWrap} onLayout={handleLayout} {...canvasTouchHandlers}>
         {glError ? <View style={[styles.fallbackBox, {
         backgroundColor: colors.surface
       }]}>
@@ -1138,8 +1244,10 @@ export function RoomViewport3D({
           </View> : <GLView style={styles.glView} msaaSamples={Platform.OS === 'ios' ? 4 : 0} onContextCreate={handleContextCreate} />}
       </View>
 
-      {/* Top View Mode Bar */}
-      <View style={styles.topOverlay}>
+      {/* Floating View Mode & Camera Pill */}
+      <View style={[styles.topOverlay, {
+      top: topOffset
+    }]}>
         <GlassSurface style={styles.modePill}>
           {[['orbit', 'Dollhouse'], ['top', 'Top down'], ['first', 'Walk']].map(([id, label]) => {
           const active = mode === id;
@@ -1155,43 +1263,43 @@ export function RoomViewport3D({
         })}
         </GlassSurface>
 
-        <View style={styles.topRightBtns}>
+        <GlassSurface style={styles.topRightPill}>
           {mode !== 'first' && <>
-              <GlassSurface interactive style={styles.smallRoundBtn}>
-                <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.fillBtn}>
-                  <Ionicons name="add" size={16} color={colors.ink} />
-                </Pressable>
-              </GlassSurface>
-              <GlassSurface interactive style={styles.smallRoundBtn}>
-                <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.fillBtn}>
-                  <Ionicons name="remove" size={16} color={colors.ink} />
-                </Pressable>
-              </GlassSurface>
+              <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
+                <Ionicons name="add" size={17} color={colors.ink} />
+              </Pressable>
+              <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.topIconBtn}>
+                <Ionicons name="remove" size={17} color={colors.ink} />
+              </Pressable>
             </>}
-          <GlassSurface interactive style={styles.smallRoundBtn}>
-            <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.fillBtn}>
-              <Ionicons name="refresh" size={15} color={colors.ink} />
-            </Pressable>
-          </GlassSurface>
-        </View>
+          <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
+            <Ionicons name="refresh" size={15} color={colors.ink} />
+          </Pressable>
+        </GlassSurface>
       </View>
 
       {/* Walk-Inside Virtual Move Joystick + Up / Down Elevation */}
-      {mode === 'first' && <>
-          <View style={styles.joyWrap}>
-            <View style={styles.joyCircle} hitSlop={10} onStartShouldSetResponder={() => true} onMoveShouldSetResponder={() => true} onResponderGrant={handleJoystickGrant} onResponderMove={handleJoystickMove} onResponderRelease={handleJoystickRelease} onResponderTerminate={handleJoystickRelease}>
-              <View style={[styles.joyKnob, {
-            transform: [{
-              translateX: joyKnob.x
-            }, {
-              translateY: joyKnob.y
-            }]
-          }]} />
+      {mode === 'first' && !controlsHidden && <>
+          <View style={[styles.joyWrap, {
+        bottom: bottomOffset + 50
+      }]}>
+            <View style={styles.joyHitBox} hitSlop={10} {...joyTouchHandlers}>
+              <GlassSurface style={styles.joyCircle}>
+                <View style={[styles.joyKnob, {
+              transform: [{
+                translateX: joyKnob.x
+              }, {
+                translateY: joyKnob.y
+              }]
+            }]} />
+              </GlassSurface>
             </View>
             <Text style={styles.joyLabel}>Move</Text>
           </View>
 
-          <GlassSurface style={styles.elevPill}>
+          <GlassSurface style={[styles.elevPill, {
+        bottom: bottomOffset + 52
+      }]}>
             <Pressable onPressIn={() => {
           cameraStateRef.current.elevVel = 0.9;
         }} onPressOut={() => {
@@ -1218,66 +1326,45 @@ export function RoomViewport3D({
           </GlassSurface>
         </>}
 
-      {/* Bottom Controls */}
-      <View style={styles.bottomOverlay}>
-        <View style={styles.bottomLeftRow}>
-          {before ? <Pressable onPress={onToggleBefore} style={[styles.beforeBtn, {
-          backgroundColor: colors.ink,
-          borderColor: colors.ink
+      {/* Floating Bottom Action Capsule & Hint */}
+      {!controlsHidden && <View style={[styles.bottomOverlay, {
+      bottom: bottomOffset
+    }]}>
+          <GlassSurface interactive style={styles.actionGroupPill}>
+            <Pressable onPress={onToggleBefore} style={[styles.actionSegBtn, before && {
+          backgroundColor: colors.ink
         }]}>
-              <Ionicons name="eye-outline" size={14} color={colors.background} />
+              <Ionicons name="eye-outline" size={14} color={before ? colors.background : colors.ink} />
               <Text style={[styles.beforeText, {
-            color: colors.background
+            color: before ? colors.background : colors.ink
           }]} numberOfLines={1}>
-                Original
+                {before ? 'Original' : hasAnyScan ? 'Before/after' : 'Before & after'}
               </Text>
-            </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
-              <Pressable onPress={onToggleBefore} style={styles.beforeBtnInner}>
-                <Ionicons name="eye-outline" size={14} color={colors.ink} />
-                <Text style={[styles.beforeText, {
-              color: colors.ink
-            }]} numberOfLines={1}>
-                  {hasAnyScan ? 'Before/after' : 'Before & after'}
-                </Text>
-              </Pressable>
-            </GlassSurface>}
+            </Pressable>
 
-          {hasAnyScan && (showScanMesh ? <Pressable onPress={() => setScanOverride({
+            {hasAnyScan && <Pressable onPress={() => setScanOverride({
           key: scanUriKey,
-          value: false
-        })} style={[styles.beforeBtn, {
-          backgroundColor: colors.accent,
-          borderColor: colors.accent
+          value: !showScanMesh
+        })} style={[styles.actionSegBtn, showScanMesh && {
+          backgroundColor: colors.accent
         }]}>
-              <Ionicons name="cube-outline" size={14} color={colors.onAccent} />
-              <Text style={[styles.beforeText, {
-            color: colors.onAccent
-          }]} numberOfLines={1}>
-                3D Scan
-              </Text>
-            </Pressable> : <GlassSurface interactive style={styles.beforeGlass}>
-              <Pressable onPress={() => setScanOverride({
-            key: scanUriKey,
-            value: true
-          })} style={styles.beforeBtnInner}>
-                <Ionicons name="cube-outline" size={14} color={colors.ink} />
+                <Ionicons name="cube-outline" size={14} color={showScanMesh ? colors.onAccent : colors.ink} />
                 <Text style={[styles.beforeText, {
-              color: colors.ink
-            }]} numberOfLines={1}>
+            color: showScanMesh ? colors.onAccent : colors.ink
+          }]} numberOfLines={1}>
                   3D Scan
                 </Text>
-              </Pressable>
-            </GlassSurface>)}
-        </View>
+              </Pressable>}
+          </GlassSurface>
 
-        <GlassSurface style={styles.hintPill}>
-          <Text style={[styles.hintText, {
+          <GlassSurface style={styles.hintPill}>
+            <Text style={[styles.hintText, {
           color: colors.muted
         }]} numberOfLines={1}>
-            {mode === 'first' ? 'Drag · Joystick' : mode === 'top' ? 'Drag · Tap' : 'Drag to orbit'}
-          </Text>
-        </GlassSurface>
-      </View>
+              {mode === 'first' ? 'Drag · Joystick' : mode === 'top' ? 'Drag · Tap' : 'Drag to orbit'}
+            </Text>
+          </GlassSurface>
+        </View>}
     </View>;
 }
 
@@ -1310,8 +1397,8 @@ const styles = StyleSheet.create({
   topOverlay: {
     position: 'absolute',
     top: 10,
-    left: 10,
-    right: 10,
+    left: 12,
+    right: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1332,20 +1419,17 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600'
   },
-  topRightBtns: {
+  topRightPill: {
     flexDirection: 'row',
-    gap: 6
-  },
-  smallRoundBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: Radii.pill,
     alignItems: 'center',
-    justifyContent: 'center'
+    padding: 3,
+    borderRadius: Radii.pill,
+    gap: 2
   },
-  fillBtn: {
-    width: '100%',
-    height: '100%',
+  topIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -1356,39 +1440,40 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 3
   },
+  joyHitBox: {
+    width: 76,
+    height: 76,
+    borderRadius: 38
+  },
   joyCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    backgroundColor: 'rgba(18, 22, 24, 0.56)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.36)',
+    width: 76,
+    height: 76,
+    borderRadius: 38,
     alignItems: 'center',
     justifyContent: 'center'
   },
   joyKnob: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     backgroundColor: '#ffffff'
   },
   joyLabel: {
     fontSize: 10,
     fontWeight: '700',
-    color: 'rgba(255, 255, 255, 0.86)'
+    color: 'rgba(255, 255, 255, 0.90)'
   },
   elevPill: {
     position: 'absolute',
-    right: 12,
+    right: 14,
     bottom: 52,
-    borderRadius: 14,
-    overflow: 'hidden'
+    borderRadius: 16
   },
   elevBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 8
   },
   elevDivider: {
@@ -1401,36 +1486,27 @@ const styles = StyleSheet.create({
   bottomOverlay: {
     position: 'absolute',
     bottom: 10,
-    left: 10,
-    right: 10,
+    left: 14,
+    right: 14,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 6
+    gap: 8
   },
-  bottomLeftRow: {
+  actionGroupPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6
-  },
-  beforeBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6.5,
+    padding: 3,
     borderRadius: Radii.pill,
-    borderWidth: 1
+    gap: 3
   },
-  beforeGlass: {
-    borderRadius: Radii.pill
-  },
-  beforeBtnInner: {
+  actionSegBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6.5
+    paddingHorizontal: 11,
+    paddingVertical: 6.5,
+    borderRadius: Radii.pill
   },
   beforeText: {
     fontSize: 11.5,
@@ -1438,8 +1514,8 @@ const styles = StyleSheet.create({
   },
   hintPill: {
     flexShrink: 1,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
     borderRadius: Radii.pill
   },
   hintText: {

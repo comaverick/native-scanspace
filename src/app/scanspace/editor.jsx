@@ -5,6 +5,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
+import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
 import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -203,79 +204,14 @@ export default function RoomEditorScreen() {
   const modeBadgeLabel = activeRoom.scanMetadata.mode === 'lidar' ? 'iPhone LiDAR' : activeRoom.scanMetadata.mode === 'iphone-ar' ? 'iPhone AR Scan' : activeRoom.scanMetadata.mode === 'sample' ? 'Sample room' : 'Measured room';
   const selectedWallIndex = selectedWall ? activeRoom.walls.findIndex(w => w.id === selectedWall.id) : -1;
   const sheetTitle = tab === 'surfaces' ? selected === 'floor' ? 'Surfaces · Floor' : selectedWallIndex >= 0 ? `Surfaces · Wall ${selectedWallIndex + 1}` : 'Surfaces' : tab === 'objects' ? selectedObject ? `Objects · ${selectedObject.name}` : 'Objects' : tab === 'measure' ? 'Room' : 'Estimate';
+  const safeTop = Math.max(insets.top, 8);
+  const safeBottom = Math.max(insets.bottom, 10);
   return <View style={[styles.screen, {
-    backgroundColor: colors.background,
-    paddingTop: Math.max(insets.top, 6)
+    backgroundColor: colors.background
   }]}>
-      {/* Editor Top Bar */}
-      <View style={[styles.header, {
-      borderBottomColor: colors.line
-    }]}>
-        <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={[styles.iconBtn, {
-        backgroundColor: colors.surface
-      }]}>
-          <Ionicons name="arrow-back" size={19} color={colors.ink} />
-        </Pressable>
-
-        <View style={styles.headerCenter}>
-          <Text style={[styles.roomTitle, {
-          color: colors.ink
-        }]} numberOfLines={1}>
-            {activeRoom.name}
-          </Text>
-          <Text style={[styles.roomSub, {
-          color: colors.muted
-        }]} numberOfLines={1}>
-            {areas.floor.toFixed(1)} m² · {modeBadgeLabel}
-          </Text>
-        </View>
-
-        <View style={styles.headerActions}>
-          <Pressable disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.iconBtn, {
-          backgroundColor: colors.surface,
-          opacity: history.length ? 1 : 0.4
-        }]}>
-            <Ionicons name="arrow-undo" size={17} color={colors.ink} />
-          </Pressable>
-          <Pressable disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.iconBtn, {
-          backgroundColor: colors.surface,
-          opacity: future.length ? 1 : 0.4
-        }]}>
-            <Ionicons name="arrow-redo" size={17} color={colors.ink} />
-          </Pressable>
-          <Pressable onPress={() => {
-          setSaveName(activeRoom.name);
-          setSaveModalOpen(true);
-        }} accessibilityLabel="Save room" style={[styles.savePill, {
-          backgroundColor: colors.accent
-        }]}>
-            <Ionicons name="bookmark-outline" size={15} color={colors.onAccent} />
-            <Text style={[styles.savePillText, {
-            color: colors.onAccent
-          }]}>
-              Save
-            </Text>
-          </Pressable>
-          <Pressable onPress={showCart} accessibilityLabel="Open reservation cart" style={[styles.iconBtn, {
-          backgroundColor: colors.surface
-        }]}>
-            <Ionicons name="cart-outline" size={18} color={colors.ink} />
-            {cartCount > 0 && <View style={[styles.badge, {
-            backgroundColor: colors.accent
-          }]}>
-                <Text style={[styles.badgeText, {
-              color: colors.onAccent
-            }]}>
-                  {cartCount}
-                </Text>
-              </View>}
-          </Pressable>
-        </View>
-      </View>
-
-      {/* Full-Screen Interactive 3D / Top-Down / Walk Stage + Pop-up Inspector Sheet */}
+      {/* Full-Bleed Edge-to-Edge Interactive 3D Stage */}
       <View style={styles.stageWrap}>
-        <RoomViewport3D fullScreen room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        <RoomViewport3D fullScreen topOffset={safeTop + 52} bottomOffset={safeBottom + 74} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
         select(id);
         if (activeRoom.placedProducts.some(o => o.id === id)) {
           setTab('objects');
@@ -285,8 +221,72 @@ export default function RoomEditorScreen() {
         setSheetOpen(true);
       }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} />
 
-        {/* Floating Feedback Toast when Designer Sheet is collapsed */}
-        {!sheetOpen && Boolean(notice || error) && <View style={styles.floatingToast}>
+        {/* Floating iOS Glass Top Bar */}
+        <View style={[styles.floatingHeader, {
+        top: safeTop
+      }]}>
+          <GlassSurface interactive style={styles.floatingBackPill}>
+            <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={styles.fillCenterBtn}>
+              <Ionicons name="arrow-back" size={19} color={colors.ink} />
+            </Pressable>
+          </GlassSurface>
+
+          <GlassSurface style={styles.floatingTitlePill}>
+            <Text style={[styles.roomTitle, {
+            color: colors.ink
+          }]} numberOfLines={1}>
+              {activeRoom.name}
+            </Text>
+            <Text style={[styles.roomSub, {
+            color: colors.muted
+          }]} numberOfLines={1}>
+              {areas.floor.toFixed(1)} m² · {modeBadgeLabel}
+            </Text>
+          </GlassSurface>
+
+          <GlassSurface style={styles.floatingActionsPill}>
+            <Pressable disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
+            opacity: history.length ? 1 : 0.4
+          }]}>
+              <Ionicons name="arrow-undo" size={16} color={colors.ink} />
+            </Pressable>
+            <Pressable disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.headerActionBtn, {
+            opacity: future.length ? 1 : 0.4
+          }]}>
+              <Ionicons name="arrow-redo" size={16} color={colors.ink} />
+            </Pressable>
+            <Pressable onPress={() => {
+            setSaveName(activeRoom.name);
+            setSaveModalOpen(true);
+          }} accessibilityLabel="Save room" style={[styles.savePill, {
+            backgroundColor: colors.accent
+          }]}>
+              <Ionicons name="bookmark-outline" size={14} color={colors.onAccent} />
+              <Text style={[styles.savePillText, {
+              color: colors.onAccent
+            }]}>
+                Save
+              </Text>
+            </Pressable>
+            <Pressable onPress={showCart} accessibilityLabel="Open reservation cart" style={styles.headerActionBtn}>
+              <Ionicons name="cart-outline" size={17} color={colors.ink} />
+              {cartCount > 0 && <View style={[styles.badge, {
+              backgroundColor: colors.accent
+            }]}>
+                  <Text style={[styles.badgeText, {
+                color: colors.onAccent
+              }]}>
+                    {cartCount}
+                  </Text>
+                </View>}
+            </Pressable>
+          </GlassSurface>
+        </View>
+
+        {/* Floating Feedback Toast when Designer Card is collapsed */}
+        {!sheetOpen && Boolean(notice || error) && <View style={[styles.floatingToast, {
+        top: safeTop + 98
+      }]}>
             <View style={[styles.banner, {
           backgroundColor: error ? colors.dangerSoft : colors.successSoft,
           borderColor: error ? colors.danger : colors.success
@@ -305,37 +305,40 @@ export default function RoomEditorScreen() {
             </View>
           </View>}
 
-        {/* Toggleable Bottom Pop-up Designer Sheet */}
-        {sheetOpen && <View style={[styles.bottomSheet, {
-        backgroundColor: colors.background,
-        borderTopColor: colors.line
+        {/* Floating iOS Rounded Designer Card */}
+        {sheetOpen && <View style={[styles.floatingSheetShadow, {
+        bottom: safeBottom + 72
       }]}>
-            <View style={[styles.sheetHandleWrap, {
-          borderBottomColor: colors.line
+            <View style={[styles.floatingSheetCard, {
+          backgroundColor: colors.background,
+          borderColor: colors.glassBorder || colors.line
         }]}>
-              <View style={[styles.sheetGrabber, {
-            backgroundColor: colors.line
-          }]} />
-              <View style={styles.sheetHeaderRow}>
-                <Text style={[styles.sheetTitle, {
-              color: colors.ink
-            }]} numberOfLines={1}>
-                  {sheetTitle}
-                </Text>
-                <Pressable onPress={() => setSheetOpen(false)} accessibilityLabel="Collapse designer" style={[styles.sheetCloseBtn, {
-              backgroundColor: colors.surface
-            }]}>
-                  <Ionicons name="chevron-down" size={16} color={colors.ink} />
-                  <Text style={[styles.sheetCloseText, {
+              <View style={[styles.sheetHandleWrap, {
+            borderBottomColor: colors.line
+          }]}>
+                <View style={[styles.sheetGrabber, {
+              backgroundColor: colors.line
+            }]} />
+                <View style={styles.sheetHeaderRow}>
+                  <Text style={[styles.sheetTitle, {
                 color: colors.ink
-              }]}>
-                    Done
+              }]} numberOfLines={1}>
+                    {sheetTitle}
                   </Text>
-                </Pressable>
+                  <Pressable onPress={() => setSheetOpen(false)} accessibilityLabel="Collapse designer" style={[styles.sheetCloseBtn, {
+                backgroundColor: colors.surface
+              }]}>
+                    <Ionicons name="chevron-down" size={16} color={colors.ink} />
+                    <Text style={[styles.sheetCloseText, {
+                  color: colors.ink
+                }]}>
+                      Done
+                    </Text>
+                  </Pressable>
+                </View>
               </View>
-            </View>
 
-            <ScrollView style={styles.panel} contentContainerStyle={styles.panelContent} showsVerticalScrollIndicator={false}>
+              <ScrollView style={styles.panel} contentContainerStyle={styles.panelContent} showsVerticalScrollIndicator={false}>
         {Boolean(notice) && <View style={[styles.banner, {
         backgroundColor: colors.successSoft,
         borderColor: colors.success
@@ -1043,38 +1046,38 @@ export default function RoomEditorScreen() {
                   </>}
               </View>}
           </View>}
-            </ScrollView>
+              </ScrollView>
+            </View>
           </View>}
-      </View>
 
-      {/* Slim Bottom Designer Dock — tap any tool to pop up the bottom sheet */}
-      <View style={[styles.bottomDock, {
-      borderTopColor: colors.line,
-      backgroundColor: colors.background,
-      paddingBottom: Math.max(insets.bottom, 6)
-    }]}>
-        {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
-        const active = sheetOpen && tab === id;
-        const tint = active ? colors.accent : sheetOpen ? colors.muted : colors.ink;
-        return <Pressable key={id} onPress={() => {
-          if (sheetOpen && tab === id) {
-            setSheetOpen(false);
-          } else {
-            setTab(id);
-            setSheetOpen(true);
-          }
-        }} style={[styles.toolTab, active && {
-          borderTopWidth: 2.5,
-          borderTopColor: colors.accent
-        }]}>
-              <MaterialCommunityIcons name={iconName} size={20} color={tint} />
-              <Text style={[styles.toolTabLabel, {
-            color: tint
-          }]}>
-                {label}
-              </Text>
-            </Pressable>;
-      })}
+        {/* Floating iOS Liquid Glass Pill Nav Bar */}
+        <View style={[styles.floatingNavWrap, {
+        bottom: safeBottom
+      }]}>
+          <GlassSurface interactive style={styles.floatingNavBar}>
+            {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
+            const active = sheetOpen && tab === id;
+            const tint = active ? colors.accent : colors.ink;
+            return <Pressable key={id} onPress={() => {
+              if (sheetOpen && tab === id) {
+                setSheetOpen(false);
+              } else {
+                setTab(id);
+                setSheetOpen(true);
+              }
+            }} style={[styles.floatingTabBtn, active && {
+              backgroundColor: colors.accentSoft
+            }]}>
+                  <MaterialCommunityIcons name={iconName} size={19} color={tint} />
+                  <Text style={[styles.toolTabLabel, {
+                color: tint
+              }]}>
+                    {label}
+                  </Text>
+                </Pressable>;
+          })}
+          </GlassSurface>
+        </View>
       </View>
 
       <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} onSelect={next => {
@@ -1139,56 +1142,79 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1
   },
-  header: {
-    paddingHorizontal: Spacing.md,
-    paddingBottom: 8,
-    borderBottomWidth: 1,
+  stageWrap: {
+    flex: 1,
+    position: 'relative'
+  },
+  floatingHeader: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8
+    gap: 8,
+    zIndex: 12
   },
-  headerCenter: {
+  floatingBackPill: {
+    width: 38,
+    height: 38,
+    borderRadius: 19
+  },
+  fillCenterBtn: {
+    width: '100%',
+    height: '100%',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  floatingTitlePill: {
     flex: 1,
-    minWidth: 0
+    minWidth: 0,
+    height: 38,
+    borderRadius: 19,
+    paddingHorizontal: 12,
+    justifyContent: 'center'
   },
   roomTitle: {
-    fontSize: 15,
+    fontSize: 13.5,
     fontWeight: '700'
   },
   roomSub: {
-    fontSize: 11
+    fontSize: 10.5
   },
-  headerActions: {
+  floatingActionsPill: {
+    height: 38,
+    borderRadius: 19,
+    paddingHorizontal: 4,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5
+    gap: 2
   },
-  iconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: Radii.pill,
+  headerActionBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative'
   },
   savePill: {
-    height: 34,
-    paddingHorizontal: 11,
-    borderRadius: Radii.pill,
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 15,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4
   },
   savePillText: {
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700'
   },
   badge: {
     position: 'absolute',
-    top: -3,
-    right: -3,
-    minWidth: 16,
-    height: 16,
+    top: -1,
+    right: -1,
+    minWidth: 15,
+    height: 15,
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1198,34 +1224,47 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700'
   },
-  stageWrap: {
-    flex: 1,
-    position: 'relative'
-  },
   floatingToast: {
     position: 'absolute',
-    top: 54,
-    left: 12,
-    right: 12,
+    left: 14,
+    right: 14,
     zIndex: 10
   },
-  bottomSheet: {
+  floatingSheetShadow: {
     position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: '54%',
-    maxHeight: 430,
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    borderTopWidth: 1,
+    left: 12,
+    right: 12,
+    height: '50%',
+    maxHeight: 410,
+    zIndex: 15,
+    ...Platform.select({
+      ios: {
+        shadowColor: '#000',
+        shadowOpacity: 0.22,
+        shadowRadius: 20,
+        shadowOffset: {
+          width: 0,
+          height: 8
+        }
+      },
+      android: {
+        elevation: 14
+      },
+      default: {}
+    })
+  },
+  floatingSheetCard: {
+    flex: 1,
+    borderRadius: 26,
+    borderCurve: 'continuous',
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden'
   },
   sheetHandleWrap: {
     paddingTop: 8,
     paddingBottom: 10,
     paddingHorizontal: Spacing.lg,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 6
   },
   sheetGrabber: {
@@ -1257,19 +1296,30 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600'
   },
-  bottomDock: {
-    flexDirection: 'row',
-    borderTopWidth: 1
+  floatingNavWrap: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    zIndex: 16
   },
-  toolTab: {
+  floatingNavBar: {
+    height: 60,
+    borderRadius: 30,
+    paddingHorizontal: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4
+  },
+  floatingTabBtn: {
     flex: 1,
-    minHeight: 50,
+    height: 48,
+    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 3
+    gap: 2
   },
   toolTabLabel: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: '600'
   },
   panel: {

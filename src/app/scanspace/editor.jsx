@@ -44,6 +44,7 @@ export default function RoomEditorScreen() {
   const cartDraft = useReservationCart(s => s.draft);
   const reservations = useReservationsStore(s => s.records);
   const [tab, setTab] = useState('surfaces');
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [snap, setSnap] = useState(true);
   const [snapWall, setSnapWall] = useState(false);
   const [notice, setNotice] = useState('');
@@ -200,6 +201,8 @@ export default function RoomEditorScreen() {
     }
   }
   const modeBadgeLabel = activeRoom.scanMetadata.mode === 'lidar' ? 'iPhone LiDAR' : activeRoom.scanMetadata.mode === 'iphone-ar' ? 'iPhone AR Scan' : activeRoom.scanMetadata.mode === 'sample' ? 'Sample room' : 'Measured room';
+  const selectedWallIndex = selectedWall ? activeRoom.walls.findIndex(w => w.id === selectedWall.id) : -1;
+  const sheetTitle = tab === 'surfaces' ? selected === 'floor' ? 'Surfaces · Floor' : selectedWallIndex >= 0 ? `Surfaces · Wall ${selectedWallIndex + 1}` : 'Surfaces' : tab === 'objects' ? selectedObject ? `Objects · ${selectedObject.name}` : 'Objects' : tab === 'measure' ? 'Room' : 'Estimate';
   return <View style={[styles.screen, {
     backgroundColor: colors.background,
     paddingTop: Math.max(insets.top, 6)
@@ -270,41 +273,69 @@ export default function RoomEditorScreen() {
         </View>
       </View>
 
-      {/* Interactive 3D / Top-Down / Walk Viewport */}
-      <RoomViewport3D room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
-      select(id);
-      if (activeRoom.placedProducts.some(o => o.id === id)) {
-        setTab('objects');
-      } else {
-        setTab('surfaces');
-      }
-    }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} />
+      {/* Full-Screen Interactive 3D / Top-Down / Walk Stage + Pop-up Inspector Sheet */}
+      <View style={styles.stageWrap}>
+        <RoomViewport3D fullScreen room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        select(id);
+        if (activeRoom.placedProducts.some(o => o.id === id)) {
+          setTab('objects');
+        } else {
+          setTab('surfaces');
+        }
+        setSheetOpen(true);
+      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} />
 
-      {/* Tool Tabs */}
-      <View style={[styles.tabsBar, {
-      borderBottomColor: colors.line,
-      backgroundColor: colors.background
-    }]}>
-        {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
-        const active = tab === id;
-        return <Pressable key={id} onPress={() => setTab(id)} style={[styles.toolTab, active && {
-          borderBottomWidth: 2.5,
-          borderBottomColor: colors.accent
+        {/* Floating Feedback Toast when Designer Sheet is collapsed */}
+        {!sheetOpen && Boolean(notice || error) && <View style={styles.floatingToast}>
+            <View style={[styles.banner, {
+          backgroundColor: error ? colors.dangerSoft : colors.successSoft,
+          borderColor: error ? colors.danger : colors.success
         }]}>
-              <MaterialCommunityIcons name={iconName} size={19} color={active ? colors.accent : colors.muted} />
-              <Text style={[styles.toolTabLabel, {
-            color: active ? colors.accent : colors.muted
+              <Text style={[styles.bannerText, {
+            color: error ? colors.danger : colors.success
           }]}>
-                {label}
+                {error || notice}
               </Text>
-            </Pressable>;
-      })}
-      </View>
+              <Pressable onPress={() => {
+            setNotice('');
+            setError('');
+          }} hitSlop={8}>
+                <Ionicons name="close" size={16} color={error ? colors.danger : colors.success} />
+              </Pressable>
+            </View>
+          </View>}
 
-      {/* Inspector Scroll Panel */}
-      <ScrollView style={styles.panel} contentContainerStyle={[styles.panelContent, {
-      paddingBottom: Math.max(insets.bottom, 20) + 16
-    }]} showsVerticalScrollIndicator={false}>
+        {/* Toggleable Bottom Pop-up Designer Sheet */}
+        {sheetOpen && <View style={[styles.bottomSheet, {
+        backgroundColor: colors.background,
+        borderTopColor: colors.line
+      }]}>
+            <View style={[styles.sheetHandleWrap, {
+          borderBottomColor: colors.line
+        }]}>
+              <View style={[styles.sheetGrabber, {
+            backgroundColor: colors.line
+          }]} />
+              <View style={styles.sheetHeaderRow}>
+                <Text style={[styles.sheetTitle, {
+              color: colors.ink
+            }]} numberOfLines={1}>
+                  {sheetTitle}
+                </Text>
+                <Pressable onPress={() => setSheetOpen(false)} accessibilityLabel="Collapse designer" style={[styles.sheetCloseBtn, {
+              backgroundColor: colors.surface
+            }]}>
+                  <Ionicons name="chevron-down" size={16} color={colors.ink} />
+                  <Text style={[styles.sheetCloseText, {
+                color: colors.ink
+              }]}>
+                    Done
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <ScrollView style={styles.panel} contentContainerStyle={styles.panelContent} showsVerticalScrollIndicator={false}>
         {Boolean(notice) && <View style={[styles.banner, {
         backgroundColor: colors.successSoft,
         borderColor: colors.success
@@ -1012,7 +1043,39 @@ export default function RoomEditorScreen() {
                   </>}
               </View>}
           </View>}
-      </ScrollView>
+            </ScrollView>
+          </View>}
+      </View>
+
+      {/* Slim Bottom Designer Dock — tap any tool to pop up the bottom sheet */}
+      <View style={[styles.bottomDock, {
+      borderTopColor: colors.line,
+      backgroundColor: colors.background,
+      paddingBottom: Math.max(insets.bottom, 6)
+    }]}>
+        {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
+        const active = sheetOpen && tab === id;
+        const tint = active ? colors.accent : sheetOpen ? colors.muted : colors.ink;
+        return <Pressable key={id} onPress={() => {
+          if (sheetOpen && tab === id) {
+            setSheetOpen(false);
+          } else {
+            setTab(id);
+            setSheetOpen(true);
+          }
+        }} style={[styles.toolTab, active && {
+          borderTopWidth: 2.5,
+          borderTopColor: colors.accent
+        }]}>
+              <MaterialCommunityIcons name={iconName} size={20} color={tint} />
+              <Text style={[styles.toolTabLabel, {
+            color: tint
+          }]}>
+                {label}
+              </Text>
+            </Pressable>;
+      })}
+      </View>
 
       <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} onSelect={next => {
       setBranchId(next);
@@ -1135,16 +1198,75 @@ const styles = StyleSheet.create({
     fontSize: 9,
     fontWeight: '700'
   },
-  tabsBar: {
+  stageWrap: {
+    flex: 1,
+    position: 'relative'
+  },
+  floatingToast: {
+    position: 'absolute',
+    top: 54,
+    left: 12,
+    right: 12,
+    zIndex: 10
+  },
+  bottomSheet: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: '54%',
+    maxHeight: 430,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    borderTopWidth: 1,
+    overflow: 'hidden'
+  },
+  sheetHandleWrap: {
+    paddingTop: 8,
+    paddingBottom: 10,
+    paddingHorizontal: Spacing.lg,
+    borderBottomWidth: 1,
+    gap: 6
+  },
+  sheetGrabber: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center'
+  },
+  sheetHeaderRow: {
     flexDirection: 'row',
-    borderBottomWidth: 1
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10
+  },
+  sheetTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    flex: 1
+  },
+  sheetCloseBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: Radii.pill
+  },
+  sheetCloseText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  bottomDock: {
+    flexDirection: 'row',
+    borderTopWidth: 1
   },
   toolTab: {
     flex: 1,
-    minHeight: 46,
+    minHeight: 50,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 2
+    gap: 3
   },
   toolTabLabel: {
     fontSize: 11,

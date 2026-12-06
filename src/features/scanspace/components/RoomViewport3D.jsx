@@ -351,6 +351,7 @@ export function RoomViewport3D({
   before,
   snap,
   snapWall,
+  fullScreen = false,
   onSelect,
   onModeChange,
   onToggleBefore,
@@ -799,7 +800,9 @@ export function RoomViewport3D({
       const roomGroup = new THREE.Group();
       scene.add(roomGroup);
       roomGroupRef.current = roomGroup;
-      const aspect = (gl.drawingBufferWidth || 1) / Math.max(1, gl.drawingBufferHeight || 1);
+      let lastW = gl.drawingBufferWidth || 1;
+      let lastH = Math.max(1, gl.drawingBufferHeight || 1);
+      const aspect = lastW / lastH;
       perspCamRef.current = new THREE.PerspectiveCamera(44, aspect, 0.05, 120);
       orthoCamRef.current = new THREE.OrthographicCamera(-4 * aspect, 4 * aspect, 4, -4, 0.1, 80);
       setContextReady(v => v + 1);
@@ -814,6 +817,11 @@ export function RoomViewport3D({
         state.lastFrameMs = nowMs;
         const w = gl.drawingBufferWidth || 1;
         const h = Math.max(1, gl.drawingBufferHeight || 1);
+        if (w !== lastW || h !== lastH) {
+          renderer.setSize(w, h, false);
+          lastW = w;
+          lastH = h;
+        }
         const currentAspect = w / h;
         let activeCamera = pCam;
         if (state.mode === 'top') {
@@ -1114,7 +1122,7 @@ export function RoomViewport3D({
       height
     });
   }
-  return <View style={[styles.container, {
+  return <View style={[styles.container, fullScreen ? styles.containerFullScreen : {
     height: hasTexturedScan ? 330 : 290,
     borderBottomColor: colors.line
   }]}>
@@ -1278,6 +1286,10 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     position: 'relative',
     overflow: 'hidden'
+  },
+  containerFullScreen: {
+    flex: 1,
+    borderBottomWidth: 0
   },
   canvasWrap: {
     flex: 1

@@ -424,6 +424,7 @@ final class RoomReconstructor {
 
     let previewSurfels = buildSubsampledPreviewSurfels(
       maxTotal: 2600,
+      polygon: polygon,
       axisU: axisU,
       axisV: axisV,
       floorY: floorY
@@ -1155,7 +1156,11 @@ final class RoomReconstructor {
           for q in quadrants {
             let notchArea = (q.uHi - q.uLo) * (q.vHi - q.vLo)
             let totalArea = uSpan * vSpan
-            guard notchArea >= 0.75 && (totalArea - notchArea) >= 1.5 else { continue }
+            guard notchArea >= 0.75 && (totalArea - notchArea) >= 1.5,
+                  (uCut - uMin) >= 0.55 && (uMax - uCut) >= 0.55 &&
+                  (vCut - vMin) >= 0.55 && (vMax - vCut) >= 0.55,
+                  (uWall.hasVerticalPlane || uWall.support >= 28.0) &&
+                  (vWall.hasVerticalPlane || vWall.support >= 28.0) else { continue }
 
             let camInsideNotch = cameraPathXZ.contains { c in
               let cu = simd_dot(c, axisU)
@@ -1332,6 +1337,7 @@ final class RoomReconstructor {
 
   private func buildSubsampledPreviewSurfels(
     maxTotal: Int,
+    polygon: [SIMD2<Float>],
     axisU: SIMD2<Float>,
     axisV: SIMD2<Float>,
     floorY: Float
@@ -1343,12 +1349,75 @@ final class RoomReconstructor {
       let kind: UInt8
     }
 
+    struct PreviewWallEdge {
+      let a: SIMD2<Float>
+      let dir: SIMD2<Float>
+      let len: Float
+      let normal: SIMD2<Float>
+    }
+
+    var wallEdges: [PreviewWallEdge] = []
+    if polygon.count >= 3 {
+      var areaSum: Float = 0
+      for i in 0..<polygon.count {
+        let a = polygon[i]
+        let b = polygon[(i + 1) % polygon.count]
+        areaSum += a.x * b.y - b.x * a.y
+      }
+      let areaSign: Float = areaSum >= 0 ? 1.0 : -1.0
+      for i in 0..<polygon.count {
+        let a = polygon[i]
+        let b = polygon[(i + 1) % polygon.count]
+        let diff = b - a
+        let len = simd_length(diff)
+        guard len > 0.1 else { continue }
+        let dir = diff / len
+        let inward = areaSign >= 0 ? SIMD2<Float>(-dir.y, dir.x) : SIMD2<Float>(dir.y, -dir.x)
+        wallEdges.append(PreviewWallEdge(a: a, dir: dir, len: len, normal: inward))
+      }
+    }
+
     let gridSize: Float = 0.10
     var seen: Set<DisplayTileKey> = []
     var result: [PreviewSurfel] = []
     result.reserveCapacity(maxTotal)
 
     func appendSnapped(_ pos: SIMD3<Float>, _ normal: SIMD3<Float>, _ color: SIMD3<Float>, kind: UInt8) {
+      if kind == SurfaceKind.wall.rawValue && !wallEdges.isEmpty {
+        let p2 = SIMD2<Float>(pos.x, pos.z)
+        var bestIdx = -1
+        var bestAbsDist: Float = 0.22
+        var bestAlong: Float = 0
+        for (idx, edge) in wallEdges.enumerated() {
+          let rel = p2 - edge.a
+          let along = simd_dot(rel, edge.dir)
+          guard along >= -0.10 && along <= edge.len + 0.10 else { continue }
+          let dist = abs(simd_dot(rel, edge.normal))
+          if dist <= bestAbsDist {
+            bestAbsDist = dist
+            bestAlong = max(0.05, min(edge.len - 0.05, along))
+            bestIdx = idx
+          }
+        }
+        if bestIdx >= 0 {
+          let edge = wallEdges[bestIdx]
+          let alongCell = Int32(floor(bestAlong / gridSize))
+          let yCell = Int32(floor(pos.y / gridSize))
+          let key = DisplayTileKey(gx: Int32(10000 + bestIdx), gy: yCell, gz: alongCell, kind: kind)
+          guard seen.insert(key).inserted else { return }
+          let snappedAlong = (Float(alongCell) + 0.5) * gridSize
+          let xz = edge.a + edge.dir * min(edge.len, snappedAlong)
+          let sy = (Float(yCell) + 0.5) * gridSize
+          result.append(PreviewSurfel(
+            position: SIMD3<Float>(xz.x, sy, xz.y),
+            normal: SIMD3<Float>(edge.normal.x, 0, edge.normal.y),
+            color: color,
+            kind: kind
+          ))
+          return
+        }
+      }
+
       let gx = Int32(floor(pos.x / gridSize))
       let gz = Int32(floor(pos.z / gridSize))
       let isFloorLevel = (kind == SurfaceKind.floor.rawValue && abs(pos.y - floorY) <= 0.14)

@@ -286,7 +286,7 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   return new THREE.Mesh(geo, mat);
 }
 
-function buildTexturedScanGroup(assets, paletteTex, showPaint) {
+function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = false) {
   const group = new THREE.Group();
   const materials = [];
   for (const chunk of assets.chunks) {
@@ -314,7 +314,7 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint) {
       },
       vertexShader: SCAN_VERTEX_SHADER,
       fragmentShader: SCAN_FRAGMENT_SHADER,
-      side: THREE.FrontSide
+      side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
     });
     materials.push(mat);
     const mesh = new THREE.Mesh(geo, mat);
@@ -471,7 +471,8 @@ export function RoomViewport3D({
       cam.fpZ = defaultFpStart.z;
     }
     if (sceneRef.current) {
-      sceneRef.current.background = new THREE.Color(isDark ? '#1a2022' : '#edf0ef');
+      const bg = showScanMesh && hasTexturedScan ? '#14181a' : isDark ? '#1a2022' : '#edf0ef';
+      sceneRef.current.background = new THREE.Color(bg);
     }
   }, [mode, center, roomExtent, room, defaultFpStart, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
 
@@ -624,16 +625,21 @@ export function RoomViewport3D({
       roomGroup.add(floorEdges);
     }
 
-    // Subtle ground plane outside room
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({
-      color: isDark ? '#1a2022' : '#e3e8e6',
-      roughness: 1
-    }));
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.04;
-    roomGroup.add(ground);
+    // Clean dark backdrop when inspecting actual 3D scan; subtle ground plane in Clean model mode
+    if (sceneRef.current) {
+      sceneRef.current.background = new THREE.Color(showingTexturedScan ? '#14181a' : isDark ? '#1a2022' : '#edf0ef');
+    }
+    if (!showingTexturedScan) {
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({
+        color: isDark ? '#1e2427' : '#e3e8e6',
+        roughness: 1
+      }));
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.y = -0.04;
+      roomGroup.add(ground);
+    }
 
-    // Optional ceiling in clean parametric Walk-Inside mode
+    // Optional ceiling only in Clean model Walk-Inside mode
     if (mode === 'first' && !showingTexturedScan) {
       const ceilGeo = floorGeo.clone();
       if (ceilGeo.index) {
@@ -654,96 +660,81 @@ export function RoomViewport3D({
       roomGroup.add(ceilMesh);
     }
 
-    // 2. Walls (recessed outward behind textured scan as gap-free backing + baseboard trim)
-    const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
-    const flip = polySign < 0;
-    const trimMat = showingTexturedScan ? new THREE.MeshStandardMaterial({
-      color: '#ebe7e0',
-      roughness: 0.72,
-      metalness: 0.02
-    }) : null;
+    // 2. Parametric Clean Model walls & openings (omitted in 3D Scan mode so real scanned surfaces stand cleanly)
+    if (!showingTexturedScan) {
+      const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
+      const flip = polySign < 0;
 
-    room.walls.forEach(wall => {
-      const dx = wall.end.x - wall.start.x;
-      const dz = wall.end.z - wall.start.z;
-      const len = Math.hypot(dx, dz) || 1;
-      const inNx = -dz / len * polySign;
-      const inNz = dx / len * polySign;
-      const angle = -Math.atan2(dz, dx);
+      room.walls.forEach(wall => {
+        const dx = wall.end.x - wall.start.x;
+        const dz = wall.end.z - wall.start.z;
+        const len = Math.hypot(dx, dz) || 1;
+        const inNx = -dz / len * polySign;
+        const inNz = dx / len * polySign;
+        const angle = -Math.atan2(dz, dx);
 
-      const wallGroup = new THREE.Group();
-      const backOut = showingTexturedScan ? 0.022 : 0;
-      wallGroup.position.set(wall.start.x - inNx * backOut, 0, wall.start.z - inNz * backOut);
-      wallGroup.rotation.set(0, angle, 0);
-      const wallGeo = buildWallGeometry(wall, flip);
-      const wallTex = createProceduralSurfaceTexture(wall.material);
-      const wallMat = new THREE.MeshStandardMaterial({
-        map: wallTex,
-        roughness: 0.9,
-        metalness: 0,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: ghostForSurfels ? 0.16 : 1,
-        depthWrite: !ghostForSurfels
-      });
-      const wallMesh = new THREE.Mesh(wallGeo, wallMat);
-      wallMesh.userData = {
-        selectId: wall.id
-      };
-      wallGroup.add(wallMesh);
-      wallCutawayEntriesRef.current.push({
-        midX: (wall.start.x + wall.end.x) / 2,
-        midZ: (wall.start.z + wall.end.z) / 2,
-        nx: inNx,
-        nz: inNz,
-        material: wallMat
-      });
-      if (selected === wall.id) {
-        const edges = new THREE.LineSegments(new THREE.EdgesGeometry(wallGeo), new THREE.LineBasicMaterial({
-          color: '#e96b32'
-        }));
-        wallGroup.add(edges);
-      }
-
-      // Window glass + 3D trim frames
-      wall.openings.forEach(o => {
-        const openingGroup = new THREE.Group();
-        openingGroup.position.set(o.offset + o.width / 2, o.bottom + o.height / 2, 0);
-        if (o.type === 'window') {
-          const glass = new THREE.Mesh(new THREE.PlaneGeometry(o.width, o.height), new THREE.MeshStandardMaterial({
-            color: '#cce4ea',
-            transparent: true,
-            opacity: 0.32,
-            roughness: 0.15,
-            side: THREE.DoubleSide
-          }));
-          openingGroup.add(glass);
-        }
-        const frameMat = new THREE.MeshStandardMaterial({
-          color: '#f5f0e8',
-          roughness: 0.72
+        const wallGroup = new THREE.Group();
+        wallGroup.position.set(wall.start.x, 0, wall.start.z);
+        wallGroup.rotation.set(0, angle, 0);
+        const wallGeo = buildWallGeometry(wall, flip);
+        const wallTex = createProceduralSurfaceTexture(wall.material);
+        const wallMat = new THREE.MeshStandardMaterial({
+          map: wallTex,
+          roughness: 0.9,
+          metalness: 0,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: ghostForSurfels ? 0.16 : 1,
+          depthWrite: !ghostForSurfels
         });
-        const frameParts = [[0, -o.height / 2, o.width + 0.07, 0.05], [0, o.height / 2, o.width + 0.07, 0.05], [-o.width / 2, 0, 0.05, o.height], [o.width / 2, 0, 0.05, o.height]];
-        frameParts.forEach(([fx, fy, fw, fh]) => {
-          const bar = new THREE.Mesh(new THREE.BoxGeometry(fw, fh, 0.09), frameMat);
-          bar.position.set(fx, fy, 0);
-          openingGroup.add(bar);
-        });
-        wallGroup.add(openingGroup);
-      });
-      roomGroup.add(wallGroup);
-
-      // Seal bottom wall-floor seam with clean baseboard molding in textured scan view
-      if (showingTexturedScan && trimMat) {
-        const baseboard = new THREE.Mesh(new THREE.BoxGeometry(len, 0.075, 0.018), trimMat);
-        baseboard.position.set((wall.start.x + wall.end.x) / 2 + inNx * 0.008, 0.0375, (wall.start.z + wall.end.z) / 2 + inNz * 0.008);
-        baseboard.rotation.set(0, angle, 0);
-        baseboard.userData = {
+        const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+        wallMesh.userData = {
           selectId: wall.id
         };
-        roomGroup.add(baseboard);
-      }
-    });
+        wallGroup.add(wallMesh);
+        wallCutawayEntriesRef.current.push({
+          midX: (wall.start.x + wall.end.x) / 2,
+          midZ: (wall.start.z + wall.end.z) / 2,
+          nx: inNx,
+          nz: inNz,
+          material: wallMat
+        });
+        if (selected === wall.id) {
+          const edges = new THREE.LineSegments(new THREE.EdgesGeometry(wallGeo), new THREE.LineBasicMaterial({
+            color: '#e96b32'
+          }));
+          wallGroup.add(edges);
+        }
+
+        // Window glass + 3D trim frames
+        wall.openings.forEach(o => {
+          const openingGroup = new THREE.Group();
+          openingGroup.position.set(o.offset + o.width / 2, o.bottom + o.height / 2, 0);
+          if (o.type === 'window') {
+            const glass = new THREE.Mesh(new THREE.PlaneGeometry(o.width, o.height), new THREE.MeshStandardMaterial({
+              color: '#cce4ea',
+              transparent: true,
+              opacity: 0.32,
+              roughness: 0.15,
+              side: THREE.DoubleSide
+            }));
+            openingGroup.add(glass);
+          }
+          const frameMat = new THREE.MeshStandardMaterial({
+            color: '#f5f0e8',
+            roughness: 0.72
+          });
+          const frameParts = [[0, -o.height / 2, o.width + 0.07, 0.05], [0, o.height / 2, o.width + 0.07, 0.05], [-o.width / 2, 0, 0.05, o.height], [o.width / 2, 0, 0.05, o.height]];
+          frameParts.forEach(([fx, fy, fw, fh]) => {
+            const bar = new THREE.Mesh(new THREE.BoxGeometry(fw, fh, 0.09), frameMat);
+            bar.position.set(fx, fy, 0);
+            openingGroup.add(bar);
+          });
+          wallGroup.add(openingGroup);
+        });
+        roomGroup.add(wallGroup);
+      });
+    }
 
     // 3. Placed 3D furniture & hardware fixtures
     room.placedProducts.forEach(item => {
@@ -756,7 +747,7 @@ export function RoomViewport3D({
       const {
         group,
         materials
-      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before);
+      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, mode === 'first');
       scanShaderMatsRef.current = materials;
       roomGroup.add(group);
     } else if (ghostForSurfels) {
@@ -1348,7 +1339,7 @@ const styles = StyleSheet.create({
   },
   joyWrap: {
     position: 'absolute',
-    left: 12,
+    left: 18,
     bottom: 50,
     alignItems: 'center',
     gap: 3

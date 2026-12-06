@@ -23,6 +23,9 @@ public class ScanSpaceARKitModule: Module {
       let arkitSupported = ARWorldTrackingConfiguration.isSupported
       let lidarSupported = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
       let neuralDepthAvailable = NeuralDepthEstimator.isModelBundled()
+      if neuralDepthAvailable {
+        NeuralDepthEstimator.shared.loadModelAsync(on: NeuralDepthEstimator.preloadQueue)
+      }
       var roomPlanSupported = false
       #if canImport(RoomPlan)
       if #available(iOS 16.0, *) {

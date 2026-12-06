@@ -25,7 +25,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var latestCameraY: Float = 0.0
 
   // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
-  private let depthEstimator = NeuralDepthEstimator()
+  private let depthEstimator = NeuralDepthEstimator.shared
   private let reconstructor = RoomReconstructor()
   private let depthQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth", qos: .userInitiated)
   private let reconQueue = DispatchQueue(label: "com.anchorhardware.scanspace.recon", qos: .userInitiated)
@@ -43,20 +43,23 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
   private static func makeGridTileTexture() -> UIImage {
     let size = CGSize(width: 64, height: 64)
-    let renderer = UIGraphicsImageRenderer(size: size)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1.0
+    format.opaque = false
+    let renderer = UIGraphicsImageRenderer(size: size, format: format)
     return renderer.image { ctx in
       let cg = ctx.cgContext
       cg.clear(CGRect(origin: .zero, size: size))
-      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.88).cgColor)
-      cg.setLineWidth(4.0)
-      cg.stroke(CGRect(x: 2, y: 2, width: 60, height: 60))
+      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.54).cgColor)
+      cg.setLineWidth(1.8)
+      cg.stroke(CGRect(x: 1, y: 1, width: 62, height: 62))
 
-      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.24).cgColor)
-      cg.setLineWidth(1.2)
-      cg.move(to: CGPoint(x: 32, y: 2))
-      cg.addLine(to: CGPoint(x: 32, y: 62))
-      cg.move(to: CGPoint(x: 2, y: 32))
-      cg.addLine(to: CGPoint(x: 62, y: 32))
+      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.16).cgColor)
+      cg.setLineWidth(1.0)
+      cg.move(to: CGPoint(x: 32, y: 1))
+      cg.addLine(to: CGPoint(x: 32, y: 63))
+      cg.move(to: CGPoint(x: 1, y: 32))
+      cg.addLine(to: CGPoint(x: 63, y: 32))
       cg.strokePath()
     }
   }

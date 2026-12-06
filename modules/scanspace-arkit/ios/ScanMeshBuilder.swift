@@ -36,16 +36,13 @@ private struct WallSegment2D {
 
 final class ScanMeshBuilder {
   private var keyframes: [CapturedDepthKeyframe] = []
-  private let maxKeyframes = 12
+  private let maxKeyframes = 18
 
   func reset() {
     keyframes.removeAll()
   }
 
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
-    if keyframes.count >= maxKeyframes {
-      return false
-    }
     if keyframes.isEmpty {
       return true
     }
@@ -61,21 +58,76 @@ final class ScanMeshBuilder {
     )
     let fLen = simd_length(rawFwd)
     let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
-    let cos20 = cos(Float(20.0 * .pi / 180.0))
+    let cos15 = cos(Float(15.0 * .pi / 180.0))
 
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
       let dot = simd_dot(camFwd, kf.cameraFwd)
-      if dist < 0.48 && dot > cos20 {
-        return false
+      if dist < 0.38 && dot > cos15 {
+        return kf.medianRelError > 0.09
       }
     }
-    return true
+    return keyframes.count < maxKeyframes
   }
 
   func addKeyframe(_ kf: CapturedDepthKeyframe) {
+    let cos15 = cos(Float(15.0 * .pi / 180.0))
+    for i in 0..<keyframes.count {
+      let ex = keyframes[i]
+      let dist = simd_distance(kf.cameraPos, ex.cameraPos)
+      let dot = simd_dot(kf.cameraFwd, ex.cameraFwd)
+      if dist < 0.38 && dot > cos15 {
+        if kf.medianRelError < ex.medianRelError * 0.85 {
+          keyframes[i] = kf
+        }
+        return
+      }
+    }
     guard keyframes.count < maxKeyframes else { return }
     keyframes.append(kf)
+  }
+
+  private static func smoothKeyframeGrid(
+    _ kf: CapturedDepthKeyframe
+  ) -> (points: [SIMD3<Float>], depths: [Float]) {
+    let cols = kf.gridCols
+    let rows = kf.gridRows
+    let count = cols * rows
+    guard count > 0, kf.depths.count == count, kf.worldPoints.count == count else {
+      return (kf.worldPoints, kf.depths)
+    }
+
+    var outPoints = kf.worldPoints
+    var outDepths = kf.depths
+
+    for r in 0..<rows {
+      for c in 0..<cols {
+        let idx = r * cols + c
+        let z = kf.depths[idx]
+        guard z >= 0.42 && z <= 5.2 else { continue }
+        var accZ: Float = z * 2.0
+        var wSum: Float = 2.0
+        for dr in -1...1 {
+          let nr = r + dr
+          guard nr >= 0 && nr < rows else { continue }
+          for dc in -1...1 {
+            if dr == 0 && dc == 0 { continue }
+            let nc = c + dc
+            guard nc >= 0 && nc < cols else { continue }
+            let nz = kf.depths[nr * cols + nc]
+            if nz >= 0.42 && nz <= 5.2 && abs(nz - z) <= 0.16 * z {
+              accZ += nz
+              wSum += 1.0
+            }
+          }
+        }
+        let smoothZ = accZ / wSum
+        outDepths[idx] = smoothZ
+        outPoints[idx] = kf.cameraPos + (kf.worldPoints[idx] - kf.cameraPos) * (smoothZ / z)
+      }
+    }
+
+    return (outPoints, outDepths)
   }
 
   /// Assumes `inputBuf` (kCVPixelFormatType_32BGRA) is already locked `.readOnly`.
@@ -180,18 +232,21 @@ final class ScanMeshBuilder {
     guard !walls.isEmpty else { return nil }
 
     let maxWallY = floorY + Float(ceilingHeight) + 0.15
+    let smoothedGrids = keyframes.map { Self.smoothKeyframeGrid($0) }
 
     // Step A: Per-wall dominant base paint RGB & luma (median over wall-plane pixels)
     var wallRSamples = [[Float]](repeating: [], count: walls.count)
     var wallGSamples = [[Float]](repeating: [], count: walls.count)
     var wallBSamples = [[Float]](repeating: [], count: walls.count)
 
-    for kf in keyframes {
-      let count = kf.depths.count
+    for (kIdx, kf) in keyframes.enumerated() {
+      let sPoints = smoothedGrids[kIdx].points
+      let sDepths = smoothedGrids[kIdx].depths
+      let count = sDepths.count
       for i in 0..<count {
-        let z = kf.depths[i]
+        let z = sDepths[i]
         guard z >= 0.42 && z <= 5.2 else { continue }
-        let p = kf.worldPoints[i]
+        let p = sPoints[i]
         let n = kf.worldNormals[i]
         guard p.y >= floorY + 0.35 && p.y <= floorY + Float(ceilingHeight) - 0.08 else { continue }
         guard abs(n.y) < 0.48 else { continue }
@@ -199,7 +254,7 @@ final class ScanMeshBuilder {
         let p2 = SIMD2<Float>(p.x, p.z)
 
         var bestWall = -1
-        var bestAbsDist: Float = 0.14
+        var bestAbsDist: Float = 0.16
         for wIdx in 0..<walls.count {
           let wall = walls[wIdx]
           guard simd_dot(n2, wall.inwardNormal) > 0.35 else { continue }
@@ -246,18 +301,20 @@ final class ScanMeshBuilder {
     }
 
     // Step B: Voxel-based multi-view overlap winner table
-    let overlapVoxel: Float = 0.06
+    let overlapVoxel: Float = 0.08
     var voxelBest: [OverlapVoxelKey: (kfIdx: Int, score: Float)] = [:]
     var perKfScores: [[Float]] = []
     perKfScores.reserveCapacity(keyframes.count)
 
     for (kIdx, kf) in keyframes.enumerated() {
-      let count = kf.depths.count
+      let sPoints = smoothedGrids[kIdx].points
+      let sDepths = smoothedGrids[kIdx].depths
+      let count = sDepths.count
       var scores = [Float](repeating: 0, count: count)
       for i in 0..<count {
-        let z = kf.depths[i]
+        let z = sDepths[i]
         guard z >= 0.42 && z <= 5.2 else { continue }
-        let p = kf.worldPoints[i]
+        let p = sPoints[i]
         let n = kf.worldNormals[i]
         let dirVec = kf.cameraPos - p
         let dLen = simd_length(dirVec)
@@ -296,30 +353,32 @@ final class ScanMeshBuilder {
     for (kIdx, kf) in keyframes.enumerated() {
       let cols = kf.gridCols
       let rows = kf.gridRows
+      let sDepths = smoothedGrids[kIdx].depths
+      let sPoints = smoothedGrids[kIdx].points
       let count = cols * rows
-      guard count > 0, kf.depths.count == count, kf.worldPoints.count == count else { continue }
+      guard count > 0, sDepths.count == count, sPoints.count == count else { continue }
 
-      var snappedPos = kf.worldPoints
+      var snappedPos = sPoints
       var rawMask = [Float](repeating: 0, count: count)
       var vertWallIdx = [Int](repeating: -1, count: count)
       var vertLuma = [Float](repeating: 0.85, count: count)
 
       for i in 0..<count {
-        let z = kf.depths[i]
+        let z = sDepths[i]
         guard z >= 0.42 && z <= 5.2 else { continue }
         var p = snappedPos[i]
         let n = kf.worldNormals[i]
-        guard p.y >= floorY + 0.06 && p.y <= maxWallY, abs(n.y) < 0.48 else { continue }
+        guard p.y >= floorY + 0.01 && p.y <= maxWallY, abs(n.y) < 0.48 else { continue }
 
         let p2 = SIMD2<Float>(p.x, p.z)
         let n2 = SIMD2<Float>(n.x, n.z)
         var bestWall = -1
         var bestSignedDist: Float = 0
-        var bestAbsDist: Float = 0.11
+        var bestAbsDist: Float = 0.16
 
         for wIdx in 0..<walls.count {
           let wall = walls[wIdx]
-          guard simd_dot(n2, wall.inwardNormal) > 0.45 else { continue }
+          guard simd_dot(n2, wall.inwardNormal) > 0.40 else { continue }
           let rel = p2 - wall.a
           let proj = simd_dot(rel, wall.dir)
           guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
@@ -334,15 +393,10 @@ final class ScanMeshBuilder {
 
         if bestWall >= 0 {
           let wall = walls[bestWall]
-          if bestAbsDist <= 0.09 {
-            p.x -= wall.inwardNormal.x * bestSignedDist * 0.65
-            p.z -= wall.inwardNormal.y * bestSignedDist * 0.65
-            snappedPos[i] = p
-          }
           vertWallIdx[i] = bestWall
           vertLuma[i] = wallBaseLuma[bestWall]
 
-          let planeFactor = Self.smoothFalloff(bestAbsDist, fullBelow: 0.04, zeroAbove: 0.11)
+          let planeFactor = Self.smoothFalloff(bestAbsDist, fullBelow: 0.07, zeroAbove: 0.16)
           let rgb = kf.rgbGrid[i]
           let baseRGB = wallBaseRGB[bestWall]
           let rgbSum = max(0.05, rgb.x + rgb.y + rgb.z)
@@ -350,7 +404,15 @@ final class ScanMeshBuilder {
           let chromaDist = simd_length((rgb / rgbSum) - (baseRGB / baseSum))
           let chromaFactor = Self.smoothFalloff(chromaDist, fullBelow: 0.055, zeroAbove: 0.14)
           let lumaFactor = Self.smoothFalloff(abs(Self.luma(rgb) - wallBaseLuma[bestWall]), fullBelow: 0.16, zeroAbove: 0.42)
-          rawMask[i] = planeFactor * chromaFactor * lumaFactor
+          let maskVal = planeFactor * chromaFactor * lumaFactor
+          rawMask[i] = maskVal
+
+          // Flatten gently ONLY paintable wall surface vertices (never curtains or wall art)
+          if maskVal > 0.45 {
+            p.x -= wall.inwardNormal.x * bestSignedDist * 0.35
+            p.z -= wall.inwardNormal.y * bestSignedDist * 0.35
+            snappedPos[i] = p
+          }
         }
       }
 
@@ -362,7 +424,7 @@ final class ScanMeshBuilder {
           for c in 0..<cols {
             let idx = r * cols + c
             let wIdx = vertWallIdx[idx]
-            let z = kf.depths[idx]
+            let z = sDepths[idx]
             guard wIdx >= 0, z >= 0.42 else { continue }
             var acc: Float = smoothedMask[idx] * 2.0
             var wSum: Float = 2.0
@@ -374,8 +436,8 @@ final class ScanMeshBuilder {
                 let nc = c + dc
                 guard nc >= 0 && nc < cols else { continue }
                 let nIdx = nr * cols + nc
-                let nz = kf.depths[nIdx]
-                if nz >= 0.42 && vertWallIdx[nIdx] == wIdx && abs(z - nz) < 0.12 {
+                let nz = sDepths[nIdx]
+                if nz >= 0.42 && vertWallIdx[nIdx] == wIdx && abs(z - nz) < 0.14 {
                   acc += smoothedMask[nIdx]
                   wSum += 1.0
                 }
@@ -387,47 +449,47 @@ final class ScanMeshBuilder {
         smoothedMask = nextMask
       }
 
-      // Emit valid, non-stretched, non-floor, overlap-winner triangles
+      // Emit valid, continuous, non-floor, overlap-stitched triangles
       let scores = perKfScores[kIdx]
       var rawIndices: [Int] = []
       rawIndices.reserveCapacity((rows - 1) * (cols - 1) * 6)
 
       func tryEmitTriangle(_ i0: Int, _ i1: Int, _ i2: Int) {
-        let z0 = kf.depths[i0], z1 = kf.depths[i1], z2 = kf.depths[i2]
+        let z0 = sDepths[i0], z1 = sDepths[i1], z2 = sDepths[i2]
         guard z0 >= 0.42 && z0 <= 5.2 && z1 >= 0.42 && z1 <= 5.2 && z2 >= 0.42 && z2 <= 5.2 else {
           return
         }
         let avgZ = (z0 + z1 + z2) / 3.0
         let minZVal = min(z0, min(z1, z2))
         let maxZVal = max(z0, max(z1, z2))
-        guard (maxZVal - minZVal) <= avgZ * 0.10 else { return }
+        guard (maxZVal - minZVal) <= avgZ * 0.22 else { return }
 
         let p0 = snappedPos[i0], p1 = snappedPos[i1], p2 = snappedPos[i2]
-        let maxEdge = max(0.14, avgZ * 0.09)
+        let maxEdge = max(0.24, avgZ * 0.16)
         guard simd_distance(p0, p1) <= maxEdge,
               simd_distance(p1, p2) <= maxEdge,
               simd_distance(p2, p0) <= maxEdge else {
           return
         }
 
-        // Suppress raw noisy floor triangles so our seamless 1K PBR floor shows underneath
-        let floorThreshold = floorY + 0.11
+        // Suppress strictly horizontal raw floor triangles so our 1K PBR floor shows underneath
+        let floorThreshold = floorY + 0.08
         if p0.y <= floorThreshold && p1.y <= floorThreshold && p2.y <= floorThreshold &&
-           kf.worldNormals[i0].y > 0.68 && kf.worldNormals[i1].y > 0.68 && kf.worldNormals[i2].y > 0.68 {
+           kf.worldNormals[i0].y > 0.78 && kf.worldNormals[i1].y > 0.78 && kf.worldNormals[i2].y > 0.78 {
           return
         }
 
         // Overlap culling across keyframes
         var passesOverlap = false
         for vi in [i0, i1, i2] {
-          let origP = kf.worldPoints[vi]
+          let origP = sPoints[vi]
           let key = OverlapVoxelKey(
             vx: Int32(floor(origP.x / overlapVoxel)),
             vy: Int32(floor(origP.y / overlapVoxel)),
             vz: Int32(floor(origP.z / overlapVoxel))
           )
           let bestS = voxelBest[key]?.score ?? scores[vi]
-          if scores[vi] >= bestS * 0.84 {
+          if scores[vi] >= bestS * 0.70 {
             passesOverlap = true
             break
           }

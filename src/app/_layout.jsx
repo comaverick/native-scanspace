@@ -62,10 +62,16 @@ function RootNavigator() {
           backgroundColor: colors.background
         }
       }} />
-        <Stack.Screen name="scanspace/scanner" />
+        <Stack.Screen name="scanspace/scanner" options={{
+        gestureEnabled: false
+      }} />
         <Stack.Screen name="scanspace/review" />
-        <Stack.Screen name="scanspace/editor" />
-        <Stack.Screen name="scanspace/scan-result" />
+        <Stack.Screen name="scanspace/editor" options={{
+        gestureEnabled: false
+      }} />
+        <Stack.Screen name="scanspace/scan-result" options={{
+        gestureEnabled: false
+      }} />
       </Stack>
       <CartModal />
     </ThemeProvider>;

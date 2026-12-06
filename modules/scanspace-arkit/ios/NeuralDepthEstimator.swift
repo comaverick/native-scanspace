@@ -22,6 +22,8 @@ struct DepthFramePacket {
 }
 
 final class NeuralDepthEstimator {
+  static let shared = NeuralDepthEstimator()
+  static let preloadQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth.preload", qos: .utility)
   static let modelWidth = 518
   static let modelHeight = 392
 
@@ -544,7 +546,7 @@ final class NeuralDepthEstimator {
     guard !samples.isEmpty else { return nil }
 
     var capturedKeyframe: CapturedDepthKeyframe? = nil
-    if packet.captureKeyframe && cal.medianRelError < 0.13,
+    if packet.captureKeyframe && cal.medianRelError < 0.18,
        let cropped = ScanMeshBuilder.encodeCroppedJPEG(
          inputBuf: inputBuf,
          padX: packet.padX,
@@ -688,7 +690,7 @@ final class NeuralDepthEstimator {
   // MARK: - RANSAC + OLS Inverse-Depth Calibration (1/Z = a*d + b)
 
   private static func calibrateInverseDepth(_ pairs: [(d: Float, invZ: Float)]) -> (a: Float, b: Float, inlierCount: Int, medianRelError: Float)? {
-    guard pairs.count >= 10 else { return nil }
+    guard pairs.count >= 8 else { return nil }
 
     var minD = Float.greatestFiniteMagnitude
     var maxD = -Float.greatestFiniteMagnitude
@@ -728,7 +730,7 @@ final class NeuralDepthEstimator {
         guard predInvZ > 0.12 else { continue }
         let predZ = 1.0 / predInvZ
         let trueZ = 1.0 / p.invZ
-        if abs(predZ - trueZ) / trueZ < 0.15 {
+        if abs(predZ - trueZ) / trueZ < 0.20 {
           inliers.append(idx)
         }
       }
@@ -737,7 +739,7 @@ final class NeuralDepthEstimator {
       }
     }
 
-    guard bestInliers.count >= 8 else { return nil }
+    guard bestInliers.count >= 6 else { return nil }
 
     // OLS refinement on RANSAC inliers
     var sumD: Double = 0
@@ -772,17 +774,17 @@ final class NeuralDepthEstimator {
       let predZ = 1.0 / predInvZ
       let trueZ = 1.0 / p.invZ
       let rel = abs(predZ - trueZ) / trueZ
-      if rel < 0.15 {
+      if rel < 0.20 {
         finalInliers += 1
         relErrors.append(rel)
       }
     }
 
     let inlierRatio = Float(finalInliers) / Float(n)
-    guard finalInliers >= 8, inlierRatio >= 0.45, !relErrors.isEmpty else { return nil }
+    guard finalInliers >= 6, inlierRatio >= 0.35, !relErrors.isEmpty else { return nil }
     relErrors.sort()
     let medianErr = relErrors[relErrors.count / 2]
-    guard medianErr < 0.15 else { return nil }
+    guard medianErr < 0.20 else { return nil }
 
     return (a: a, b: b, inlierCount: finalInliers, medianRelError: medianErr)
   }

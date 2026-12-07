@@ -645,7 +645,7 @@ export function RoomViewport3D({
     }
     const showPaintVal = before ? 0.0 : 1.0;
     const replaceFloorVal = floorCustomized ? 1.0 : 0.0;
-    const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.22);
+    const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.05);
     for (const mat of scanShaderMatsRef.current) {
       if (mat.uniforms?.uShowPaint) {
         mat.uniforms.uShowPaint.value = showPaintVal;
@@ -952,7 +952,7 @@ export function RoomViewport3D({
 
     // 4. Realistic photo-textured RGB-D scan mesh OR surfel fallback
     if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
-      const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.22);
+      const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.05);
       const {
         group,
         materials

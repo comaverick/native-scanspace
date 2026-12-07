@@ -56,7 +56,7 @@ private struct WallSegment2D {
   let inwardNormal: SIMD2<Float>
 }
 
-private struct ProjectedPoint {
+struct ProjectedPoint {
   let zCam: Float
   let mx: Float
   let my: Float
@@ -279,7 +279,7 @@ final class ScanMeshBuilder {
   }
 
   /// Exact world -> sensor -> model -> texture UV projection matching NeuralDepthEstimator.
-  private static func projectWorldPoint(
+  static func projectWorldPoint(
     _ p: SIMD3<Float>,
     into kf: CapturedDepthKeyframe
   ) -> ProjectedPoint? {
@@ -400,7 +400,7 @@ final class ScanMeshBuilder {
     return nz
   }
 
-  private static func sampleKeyframeRGB(
+  static func sampleKeyframeRGB(
     kf: CapturedDepthKeyframe,
     fxGrid: Float,
     fyGrid: Float
@@ -979,7 +979,19 @@ final class ScanMeshBuilder {
       maxWallY: maxWallY
     )
 
-    // Step 1: Try Unified Volumetric TSDF Fusion + Surface Nets + Projective Texturing
+    // Step 1: Primary — 100% watertight, crisp photo-baked architectural room
+    if let bakedResult = ArchitecturalPhotoBaker.buildAndSave(
+      alignedInputs: alignedInputs,
+      polygon: polygon,
+      floorY: floorY,
+      ceilingHeight: ceilingHeight,
+      minX: minX,
+      minZ: minZ
+    ) {
+      return bakedResult
+    }
+
+    // Step 2: Fallback — Unified Volumetric TSDF Fusion + Surface Nets
     if let fusedMesh = TSDFSurfaceReconstructor.reconstruct(
       inputs: alignedInputs,
       polygon: polygon,

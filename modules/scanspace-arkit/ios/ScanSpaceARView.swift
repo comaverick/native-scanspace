@@ -1148,12 +1148,41 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         let snap = self.reconstructor.reconstruct(cameraTransform: camTransform)
         let minX = snap.polygon.map(\.x).min() ?? 0
         let minZ = snap.polygon.map(\.y).min() ?? 0
-        let valid = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
+
+        var roundedPts: [SIMD2<Float>] = []
+        var roundedInferred: [Bool] = []
+        for (idx, pt) in snap.polygon.enumerated() {
+          let sx = Float(round((pt.x - minX) * 100) / 100)
+          let sz = Float(round((pt.y - minZ) * 100) / 100)
+          let candidate = SIMD2<Float>(sx, sz)
+          let inf = idx < snap.wallsInferred.count ? snap.wallsInferred[idx] : false
+          if let last = roundedPts.last, simd_distance(last, candidate) < 0.22 {
+            continue
+          }
+          roundedPts.append(candidate)
+          roundedInferred.append(inf)
+        }
+        while roundedPts.count > 3,
+              let first = roundedPts.first,
+              let last = roundedPts.last,
+              simd_distance(first, last) < 0.22 {
+          roundedPts.removeLast()
+          roundedInferred.removeLast()
+        }
+
+        let finalArea = RoomReconstructor.polygonArea(roundedPts)
+        let valid = (roundedPts.count >= 3 && roundedPts.count <= 32 && finalArea >= 1.0 && snap.areaSqm >= 1.0)
+        let worldRoundedPoly = roundedPts.map { SIMD2<Float>($0.x + minX, $0.y + minZ) }
         let capturedMesh = valid
           ? self.reconstructor.exportCapturedMesh(snapshot: snap, minX: minX, minZ: minZ, maxCount: 1400)
           : []
         let scanMeshManifest = valid
-          ? self.reconstructor.exportTexturedScanMesh(snapshot: snap, minX: minX, minZ: minZ)
+          ? self.reconstructor.exportTexturedScanMesh(
+              snapshot: snap,
+              minX: minX,
+              minZ: minZ,
+              polygonOverride: worldRoundedPoly
+            )
           : nil
 
         DispatchQueue.main.async { [weak self] in
@@ -1169,30 +1198,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             return
           }
 
-          var roundedPts: [SIMD2<Float>] = []
-          var roundedInferred: [Bool] = []
-
-          for (idx, pt) in snap.polygon.enumerated() {
-            let sx = Float(round((pt.x - minX) * 100) / 100)
-            let sz = Float(round((pt.y - minZ) * 100) / 100)
-            let candidate = SIMD2<Float>(sx, sz)
-            let inf = idx < snap.wallsInferred.count ? snap.wallsInferred[idx] : false
-            if let last = roundedPts.last, simd_distance(last, candidate) < 0.22 {
-              continue
-            }
-            roundedPts.append(candidate)
-            roundedInferred.append(inf)
-          }
-          while roundedPts.count > 3,
-                let first = roundedPts.first,
-                let last = roundedPts.last,
-                simd_distance(first, last) < 0.22 {
-            roundedPts.removeLast()
-            roundedInferred.removeLast()
-          }
-
-          let finalArea = RoomReconstructor.polygonArea(roundedPts)
-          guard roundedPts.count >= 3 && roundedPts.count <= 32 && finalArea >= 1.0 else {
+          guard valid else {
             self.onError(["message": "Room outline too small or incomplete. Sweep a bit wider across the room before finishing."])
             return
           }

@@ -28,10 +28,10 @@ final class NeuralDepthEstimator {
   static let preloadQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth.preload", qos: .utility)
   static let modelWidth = 518
   static let modelHeight = 392
-  static let highResPortraitWidth = 480
-  static let highResPortraitHeight = 640
-  static let highResLandscapeWidth = 640
-  static let highResLandscapeHeight = 480
+  static let highResPortraitWidth = 720
+  static let highResPortraitHeight = 960
+  static let highResLandscapeWidth = 960
+  static let highResLandscapeHeight = 720
 
   private let lock = NSLock()
   private var model: MLModel?
@@ -612,7 +612,7 @@ final class NeuralDepthEstimator {
       if packet.hasHighResKeyframe,
          let hiBuf = packet.highResIsPortrait ? hiPortraitBuf : hiLandscapeBuf {
         CVPixelBufferLockBaseAddress(hiBuf, .readOnly)
-        if let hiRes = ScanMeshBuilder.encodeFullJPEG(pixelBuf: hiBuf, quality: 0.84) {
+        if let hiRes = ScanMeshBuilder.encodeFullJPEG(pixelBuf: hiBuf, quality: 0.85) {
           encodedJPEG = (data: hiRes.data, width: hiRes.width, height: hiRes.height, uvIsUnpadded: true, cropX0: 0)
         }
         CVPixelBufferUnlockBaseAddress(hiBuf, .readOnly)

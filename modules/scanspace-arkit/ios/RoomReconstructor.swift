@@ -434,10 +434,11 @@ final class RoomReconstructor {
   func exportTexturedScanMesh(
     snapshot: ReconstructedRoomSnapshot,
     minX: Float,
-    minZ: Float
+    minZ: Float,
+    polygonOverride: [SIMD2<Float>]? = nil
   ) -> [String: Any]? {
     return scanMeshBuilder.buildAndSaveScanMesh(
-      polygon: snapshot.polygon,
+      polygon: polygonOverride ?? snapshot.polygon,
       floorY: snapshot.floorY,
       ceilingHeight: snapshot.ceilingHeight,
       minX: minX,

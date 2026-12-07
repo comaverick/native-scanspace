@@ -339,6 +339,7 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     });
     materials.push(mat);
     const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = 0;
     mesh.userData = {
       isScanKeyframe: true,
       wallIndices: chunk.wallIndices
@@ -723,6 +724,9 @@ export function RoomViewport3D({
       }
       const floorMesh = new THREE.Mesh(floorGeo, floorMat);
       floorMesh.rotation.x = -Math.PI / 2;
+      if (showingTexturedScan && floorCustomized) {
+        floorMesh.renderOrder = 1;
+      }
       floorMesh.userData = {
         selectId: 'floor'
       };
@@ -779,15 +783,15 @@ export function RoomViewport3D({
           color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(0.86),
           roughness: 0.96,
           metalness: 0,
-          polygonOffset: true,
-          polygonOffsetFactor: 2,
-          polygonOffsetUnits: 2
+          depthWrite: false
         });
         const backFloor = new THREE.Mesh(floorGeo, backFloorMat);
         backFloor.rotation.x = -Math.PI / 2;
-        backFloor.position.y = -0.045;
+        backFloor.position.y = 0;
+        backFloor.renderOrder = -10;
         backFloor.userData = {
-          selectId: 'floor'
+          selectId: 'floor',
+          isBackingShell: true
         };
         roomGroup.add(backFloor);
       }
@@ -797,9 +801,6 @@ export function RoomViewport3D({
       room.walls.forEach(wall => {
         const dx = wall.end.x - wall.start.x;
         const dz = wall.end.z - wall.start.z;
-        const len = Math.hypot(dx, dz) || 1;
-        const inNx = -dz / len * polySign;
-        const inNz = dx / len * polySign;
         const angle = -Math.atan2(dz, dx);
 
         const backWallGeo = buildWallGeometry(wall, flip);
@@ -808,15 +809,15 @@ export function RoomViewport3D({
           roughness: 0.96,
           metalness: 0,
           side: THREE.FrontSide,
-          polygonOffset: true,
-          polygonOffsetFactor: 2,
-          polygonOffsetUnits: 2
+          depthWrite: false
         });
         const backWall = new THREE.Mesh(backWallGeo, backWallMat);
-        backWall.position.set(wall.start.x - inNx * 0.06, 0, wall.start.z - inNz * 0.06);
+        backWall.position.set(wall.start.x, 0, wall.start.z);
         backWall.rotation.set(0, angle, 0);
+        backWall.renderOrder = -10;
         backWall.userData = {
-          selectId: wall.id
+          selectId: wall.id,
+          isBackingShell: true
         };
         roomGroup.add(backWall);
       });
@@ -835,10 +836,15 @@ export function RoomViewport3D({
         const backCeil = new THREE.Mesh(backCeilGeo, new THREE.MeshStandardMaterial({
           color: new THREE.Color(room.ceilingMaterial.color || '#eae6df').multiplyScalar(0.92),
           roughness: 0.96,
-          metalness: 0
+          metalness: 0,
+          depthWrite: false
         }));
         backCeil.rotation.x = -Math.PI / 2;
-        backCeil.position.y = room.ceilingHeight + 0.06;
+        backCeil.position.y = room.ceilingHeight;
+        backCeil.renderOrder = -10;
+        backCeil.userData = {
+          isBackingShell: true
+        };
         roomGroup.add(backCeil);
       }
     } else {
@@ -922,6 +928,7 @@ export function RoomViewport3D({
         return;
       }
       const furniture = buildFurnitureGroup(item, selected === item.id);
+      furniture.renderOrder = 1;
       roomGroup.add(furniture);
     });
 
@@ -1107,6 +1114,7 @@ export function RoomViewport3D({
     raycaster.setFromCamera(ndc, cam);
     const hits = raycaster.intersectObjects(group.children, true);
     for (const hit of hits) {
+      if (hit.object.userData?.isBackingShell) continue;
       if (hit.object.userData?.isScanKeyframe && hit.face && hit.object.userData?.wallIndices) {
         const wIdx = Math.round(hit.object.userData.wallIndices[hit.face.a] ?? -1);
         if (wIdx >= 0 && wIdx < room.walls.length) {
@@ -1117,6 +1125,11 @@ export function RoomViewport3D({
         }
         continue;
       }
+      const id = hit.object.userData?.selectId;
+      if (id) return id;
+    }
+    for (const hit of hits) {
+      if (!hit.object.userData?.isBackingShell) continue;
       const id = hit.object.userData?.selectId;
       if (id) return id;
     }

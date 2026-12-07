@@ -18,12 +18,12 @@ struct AlignedKeyframeInput {
 }
 
 final class TSDFSurfaceReconstructor {
-  private static let voxelSize: Float = 0.045
-  private static let truncPos: Float = 0.14
-  private static let truncNeg: Float = 0.11
+  private static let voxelSize: Float = 0.06
+  private static let truncPos: Float = 0.24
+  private static let truncNeg: Float = 0.20
   private static let blockDim: Int32 = 8
   private static let blockVoxels: Int = 512
-  private static let maxBlocks: Int = 2800
+  private static let maxBlocks: Int = 4500
 
   private struct BlockKey: Hashable {
     let bx: Int32
@@ -201,7 +201,7 @@ final class TSDFSurfaceReconstructor {
     blocks.reserveCapacity(1024)
 
     // Step A: Sparse active block allocation around valid surface observations
-    let rayOffsets: [Float] = [-0.12, -0.06, 0.0, 0.05, 0.10]
+    let rayOffsets: [Float] = [-0.20, -0.10, 0.0, 0.11, 0.22]
     for input in inputs {
       let kf = input.kf
       let count = input.depths.count
@@ -235,18 +235,20 @@ final class TSDFSurfaceReconstructor {
           let lx = Int(gx & 7)
           let ly = Int(gy & 7)
           let lz = Int(gz & 7)
-          let dxList: [Int32] = lx == 0 ? [-1, 0] : (lx == 7 ? [0, 1] : [0])
-          let dyList: [Int32] = ly == 0 ? [-1, 0] : (ly == 7 ? [0, 1] : [0])
-          let dzList: [Int32] = lz == 0 ? [-1, 0] : (lz == 7 ? [0, 1] : [0])
-          if dxList.count > 1 || dyList.count > 1 || dzList.count > 1 {
-            for ox in dxList {
-              for oy in dyList {
-                for oz in dzList {
-                  if ox == 0 && oy == 0 && oz == 0 { continue }
-                  allocateBlockIfRoom(BlockKey(bx: bx + ox, by: by + oy, bz: bz + oz), in: &blocks)
-                }
-              }
-            }
+          if lx == 0 {
+            allocateBlockIfRoom(BlockKey(bx: bx - 1, by: by, bz: bz), in: &blocks)
+          } else if lx == 7 {
+            allocateBlockIfRoom(BlockKey(bx: bx + 1, by: by, bz: bz), in: &blocks)
+          }
+          if ly == 0 {
+            allocateBlockIfRoom(BlockKey(bx: bx, by: by - 1, bz: bz), in: &blocks)
+          } else if ly == 7 {
+            allocateBlockIfRoom(BlockKey(bx: bx, by: by + 1, bz: bz), in: &blocks)
+          }
+          if lz == 0 {
+            allocateBlockIfRoom(BlockKey(bx: bx, by: by, bz: bz - 1), in: &blocks)
+          } else if lz == 7 {
+            allocateBlockIfRoom(BlockKey(bx: bx, by: by, bz: bz + 1), in: &blocks)
           }
         }
         if blocks.count >= maxBlocks { break }
@@ -299,8 +301,8 @@ final class TSDFSurfaceReconstructor {
         let pCamCenter = kf.invCameraTransform * SIMD4<Float>(bcX, bcY, bcZ, 1.0)
         let zCamCenter = -pCamCenter.z
         if zCamCenter < 0.15 || zCamCenter > 5.7 ||
-           abs(pCamCenter.x) > zCamCenter * 1.25 + 0.50 ||
-           abs(pCamCenter.y) > zCamCenter * 1.25 + 0.50 {
+           abs(pCamCenter.x) > zCamCenter * 1.30 + 0.60 ||
+           abs(pCamCenter.y) > zCamCenter * 1.30 + 0.60 {
           continue
         }
 
@@ -341,56 +343,83 @@ final class TSDFSurfaceReconstructor {
 
               let fxGrid = ((mx - xMin) / spanX) * Float(cols) - 0.5
               let fyGrid = ((my - yMin) / spanY) * Float(rows) - 0.5
-              guard fxGrid >= 0.0 && fxGrid < Float(cols - 1) &&
-                    fyGrid >= 0.0 && fyGrid < Float(rows - 1) else {
+              guard fxGrid >= -0.49 && fxGrid <= Float(cols - 1) + 0.49 &&
+                    fyGrid >= -0.49 && fyGrid <= Float(rows - 1) + 0.49 else {
                 continue
               }
+
+              let zObs: Float
+              let nRaw: SIMD3<Float>
+              let rgbObs: SIMD3<Float>
 
               let c0 = Int(floor(fxGrid))
               let r0 = Int(floor(fyGrid))
               let c1 = c0 + 1
               let r1 = r0 + 1
-              let tx = fxGrid - Float(c0)
-              let ty = fyGrid - Float(r0)
 
-              let i00 = r0 * cols + c0
-              let i10 = r0 * cols + c1
-              let i01 = r1 * cols + c0
-              let i11 = r1 * cols + c1
+              var usedBilinear = false
+              var tmpZ: Float = 0
+              var tmpN = SIMD3<Float>(0, 1, 0)
+              var tmpRGB = SIMD3<Float>(0.8, 0.8, 0.8)
 
-              guard input.validMask[i00], input.validMask[i10],
-                    input.validMask[i01], input.validMask[i11] else {
-                continue
+              if c0 >= 0 && r0 >= 0 && c1 < cols && r1 < rows {
+                let tx = fxGrid - Float(c0)
+                let ty = fyGrid - Float(r0)
+                let i00 = r0 * cols + c0
+                let i10 = r0 * cols + c1
+                let i01 = r1 * cols + c0
+                let i11 = r1 * cols + c1
+
+                if input.validMask[i00], input.validMask[i10],
+                   input.validMask[i01], input.validMask[i11] {
+                  let z00 = input.depths[i00]
+                  let z10 = input.depths[i10]
+                  let z01 = input.depths[i01]
+                  let z11 = input.depths[i11]
+                  if z00 >= 0.40 && z00 <= 5.2 &&
+                     z10 >= 0.40 && z10 <= 5.2 &&
+                     z01 >= 0.40 && z01 <= 5.2 &&
+                     z11 >= 0.40 && z11 <= 5.2 {
+                    let minZ4 = min(min(z00, z10), min(z01, z11))
+                    let maxZ4 = max(max(z00, z10), max(z01, z11))
+                    if (maxZ4 - minZ4) <= 0.14 * minZ4 {
+                      let w00 = (1.0 - tx) * (1.0 - ty)
+                      let w10 = tx * (1.0 - ty)
+                      let w01 = (1.0 - tx) * ty
+                      let w11 = tx * ty
+                      tmpZ = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11
+                      tmpN = kf.worldNormals[i00] * w00 +
+                             kf.worldNormals[i10] * w10 +
+                             kf.worldNormals[i01] * w01 +
+                             kf.worldNormals[i11] * w11
+                      tmpRGB = kf.rgbGrid[i00] * w00 +
+                               kf.rgbGrid[i10] * w10 +
+                               kf.rgbGrid[i01] * w01 +
+                               kf.rgbGrid[i11] * w11
+                      usedBilinear = true
+                    }
+                  }
+                }
               }
 
-              let z00 = input.depths[i00]
-              let z10 = input.depths[i10]
-              let z01 = input.depths[i01]
-              let z11 = input.depths[i11]
-              guard z00 >= 0.40 && z00 <= 5.2 &&
-                    z10 >= 0.40 && z10 <= 5.2 &&
-                    z01 >= 0.40 && z01 <= 5.2 &&
-                    z11 >= 0.40 && z11 <= 5.2 else {
-                continue
+              if usedBilinear {
+                zObs = tmpZ
+                nRaw = tmpN
+                rgbObs = tmpRGB
+              } else {
+                let nc = max(0, min(cols - 1, Int(round(fxGrid))))
+                let nr = max(0, min(rows - 1, Int(round(fyGrid))))
+                let nIdx = nr * cols + nc
+                let nz = input.depths[nIdx]
+                guard input.validMask[nIdx] && nz >= 0.40 && nz <= 5.2 else { continue }
+                zObs = nz
+                nRaw = kf.worldNormals[nIdx]
+                rgbObs = kf.rgbGrid[nIdx]
               }
 
-              let minZ4 = min(min(z00, z10), min(z01, z11))
-              let maxZ4 = max(max(z00, z10), max(z01, z11))
-              guard (maxZ4 - minZ4) <= 0.07 * minZ4 else { continue }
-
-              let w00 = (1.0 - tx) * (1.0 - ty)
-              let w10 = tx * (1.0 - ty)
-              let w01 = (1.0 - tx) * ty
-              let w11 = tx * ty
-
-              let zObs = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11
               let sdf = zObs - zCam
-              guard sdf >= -truncNeg else { continue }
+              guard sdf >= -truncNeg && sdf <= truncPos else { continue }
 
-              let nRaw = kf.worldNormals[i00] * w00 +
-                         kf.worldNormals[i10] * w10 +
-                         kf.worldNormals[i01] * w01 +
-                         kf.worldNormals[i11] * w11
               let nLen = simd_length(nRaw)
               guard nLen > 1e-4 else { continue }
               let normalObs = nRaw / nLen
@@ -399,40 +428,27 @@ final class TSDFSurfaceReconstructor {
               let toCamLen = simd_length(toCamRaw)
               guard toCamLen > 1e-4 else { continue }
               let cosView = simd_dot(normalObs, toCamRaw / toCamLen)
-              guard cosView >= 0.14 else { continue }
+              guard cosView >= 0.06 else { continue }
 
               let nx = abs((mx - centerMX) / halfMX)
               let ny = abs((my - centerMY) / halfMY)
               let centerBoost = max(0.55, 1.0 - 0.35 * max(nx, ny))
-              let baseW = (cosView * centerBoost / max(0.45, zCam * zCam * 0.45 + 0.55)) / calFactor
+              let baseW = max(Float(0.35), min(Float(1.5), (0.45 + 0.55 * cosView) * centerBoost / (0.65 + 0.25 * zCam) / calFactor))
 
               let vIdx = (lz << 6) | (ly << 3) | lx
-              if sdf <= truncPos {
-                let tsdfVal = sdf >= 0.0 ? min(1.0, sdf / truncPos) : max(-1.0, sdf / truncNeg)
-                let oldW = block.weight[vIdx]
-                let oldT = block.tsdf[vIdx]
-                let newW = oldW + baseW
-                block.tsdf[vIdx] = (oldT * oldW + tsdfVal * baseW) / newW
-                block.weight[vIdx] = min(40.0, newW)
+              let tsdfVal = sdf >= 0.0 ? min(1.0, sdf / truncPos) : max(-1.0, sdf / truncNeg)
+              let oldW = block.weight[vIdx]
+              let oldT = block.tsdf[vIdx]
+              let newW = oldW + baseW
+              block.tsdf[vIdx] = (oldT * oldW + tsdfVal * baseW) / newW
+              block.weight[vIdx] = min(40.0, newW)
 
-                if abs(sdf) <= truncPos * 0.65 {
-                  let rgbObs = kf.rgbGrid[i00] * w00 +
-                               kf.rgbGrid[i10] * w10 +
-                               kf.rgbGrid[i01] * w01 +
-                               kf.rgbGrid[i11] * w11
-                  let cw = baseW
-                  block.colorR[vIdx] += rgbObs.x * cw
-                  block.colorG[vIdx] += rgbObs.y * cw
-                  block.colorB[vIdx] += rgbObs.z * cw
-                  block.colorWeight[vIdx] += cw
-                }
-              } else if sdf <= 0.55 {
-                let carveW = baseW * 0.28
-                let oldW = block.weight[vIdx]
-                let oldT = block.tsdf[vIdx]
-                let newW = oldW + carveW
-                block.tsdf[vIdx] = (oldT * oldW + 1.0 * carveW) / newW
-                block.weight[vIdx] = min(40.0, newW)
+              if abs(sdf) <= truncPos * 0.70 {
+                let cw = baseW
+                block.colorR[vIdx] += rgbObs.x * cw
+                block.colorG[vIdx] += rgbObs.y * cw
+                block.colorB[vIdx] += rgbObs.z * cw
+                block.colorWeight[vIdx] += cw
               }
             }
           }
@@ -456,10 +472,10 @@ final class TSDFSurfaceReconstructor {
           for lx in 0..<8 {
             let gx = baseGX + Int32(lx)
             let vIdx = (lz << 6) | (ly << 3) | lx
-            guard block.weight[vIdx] >= 0.45 else { continue }
+            guard block.weight[vIdx] >= 0.25 else { continue }
             guard let up = sampleVoxel(gx, gy + 1, gz, in: blocks),
                   let down = sampleVoxel(gx, gy - 1, gz, in: blocks),
-                  up.weight >= 0.45, down.weight >= 0.45,
+                  up.weight >= 0.25, down.weight >= 0.25,
                   (up.tsdf - down.tsdf) > 0.15 else {
               continue
             }
@@ -502,12 +518,12 @@ final class TSDFSurfaceReconstructor {
             let nPZ = sampleVoxel(gx, gy, gz + 1, in: blocks)
             let nNZ = sampleVoxel(gx, gy, gz - 1, in: blocks)
 
-            let okPX = (nPX?.weight ?? 0) >= 0.45
-            let okNX = (nNX?.weight ?? 0) >= 0.45
-            let okPY = (nPY?.weight ?? 0) >= 0.45
-            let okNY = (nNY?.weight ?? 0) >= 0.45
-            let okPZ = (nPZ?.weight ?? 0) >= 0.45
-            let okNZ = (nNZ?.weight ?? 0) >= 0.45
+            let okPX = (nPX?.weight ?? 0) >= 0.25
+            let okNX = (nNX?.weight ?? 0) >= 0.25
+            let okPY = (nPY?.weight ?? 0) >= 0.25
+            let okNY = (nNY?.weight ?? 0) >= 0.25
+            let okPZ = (nPZ?.weight ?? 0) >= 0.25
+            let okNZ = (nNZ?.weight ?? 0) >= 0.25
 
             let nbCount = (okPX ? 1 : 0) + (okNX ? 1 : 0) +
                           (okPY ? 1 : 0) + (okNY ? 1 : 0) +
@@ -540,11 +556,11 @@ final class TSDFSurfaceReconstructor {
 
     for patch in bridgePatches {
       patch.block.tsdf[patch.idx] = patch.tsdf
-      patch.block.weight[patch.idx] = 0.50
-      patch.block.colorR[patch.idx] = patch.rgb.x * 0.50
-      patch.block.colorG[patch.idx] = patch.rgb.y * 0.50
-      patch.block.colorB[patch.idx] = patch.rgb.z * 0.50
-      patch.block.colorWeight[patch.idx] = 0.50
+      patch.block.weight[patch.idx] = 0.35
+      patch.block.colorR[patch.idx] = patch.rgb.x * 0.35
+      patch.block.colorG[patch.idx] = patch.rgb.y * 0.35
+      patch.block.colorB[patch.idx] = patch.rgb.z * 0.35
+      patch.block.colorWeight[patch.idx] = 0.35
     }
 
     // Step D: Dual Surface Nets extraction
@@ -573,14 +589,14 @@ final class TSDFSurfaceReconstructor {
           for lx in 0..<8 {
             let gx = baseGX + Int32(lx)
 
-            guard let c0 = sampleVoxel(gx, gy, gz, in: blocks), c0.weight >= 0.35,
-                  let c1 = sampleVoxel(gx + 1, gy, gz, in: blocks), c1.weight >= 0.35,
-                  let c2 = sampleVoxel(gx, gy + 1, gz, in: blocks), c2.weight >= 0.35,
-                  let c3 = sampleVoxel(gx + 1, gy + 1, gz, in: blocks), c3.weight >= 0.35,
-                  let c4 = sampleVoxel(gx, gy, gz + 1, in: blocks), c4.weight >= 0.35,
-                  let c5 = sampleVoxel(gx + 1, gy, gz + 1, in: blocks), c5.weight >= 0.35,
-                  let c6 = sampleVoxel(gx, gy + 1, gz + 1, in: blocks), c6.weight >= 0.35,
-                  let c7 = sampleVoxel(gx + 1, gy + 1, gz + 1, in: blocks), c7.weight >= 0.35 else {
+            guard let c0 = sampleVoxel(gx, gy, gz, in: blocks), c0.weight >= 0.18,
+                  let c1 = sampleVoxel(gx + 1, gy, gz, in: blocks), c1.weight >= 0.18,
+                  let c2 = sampleVoxel(gx, gy + 1, gz, in: blocks), c2.weight >= 0.18,
+                  let c3 = sampleVoxel(gx + 1, gy + 1, gz, in: blocks), c3.weight >= 0.18,
+                  let c4 = sampleVoxel(gx, gy, gz + 1, in: blocks), c4.weight >= 0.18,
+                  let c5 = sampleVoxel(gx + 1, gy, gz + 1, in: blocks), c5.weight >= 0.18,
+                  let c6 = sampleVoxel(gx, gy + 1, gz + 1, in: blocks), c6.weight >= 0.18,
+                  let c7 = sampleVoxel(gx + 1, gy + 1, gz + 1, in: blocks), c7.weight >= 0.18 else {
               continue
             }
 
@@ -659,13 +675,13 @@ final class TSDFSurfaceReconstructor {
           let gy = baseGY + Int32(ly)
           for lx in 0..<8 {
             let gx = baseGX + Int32(lx)
-            guard let c0 = sampleVoxel(gx, gy, gz, in: blocks), c0.weight >= 0.35 else {
+            guard let c0 = sampleVoxel(gx, gy, gz, in: blocks), c0.weight >= 0.18 else {
               continue
             }
             let s0 = c0.tsdf
 
             // +X edge: (gx, gy, gz) -> (gx+1, gy, gz)
-            if let cx = sampleVoxel(gx + 1, gy, gz, in: blocks), cx.weight >= 0.35,
+            if let cx = sampleVoxel(gx + 1, gy, gz, in: blocks), cx.weight >= 0.18,
                (s0 < 0.0) != (cx.tsdf < 0.0),
                let v00 = cellToVert[CellKey(gx: gx, gy: gy - 1, gz: gz - 1)],
                let v10 = cellToVert[CellKey(gx: gx, gy: gy, gz: gz - 1)],
@@ -679,7 +695,7 @@ final class TSDFSurfaceReconstructor {
             }
 
             // +Y edge: (gx, gy, gz) -> (gx, gy+1, gz)
-            if let cy = sampleVoxel(gx, gy + 1, gz, in: blocks), cy.weight >= 0.35,
+            if let cy = sampleVoxel(gx, gy + 1, gz, in: blocks), cy.weight >= 0.18,
                (s0 < 0.0) != (cy.tsdf < 0.0),
                let v00 = cellToVert[CellKey(gx: gx - 1, gy: gy, gz: gz - 1)],
                let v10 = cellToVert[CellKey(gx: gx, gy: gy, gz: gz - 1)],
@@ -693,7 +709,7 @@ final class TSDFSurfaceReconstructor {
             }
 
             // +Z edge: (gx, gy, gz) -> (gx, gy, gz+1)
-            if let cz = sampleVoxel(gx, gy, gz + 1, in: blocks), cz.weight >= 0.35,
+            if let cz = sampleVoxel(gx, gy, gz + 1, in: blocks), cz.weight >= 0.18,
                (s0 < 0.0) != (cz.tsdf < 0.0),
                let v00 = cellToVert[CellKey(gx: gx - 1, gy: gy - 1, gz: gz)],
                let v10 = cellToVert[CellKey(gx: gx, gy: gy - 1, gz: gz)],
@@ -711,7 +727,7 @@ final class TSDFSurfaceReconstructor {
     }
 
     // Step E1: Connected-component dust pruning + vertex compaction
-    let cleanIndicesRaw = removeSmallIslands(indices: rawIndices, vertexCount: rawVerts.count, minTriangles: 36)
+    let cleanIndicesRaw = removeSmallIslands(indices: rawIndices, vertexCount: rawVerts.count, minTriangles: 24)
     guard cleanIndicesRaw.count >= 30 else { return nil }
 
     var remap = [Int](repeating: -1, count: rawVerts.count)

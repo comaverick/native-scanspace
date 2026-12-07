@@ -212,8 +212,8 @@ final class ScanMeshBuilder {
           let idx = r * cols + c
           let z = curDepths[idx]
           guard z >= 0.40 && z <= 5.2 else { continue }
-          let maxDelta = 0.045 * z
-          let sigma = max(1e-4, 0.025 * z)
+          let maxDelta = 0.06 * z
+          let sigma = max(1e-4, 0.03 * z)
           var accZ: Float = z * 4.0
           var wSum: Float = 4.0
 
@@ -247,7 +247,6 @@ final class ScanMeshBuilder {
       curPoints = nextPoints
     }
 
-    var jumpMask = [Bool](repeating: false, count: count)
     var validMask = [Bool](repeating: true, count: count)
 
     for r in 0..<rows {
@@ -258,7 +257,7 @@ final class ScanMeshBuilder {
           validMask[idx] = false
           continue
         }
-        let thresh = 0.065 * z
+        let thresh = 0.13 * z
         var hasJump = false
         for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
           let nr = r + dr
@@ -271,30 +270,12 @@ final class ScanMeshBuilder {
           }
         }
         if hasJump {
-          jumpMask[idx] = true
           validMask[idx] = false
         }
       }
     }
 
-    // Erode only 1 pixel inward from detected depth discontinuities (never from image borders)
-    var erodedValid = validMask
-    for r in 0..<rows {
-      for c in 0..<cols {
-        let idx = r * cols + c
-        guard erodedValid[idx] else { continue }
-        for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-          let nr = r + dr
-          let nc = c + dc
-          if nr >= 0 && nr < rows && nc >= 0 && nc < cols && jumpMask[nr * cols + nc] {
-            erodedValid[idx] = false
-            break
-          }
-        }
-      }
-    }
-
-    return (curPoints, curDepths, erodedValid)
+    return (curPoints, curDepths, validMask)
   }
 
   /// Exact world -> sensor -> model -> texture UV projection matching NeuralDepthEstimator.
@@ -369,45 +350,54 @@ final class ScanMeshBuilder {
   ) -> Float? {
     let cols = kf.gridCols
     let rows = kf.gridRows
-    guard fxGrid >= 0.0 && fxGrid < Float(cols - 1) &&
-          fyGrid >= 0.0 && fyGrid < Float(rows - 1) else {
+    guard fxGrid >= -0.49 && fxGrid <= Float(cols - 1) + 0.49 &&
+          fyGrid >= -0.49 && fyGrid <= Float(rows - 1) + 0.49 else {
       return nil
     }
     let c0 = Int(floor(fxGrid))
     let r0 = Int(floor(fyGrid))
     let c1 = c0 + 1
     let r1 = r0 + 1
-    let tx = fxGrid - Float(c0)
-    let ty = fyGrid - Float(r0)
 
-    let i00 = r0 * cols + c0
-    let i10 = r0 * cols + c1
-    let i01 = r1 * cols + c0
-    let i11 = r1 * cols + c1
+    if c0 >= 0 && r0 >= 0 && c1 < cols && r1 < rows {
+      let tx = fxGrid - Float(c0)
+      let ty = fyGrid - Float(r0)
 
-    guard validMask[i00], validMask[i10], validMask[i01], validMask[i11] else {
-      return nil
+      let i00 = r0 * cols + c0
+      let i10 = r0 * cols + c1
+      let i01 = r1 * cols + c0
+      let i11 = r1 * cols + c1
+
+      if validMask[i00], validMask[i10], validMask[i01], validMask[i11] {
+        let z00 = depths[i00]
+        let z10 = depths[i10]
+        let z01 = depths[i01]
+        let z11 = depths[i11]
+        if z00 >= 0.40 && z00 <= 5.2 &&
+           z10 >= 0.40 && z10 <= 5.2 &&
+           z01 >= 0.40 && z01 <= 5.2 &&
+           z11 >= 0.40 && z11 <= 5.2 {
+          let minZ = min(min(z00, z10), min(z01, z11))
+          let maxZ = max(max(z00, z10), max(z01, z11))
+          if (maxZ - minZ) <= 0.16 * minZ {
+            let w00 = (1.0 - tx) * (1.0 - ty)
+            let w10 = tx * (1.0 - ty)
+            let w01 = (1.0 - tx) * ty
+            let w11 = tx * ty
+            return z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11
+          }
+        }
+      }
     }
 
-    let z00 = depths[i00]
-    let z10 = depths[i10]
-    let z01 = depths[i01]
-    let z11 = depths[i11]
-    guard z00 >= 0.40 && z00 <= 5.2 &&
-          z10 >= 0.40 && z10 <= 5.2 &&
-          z01 >= 0.40 && z01 <= 5.2 &&
-          z11 >= 0.40 && z11 <= 5.2 else {
+    let nc = max(0, min(cols - 1, Int(round(fxGrid))))
+    let nr = max(0, min(rows - 1, Int(round(fyGrid))))
+    let nIdx = nr * cols + nc
+    let nz = depths[nIdx]
+    guard validMask[nIdx] && nz >= 0.40 && nz <= 5.2 else {
       return nil
     }
-    let minZ = min(min(z00, z10), min(z01, z11))
-    let maxZ = max(max(z00, z10), max(z01, z11))
-    guard (maxZ - minZ) <= 0.08 * minZ else { return nil }
-
-    let w00 = (1.0 - tx) * (1.0 - ty)
-    let w10 = tx * (1.0 - ty)
-    let w01 = (1.0 - tx) * ty
-    let w11 = tx * ty
-    return z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11
+    return nz
   }
 
   /// Assumes `inputBuf` (kCVPixelFormatType_32BGRA) is already locked `.readOnly`.
@@ -727,7 +717,7 @@ final class ScanMeshBuilder {
       }
 
       if pairs.count >= 12 {
-        var ratios = pairs.map { $0.obsInvZ / max(1e-4, $0.tgtInvZ) }
+        var ratios = pairs.map { $0.tgtInvZ / max(1e-4, $0.obsInvZ) }
         ratios.sort()
         let s = max(Float(0.84), min(Float(1.18), ratios[ratios.count / 2]))
         let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: s, t: 0.0)
@@ -757,7 +747,7 @@ final class ScanMeshBuilder {
             if refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2 {
               if let proj = projectWorldPoint(refPts[idx], into: kf),
                  let zObs = sampleAlignedDepth(kf: kf, depths: dps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                let r = proj.zCam / zObs
+                let r = zObs / proj.zCam
                 if r >= 0.68 && r <= 1.42 {
                   ratios.append(r)
                 }
@@ -1208,7 +1198,7 @@ final class ScanMeshBuilder {
         )
 
         if inBoundsStrict && cosView >= 0.12, let zKf = zKfOpt {
-          let occTol = max(0.18, 0.13 * prC.zCam)
+          let occTol = max(0.28, 0.18 * prC.zCam)
           if abs(prC.zCam - zKf) <= occTol {
             let score = (cosView * centerFactor) / (max(0.5, prC.zCam) * calPen)
             strictCands.append(CandScore(kfIdx: k, score: score))
@@ -1224,7 +1214,7 @@ final class ScanMeshBuilder {
         if inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
-            occOk = abs(prC.zCam - zKf) <= max(0.45, 0.28 * prC.zCam)
+            occOk = abs(prC.zCam - zKf) <= max(0.65, 0.35 * prC.zCam)
           }
           if occOk {
             let adjCos = max(0.05, cosView + 0.10)
@@ -1308,6 +1298,29 @@ final class ScanMeshBuilder {
         nextAssigned[t] = chosen
       }
       assignedKf = nextAssigned
+    }
+
+    // Propagate neighbor keyframe to any remaining unassigned triangles
+    for _ in 0..<2 {
+      var filled = assignedKf
+      for t in 0..<triCount where assignedKf[t] < 0 {
+        let base = t * 3
+        let p0 = fusedMesh.vertices[fusedMesh.indices[base]]
+        let p1 = fusedMesh.vertices[fusedMesh.indices[base + 1]]
+        let p2 = fusedMesh.vertices[fusedMesh.indices[base + 2]]
+        for nb in triNeighbors[t] {
+          let nbKf = assignedKf[nb]
+          guard nbKf >= 0 else { continue }
+          let kf = alignedInputs[nbKf].kf
+          if Self.projectWorldPoint(p0, into: kf) != nil &&
+             Self.projectWorldPoint(p1, into: kf) != nil &&
+             Self.projectWorldPoint(p2, into: kf) != nil {
+            filled[t] = nbKf
+            break
+          }
+        }
+      }
+      assignedKf = filled
     }
 
     // 5. Group triangles per keyframe & pack into SCM1 chunks (with UV projection)

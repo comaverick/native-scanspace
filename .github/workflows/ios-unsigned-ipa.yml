@@ -20,7 +20,7 @@ concurrency:
 jobs:
   build-ios-ipa:
     name: Build Unsigned Release IPA for Sideloadly / SideStore
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:

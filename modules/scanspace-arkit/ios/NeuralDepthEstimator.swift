@@ -19,6 +19,8 @@ struct DepthFramePacket {
   let anchorPoints: [SIMD3<Float>]
   let planeSnapshots: [PlaneAnchorSnapshot]
   let captureKeyframe: Bool
+  let hasHighResKeyframe: Bool
+  let highResIsPortrait: Bool
 }
 
 final class NeuralDepthEstimator {
@@ -26,6 +28,10 @@ final class NeuralDepthEstimator {
   static let preloadQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth.preload", qos: .utility)
   static let modelWidth = 518
   static let modelHeight = 392
+  static let highResPortraitWidth = 540
+  static let highResPortraitHeight = 720
+  static let highResLandscapeWidth = 720
+  static let highResLandscapeHeight = 540
 
   private let lock = NSLock()
   private var model: MLModel?
@@ -36,6 +42,8 @@ final class NeuralDepthEstimator {
 
   private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private var inputBuffer: CVPixelBuffer?
+  private var highResPortraitBuffer: CVPixelBuffer?
+  private var highResLandscapeBuffer: CVPixelBuffer?
 
   var isReady: Bool {
     lock.lock()
@@ -84,6 +92,24 @@ final class NeuralDepthEstimator {
     lock.unlock()
   }
 
+  private static func makeBGRAPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+    var pixelBuf: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferCGImageCompatibilityKey as String: true,
+      kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+    ]
+    CVPixelBufferCreate(
+      kCFAllocatorDefault,
+      width,
+      height,
+      kCVPixelFormatType_32BGRA,
+      attrs as CFDictionary,
+      &pixelBuf
+    )
+    return pixelBuf
+  }
+
   func loadModelAsync(on queue: DispatchQueue) {
     lock.lock()
     if _isReady || isLoading {
@@ -110,25 +136,19 @@ final class NeuralDepthEstimator {
       }
 
       var pixelBuf: CVPixelBuffer?
+      var hiPortraitBuf: CVPixelBuffer?
+      var hiLandscapeBuf: CVPixelBuffer?
       if loadedModel != nil {
-        let attrs: [String: Any] = [
-          kCVPixelBufferCGImageCompatibilityKey as String: true,
-          kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-          kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
-        ]
-        CVPixelBufferCreate(
-          kCFAllocatorDefault,
-          Self.modelWidth,
-          Self.modelHeight,
-          kCVPixelFormatType_32BGRA,
-          attrs as CFDictionary,
-          &pixelBuf
-        )
+        pixelBuf = Self.makeBGRAPixelBuffer(width: Self.modelWidth, height: Self.modelHeight)
+        hiPortraitBuf = Self.makeBGRAPixelBuffer(width: Self.highResPortraitWidth, height: Self.highResPortraitHeight)
+        hiLandscapeBuf = Self.makeBGRAPixelBuffer(width: Self.highResLandscapeWidth, height: Self.highResLandscapeHeight)
       }
 
       self.lock.lock()
       self.model = loadedModel
       self.inputBuffer = pixelBuf
+      self.highResPortraitBuffer = hiPortraitBuf
+      self.highResLandscapeBuffer = hiLandscapeBuf
       self._isReady = (loadedModel != nil && pixelBuf != nil)
       self.isLoading = false
       self.lock.unlock()
@@ -136,7 +156,8 @@ final class NeuralDepthEstimator {
   }
 
   /// Synchronously copies camera metadata and renders the current frame into the reusable
-  /// 518x392 pixel buffer so ARFrame / capturedImage are NEVER retained across queues.
+  /// 518x392 pixel buffer (plus an optional high-res keyframe buffer) so ARFrame / capturedImage
+  /// are NEVER retained across queues.
   func tryPreparePacket(
     from frame: ARFrame,
     planeSnapshots: [PlaneAnchorSnapshot],
@@ -148,6 +169,8 @@ final class NeuralDepthEstimator {
       lock.unlock()
       return nil
     }
+    let hiPortraitBuf = highResPortraitBuffer
+    let hiLandscapeBuf = highResLandscapeBuffer
     _isBusy = true
     lock.unlock()
 
@@ -220,6 +243,29 @@ final class NeuralDepthEstimator {
       colorSpace: CGColorSpaceCreateDeviceRGB()
     )
 
+    var hasHighRes = false
+    if captureKeyframe, let hiBuf = isPortrait ? hiPortraitBuf : hiLandscapeBuf {
+      let hiW = isPortrait ? Self.highResPortraitWidth : Self.highResLandscapeWidth
+      let hiH = isPortrait ? Self.highResPortraitHeight : Self.highResLandscapeHeight
+      let hiPrepared = normalized
+        .transformed(
+          by: CGAffineTransform(
+            scaleX: CGFloat(hiW) / extW,
+            y: CGFloat(hiH) / extH
+          )
+        )
+        .clampedToExtent()
+        .cropped(to: CGRect(x: 0, y: 0, width: hiW, height: hiH))
+
+      ciContext.render(
+        hiPrepared,
+        to: hiBuf,
+        bounds: CGRect(x: 0, y: 0, width: hiW, height: hiH),
+        colorSpace: CGColorSpaceCreateDeviceRGB()
+      )
+      hasHighRes = true
+    }
+
     var sampledFeatures: [SIMD3<Float>] = []
     if let raw = frame.rawFeaturePoints?.points, !raw.isEmpty {
       let strideStep = max(1, raw.count / 420)
@@ -243,7 +289,9 @@ final class NeuralDepthEstimator {
       featurePoints: sampledFeatures,
       anchorPoints: anchorPoints,
       planeSnapshots: planeSnapshots,
-      captureKeyframe: captureKeyframe
+      captureKeyframe: captureKeyframe,
+      hasHighResKeyframe: hasHighRes,
+      highResIsPortrait: isPortrait
     )
   }
 
@@ -259,6 +307,8 @@ final class NeuralDepthEstimator {
       lock.unlock()
       return nil
     }
+    let hiPortraitBuf = highResPortraitBuffer
+    let hiLandscapeBuf = highResLandscapeBuffer
     lock.unlock()
 
     guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
@@ -546,85 +596,107 @@ final class NeuralDepthEstimator {
     guard !samples.isEmpty else { return nil }
 
     var capturedKeyframe: CapturedDepthKeyframe? = nil
-    if packet.captureKeyframe && cal.medianRelError < 0.18,
-       let cropped = ScanMeshBuilder.encodeCroppedJPEG(
-         inputBuf: inputBuf,
-         padX: packet.padX,
-         fitWidth: packet.fitWidth
-       ) {
-      let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
-      let gridCols = isPortrait ? 44 : 56
-      let gridRows = isPortrait ? 56 : 42
-      let totalGrid = gridCols * gridRows
-
-      var worldPoints = [SIMD3<Float>](repeating: .zero, count: totalGrid)
-      var worldNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: totalGrid)
-      var depths = [Float](repeating: 0, count: totalGrid)
-      var rgbGrid = [SIMD3<Float>](repeating: .zero, count: totalGrid)
-      var uvGrid = [SIMD2<Float>](repeating: .zero, count: totalGrid)
-
-      for gy in 0..<gridRows {
-        let my = yMin + (Float(gy) + 0.5) * (yMax - yMin) / Float(gridRows)
-        for gx in 0..<gridCols {
-          let mx = xMin + (Float(gx) + 0.5) * (xMax - xMin) / Float(gridCols)
-          let idx = gy * gridCols + gx
-
-          let uCoord = max(0.0, min(1.0, (mx - Float(cropped.cropX0)) / Float(cropped.width)))
-          let vCoord = max(0.0, min(1.0, my / Float(cropped.height)))
-          uvGrid[idx] = SIMD2<Float>(uCoord, vCoord)
-          rgbGrid[idx] = sampleRGB(mx: mx, my: my)
-
-          guard let cRes = unprojectModelPoint(mx: mx, my: my) else {
-            continue
-          }
-
-          var normal = simd_normalize(camPos - cRes.world)
-          if let lRes = unprojectModelPoint(mx: mx - step, my: my),
-             let rRes = unprojectModelPoint(mx: mx + step, my: my),
-             let uRes = unprojectModelPoint(mx: mx, my: my - step),
-             let dRes = unprojectModelPoint(mx: mx, my: my + step) {
-            let tangentX = rRes.world - lRes.world
-            let tangentY = dRes.world - uRes.world
-            let crossN = simd_cross(tangentX, tangentY)
-            let crossLen = simd_length(crossN)
-            if crossLen > 1e-6 {
-              var n = crossN / crossLen
-              if simd_dot(n, camPos - cRes.world) < 0 {
-                n = -n
-              }
-              normal = n
-            }
-          }
-
-          worldPoints[idx] = cRes.world
-          worldNormals[idx] = normal
-          depths[idx] = cRes.depth
+    if packet.captureKeyframe && cal.medianRelError < 0.18 {
+      var encodedJPEG: (data: Data, width: Int, height: Int, uvIsUnpadded: Bool, cropX0: Int)? = nil
+      if packet.hasHighResKeyframe,
+         let hiBuf = packet.highResIsPortrait ? hiPortraitBuf : hiLandscapeBuf {
+        CVPixelBufferLockBaseAddress(hiBuf, .readOnly)
+        if let hiRes = ScanMeshBuilder.encodeFullJPEG(pixelBuf: hiBuf, quality: 0.84) {
+          encodedJPEG = (data: hiRes.data, width: hiRes.width, height: hiRes.height, uvIsUnpadded: true, cropX0: 0)
         }
+        CVPixelBufferUnlockBaseAddress(hiBuf, .readOnly)
+      }
+      if encodedJPEG == nil,
+         let cropped = ScanMeshBuilder.encodeCroppedJPEG(
+           inputBuf: inputBuf,
+           padX: packet.padX,
+           fitWidth: packet.fitWidth
+         ) {
+        encodedJPEG = (data: cropped.data, width: cropped.width, height: cropped.height, uvIsUnpadded: false, cropX0: cropped.cropX0)
       }
 
-      let rawFwd = SIMD3<Float>(
-        -packet.cameraTransform.columns.2.x,
-        -packet.cameraTransform.columns.2.y,
-        -packet.cameraTransform.columns.2.z
-      )
-      let fLen = simd_length(rawFwd)
-      let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
+      if let texJPEG = encodedJPEG {
+        let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
+        let gridCols = isPortrait ? 44 : 56
+        let gridRows = isPortrait ? 56 : 42
+        let totalGrid = gridCols * gridRows
 
-      capturedKeyframe = CapturedDepthKeyframe(
-        jpegData: cropped.data,
-        texWidth: cropped.width,
-        texHeight: cropped.height,
-        gridCols: gridCols,
-        gridRows: gridRows,
-        worldPoints: worldPoints,
-        worldNormals: worldNormals,
-        depths: depths,
-        rgbGrid: rgbGrid,
-        uvGrid: uvGrid,
-        cameraPos: camPos,
-        cameraFwd: camFwd,
-        medianRelError: cal.medianRelError
-      )
+        var worldPoints = [SIMD3<Float>](repeating: .zero, count: totalGrid)
+        var worldNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: totalGrid)
+        var depths = [Float](repeating: 0, count: totalGrid)
+        var rgbGrid = [SIMD3<Float>](repeating: .zero, count: totalGrid)
+        var uvGrid = [SIMD2<Float>](repeating: .zero, count: totalGrid)
+
+        for gy in 0..<gridRows {
+          let my = yMin + (Float(gy) + 0.5) * (yMax - yMin) / Float(gridRows)
+          for gx in 0..<gridCols {
+            let mx = xMin + (Float(gx) + 0.5) * (xMax - xMin) / Float(gridCols)
+            let idx = gy * gridCols + gx
+
+            let uCoord: Float
+            let vCoord: Float
+            if texJPEG.uvIsUnpadded {
+              uCoord = max(0.0, min(1.0, (mx - packet.padX) / max(1.0, packet.fitWidth)))
+              vCoord = max(0.0, min(1.0, my / Float(Self.modelHeight)))
+            } else {
+              uCoord = max(0.0, min(1.0, (mx - Float(texJPEG.cropX0)) / Float(texJPEG.width)))
+              vCoord = max(0.0, min(1.0, my / Float(texJPEG.height)))
+            }
+            uvGrid[idx] = SIMD2<Float>(uCoord, vCoord)
+            rgbGrid[idx] = sampleRGB(mx: mx, my: my)
+
+            guard let cRes = unprojectModelPoint(mx: mx, my: my) else {
+              continue
+            }
+
+            var normal = simd_normalize(camPos - cRes.world)
+            if let lRes = unprojectModelPoint(mx: mx - step, my: my),
+               let rRes = unprojectModelPoint(mx: mx + step, my: my),
+               let uRes = unprojectModelPoint(mx: mx, my: my - step),
+               let dRes = unprojectModelPoint(mx: mx, my: my + step) {
+              let tangentX = rRes.world - lRes.world
+              let tangentY = dRes.world - uRes.world
+              let crossN = simd_cross(tangentX, tangentY)
+              let crossLen = simd_length(crossN)
+              if crossLen > 1e-6 {
+                var n = crossN / crossLen
+                if simd_dot(n, camPos - cRes.world) < 0 {
+                  n = -n
+                }
+                normal = n
+              }
+            }
+
+            worldPoints[idx] = cRes.world
+            worldNormals[idx] = normal
+            depths[idx] = cRes.depth
+          }
+        }
+
+        let rawFwd = SIMD3<Float>(
+          -packet.cameraTransform.columns.2.x,
+          -packet.cameraTransform.columns.2.y,
+          -packet.cameraTransform.columns.2.z
+        )
+        let fLen = simd_length(rawFwd)
+        let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
+
+        capturedKeyframe = CapturedDepthKeyframe(
+          jpegData: texJPEG.data,
+          texWidth: texJPEG.width,
+          texHeight: texJPEG.height,
+          gridCols: gridCols,
+          gridRows: gridRows,
+          worldPoints: worldPoints,
+          worldNormals: worldNormals,
+          depths: depths,
+          rgbGrid: rgbGrid,
+          uvGrid: uvGrid,
+          cameraPos: camPos,
+          cameraFwd: camFwd,
+          medianRelError: cal.medianRelError
+        )
+      }
     }
 
     lock.lock()

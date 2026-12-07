@@ -19,11 +19,13 @@ varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
+varying float vWorldY;
 void main() {
   vUv = uv;
   vPaintMask = aPaintMask;
   vWallIndex = aWallIndex;
   vWallLuma = aWallLuma;
+  vWorldY = position.y;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
@@ -33,21 +35,24 @@ precision highp float;
 uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
-uniform float uSheenStrength;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
+varying float vWorldY;
 void main() {
   vec3 tex = texture2D(uMap, vUv).rgb;
   vec3 outCol = tex;
   if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
     float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);
-    vec4 pal = texture2D(uWallPalette, vec2(slot, 0.5));
+    vec4 pal = texture2D(uWallPalette, vec2(slot, 0.25));
     if (pal.a > 0.5) {
+      float wallSheen = texture2D(uWallPalette, vec2(slot, 0.75)).r;
       float texLuma = dot(tex, vec3(0.299, 0.587, 0.114));
-      float lighting = clamp(texLuma / max(vWallLuma, 0.25), 0.35, 1.45);
-      vec3 shadedPaint = clamp(pal.rgb * lighting + uSheenStrength * (lighting - 0.85), 0.0, 1.0);
+      float lighting = clamp(texLuma / max(vWallLuma, 0.25), 0.34, 1.42);
+      float floorAO = mix(0.88, 1.0, smoothstep(0.0, 0.16, vWorldY));
+      float sheenLift = wallSheen * max(0.0, lighting - 0.80) * 0.45 + wallSheen * 0.05;
+      vec3 shadedPaint = clamp(pal.rgb * lighting * floorAO + vec3(sheenLift), 0.0, 1.0);
       float blend = clamp(vPaintMask * pal.a, 0.0, 1.0);
       outCol = mix(tex, shadedPaint, blend);
     }
@@ -55,6 +60,18 @@ void main() {
   gl_FragColor = vec4(outCol, 1.0);
 }
 `;
+
+function paintFinishSheenByte(finish) {
+  if (finish === 'Satin') return 68;
+  if (finish === 'Eggshell') return 28;
+  return 0;
+}
+
+function paintFinishRoughness(finish) {
+  if (finish === 'Satin') return 0.56;
+  if (finish === 'Eggshell') return 0.76;
+  return 0.94;
+}
 
 function parseHexBytes(hex) {
   const clean = typeof hex === 'string' ? hex.replace('#', '') : '';
@@ -307,9 +324,6 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = fal
         },
         uShowPaint: {
           value: showPaint ? 1.0 : 0.0
-        },
-        uSheenStrength: {
-          value: 0.04
         }
       },
       vertexShader: SCAN_VERTEX_SHADER,
@@ -431,7 +445,7 @@ export function RoomViewport3D({
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
   const scanMeshAssetsRef = useRef(null);
-  const paletteDataRef = useRef(new Uint8Array(16 * 4));
+  const paletteDataRef = useRef(new Uint8Array(16 * 2 * 4));
   const paletteTexRef = useRef(null);
   const scanShaderMatsRef = useRef([]);
   const roomRef = useRef(room);
@@ -538,25 +552,34 @@ export function RoomViewport3D({
     };
   }, [room.scanMesh]);
 
-  // Update 16x1 wall paint palette texture & sheen uniforms reactively without geometry rebuild
+  // Update 16x2 wall paint palette & sheen texture reactively without geometry rebuild
   useEffect(() => {
     const data = paletteDataRef.current;
     for (let i = 0; i < 16; i++) {
       const wall = room.walls[i];
       const origWall = originalRoom?.walls?.[i];
       const off = i * 4;
+      const sheenOff = (16 + i) * 4;
       if (wall) {
-        const applied = !before && (Boolean(wall.material.productId) || (origWall && wall.material.color.toLowerCase() !== origWall.material.color.toLowerCase()));
+        const applied = !before && (Boolean(wall.material.productId) || (origWall && (wall.material.color.toLowerCase() !== origWall.material.color.toLowerCase() || (wall.material.paintFinish || 'Matte') !== (origWall.material.paintFinish || 'Matte'))));
         const [r, g, b] = parseHexBytes(wall.material.color);
         data[off] = r;
         data[off + 1] = g;
         data[off + 2] = b;
         data[off + 3] = applied ? 255 : 0;
+        data[sheenOff] = paintFinishSheenByte(wall.material.paintFinish);
+        data[sheenOff + 1] = 0;
+        data[sheenOff + 2] = 0;
+        data[sheenOff + 3] = 255;
       } else {
         data[off] = 238;
         data[off + 1] = 232;
         data[off + 2] = 221;
         data[off + 3] = 0;
+        data[sheenOff] = 0;
+        data[sheenOff + 1] = 0;
+        data[sheenOff + 2] = 0;
+        data[sheenOff + 3] = 255;
       }
     }
     if (paletteTexRef.current) {
@@ -717,7 +740,7 @@ export function RoomViewport3D({
         const wallTex = createProceduralSurfaceTexture(wall.material);
         const wallMat = new THREE.MeshStandardMaterial({
           map: wallTex,
-          roughness: 0.9,
+          roughness: paintFinishRoughness(wall.material.paintFinish),
           metalness: 0,
           side: THREE.DoubleSide,
           transparent: true,
@@ -825,8 +848,9 @@ export function RoomViewport3D({
       dir.position.set(4, 9, 5);
       scene.add(dir);
       if (!paletteTexRef.current) {
-        const palTex = new THREE.DataTexture(paletteDataRef.current, 16, 1, THREE.RGBAFormat);
+        const palTex = new THREE.DataTexture(paletteDataRef.current, 16, 2, THREE.RGBAFormat);
         palTex.colorSpace = THREE.NoColorSpace;
+        palTex.flipY = false;
         palTex.minFilter = THREE.NearestFilter;
         palTex.magFilter = THREE.NearestFilter;
         palTex.generateMipmaps = false;

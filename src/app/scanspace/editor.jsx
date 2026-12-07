@@ -11,7 +11,7 @@ import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/da
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { clone, estimateRoom, material, placementValid, roomCenter, surfaceAreas } from '@/features/scanspace/core/domain';
-import { paintColors } from '@/features/scanspace/core/finishCatalog';
+import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
@@ -108,6 +108,7 @@ export default function RoomEditorScreen() {
       productId: product._id,
       color: m.color || '#e6e1d8',
       kind: m.materialType,
+      paintFinish: m.paintFinish || 'Matte',
       textureUrl: m.textureUrl || '',
       tileSize: m.tileSize || 0.6,
       coats: m.recommendedCoats || 2,
@@ -428,6 +429,28 @@ export default function RoomEditorScreen() {
                       </Pressable>;
             })}
                 </View>
+
+                {selected !== 'floor' && <View style={styles.floorRow}>
+                    <Text style={[styles.inlineLabel, {
+                color: colors.muted
+              }]}>
+                      Finish:
+                    </Text>
+                    {paintFinishes.map(finish => {
+                const activeFinish = (activeSurface.paintFinish || 'Matte') === finish;
+                return <Pressable key={finish} onPress={() => chooseMaterial({
+                  paintFinish: finish
+                })} style={[styles.smallChip, {
+                  backgroundColor: activeFinish ? colors.ink : colors.surface
+                }]}>
+                          <Text style={[styles.smallChipText, {
+                    color: activeFinish ? colors.background : colors.ink
+                  }]}>
+                            {finish}
+                          </Text>
+                        </Pressable>;
+              })}
+                  </View>}
 
                 {selected === 'floor' && <View style={styles.floorOptions}>
                     <View style={styles.floorRow}>

@@ -39,6 +39,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var roomPreviewNode: SCNNode?
   private var isReconstructingFrame = false
   private var sessionGeneration: Int = 0
+  private var prevFrameCamPos: SIMD3<Float>? = nil
+  private var prevFrameCamFwd: SIMD3<Float>? = nil
+  private var prevFrameTimestamp: TimeInterval = 0
   private lazy var gridTileImage: UIImage = ScanSpaceARView.makeGridTileTexture()
 
   private static func makeGridTileTexture() -> UIImage {
@@ -205,6 +208,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     scannedWireNode = nil
     roomPreviewNode = nil
     isReconstructingFrame = false
+    prevFrameCamPos = nil
+    prevFrameCamFwd = nil
+    prevFrameTimestamp = 0
     depthEstimator.resetSessionFlag()
 
     anchorLock.lock()
@@ -369,6 +375,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     lastTelemetryAt = 0
     lastDepthAt = 0
     isReconstructingFrame = false
+    prevFrameCamPos = nil
+    prevFrameCamFwd = nil
+    prevFrameTimestamp = 0
     depthEstimator.resetSessionFlag()
     depthEstimator.loadModelAsync(on: depthQueue)
 
@@ -450,6 +459,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "inferredWallCount": 0,
       "coverage": 0,
       "surfaceTriangles": 0,
+      "keyframeCount": 0,
       "estimatedArea": 0,
       "corners": [],
       "wallsInferred": [],
@@ -723,6 +733,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       guidance = "Sweep slowly across the floor and walls to clear the blue areas into 3D mesh."
     } else if snapshot.scannedWallCount < 2 {
       guidance = "Floor locked! Sweep across each wall to replace the blue tint with white 3D mesh."
+    } else if snapshot.scannedWallCount >= 2 && snapshot.inferredWallCount > 0 && snapshot.keyframeCount < 4 {
+      guidance = "Pause ~1s facing each wall for sharper 3D textures (\(snapshot.keyframeCount) views)."
     } else if snapshot.inferredWallCount > 0 {
       guidance = "\(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²). Sweep remaining blue walls or tap Finish."
     } else {
@@ -745,6 +757,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "coverage": snapshot.coverage,
       "surfaceTriangles": snapshot.pointCount,
       "depthFrames": snapshot.depthFrames,
+      "keyframeCount": snapshot.keyframeCount,
       "estimatedArea": round(snapshot.areaSqm * 10) / 10,
       "corners": mappedCorners,
       "wallsInferred": snapshot.wallsInferred,
@@ -809,6 +822,25 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         trackingStr = "unavailable"
       }
 
+      let t = frame.camera.transform
+      let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+      let rawFwd = SIMD3<Float>(-t.columns.2.x, -t.columns.2.y, -t.columns.2.z)
+      let fLen = simd_length(rawFwd)
+      let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
+
+      var isSteadyForKeyframe = false
+      if let prevPos = prevFrameCamPos, let prevFwd = prevFrameCamFwd {
+        let dt = now - prevFrameTimestamp
+        if dt > 0.004 && dt < 0.5 {
+          let linearSpeed = simd_distance(camPos, prevPos) / Float(dt)
+          let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
+          isSteadyForKeyframe = (linearSpeed < 0.45 && angularSpeed < 0.55)
+        }
+      }
+      prevFrameCamPos = camPos
+      prevFrameCamFwd = camFwd
+      prevFrameTimestamp = now
+
       let currentGen = currentSessionGeneration()
 
       if trackingStr == "normal",
@@ -818,8 +850,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         anchorLock.lock()
         let planesSnapshot = cachedPlanesForDepth
         let anchorsSnapshot = cachedAnchorsForDepth
-        let wantKf = wantKeyframeForDepth
-        if wantKf {
+        let captureKf = wantKeyframeForDepth && isSteadyForKeyframe
+        if captureKf {
           wantKeyframeForDepth = false
         }
         anchorLock.unlock()
@@ -828,7 +860,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           from: frame,
           planeSnapshots: planesSnapshot,
           anchorPoints: anchorsSnapshot,
-          captureKeyframe: wantKf
+          captureKeyframe: captureKf
         ) {
           lastDepthAt = now
           depthQueue.async { [weak self] in
@@ -842,13 +874,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                 self.wantKeyframeForDepth = nextNeedKf
                 self.anchorLock.unlock()
               }
-            } else if wantKf {
+            } else if captureKf {
               self.anchorLock.lock()
               self.wantKeyframeForDepth = true
               self.anchorLock.unlock()
             }
           }
-        } else if wantKf {
+        } else if captureKf {
           anchorLock.lock()
           wantKeyframeForDepth = true
           anchorLock.unlock()
@@ -1270,6 +1302,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
     anchorLock.unlock()
+    prevFrameCamPos = nil
+    prevFrameCamFwd = nil
+    prevFrameTimestamp = 0
     depthEstimator.resetSessionFlag()
 
     cornerPoints.removeAll()

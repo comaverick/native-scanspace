@@ -632,7 +632,7 @@ export default function IPhoneScannerScreen() {
   const isPanScanMode = isRoomPlanLive || isAutoScanLive;
   const activeCornerCount = engineMode === 'native-arkit' ? nativeTelemetry?.cornerCount || 0 : corners.length;
   const activeWallCount = nativeTelemetry?.wallCount || 0;
-  const activeTriangles = nativeTelemetry?.surfaceTriangles || 0;
+  const activeKeyframes = nativeTelemetry?.keyframeCount || 0;
   const targetValid = engineMode === 'simulator' || (engineMode === 'native-arkit' ? Boolean(nativeTelemetry?.floorLocked) : phase === 'corners' ? floorReading.valid : ceilingReading.valid);
   return <View style={styles.cameraScreen}>
       {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => setError(e.nativeEvent.message)} /> : engineMode === 'simulator' ? <View style={styles.simBackdrop}>
@@ -731,7 +731,7 @@ export default function IPhoneScannerScreen() {
         {isAutoScanLive && (
           <View style={styles.hudMetaBar}>
             <Text style={styles.hudMetaText}>
-              {nativeTelemetry?.depthEngine === 'neural-depth' ? 'Neural Depth ✓' : 'SLAM Cloud'} · {nativeTelemetry?.floorLocked ? 'Floor ✓' : 'Floor …'} · {activeWallCount}/{Math.max(activeCornerCount, activeWallCount)} walls · {activeTriangles} pts · {nativeTelemetry?.coverage || 0}%
+              {nativeTelemetry?.depthEngine === 'neural-depth' ? 'Neural Depth ✓' : 'SLAM Cloud'} · {nativeTelemetry?.floorLocked ? 'Floor ✓' : 'Floor …'} · {activeWallCount}/{Math.max(activeCornerCount, activeWallCount)} walls · {activeKeyframes} {activeKeyframes === 1 ? 'view' : 'views'} · {nativeTelemetry?.coverage || 0}%
             </Text>
           </View>
         )}

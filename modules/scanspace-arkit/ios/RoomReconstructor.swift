@@ -69,6 +69,7 @@ struct ReconstructedRoomSnapshot {
   let inferredWallCount: Int
   let coverage: Int
   let depthFrames: Int
+  let keyframeCount: Int
   let pointCount: Int
   let confidence: Double
   let previewSurfels: [PreviewSurfel]
@@ -446,6 +447,7 @@ final class RoomReconstructor {
       inferredWallCount: inferredWallCount,
       coverage: coverage,
       depthFrames: depthFrameCount,
+      keyframeCount: scanMeshBuilder.keyframeCount,
       pointCount: totalPointCount,
       confidence: round(confidence * 100) / 100,
       previewSurfels: previewSurfels,

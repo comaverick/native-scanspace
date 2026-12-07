@@ -85,9 +85,13 @@ export function material(value = {}) {
   const color = value.color || '#e6e1d8';
   if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('Invalid surface color.');
   const kind = value.kind && ['paint', 'tile', 'wood', 'vinyl'].includes(value.kind) ? value.kind : 'paint';
+  const paintFinish = value.paintFinish && ['Matte', 'Eggshell', 'Satin'].includes(value.paintFinish)
+    ? value.paintFinish
+    : 'Matte';
   return {
     color,
     kind,
+    paintFinish,
     productId: sanitizeText(value.productId, 80),
     textureUrl: assetUrl(value.textureUrl),
     tileSize: validateNumber(value.tileSize ?? 0.6, 0.05, 5, 'Texture size'),

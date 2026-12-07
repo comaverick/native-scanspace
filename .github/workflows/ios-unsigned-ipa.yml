@@ -21,7 +21,7 @@ jobs:
   build-ios-ipa:
     name: Build Unsigned Release IPA for Sideloadly / SideStore
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -105,6 +105,8 @@ jobs:
             EXPANDED_CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             build > xcodebuild.log 2>&1
           STATUS=$?
           set -e
@@ -117,7 +119,7 @@ jobs:
           echo "xcodebuild succeeded cleanly!"
 
       - name: Upload xcodebuild log on failure
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: xcodebuild-error-log

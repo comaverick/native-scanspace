@@ -28,10 +28,10 @@ final class NeuralDepthEstimator {
   static let preloadQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth.preload", qos: .utility)
   static let modelWidth = 518
   static let modelHeight = 392
-  static let highResPortraitWidth = 540
-  static let highResPortraitHeight = 720
-  static let highResLandscapeWidth = 720
-  static let highResLandscapeHeight = 540
+  static let highResPortraitWidth = 480
+  static let highResPortraitHeight = 640
+  static let highResLandscapeWidth = 640
+  static let highResLandscapeHeight = 480
 
   private let lock = NSLock()
   private var model: MLModel?
@@ -536,8 +536,8 @@ final class NeuralDepthEstimator {
 
     var samples: [DepthPointSample] = []
     samples.reserveCapacity(cols * rows)
-    let pCols = cols / 2
-    let pRows = rows / 2
+    let pCols = cols
+    let pRows = rows
     let pCount = pCols * pRows
     var previewPoints = [SIMD3<Float>](repeating: .zero, count: pCount)
     var previewNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: pCount)
@@ -571,12 +571,10 @@ final class NeuralDepthEstimator {
           normal = -normal
         }
 
-        if (gx & 1) == 0 && (gy & 1) == 0 {
-          let pIdx = (gy >> 1) * pCols + (gx >> 1)
-          previewPoints[pIdx] = cRes.world
-          previewNormals[pIdx] = normal
-          previewDepths[pIdx] = cRes.depth
-        }
+        let pIdx = gy * pCols + gx
+        previewPoints[pIdx] = cRes.world
+        previewNormals[pIdx] = normal
+        previewDepths[pIdx] = cRes.depth
 
         let kind: SurfaceKind
         if abs(normal.y) > 0.80 {

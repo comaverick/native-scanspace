@@ -61,8 +61,8 @@ struct LiveDepthPreviewGrid {
   let cameraPos: SIMD3<Float>
 }
 
-struct LivePreviewMesh {
-  let version: Int
+struct LivePreviewPatch {
+  let id: Int
   let maskVerts: [SIMD3<Float>]
   let triIndices: [Int32]
   let wireVerts: [SIMD3<Float>]
@@ -96,7 +96,7 @@ struct ReconstructedRoomSnapshot {
   let keyframeCount: Int
   let pointCount: Int
   let confidence: Double
-  let liveMesh: LivePreviewMesh
+  let liveTriangleCount: Int
   let sampledWallColor: String
   let sampledFloorColor: String
   let placedSurfaces: [[String: Any]]
@@ -167,11 +167,10 @@ final class RoomReconstructor {
   private var slamVoxels: [VoxelKey: VoxelCell] = [:]
 
   private var liveCoveredCells: Set<LiveCoverageCell> = []
-  private var liveMaskVerts: [SIMD3<Float>] = []
-  private var liveWireVerts: [SIMD3<Float>] = []
-  private var liveTriIndices: [Int32] = []
-  private var liveLineIndices: [Int32] = []
-  private var liveMeshVersion: Int = 0
+  private var pendingLivePatches: [LivePreviewPatch] = []
+  private var totalLiveTriangles: Int = 0
+  private var nextLivePatchId: Int = 1
+  private var liveResetToken: Int = 0
 
   private var cameraPathXZ: [SIMD2<Float>] = []
   private var latestCameraY: Float = 0.0
@@ -188,11 +187,10 @@ final class RoomReconstructor {
     depthSurfaceVoxels.removeAll()
     slamVoxels.removeAll()
     liveCoveredCells.removeAll()
-    liveMaskVerts.removeAll()
-    liveWireVerts.removeAll()
-    liveTriIndices.removeAll()
-    liveLineIndices.removeAll()
-    liveMeshVersion = 0
+    pendingLivePatches.removeAll()
+    totalLiveTriangles = 0
+    nextLivePatchId = 1
+    liveResetToken += 1
     cameraPathXZ.removeAll()
     latestCameraY = 0.0
     minCameraY = 0.0
@@ -243,7 +241,7 @@ final class RoomReconstructor {
         normal: SIMD3<Float>(0, 1, 0),
         color: SIMD3<Float>(0.82, 0.80, 0.77),
         weight: 0.65,
-        cap: 10000
+        cap: 12000
       )
     }
   }
@@ -260,15 +258,21 @@ final class RoomReconstructor {
       let key = voxelKey(for: s.position)
       switch s.kind {
       case .floor:
-        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 10000)
+        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 16000)
       case .wall:
-        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 16000)
+        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 24000)
       case .ceiling:
-        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 6000)
+        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 8000)
       case .surface:
-        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 6000)
+        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 10000)
       }
     }
+  }
+
+  func drainPendingLivePatches() -> (resetToken: Int, patches: [LivePreviewPatch]) {
+    let drained = pendingLivePatches
+    pendingLivePatches.removeAll(keepingCapacity: true)
+    return (liveResetToken, drained)
   }
 
   private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid) {
@@ -279,42 +283,45 @@ final class RoomReconstructor {
           grid.worldPoints.count == count,
           grid.worldNormals.count == count,
           grid.depths.count == count,
-          liveTriIndices.count < 42000 else {
+          totalLiveTriangles < 120000 else {
       return
     }
 
-    let cellSize: Float = 0.12
-    var localRemap = [Int32](repeating: -1, count: count)
+    let cellSize: Float = 0.075
+    var patchMaskVerts: [SIMD3<Float>] = []
+    var patchTriIndices: [Int32] = []
+    var patchWireVerts: [SIMD3<Float>] = []
+    var patchLineIndices: [Int32] = []
+    var localWireRemap = [Int32](repeating: -1, count: count)
     var emittedEdges: Set<UInt64> = []
-    var addedAny = false
 
-    func mapVert(_ gridIdx: Int) -> Int32 {
-      let existing = localRemap[gridIdx]
+    func mapWireVert(_ gridIdx: Int) -> Int32 {
+      let existing = localWireRemap[gridIdx]
       if existing >= 0 {
         return existing
       }
       let p = grid.worldPoints[gridIdx]
       let n = grid.worldNormals[gridIdx]
-      let outIdx = Int32(liveMaskVerts.count)
-      liveMaskVerts.append(p - n * 0.014)
-      liveWireVerts.append(p + n * 0.006)
-      localRemap[gridIdx] = outIdx
+      let outIdx = Int32(patchWireVerts.count)
+      patchWireVerts.append(p + n * 0.005)
+      localWireRemap[gridIdx] = outIdx
       return outIdx
     }
 
-    func emitEdge(_ a: Int32, _ b: Int32) {
+    func emitWireEdge(_ a: Int32, _ b: Int32) {
       let lo = min(a, b)
       let hi = max(a, b)
       let key = (UInt64(UInt32(bitPattern: lo)) << 32) | UInt64(UInt32(bitPattern: hi))
       if emittedEdges.insert(key).inserted {
-        liveLineIndices.append(a)
-        liveLineIndices.append(b)
+        patchLineIndices.append(a)
+        patchLineIndices.append(b)
       }
     }
 
+    var addedTris = 0
     for r in 0..<(rows - 1) {
       for c in 0..<(cols - 1) {
-        guard liveTriIndices.count < 42000 else { break }
+        guard totalLiveTriangles + addedTris < 120000 else { break }
 
         let tl = r * cols + c
         let tr = tl + 1
@@ -322,10 +329,10 @@ final class RoomReconstructor {
         let br = bl + 1
 
         let z0 = grid.depths[tl], z1 = grid.depths[tr], z2 = grid.depths[bl], z3 = grid.depths[br]
-        guard z0 >= 0.40 && z0 <= 4.8 &&
-              z1 >= 0.40 && z1 <= 4.8 &&
-              z2 >= 0.40 && z2 <= 4.8 &&
-              z3 >= 0.40 && z3 <= 4.8 else {
+        guard z0 >= 0.38 && z0 <= 5.0 &&
+              z1 >= 0.38 && z1 <= 5.0 &&
+              z2 >= 0.38 && z2 <= 5.0 &&
+              z3 >= 0.38 && z3 <= 5.0 else {
           continue
         }
 
@@ -339,7 +346,7 @@ final class RoomReconstructor {
         let pBL = grid.worldPoints[bl]
         let pBR = grid.worldPoints[br]
 
-        let maxEdge = max(0.28, avgZ * 0.18)
+        let maxEdge = max(0.22, avgZ * 0.14)
         guard simd_distance(pTL, pTR) <= maxEdge,
               simd_distance(pTR, pBR) <= maxEdge,
               simd_distance(pBR, pBL) <= maxEdge,
@@ -377,30 +384,46 @@ final class RoomReconstructor {
         )
         guard liveCoveredCells.insert(cell).inserted else { continue }
 
-        let mTL = mapVert(tl)
-        let mTR = mapVert(tr)
-        let mBL = mapVert(bl)
-        let mBR = mapVert(br)
+        // Expand mask quad slightly around center so adjacent frames seal tightly without thin blue cracks
+        let maskBase = Int32(patchMaskVerts.count)
+        let offset = n * 0.012
+        patchMaskVerts.append(center + (pTL - center) * 1.18 - offset)
+        patchMaskVerts.append(center + (pTR - center) * 1.18 - offset)
+        patchMaskVerts.append(center + (pBL - center) * 1.18 - offset)
+        patchMaskVerts.append(center + (pBR - center) * 1.18 - offset)
 
-        liveTriIndices.append(mTL)
-        liveTriIndices.append(mBL)
-        liveTriIndices.append(mTR)
+        patchTriIndices.append(maskBase)
+        patchTriIndices.append(maskBase + 2)
+        patchTriIndices.append(maskBase + 1)
 
-        liveTriIndices.append(mTR)
-        liveTriIndices.append(mBL)
-        liveTriIndices.append(mBR)
+        patchTriIndices.append(maskBase + 1)
+        patchTriIndices.append(maskBase + 2)
+        patchTriIndices.append(maskBase + 3)
 
-        emitEdge(mTL, mTR)
-        emitEdge(mTR, mBR)
-        emitEdge(mBR, mBL)
-        emitEdge(mBL, mTL)
-        emitEdge(mTR, mBL)
-        addedAny = true
+        // Pure orthogonal square quad edges (no diagonal triangle slash) for Polycam grid style
+        let wTL = mapWireVert(tl)
+        let wTR = mapWireVert(tr)
+        let wBL = mapWireVert(bl)
+        let wBR = mapWireVert(br)
+        emitWireEdge(wTL, wTR)
+        emitWireEdge(wTR, wBR)
+        emitWireEdge(wBR, wBL)
+        emitWireEdge(wBL, wTL)
+        addedTris += 2
       }
     }
 
-    if addedAny {
-      liveMeshVersion += 1
+    if !patchTriIndices.isEmpty {
+      let patchId = nextLivePatchId
+      nextLivePatchId += 1
+      totalLiveTriangles += addedTris
+      pendingLivePatches.append(LivePreviewPatch(
+        id: patchId,
+        maskVerts: patchMaskVerts,
+        triIndices: patchTriIndices,
+        wireVerts: patchWireVerts,
+        lineIndices: patchLineIndices
+      ))
     }
   }
 
@@ -603,13 +626,6 @@ final class RoomReconstructor {
     let baseConfidence = depthFrameCount > 0 ? 0.72 : 0.62
     let confidence = min(0.95, baseConfidence + Double(coverage) * 0.0022)
 
-    let liveMesh = LivePreviewMesh(
-      version: liveMeshVersion,
-      maskVerts: liveMaskVerts,
-      triIndices: liveTriIndices,
-      wireVerts: liveWireVerts,
-      lineIndices: liveLineIndices
-    )
     let sampledWallColor = computeDominantHexColor(from: depthWallVoxels, minWeight: 1.2, minCount: 15, fallback: "#eee8dd")
     let sampledFloorColor = computeDominantHexColor(from: depthFloorVoxels, minWeight: 1.0, minCount: 15, fallback: "#b99d7a")
     let placedSurfaces = extractPlacedSurfaces(floorY: floorY, polygon: polygon)
@@ -630,7 +646,7 @@ final class RoomReconstructor {
       keyframeCount: scanMeshBuilder.keyframeCount,
       pointCount: totalPointCount,
       confidence: round(confidence * 100) / 100,
-      liveMesh: liveMesh,
+      liveTriangleCount: totalLiveTriangles,
       sampledWallColor: sampledWallColor,
       sampledFloorColor: sampledFloorColor,
       placedSurfaces: placedSurfaces,

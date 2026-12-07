@@ -42,7 +42,26 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var prevFrameCamPos: SIMD3<Float>? = nil
   private var prevFrameCamFwd: SIMD3<Float>? = nil
   private var prevFrameTimestamp: TimeInterval = 0
-  private var lastRenderedLiveMeshVersion: Int = -1
+  private var lastLiveResetToken: Int = -1
+  private lazy var liveMaskMaterial: SCNMaterial = {
+    let mat = SCNMaterial()
+    mat.diffuse.contents = UIColor.white
+    mat.colorBufferWriteMask = []
+    mat.writesToDepthBuffer = true
+    mat.readsFromDepthBuffer = true
+    mat.isDoubleSided = true
+    mat.lightingModel = .constant
+    return mat
+  }()
+  private lazy var liveWireMaterial: SCNMaterial = {
+    let mat = SCNMaterial()
+    mat.diffuse.contents = UIColor(white: 1.0, alpha: 0.72)
+    mat.isDoubleSided = true
+    mat.lightingModel = .constant
+    mat.readsFromDepthBuffer = true
+    mat.writesToDepthBuffer = false
+    return mat
+  }()
 
   // Tier 2B: ARKit 6-DoF SLAM Tap-to-Measure state (precision corner fallback)
   private var reticleNode: SCNNode?
@@ -188,7 +207,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
-    lastRenderedLiveMeshVersion = -1
+    lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
 
     anchorLock.lock()
@@ -356,7 +375,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
-    lastRenderedLiveMeshVersion = -1
+    lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
     depthEstimator.loadModelAsync(on: depthQueue)
 
@@ -536,7 +555,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
-  private func updateAutoScanScenePreview(_ snapshot: ReconstructedRoomSnapshot, trackingStr: String) {
+  private func updateAutoScanScenePreview(
+    _ snapshot: ReconstructedRoomSnapshot,
+    liveDelta: (resetToken: Int, patches: [LivePreviewPatch]),
+    trackingStr: String
+  ) {
     if let veilNode = unscannedVeilNode {
       if veilNode.parent == nil {
         arSceneView?.pointOfView?.addChildNode(veilNode)
@@ -544,46 +567,35 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       veilNode.isHidden = (trackingStr != "normal")
     }
 
-    let liveMesh = snapshot.liveMesh
-    if liveMesh.version != lastRenderedLiveMeshVersion {
-      lastRenderedLiveMeshVersion = liveMesh.version
-      if liveMesh.triIndices.isEmpty || liveMesh.maskVerts.isEmpty {
-        scannedMaskNode?.geometry = nil
-        scannedWireNode?.geometry = nil
-      } else {
-        let maskVerts = liveMesh.maskVerts.map { SCNVector3($0.x, $0.y, $0.z) }
-        if let maskNode = scannedMaskNode {
-          let mSrc = SCNGeometrySource(vertices: maskVerts)
-          let mElem = SCNGeometryElement(indices: liveMesh.triIndices, primitiveType: .triangles)
-          let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
-          let mMat = SCNMaterial()
-          mMat.diffuse.contents = UIColor.white
-          mMat.colorBufferWriteMask = []
-          mMat.writesToDepthBuffer = true
-          mMat.readsFromDepthBuffer = true
-          mMat.isDoubleSided = true
-          mMat.lightingModel = .constant
-          mGeo.materials = [mMat]
-          maskNode.geometry = mGeo
-        }
+    if liveDelta.resetToken != lastLiveResetToken {
+      scannedMaskNode?.childNodes.forEach { $0.removeFromParentNode() }
+      scannedWireNode?.childNodes.forEach { $0.removeFromParentNode() }
+      lastLiveResetToken = liveDelta.resetToken
+    }
 
-        if let wireNode = scannedWireNode,
-           !liveMesh.lineIndices.isEmpty && !liveMesh.wireVerts.isEmpty {
-          let wireVerts = liveMesh.wireVerts.map { SCNVector3($0.x, $0.y, $0.z) }
-          let wSrc = SCNGeometrySource(vertices: wireVerts)
-          let wElem = SCNGeometryElement(indices: liveMesh.lineIndices, primitiveType: .line)
-          let wGeo = SCNGeometry(sources: [wSrc], elements: [wElem])
-          let wMat = SCNMaterial()
-          wMat.diffuse.contents = UIColor(white: 1.0, alpha: 0.34)
-          wMat.isDoubleSided = true
-          wMat.lightingModel = .constant
-          wMat.readsFromDepthBuffer = true
-          wMat.writesToDepthBuffer = false
-          wGeo.materials = [wMat]
-          wireNode.geometry = wGeo
-        } else {
-          scannedWireNode?.geometry = nil
-        }
+    for patch in liveDelta.patches {
+      if let maskNode = scannedMaskNode,
+         !patch.maskVerts.isEmpty && !patch.triIndices.isEmpty {
+        let mVerts = patch.maskVerts.map { SCNVector3($0.x, $0.y, $0.z) }
+        let mSrc = SCNGeometrySource(vertices: mVerts)
+        let mElem = SCNGeometryElement(indices: patch.triIndices, primitiveType: .triangles)
+        let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
+        mGeo.materials = [liveMaskMaterial]
+        let mChild = SCNNode(geometry: mGeo)
+        mChild.renderingOrder = -10
+        maskNode.addChildNode(mChild)
+      }
+
+      if let wireNode = scannedWireNode,
+         !patch.wireVerts.isEmpty && !patch.lineIndices.isEmpty {
+        let wVerts = patch.wireVerts.map { SCNVector3($0.x, $0.y, $0.z) }
+        let wSrc = SCNGeometrySource(vertices: wVerts)
+        let wElem = SCNGeometryElement(indices: patch.lineIndices, primitiveType: .line)
+        let wGeo = SCNGeometry(sources: [wSrc], elements: [wElem])
+        wGeo.materials = [liveWireMaterial]
+        let wChild = SCNNode(geometry: wGeo)
+        wChild.renderingOrder = 10
+        wireNode.addChildNode(wChild)
       }
     }
 
@@ -678,7 +690,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "liveCeilingHeight": snapshot.ceilingHeight,
       "roomWidth": snapshot.roomWidth,
       "roomLength": snapshot.roomLength,
-      "scannedSurfelCount": snapshot.liveMesh.triangleCount,
+      "scannedSurfelCount": snapshot.liveTriangleCount,
       "cornerCount": mappedCorners.count,
       "wallCount": snapshot.scannedWallCount,
       "inferredWallCount": snapshot.inferredWallCount,
@@ -842,6 +854,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             featurePoints: sampledFeatures
           )
           let snapshot = self.reconstructor.reconstruct(cameraTransform: camTransform)
+          let liveDelta = self.reconstructor.drainPendingLivePatches()
           let anchors = self.reconstructor.getVisibleAnchorPoints(cameraTransform: camTransform, maxCount: 200)
           let allPlanes = self.reconstructor.getPlaneSnapshots()
           let needKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: camTransform)
@@ -858,7 +871,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             guard self.currentSessionGeneration() == currentGen,
                   self.activeMode == "arkit-autoscan",
                   self.isRunning else { return }
-            self.updateAutoScanScenePreview(snapshot, trackingStr: trackingStr)
+            self.updateAutoScanScenePreview(snapshot, liveDelta: liveDelta, trackingStr: trackingStr)
             self.emitAutoScanTelemetry(trackingStr: trackingStr, snapshot: snapshot)
           }
         }
@@ -1233,7 +1246,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
-    lastRenderedLiveMeshVersion = -1
+    lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
 
     cornerPoints.removeAll()

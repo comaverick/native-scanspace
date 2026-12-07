@@ -35,12 +35,16 @@ precision highp float;
 uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
+uniform float uReplaceFloor;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
 void main() {
+  if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
+    discard;
+  }
   vec3 tex = texture2D(uMap, vUv).rgb;
   vec3 outCol = tex;
   if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
@@ -303,7 +307,7 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   return new THREE.Mesh(geo, mat);
 }
 
-function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = false) {
+function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false) {
   const group = new THREE.Group();
   const materials = [];
   for (const chunk of assets.chunks) {
@@ -324,6 +328,9 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = fal
         },
         uShowPaint: {
           value: showPaint ? 1.0 : 0.0
+        },
+        uReplaceFloor: {
+          value: replaceFloor ? 1.0 : 0.0
         }
       },
       vertexShader: SCAN_VERTEX_SHADER,
@@ -394,6 +401,18 @@ export function RoomViewport3D({
     value: null
   });
   const showScanMesh = scanOverride.key === scanUriKey && scanOverride.value !== null ? scanOverride.value : hasTexturedScan;
+  const origFloor = originalRoom?.floorMaterial;
+  const floorCustomized = useMemo(() => {
+    if (before) return false;
+    return Boolean(
+      room.floorMaterial.productId ||
+      (origFloor && (
+        room.floorMaterial.color.toLowerCase() !== origFloor.color.toLowerCase() ||
+        room.floorMaterial.kind !== origFloor.kind ||
+        (room.floorMaterial.rotation || 0) !== (origFloor.rotation || 0)
+      ))
+    );
+  }, [before, room.floorMaterial, origFloor]);
   const [joyKnob, setJoyKnob] = useState({
     x: 0,
     y: 0
@@ -612,12 +631,16 @@ export function RoomViewport3D({
       paletteTexRef.current.needsUpdate = true;
     }
     const showPaintVal = before ? 0.0 : 1.0;
+    const replaceFloorVal = floorCustomized ? 1.0 : 0.0;
     for (const mat of scanShaderMatsRef.current) {
       if (mat.uniforms?.uShowPaint) {
         mat.uniforms.uShowPaint.value = showPaintVal;
       }
+      if (mat.uniforms?.uReplaceFloor) {
+        mat.uniforms.uReplaceFloor.value = replaceFloorVal;
+      }
     }
-  }, [room.walls, originalRoom, before, scanMeshVersion, showScanMesh, contextReady]);
+  }, [room.walls, originalRoom, before, floorCustomized, scanMeshVersion, showScanMesh, contextReady]);
 
   // Preload 1K PBR wood & stone flooring textures asynchronously
   useEffect(() => {
@@ -655,53 +678,56 @@ export function RoomViewport3D({
     const showingTexturedScan = Boolean(showScanMesh && hasTexturedScan && scanMeshAssetsRef.current);
     const ghostForSurfels = Boolean(showScanMesh && !showingTexturedScan && hasCapturedMesh);
 
-    // 1. Floor polygon (stays crisp & opaque beneath textured scan)
+    // 1. Floor polygon: keep real photo-textured scanned floor by default in 3D Scan mode;
+    // draw synthetic/1K PBR floor only when not in 3D Scan mode OR when user customized flooring
     const floorShape = new THREE.Shape();
     room.floorPolygon.forEach((p, idx) => idx === 0 ? floorShape.moveTo(p.x, -p.z) : floorShape.lineTo(p.x, -p.z));
     floorShape.closePath();
     const floorGeo = new THREE.ShapeGeometry(floorShape);
-    const floorKind = room.floorMaterial.kind;
-    const pbrKey = floorKind === 'tile' ? 'tile' : floorKind === 'wood' || floorKind === 'vinyl' ? 'wood' : null;
-    const pbrSet = pbrKey ? pbrMapsRef.current[pbrKey] : undefined;
-    let floorMat;
-    if (pbrSet && pbrKey) {
-      const metres = pbrKey === 'wood' ? 1.7 : 2.4;
-      const rot = (room.floorMaterial.rotation || 0) * Math.PI / 180 + (pbrKey === 'wood' ? Math.PI / 2 : 0);
-      [pbrSet.diff, pbrSet.normal, pbrSet.roughness].forEach(tex => {
-        tex.center.set(0.5, 0.5);
-        tex.repeat.set(1 / metres, 1 / metres);
-        tex.rotation = rot;
-      });
-      floorMat = new THREE.MeshStandardMaterial({
-        color: computeFloorTintColor(room.floorMaterial.color, pbrKey),
-        map: pbrSet.diff,
-        normalMap: pbrSet.normal,
-        normalScale: new THREE.Vector2(floorKind === 'vinyl' ? 0.14 : 0.34, floorKind === 'vinyl' ? 0.14 : 0.34),
-        roughnessMap: pbrSet.roughness,
-        roughness: floorKind === 'tile' ? 0.72 : 0.88,
-        metalness: 0
-      });
-      floorMat.userData = {
-        sharedMap: true
+    if (!showingTexturedScan || floorCustomized) {
+      const floorKind = room.floorMaterial.kind;
+      const pbrKey = floorKind === 'tile' ? 'tile' : floorKind === 'wood' || floorKind === 'vinyl' ? 'wood' : null;
+      const pbrSet = pbrKey ? pbrMapsRef.current[pbrKey] : undefined;
+      let floorMat;
+      if (pbrSet && pbrKey) {
+        const metres = pbrKey === 'wood' ? 1.7 : 2.4;
+        const rot = (room.floorMaterial.rotation || 0) * Math.PI / 180 + (pbrKey === 'wood' ? Math.PI / 2 : 0);
+        [pbrSet.diff, pbrSet.normal, pbrSet.roughness].forEach(tex => {
+          tex.center.set(0.5, 0.5);
+          tex.repeat.set(1 / metres, 1 / metres);
+          tex.rotation = rot;
+        });
+        floorMat = new THREE.MeshStandardMaterial({
+          color: computeFloorTintColor(room.floorMaterial.color, pbrKey),
+          map: pbrSet.diff,
+          normalMap: pbrSet.normal,
+          normalScale: new THREE.Vector2(floorKind === 'vinyl' ? 0.14 : 0.34, floorKind === 'vinyl' ? 0.14 : 0.34),
+          roughnessMap: pbrSet.roughness,
+          roughness: floorKind === 'tile' ? 0.72 : 0.88,
+          metalness: 0
+        });
+        floorMat.userData = {
+          sharedMap: true
+        };
+      } else {
+        const floorTex = createProceduralSurfaceTexture(room.floorMaterial);
+        floorMat = new THREE.MeshStandardMaterial({
+          map: floorTex,
+          roughness: floorKind === 'tile' ? 0.65 : 0.9,
+          metalness: 0
+        });
+      }
+      if (ghostForSurfels) {
+        floorMat.transparent = true;
+        floorMat.opacity = 0.32;
+      }
+      const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+      floorMesh.rotation.x = -Math.PI / 2;
+      floorMesh.userData = {
+        selectId: 'floor'
       };
-    } else {
-      const floorTex = createProceduralSurfaceTexture(room.floorMaterial);
-      floorMat = new THREE.MeshStandardMaterial({
-        map: floorTex,
-        roughness: floorKind === 'tile' ? 0.65 : 0.9,
-        metalness: 0
-      });
+      roomGroup.add(floorMesh);
     }
-    if (ghostForSurfels) {
-      floorMat.transparent = true;
-      floorMat.opacity = 0.32;
-    }
-    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
-    floorMesh.rotation.x = -Math.PI / 2;
-    floorMesh.userData = {
-      selectId: 'floor'
-    };
-    roomGroup.add(floorMesh);
     if (selected === 'floor') {
       const floorEdges = new THREE.LineSegments(new THREE.EdgesGeometry(floorGeo), new THREE.LineBasicMaterial({
         color: '#e96b32'
@@ -833,13 +859,13 @@ export function RoomViewport3D({
       const {
         group,
         materials
-      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, mode === 'first');
+      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first');
       scanShaderMatsRef.current = materials;
       roomGroup.add(group);
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
-  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before]);
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized]);
 
   // Clean up animation frame & GPU assets on unmount
   useEffect(() => {
@@ -1014,6 +1040,9 @@ export function RoomViewport3D({
         const wIdx = Math.round(hit.object.userData.wallIndices[hit.face.a] ?? -1);
         if (wIdx >= 0 && wIdx < room.walls.length) {
           return room.walls[wIdx].id;
+        }
+        if (wIdx === -2) {
+          return 'floor';
         }
         continue;
       }

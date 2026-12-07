@@ -32,6 +32,11 @@ private struct WallPatchKey: Hashable {
   let yCell: Int32
 }
 
+private struct FloorPatchKey: Hashable {
+  let xCell: Int32
+  let zCell: Int32
+}
+
 private struct WallSegment2D {
   let a: SIMD2<Float>
   let b: SIMD2<Float>
@@ -42,7 +47,7 @@ private struct WallSegment2D {
 
 final class ScanMeshBuilder {
   private var keyframes: [CapturedDepthKeyframe] = []
-  private let maxKeyframes = 18
+  private let maxKeyframes = 40
 
   var keyframeCount: Int {
     keyframes.count
@@ -50,6 +55,17 @@ final class ScanMeshBuilder {
 
   func reset() {
     keyframes.removeAll()
+  }
+
+  private static func viewPairDistance(
+    posA: SIMD3<Float>,
+    fwdA: SIMD3<Float>,
+    posB: SIMD3<Float>,
+    fwdB: SIMD3<Float>
+  ) -> Float {
+    let dist = simd_distance(posA, posB)
+    let angle = acos(max(-1.0, min(1.0, simd_dot(fwdA, fwdB))))
+    return dist + angle * 1.4
   }
 
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
@@ -68,33 +84,88 @@ final class ScanMeshBuilder {
     )
     let fLen = simd_length(rawFwd)
     let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
-    let cos15 = cos(Float(15.0 * .pi / 180.0))
+    let cos18 = cos(Float(18.0 * .pi / 180.0))
 
+    var minNewScore = Float.greatestFiniteMagnitude
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
       let dot = simd_dot(camFwd, kf.cameraFwd)
-      if dist < 0.38 && dot > cos15 {
+      if dist < 0.48 && dot > cos18 {
         return kf.medianRelError > 0.09
       }
+      let pairScore = Self.viewPairDistance(posA: camPos, fwdA: camFwd, posB: kf.cameraPos, fwdB: kf.cameraFwd)
+      if pairScore < minNewScore {
+        minNewScore = pairScore
+      }
     }
-    return keyframes.count < maxKeyframes
+
+    if keyframes.count < maxKeyframes {
+      return true
+    }
+
+    var minExistingPair = Float.greatestFiniteMagnitude
+    for i in 0..<keyframes.count {
+      for j in (i + 1)..<keyframes.count {
+        let pairScore = Self.viewPairDistance(
+          posA: keyframes[i].cameraPos,
+          fwdA: keyframes[i].cameraFwd,
+          posB: keyframes[j].cameraPos,
+          fwdB: keyframes[j].cameraFwd
+        )
+        if pairScore < minExistingPair {
+          minExistingPair = pairScore
+        }
+      }
+    }
+    return minNewScore > minExistingPair * 1.35
   }
 
   func addKeyframe(_ kf: CapturedDepthKeyframe) {
-    let cos15 = cos(Float(15.0 * .pi / 180.0))
+    let cos18 = cos(Float(18.0 * .pi / 180.0))
+    var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<keyframes.count {
       let ex = keyframes[i]
       let dist = simd_distance(kf.cameraPos, ex.cameraPos)
       let dot = simd_dot(kf.cameraFwd, ex.cameraFwd)
-      if dist < 0.38 && dot > cos15 {
+      if dist < 0.48 && dot > cos18 {
         if kf.medianRelError < ex.medianRelError * 0.85 {
           keyframes[i] = kf
         }
         return
       }
+      let pairScore = Self.viewPairDistance(posA: kf.cameraPos, fwdA: kf.cameraFwd, posB: ex.cameraPos, fwdB: ex.cameraFwd)
+      if pairScore < minNewScore {
+        minNewScore = pairScore
+      }
     }
-    guard keyframes.count < maxKeyframes else { return }
-    keyframes.append(kf)
+
+    if keyframes.count < maxKeyframes {
+      keyframes.append(kf)
+      return
+    }
+
+    var bestI = -1
+    var bestJ = -1
+    var minExistingPair = Float.greatestFiniteMagnitude
+    for i in 0..<keyframes.count {
+      for j in (i + 1)..<keyframes.count {
+        let pairScore = Self.viewPairDistance(
+          posA: keyframes[i].cameraPos,
+          fwdA: keyframes[i].cameraFwd,
+          posB: keyframes[j].cameraPos,
+          fwdB: keyframes[j].cameraFwd
+        )
+        if pairScore < minExistingPair {
+          minExistingPair = pairScore
+          bestI = i
+          bestJ = j
+        }
+      }
+    }
+
+    guard bestI >= 0 && bestJ >= 0 && minNewScore > minExistingPair * 1.20 else { return }
+    let replaceIdx = keyframes[bestI].medianRelError >= keyframes[bestJ].medianRelError ? bestI : bestJ
+    keyframes[replaceIdx] = kf
   }
 
   private static func smoothKeyframeGrid(
@@ -267,6 +338,46 @@ final class ScanMeshBuilder {
 
   private static func luma(_ rgb: SIMD3<Float>) -> Float {
     return 0.299 * rgb.x + 0.587 * rgb.y + 0.114 * rgb.z
+  }
+
+  private static func pointInsideOrNearPolygon(
+    _ p: SIMD2<Float>,
+    polygon: [SIMD2<Float>],
+    margin: Float
+  ) -> Bool {
+    guard polygon.count >= 3 else { return true }
+    var inside = false
+    var j = polygon.count - 1
+    let marginSq = margin * margin
+
+    for i in 0..<polygon.count {
+      let a = polygon[i]
+      let b = polygon[j]
+      if ((a.y > p.y) != (b.y > p.y)) &&
+          (p.x < (b.x - a.x) * (p.y - a.y) / ((b.y - a.y) + 1e-6) + a.x) {
+        inside.toggle()
+      }
+      j = i
+    }
+    if inside { return true }
+
+    for i in 0..<polygon.count {
+      let a = polygon[i]
+      let b = polygon[(i + 1) % polygon.count]
+      let ab = b - a
+      let lenSq = simd_length_squared(ab)
+      let distSq: Float
+      if lenSq < 1e-6 {
+        distSq = simd_length_squared(p - a)
+      } else {
+        let t = max(0.0, min(1.0, simd_dot(p - a, ab) / lenSq))
+        distSq = simd_length_squared(p - (a + ab * t))
+      }
+      if distSq <= marginSq {
+        return true
+      }
+    }
+    return false
   }
 
   /// Aligns per-keyframe neural depth scale against the locked room floor & wall planes
@@ -589,128 +700,26 @@ final class ScanMeshBuilder {
       }
     }
 
-    // Step B: 2D Wall-grid winner table + 3D voxel fallback overlap winner table
+    // Stage 1: Prepare per-keyframe wall/floor masks and run geometric filtering BEFORE voting
+    // so culled frames can never win a patch and leave rectangular black holes.
+    struct StagedKeyframe {
+      let kIdx: Int
+      let kf: CapturedDepthKeyframe
+      var snappedPos: [SIMD3<Float>]
+      let smoothedMask: [Float]
+      let vertWallIdx: [Int]
+      let vertLuma: [Float]
+      let scores: [Float]
+      let patchKeys: [WallPatchKey?]
+      let floorKeys: [FloorPatchKey?]
+      let candidateIndices: [Int]
+    }
+
     let overlapVoxel: Float = 0.08
     let wallPatchCell: Float = 0.12
-    var voxelBest: [OverlapVoxelKey: (kfIdx: Int, score: Float)] = [:]
-    var wallPatchBest: [WallPatchKey: (kfIdx: Int, score: Float)] = [:]
-    var perKfScores: [[Float]] = []
-    var perKfWallPatch: [[WallPatchKey?]] = []
-    perKfScores.reserveCapacity(keyframes.count)
-    perKfWallPatch.reserveCapacity(keyframes.count)
-
-    for (kIdx, kf) in keyframes.enumerated() {
-      let sPoints = smoothedGrids[kIdx].points
-      let sDepths = smoothedGrids[kIdx].depths
-      let count = sDepths.count
-      var scores = [Float](repeating: 0, count: count)
-      var patchKeys = [WallPatchKey?](repeating: nil, count: count)
-      let calFactor = 1.0 + kf.medianRelError * 4.0
-
-      for i in 0..<count {
-        let z = sDepths[i]
-        guard z >= 0.42 && z <= 5.2 else { continue }
-        let p = sPoints[i]
-        let n = kf.worldNormals[i]
-        let dirVec = kf.cameraPos - p
-        let dLen = simd_length(dirVec)
-        let toCam = dLen > 1e-4 ? (dirVec / dLen) : SIMD3<Float>(0, 0, 1)
-        let score = (max(0.05, simd_dot(n, toCam)) / max(0.5, z)) / calFactor
-        scores[i] = score
-
-        let key = OverlapVoxelKey(
-          vx: Int32(floor(p.x / overlapVoxel)),
-          vy: Int32(floor(p.y / overlapVoxel)),
-          vz: Int32(floor(p.z / overlapVoxel))
-        )
-        if let cur = voxelBest[key] {
-          if score > cur.score {
-            voxelBest[key] = (kIdx, score)
-          }
-        } else {
-          voxelBest[key] = (kIdx, score)
-        }
-
-        if p.y >= floorY + 0.02 && p.y <= maxWallY && abs(n.y) < 0.45 {
-          let p2 = SIMD2<Float>(p.x, p.z)
-          let n2 = SIMD2<Float>(n.x, n.z)
-          var bestWall = -1
-          var bestAbsDist: Float = 0.15
-          var bestProj: Float = 0
-          for wIdx in 0..<walls.count {
-            let wall = walls[wIdx]
-            guard simd_dot(n2, wall.inwardNormal) > 0.45 else { continue }
-            let rel = p2 - wall.a
-            let proj = simd_dot(rel, wall.dir)
-            guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
-            let absD = abs(simd_dot(rel, wall.inwardNormal))
-            if absD <= bestAbsDist {
-              bestAbsDist = absD
-              bestProj = proj
-              bestWall = wIdx
-            }
-          }
-          if bestWall >= 0 {
-            let wKey = WallPatchKey(
-              wallIdx: Int32(bestWall),
-              uCell: Int32(floor(bestProj / wallPatchCell)),
-              yCell: Int32(floor((p.y - floorY) / wallPatchCell))
-            )
-            patchKeys[i] = wKey
-            if let cur = wallPatchBest[wKey] {
-              if score > cur.score {
-                wallPatchBest[wKey] = (kIdx, score)
-              }
-            } else {
-              wallPatchBest[wKey] = (kIdx, score)
-            }
-          }
-        }
-      }
-      perKfScores.append(scores)
-      perKfWallPatch.append(patchKeys)
-    }
-
-    // Step B2: 3x3 spatial majority filter over wallPatchBest so whole wall spans belong to one keyframe
-    var smoothedWallPatchWinner: [WallPatchKey: Int] = [:]
-    smoothedWallPatchWinner.reserveCapacity(wallPatchBest.count)
-    for (centerKey, centerVal) in wallPatchBest {
-      var votes: [Int: Int] = [centerVal.kfIdx: 2]
-      for du in Int32(-1)...Int32(1) {
-        for dy in Int32(-1)...Int32(1) {
-          if du == 0 && dy == 0 { continue }
-          let nbKey = WallPatchKey(
-            wallIdx: centerKey.wallIdx,
-            uCell: centerKey.uCell + du,
-            yCell: centerKey.yCell + dy
-          )
-          if let nb = wallPatchBest[nbKey] {
-            votes[nb.kfIdx, default: 0] += 1
-          }
-        }
-      }
-      var bestKf = centerVal.kfIdx
-      var bestVotes = -1
-      for (kfIdx, v) in votes {
-        if v > bestVotes || (v == bestVotes && kfIdx == centerVal.kfIdx) {
-          bestVotes = v
-          bestKf = kfIdx
-        }
-      }
-      smoothedWallPatchWinner[centerKey] = bestKf
-    }
-
-    // Step C: Wall planar snapping, smooth paint mask, & triangle filtering
-    struct PackedKeyframeMesh {
-      let kfIndex: Int
-      let kf: CapturedDepthKeyframe
-      let floats: [Float]
-      let indices: [UInt16]
-      let vertexCount: Int
-    }
-
-    var packedMeshes: [PackedKeyframeMesh] = []
-    packedMeshes.reserveCapacity(keyframes.count)
+    let floorPatchCell: Float = 0.14
+    var stagedKeyframes: [StagedKeyframe] = []
+    stagedKeyframes.reserveCapacity(keyframes.count)
 
     for (kIdx, kf) in keyframes.enumerated() {
       let cols = kf.gridCols
@@ -724,61 +733,97 @@ final class ScanMeshBuilder {
       var rawMask = [Float](repeating: 0, count: count)
       var vertWallIdx = [Int](repeating: -1, count: count)
       var vertLuma = [Float](repeating: 0.85, count: count)
+      var scores = [Float](repeating: 0, count: count)
+      var patchKeys = [WallPatchKey?](repeating: nil, count: count)
+      var floorKeys = [FloorPatchKey?](repeating: nil, count: count)
+      let calFactor = 1.0 + kf.medianRelError * 4.0
 
       for i in 0..<count {
         let z = sDepths[i]
         guard z >= 0.42 && z <= 5.2 else { continue }
         var p = snappedPos[i]
         let n = kf.worldNormals[i]
-        guard p.y >= floorY + 0.01 && p.y <= maxWallY, abs(n.y) < 0.48 else { continue }
 
-        let p2 = SIMD2<Float>(p.x, p.z)
-        let n2 = SIMD2<Float>(n.x, n.z)
-        var bestWall = -1
-        var bestSignedDist: Float = 0
-        var bestAbsDist: Float = 0.16
+        let dirVec = kf.cameraPos - p
+        let dLen = simd_length(dirVec)
+        let toCam = dLen > 1e-4 ? (dirVec / dLen) : SIMD3<Float>(0, 0, 1)
+        scores[i] = (max(0.05, simd_dot(n, toCam)) / max(0.5, z)) / calFactor
 
-        for wIdx in 0..<walls.count {
-          let wall = walls[wIdx]
-          guard simd_dot(n2, wall.inwardNormal) > 0.40 else { continue }
-          let rel = p2 - wall.a
-          let proj = simd_dot(rel, wall.dir)
-          guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
-          let signedD = simd_dot(rel, wall.inwardNormal)
-          let absD = abs(signedD)
-          if absD <= bestAbsDist {
-            bestAbsDist = absD
-            bestSignedDist = signedD
-            bestWall = wIdx
+        if p.y >= floorY + 0.01 && p.y <= maxWallY && abs(n.y) < 0.48 {
+          let p2 = SIMD2<Float>(p.x, p.z)
+          let n2 = SIMD2<Float>(n.x, n.z)
+          var bestWall = -1
+          var bestSignedDist: Float = 0
+          var bestAbsDist: Float = 0.16
+          var bestProj: Float = 0
+
+          for wIdx in 0..<walls.count {
+            let wall = walls[wIdx]
+            guard simd_dot(n2, wall.inwardNormal) > 0.40 else { continue }
+            let rel = p2 - wall.a
+            let proj = simd_dot(rel, wall.dir)
+            guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
+            let signedD = simd_dot(rel, wall.inwardNormal)
+            let absD = abs(signedD)
+            if absD <= bestAbsDist {
+              bestAbsDist = absD
+              bestSignedDist = signedD
+              bestProj = proj
+              bestWall = wIdx
+            }
+          }
+
+          if bestWall >= 0 {
+            let wall = walls[bestWall]
+            vertWallIdx[i] = bestWall
+            vertLuma[i] = wallBaseLuma[bestWall]
+
+            let planeFactor = Self.smoothFalloff(bestAbsDist, fullBelow: 0.07, zeroAbove: 0.16)
+            let rgb = kf.rgbGrid[i]
+            let baseRGB = wallBaseRGB[bestWall]
+            let rgbSum = max(0.05, rgb.x + rgb.y + rgb.z)
+            let baseSum = max(0.05, baseRGB.x + baseRGB.y + baseRGB.z)
+            let chromaDist = simd_length((rgb / rgbSum) - (baseRGB / baseSum))
+            let chromaFactor = Self.smoothFalloff(chromaDist, fullBelow: 0.055, zeroAbove: 0.14)
+            let lumaFactor = Self.smoothFalloff(abs(Self.luma(rgb) - wallBaseLuma[bestWall]), fullBelow: 0.16, zeroAbove: 0.42)
+            let maskVal = planeFactor * chromaFactor * lumaFactor
+            rawMask[i] = maskVal
+
+            // Flatten gently ONLY paintable wall surface vertices (never curtains or wall art)
+            if maskVal > 0.45 {
+              p.x -= wall.inwardNormal.x * bestSignedDist * 0.50
+              p.z -= wall.inwardNormal.y * bestSignedDist * 0.50
+              snappedPos[i] = p
+            }
+
+            if abs(n.y) < 0.45 && bestAbsDist <= 0.15 && simd_dot(n2, wall.inwardNormal) > 0.45 {
+              patchKeys[i] = WallPatchKey(
+                wallIdx: Int32(bestWall),
+                uCell: Int32(floor(bestProj / wallPatchCell)),
+                yCell: Int32(floor((p.y - floorY) / wallPatchCell))
+              )
+            }
+            continue
           }
         }
 
-        if bestWall >= 0 {
-          let wall = walls[bestWall]
-          vertWallIdx[i] = bestWall
-          vertLuma[i] = wallBaseLuma[bestWall]
-
-          let planeFactor = Self.smoothFalloff(bestAbsDist, fullBelow: 0.07, zeroAbove: 0.16)
-          let rgb = kf.rgbGrid[i]
-          let baseRGB = wallBaseRGB[bestWall]
-          let rgbSum = max(0.05, rgb.x + rgb.y + rgb.z)
-          let baseSum = max(0.05, baseRGB.x + baseRGB.y + baseRGB.z)
-          let chromaDist = simd_length((rgb / rgbSum) - (baseRGB / baseSum))
-          let chromaFactor = Self.smoothFalloff(chromaDist, fullBelow: 0.055, zeroAbove: 0.14)
-          let lumaFactor = Self.smoothFalloff(abs(Self.luma(rgb) - wallBaseLuma[bestWall]), fullBelow: 0.16, zeroAbove: 0.42)
-          let maskVal = planeFactor * chromaFactor * lumaFactor
-          rawMask[i] = maskVal
-
-          // Flatten gently ONLY paintable wall surface vertices (never curtains or wall art)
-          if maskVal > 0.45 {
-            p.x -= wall.inwardNormal.x * bestSignedDist * 0.50
-            p.z -= wall.inwardNormal.y * bestSignedDist * 0.50
+        // Preserve real scanned floor geometry tagged with vertWallIdx = -2
+        if p.y <= floorY + 0.14 && n.y > 0.72 {
+          vertWallIdx[i] = -2
+          let floorMask = Self.smoothFalloff(abs(p.y - floorY), fullBelow: 0.06, zeroAbove: 0.14)
+          rawMask[i] = floorMask
+          if floorMask > 0.45 {
+            p.y = p.y * 0.45 + floorY * 0.55
             snappedPos[i] = p
           }
+          floorKeys[i] = FloorPatchKey(
+            xCell: Int32(floor(p.x / floorPatchCell)),
+            zCell: Int32(floor(p.z / floorPatchCell))
+          )
         }
       }
 
-      // 2 passes of 3x3 neighbor smoothing across same wall at matching depth
+      // 2 passes of 3x3 neighbor smoothing across same surface category at matching depth
       var smoothedMask = rawMask
       for _ in 0..<2 {
         var nextMask = smoothedMask
@@ -787,7 +832,7 @@ final class ScanMeshBuilder {
             let idx = r * cols + c
             let wIdx = vertWallIdx[idx]
             let z = sDepths[idx]
-            guard wIdx >= 0, z >= 0.42 else { continue }
+            guard (wIdx >= 0 || wIdx == -2), z >= 0.42 else { continue }
             var acc: Float = smoothedMask[idx] * 2.0
             var wSum: Float = 2.0
             for dr in -1...1 {
@@ -811,13 +856,10 @@ final class ScanMeshBuilder {
         smoothedMask = nextMask
       }
 
-      // Emit valid, continuous, non-floor, overlap-stitched triangles
-      let scores = perKfScores[kIdx]
-      let patchKeys = perKfWallPatch[kIdx]
-      var rawIndices: [Int] = []
-      rawIndices.reserveCapacity((rows - 1) * (cols - 1) * 6)
+      var candidateIndices: [Int] = []
+      candidateIndices.reserveCapacity((rows - 1) * (cols - 1) * 6)
 
-      func tryEmitTriangle(_ i0: Int, _ i1: Int, _ i2: Int) {
+      func tryEmitCandidate(_ i0: Int, _ i1: Int, _ i2: Int) {
         let z0 = sDepths[i0], z1 = sDepths[i1], z2 = sDepths[i2]
         guard z0 >= 0.42 && z0 <= 5.2 && z1 >= 0.42 && z1 <= 5.2 && z2 >= 0.42 && z2 <= 5.2 else {
           return
@@ -845,30 +887,231 @@ final class ScanMeshBuilder {
         let toCamLen = simd_length(toCamRaw)
         guard toCamLen > 1e-4 else { return }
         let cosView = abs(simd_dot(triNormal, toCamRaw / toCamLen))
-        guard cosView >= 0.16 else { return }
+        guard cosView >= 0.15 else { return }
 
-        // Suppress horizontal raw floor scraps so our 1K PBR floor renders cleanly underneath
-        let floorThreshold = floorY + 0.10
-        if (p0.y <= floorThreshold && p1.y <= floorThreshold && p2.y <= floorThreshold &&
-            kf.worldNormals[i0].y > 0.72 && kf.worldNormals[i1].y > 0.72 && kf.worldNormals[i2].y > 0.72) ||
-           (triCenter.y < floorThreshold && abs(triNormal.y) > 0.58) {
+        // Keep geometry within the room outline + 0.45 m margin
+        guard Self.pointInsideOrNearPolygon(
+          SIMD2<Float>(triCenter.x, triCenter.z),
+          polygon: polygon,
+          margin: 0.45
+        ) else {
           return
         }
 
-        // 2D wall-grid single-winner deduplication for walls; 3D voxel dedup for freestanding clutter
-        var wallPatchCount = 0
-        var wallPatchWinner = false
+        candidateIndices.append(i0)
+        candidateIndices.append(i1)
+        candidateIndices.append(i2)
+      }
+
+      for r in 0..<(rows - 1) {
+        for c in 0..<(cols - 1) {
+          let tl = r * cols + c
+          let tr = tl + 1
+          let bl = (r + 1) * cols + c
+          let br = bl + 1
+          tryEmitCandidate(tl, bl, tr)
+          tryEmitCandidate(tr, bl, br)
+        }
+      }
+
+      candidateIndices = Self.removeSmallIslands(rawIndices: candidateIndices, vertexCount: count, minTriangles: 32)
+      guard !candidateIndices.isEmpty else { continue }
+
+      stagedKeyframes.append(StagedKeyframe(
+        kIdx: kIdx,
+        kf: kf,
+        snappedPos: snappedPos,
+        smoothedMask: smoothedMask,
+        vertWallIdx: vertWallIdx,
+        vertLuma: vertLuma,
+        scores: scores,
+        patchKeys: patchKeys,
+        floorKeys: floorKeys,
+        candidateIndices: candidateIndices
+      ))
+    }
+
+    guard !stagedKeyframes.isEmpty else { return nil }
+
+    // Stage 2: Build overlap winner tables ONLY over Stage-1 surviving triangles
+    var voxelBest: [OverlapVoxelKey: (kfIdx: Int, score: Float)] = [:]
+    var wallPatchBest: [WallPatchKey: (kfIdx: Int, score: Float)] = [:]
+    var wallPatchParticipants: [WallPatchKey: Set<Int>] = [:]
+    var floorPatchBest: [FloorPatchKey: (kfIdx: Int, score: Float)] = [:]
+    var floorPatchParticipants: [FloorPatchKey: Set<Int>] = [:]
+
+    for staged in stagedKeyframes {
+      let sPoints = smoothedGrids[staged.kIdx].points
+      let triCount = staged.candidateIndices.count / 3
+      for t in 0..<triCount {
+        let base = t * 3
+        let i0 = staged.candidateIndices[base]
+        let i1 = staged.candidateIndices[base + 1]
+        let i2 = staged.candidateIndices[base + 2]
+
+        var wallCount = 0
+        var floorCount = 0
         for vi in [i0, i1, i2] {
-          if let wKey = patchKeys[vi] {
-            wallPatchCount += 1
-            let winner = smoothedWallPatchWinner[wKey] ?? wallPatchBest[wKey]?.kfIdx
-            if winner == kIdx {
-              wallPatchWinner = true
+          let origP = sPoints[vi]
+          let score = staged.scores[vi]
+          let vKey = OverlapVoxelKey(
+            vx: Int32(floor(origP.x / overlapVoxel)),
+            vy: Int32(floor(origP.y / overlapVoxel)),
+            vz: Int32(floor(origP.z / overlapVoxel))
+          )
+          if let cur = voxelBest[vKey] {
+            if score > cur.score {
+              voxelBest[vKey] = (staged.kIdx, score)
+            }
+          } else {
+            voxelBest[vKey] = (staged.kIdx, score)
+          }
+
+          if staged.patchKeys[vi] != nil { wallCount += 1 }
+          if staged.floorKeys[vi] != nil { floorCount += 1 }
+        }
+
+        if wallCount >= 2 {
+          for vi in [i0, i1, i2] {
+            if let wKey = staged.patchKeys[vi] {
+              let score = staged.scores[vi]
+              wallPatchParticipants[wKey, default: []].insert(staged.kIdx)
+              if let cur = wallPatchBest[wKey] {
+                if score > cur.score {
+                  wallPatchBest[wKey] = (staged.kIdx, score)
+                }
+              } else {
+                wallPatchBest[wKey] = (staged.kIdx, score)
+              }
+            }
+          }
+        } else if floorCount >= 2 {
+          for vi in [i0, i1, i2] {
+            if let fKey = staged.floorKeys[vi] {
+              let score = staged.scores[vi]
+              floorPatchParticipants[fKey, default: []].insert(staged.kIdx)
+              if let cur = floorPatchBest[fKey] {
+                if score > cur.score {
+                  floorPatchBest[fKey] = (staged.kIdx, score)
+                }
+              } else {
+                floorPatchBest[fKey] = (staged.kIdx, score)
+              }
             }
           }
         }
+      }
+    }
+
+    // Participant-constrained 3x3 spatial majority filter: never assign a cell to a keyframe absent there
+    var smoothedWallPatchWinner: [WallPatchKey: Int] = [:]
+    smoothedWallPatchWinner.reserveCapacity(wallPatchBest.count)
+    for (centerKey, centerVal) in wallPatchBest {
+      guard let participants = wallPatchParticipants[centerKey], !participants.isEmpty else { continue }
+      var votes: [Int: Int] = [centerVal.kfIdx: 2]
+      for du in Int32(-1)...Int32(1) {
+        for dy in Int32(-1)...Int32(1) {
+          if du == 0 && dy == 0 { continue }
+          let nbKey = WallPatchKey(
+            wallIdx: centerKey.wallIdx,
+            uCell: centerKey.uCell + du,
+            yCell: centerKey.yCell + dy
+          )
+          if let nb = wallPatchBest[nbKey], participants.contains(nb.kfIdx) {
+            votes[nb.kfIdx, default: 0] += 1
+          }
+        }
+      }
+      var bestKf = centerVal.kfIdx
+      var bestVotes = -1
+      for (kfIdx, v) in votes {
+        if v > bestVotes || (v == bestVotes && kfIdx == centerVal.kfIdx) {
+          bestVotes = v
+          bestKf = kfIdx
+        }
+      }
+      smoothedWallPatchWinner[centerKey] = bestKf
+    }
+
+    var smoothedFloorPatchWinner: [FloorPatchKey: Int] = [:]
+    smoothedFloorPatchWinner.reserveCapacity(floorPatchBest.count)
+    for (centerKey, centerVal) in floorPatchBest {
+      guard let participants = floorPatchParticipants[centerKey], !participants.isEmpty else { continue }
+      var votes: [Int: Int] = [centerVal.kfIdx: 2]
+      for dx in Int32(-1)...Int32(1) {
+        for dz in Int32(-1)...Int32(1) {
+          if dx == 0 && dz == 0 { continue }
+          let nbKey = FloorPatchKey(
+            xCell: centerKey.xCell + dx,
+            zCell: centerKey.zCell + dz
+          )
+          if let nb = floorPatchBest[nbKey], participants.contains(nb.kfIdx) {
+            votes[nb.kfIdx, default: 0] += 1
+          }
+        }
+      }
+      var bestKf = centerVal.kfIdx
+      var bestVotes = -1
+      for (kfIdx, v) in votes {
+        if v > bestVotes || (v == bestVotes && kfIdx == centerVal.kfIdx) {
+          bestVotes = v
+          bestKf = kfIdx
+        }
+      }
+      smoothedFloorPatchWinner[centerKey] = bestKf
+    }
+
+    // Stage 3: Multi-view selection, final island polish, vertex smoothing & compaction
+    struct PackedKeyframeMesh {
+      let kfIndex: Int
+      let kf: CapturedDepthKeyframe
+      let floats: [Float]
+      let indices: [UInt16]
+      let vertexCount: Int
+    }
+
+    var packedMeshes: [PackedKeyframeMesh] = []
+    packedMeshes.reserveCapacity(stagedKeyframes.count)
+
+    for var staged in stagedKeyframes {
+      let count = staged.kf.gridCols * staged.kf.gridRows
+      let sPoints = smoothedGrids[staged.kIdx].points
+      let triCount = staged.candidateIndices.count / 3
+      var rawIndices: [Int] = []
+      rawIndices.reserveCapacity(staged.candidateIndices.count)
+
+      for t in 0..<triCount {
+        let base = t * 3
+        let i0 = staged.candidateIndices[base]
+        let i1 = staged.candidateIndices[base + 1]
+        let i2 = staged.candidateIndices[base + 2]
+
+        var wallPatchCount = 0
+        var wallPatchWinner = false
+        var floorPatchCount = 0
+        var floorPatchWinner = false
+
+        for vi in [i0, i1, i2] {
+          if let wKey = staged.patchKeys[vi] {
+            wallPatchCount += 1
+            let winner = smoothedWallPatchWinner[wKey] ?? wallPatchBest[wKey]?.kfIdx
+            if winner == staged.kIdx {
+              wallPatchWinner = true
+            }
+          }
+          if let fKey = staged.floorKeys[vi] {
+            floorPatchCount += 1
+            let winner = smoothedFloorPatchWinner[fKey] ?? floorPatchBest[fKey]?.kfIdx
+            if winner == staged.kIdx {
+              floorPatchWinner = true
+            }
+          }
+        }
+
         if wallPatchCount >= 2 {
-          guard wallPatchWinner else { return }
+          guard wallPatchWinner else { continue }
+        } else if floorPatchCount >= 2 {
+          guard floorPatchWinner else { continue }
         } else {
           var passesOverlap = false
           for vi in [i0, i1, i2] {
@@ -878,13 +1121,13 @@ final class ScanMeshBuilder {
               vy: Int32(floor(origP.y / overlapVoxel)),
               vz: Int32(floor(origP.z / overlapVoxel))
             )
-            let bestS = voxelBest[key]?.score ?? scores[vi]
-            if scores[vi] >= bestS * 0.78 {
+            let bestS = voxelBest[key]?.score ?? staged.scores[vi]
+            if staged.scores[vi] >= bestS * 0.78 {
               passesOverlap = true
               break
             }
           }
-          guard passesOverlap else { return }
+          guard passesOverlap else { continue }
         }
 
         rawIndices.append(i0)
@@ -892,20 +1135,9 @@ final class ScanMeshBuilder {
         rawIndices.append(i2)
       }
 
-      for r in 0..<(rows - 1) {
-        for c in 0..<(cols - 1) {
-          let tl = r * cols + c
-          let tr = tl + 1
-          let bl = (r + 1) * cols + c
-          let br = bl + 1
-          tryEmitTriangle(tl, bl, tr)
-          tryEmitTriangle(tr, bl, br)
-        }
-      }
-
-      rawIndices = Self.removeSmallIslands(rawIndices: rawIndices, vertexCount: count, minTriangles: 36)
+      rawIndices = Self.removeSmallIslands(rawIndices: rawIndices, vertexCount: count, minTriangles: 24)
       guard !rawIndices.isEmpty else { continue }
-      snappedPos = Self.smoothMeshVertices(positions: snappedPos, rawIndices: rawIndices, alpha: 0.35)
+      staged.snappedPos = Self.smoothMeshVertices(positions: staged.snappedPos, rawIndices: rawIndices, alpha: 0.35)
 
       // Compact referenced vertices and remap local UInt16 indices
       var remap = [Int](repeating: -1, count: count)
@@ -922,16 +1154,16 @@ final class ScanMeshBuilder {
           remap[origIdx] = mapped
           nextVert += 1
 
-          let p = snappedPos[origIdx]
-          let uv = kf.uvGrid[origIdx]
+          let p = staged.snappedPos[origIdx]
+          let uv = staged.kf.uvGrid[origIdx]
           packedFloats.append(p.x - minX)
           packedFloats.append(max(0.0, p.y - floorY))
           packedFloats.append(p.z - minZ)
           packedFloats.append(uv.x)
           packedFloats.append(uv.y)
-          packedFloats.append(smoothedMask[origIdx])
-          packedFloats.append(Float(vertWallIdx[origIdx]))
-          packedFloats.append(vertLuma[origIdx])
+          packedFloats.append(staged.smoothedMask[origIdx])
+          packedFloats.append(Float(staged.vertWallIdx[origIdx]))
+          packedFloats.append(staged.vertLuma[origIdx])
         }
         packedIdx.append(UInt16(mapped))
       }
@@ -943,8 +1175,8 @@ final class ScanMeshBuilder {
           packedIdx.removeLast(packedIdx.count - triAligned)
         }
         packedMeshes.append(PackedKeyframeMesh(
-          kfIndex: kIdx,
-          kf: kf,
+          kfIndex: staged.kIdx,
+          kf: staged.kf,
           floats: packedFloats,
           indices: packedIdx,
           vertexCount: nextVert

@@ -557,7 +557,7 @@ export function RoomViewport3D({
       cam.fpZ = defaultFpStart.z;
     }
     if (sceneRef.current) {
-      const bg = showScanMesh && hasTexturedScan ? '#14181a' : isDark ? '#1a2022' : '#edf0ef';
+      const bg = showScanMesh && hasTexturedScan ? '#1d2226' : isDark ? '#1a2022' : '#edf0ef';
       sceneRef.current.background = new THREE.Color(bg);
     }
   }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
@@ -739,7 +739,7 @@ export function RoomViewport3D({
 
     // Clean dark backdrop when inspecting actual 3D scan; subtle ground plane in Clean model mode
     if (sceneRef.current) {
-      sceneRef.current.background = new THREE.Color(showingTexturedScan ? '#14181a' : isDark ? '#1a2022' : '#edf0ef');
+      sceneRef.current.background = new THREE.Color(showingTexturedScan ? '#1d2226' : isDark ? '#1a2022' : '#edf0ef');
     }
     if (!showingTexturedScan) {
       const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({
@@ -772,8 +772,76 @@ export function RoomViewport3D({
       roomGroup.add(ceilMesh);
     }
 
-    // 2. Parametric Clean Model walls & openings (omitted in 3D Scan mode so real scanned surfaces stand cleanly)
-    if (!showingTexturedScan) {
+    // 2. Parametric Clean Model walls & openings OR subtle sampled-color backing shell in 3D Scan mode
+    if (showingTexturedScan) {
+      if (!floorCustomized) {
+        const backFloorMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(0.86),
+          roughness: 0.96,
+          metalness: 0,
+          polygonOffset: true,
+          polygonOffsetFactor: 2,
+          polygonOffsetUnits: 2
+        });
+        const backFloor = new THREE.Mesh(floorGeo, backFloorMat);
+        backFloor.rotation.x = -Math.PI / 2;
+        backFloor.position.y = -0.045;
+        backFloor.userData = {
+          selectId: 'floor'
+        };
+        roomGroup.add(backFloor);
+      }
+
+      const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
+      const flip = polySign < 0;
+      room.walls.forEach(wall => {
+        const dx = wall.end.x - wall.start.x;
+        const dz = wall.end.z - wall.start.z;
+        const len = Math.hypot(dx, dz) || 1;
+        const inNx = -dz / len * polySign;
+        const inNz = dx / len * polySign;
+        const angle = -Math.atan2(dz, dx);
+
+        const backWallGeo = buildWallGeometry(wall, flip);
+        const backWallMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(0.92),
+          roughness: 0.96,
+          metalness: 0,
+          side: THREE.FrontSide,
+          polygonOffset: true,
+          polygonOffsetFactor: 2,
+          polygonOffsetUnits: 2
+        });
+        const backWall = new THREE.Mesh(backWallGeo, backWallMat);
+        backWall.position.set(wall.start.x - inNx * 0.06, 0, wall.start.z - inNz * 0.06);
+        backWall.rotation.set(0, angle, 0);
+        backWall.userData = {
+          selectId: wall.id
+        };
+        roomGroup.add(backWall);
+      });
+
+      if (mode === 'first') {
+        const backCeilGeo = floorGeo.clone();
+        if (backCeilGeo.index) {
+          const idx = backCeilGeo.index;
+          for (let i = 0; i < idx.count; i += 3) {
+            const a = idx.getX(i);
+            idx.setX(i, idx.getX(i + 2));
+            idx.setX(i + 2, a);
+          }
+          backCeilGeo.computeVertexNormals();
+        }
+        const backCeil = new THREE.Mesh(backCeilGeo, new THREE.MeshStandardMaterial({
+          color: new THREE.Color(room.ceilingMaterial.color || '#eae6df').multiplyScalar(0.92),
+          roughness: 0.96,
+          metalness: 0
+        }));
+        backCeil.rotation.x = -Math.PI / 2;
+        backCeil.position.y = room.ceilingHeight + 0.06;
+        roomGroup.add(backCeil);
+      }
+    } else {
       const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
       const flip = polySign < 0;
 
@@ -848,8 +916,11 @@ export function RoomViewport3D({
       });
     }
 
-    // 3. Placed 3D furniture & hardware fixtures
+    // 3. Placed 3D furniture & hardware fixtures (hide auto-detected ar-surf-* placeholder boxes in 3D Scan mode)
     room.placedProducts.forEach(item => {
+      if (showingTexturedScan && !item.productId && String(item.id || '').startsWith('ar-surf-')) {
+        return;
+      }
       const furniture = buildFurnitureGroup(item, selected === item.id);
       roomGroup.add(furniture);
     });

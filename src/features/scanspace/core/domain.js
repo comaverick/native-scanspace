@@ -34,7 +34,7 @@ function sanitizeScanMesh(raw) {
   if (!raw || typeof raw !== 'object' || raw.version !== 1) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
   if (!meshUri || !Array.isArray(raw.keyframes) || raw.keyframes.length === 0) return null;
-  const keyframes = raw.keyframes.slice(0, 48).map((kf, idx) => {
+  const keyframes = raw.keyframes.slice(0, 80).map((kf, idx) => {
     if (!kf || typeof kf !== 'object') return null;
     const textureUri = sanitizeLocalUri(kf.textureUri);
     if (!textureUri) return null;

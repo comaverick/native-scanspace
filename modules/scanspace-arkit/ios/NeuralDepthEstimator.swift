@@ -696,6 +696,8 @@ final class NeuralDepthEstimator {
           jpegData: texJPEG.data,
           texWidth: texJPEG.width,
           texHeight: texJPEG.height,
+          uvIsUnpadded: texJPEG.uvIsUnpadded,
+          cropX0: texJPEG.cropX0,
           gridCols: gridCols,
           gridRows: gridRows,
           worldPoints: worldPoints,
@@ -705,6 +707,14 @@ final class NeuralDepthEstimator {
           uvGrid: uvGrid,
           cameraPos: camPos,
           cameraFwd: camFwd,
+          cameraTransform: packet.cameraTransform,
+          invCameraTransform: invCamTransform,
+          intrinsics: packet.intrinsics,
+          imageWidth: packet.imageWidth,
+          imageHeight: packet.imageHeight,
+          orientation: packet.orientation,
+          fitWidth: packet.fitWidth,
+          padX: packet.padX,
           medianRelError: cal.medianRelError
         )
       }

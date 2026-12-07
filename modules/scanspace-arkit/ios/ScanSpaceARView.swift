@@ -38,6 +38,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var scannedWireNode: SCNNode?
   private var roomPreviewNode: SCNNode?
   private var isReconstructingFrame = false
+  private var isFinishingScan = false
   private var sessionGeneration: Int = 0
   private var prevFrameCamPos: SIMD3<Float>? = nil
   private var prevFrameCamFwd: SIMD3<Float>? = nil
@@ -204,10 +205,12 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     scannedWireNode = nil
     roomPreviewNode = nil
     isReconstructingFrame = false
+    isFinishingScan = false
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
     lastLiveResetToken = -1
+    isFinishingScan = false
     depthEstimator.resetSessionFlag()
 
     anchorLock.lock()
@@ -376,6 +379,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
     lastLiveResetToken = -1
+    isFinishingScan = false
     depthEstimator.resetSessionFlag()
     depthEstimator.loadModelAsync(on: depthQueue)
 
@@ -774,7 +778,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         if dt > 0.004 && dt < 0.5 {
           let linearSpeed = simd_distance(camPos, prevPos) / Float(dt)
           let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
-          isSteadyForKeyframe = (linearSpeed < 0.45 && angularSpeed < 0.55)
+          isSteadyForKeyframe = (linearSpeed < 0.60 && angularSpeed < 0.85)
         }
       }
       prevFrameCamPos = camPos
@@ -1126,87 +1130,101 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
 
     if activeMode == "arkit-autoscan" {
+      guard !isFinishingScan else { return }
+      isFinishingScan = true
       let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
-      let result: (snapshot: ReconstructedRoomSnapshot, minX: Float, minZ: Float, capturedMesh: [[Double]], scanMesh: [String: Any]?) = reconQueue.sync {
-        let snap = reconstructor.reconstruct(cameraTransform: camTransform)
-        let mx = snap.polygon.map(\.x).min() ?? 0
-        let mz = snap.polygon.map(\.y).min() ?? 0
-        let valid = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
-        let mesh = valid
-          ? reconstructor.exportCapturedMesh(snapshot: snap, minX: mx, minZ: mz, maxCount: 1400)
-          : []
-        let textured = valid
-          ? reconstructor.exportTexturedScanMesh(snapshot: snap, minX: mx, minZ: mz)
-          : nil
-        return (snap, mx, mz, mesh, textured)
-      }
-
-      let snapshot = result.snapshot
-      let minX = result.minX
-      let minZ = result.minZ
-      let capturedMesh = result.capturedMesh
-      let scanMeshManifest = result.scanMesh
-
-      guard snapshot.polygon.count >= 3 && snapshot.areaSqm >= 1.0 else {
-        onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
-        return
-      }
-
-      var roundedPts: [SIMD2<Float>] = []
-      var roundedInferred: [Bool] = []
-
-      for (idx, pt) in snapshot.polygon.enumerated() {
-        let sx = Float(round((pt.x - minX) * 100) / 100)
-        let sz = Float(round((pt.y - minZ) * 100) / 100)
-        let candidate = SIMD2<Float>(sx, sz)
-        let inf = idx < snapshot.wallsInferred.count ? snapshot.wallsInferred[idx] : false
-        if let last = roundedPts.last, simd_distance(last, candidate) < 0.22 {
-          continue
-        }
-        roundedPts.append(candidate)
-        roundedInferred.append(inf)
-      }
-      while roundedPts.count > 3,
-            let first = roundedPts.first,
-            let last = roundedPts.last,
-            simd_distance(first, last) < 0.22 {
-        roundedPts.removeLast()
-        roundedInferred.removeLast()
-      }
-
-      let finalArea = RoomReconstructor.polygonArea(roundedPts)
-      guard roundedPts.count >= 3 && roundedPts.count <= 32 && finalArea >= 1.0 else {
-        onError(["message": "Room outline too small or incomplete. Sweep a bit wider across the room before finishing."])
-        return
-      }
-
-      let shifted = roundedPts.map { pt -> [String: Double] in
-        ["x": Double(pt.x), "z": Double(pt.y)]
-      }
+      let currentGen = currentSessionGeneration()
       let usedNeuralDepth = depthEstimator.hasProducedDepth
-      var payload: [String: Any] = [
-        "mode": "iphone-ar",
-        "floorPolygon": shifted,
-        "wallsInferred": roundedInferred,
-        "ceilingHeight": snapshot.ceilingHeight,
-        "placedProducts": snapshot.placedSurfaces,
-        "sampledWallColor": snapshot.sampledWallColor,
-        "sampledFloorColor": snapshot.sampledFloorColor,
-        "capturedMesh": capturedMesh,
-        "openingCount": 0,
-        "depthSupported": usedNeuralDepth,
-        "depthFrames": snapshot.depthFrames,
-        "pointCount": snapshot.pointCount,
-        "coverage": snapshot.coverage,
-        "inferredWallCount": roundedInferred.filter { $0 }.count,
-        "confidence": snapshot.confidence,
-        "partial": roundedInferred.contains(true),
-        "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud"
-      ]
-      if let scanMeshManifest = scanMeshManifest {
-        payload["scanMesh"] = scanMeshManifest
+
+      reconQueue.async { [weak self] in
+        guard let self = self else { return }
+        guard self.currentSessionGeneration() == currentGen else {
+          DispatchQueue.main.async { [weak self] in
+            self?.isFinishingScan = false
+          }
+          return
+        }
+
+        let snap = self.reconstructor.reconstruct(cameraTransform: camTransform)
+        let minX = snap.polygon.map(\.x).min() ?? 0
+        let minZ = snap.polygon.map(\.y).min() ?? 0
+        let valid = (snap.polygon.count >= 3 && snap.areaSqm >= 1.0)
+        let capturedMesh = valid
+          ? self.reconstructor.exportCapturedMesh(snapshot: snap, minX: minX, minZ: minZ, maxCount: 1400)
+          : []
+        let scanMeshManifest = valid
+          ? self.reconstructor.exportTexturedScanMesh(snapshot: snap, minX: minX, minZ: minZ)
+          : nil
+
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self else { return }
+          self.isFinishingScan = false
+          guard self.currentSessionGeneration() == currentGen,
+                self.activeMode == "arkit-autoscan" else {
+            return
+          }
+
+          guard snap.polygon.count >= 3 && snap.areaSqm >= 1.0 else {
+            self.onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
+            return
+          }
+
+          var roundedPts: [SIMD2<Float>] = []
+          var roundedInferred: [Bool] = []
+
+          for (idx, pt) in snap.polygon.enumerated() {
+            let sx = Float(round((pt.x - minX) * 100) / 100)
+            let sz = Float(round((pt.y - minZ) * 100) / 100)
+            let candidate = SIMD2<Float>(sx, sz)
+            let inf = idx < snap.wallsInferred.count ? snap.wallsInferred[idx] : false
+            if let last = roundedPts.last, simd_distance(last, candidate) < 0.22 {
+              continue
+            }
+            roundedPts.append(candidate)
+            roundedInferred.append(inf)
+          }
+          while roundedPts.count > 3,
+                let first = roundedPts.first,
+                let last = roundedPts.last,
+                simd_distance(first, last) < 0.22 {
+            roundedPts.removeLast()
+            roundedInferred.removeLast()
+          }
+
+          let finalArea = RoomReconstructor.polygonArea(roundedPts)
+          guard roundedPts.count >= 3 && roundedPts.count <= 32 && finalArea >= 1.0 else {
+            self.onError(["message": "Room outline too small or incomplete. Sweep a bit wider across the room before finishing."])
+            return
+          }
+
+          let shifted = roundedPts.map { pt -> [String: Double] in
+            ["x": Double(pt.x), "z": Double(pt.y)]
+          }
+          var payload: [String: Any] = [
+            "mode": "iphone-ar",
+            "floorPolygon": shifted,
+            "wallsInferred": roundedInferred,
+            "ceilingHeight": snap.ceilingHeight,
+            "placedProducts": snap.placedSurfaces,
+            "sampledWallColor": snap.sampledWallColor,
+            "sampledFloorColor": snap.sampledFloorColor,
+            "capturedMesh": capturedMesh,
+            "openingCount": 0,
+            "depthSupported": usedNeuralDepth,
+            "depthFrames": snap.depthFrames,
+            "pointCount": snap.pointCount,
+            "coverage": snap.coverage,
+            "inferredWallCount": roundedInferred.filter { $0 }.count,
+            "confidence": snap.confidence,
+            "partial": roundedInferred.contains(true),
+            "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud"
+          ]
+          if let scanMeshManifest = scanMeshManifest {
+            payload["scanMesh"] = scanMeshManifest
+          }
+          self.onRoomCaptured(payload)
+        }
       }
-      onRoomCaptured(payload)
       return
     }
 
@@ -1247,6 +1265,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
     lastLiveResetToken = -1
+    isFinishingScan = false
     depthEstimator.resetSessionFlag()
 
     cornerPoints.removeAll()

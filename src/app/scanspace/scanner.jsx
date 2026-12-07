@@ -58,6 +58,7 @@ export default function IPhoneScannerScreen() {
   const [betaRad, setBetaRad] = useState(Math.PI / 2 - 0.52);
   const [relativeYawRad, setRelativeYawRad] = useState(0);
   const [sensorStreaming, setSensorStreaming] = useState(false);
+  const [isBuildingMesh, setIsBuildingMesh] = useState(false);
   const originAlphaRef = useRef(null);
   const smoothBetaRef = useRef(null);
   const smoothYawRef = useRef(0);
@@ -119,6 +120,7 @@ export default function IPhoneScannerScreen() {
   }, [corners, engineMode, nativeTelemetry]);
   async function beginScan(mode, arPreference = 'auto') {
     setError('');
+    setIsBuildingMesh(false);
     setCorners([]);
     setNativeTelemetry(null);
     setCeilingLocked(false);
@@ -148,6 +150,7 @@ export default function IPhoneScannerScreen() {
     setPhase('corners');
   }
   function handleNativeRoomCaptured(payload) {
+    setIsBuildingMesh(false);
     try {
       const safePolygon = payload.floorPolygon.map(p => ({
         x: Math.round(p.x * 100) / 100,
@@ -294,8 +297,10 @@ export default function IPhoneScannerScreen() {
     }
   }
   function handleBuildRoom() {
+    if (isBuildingMesh) return;
     setError('');
     if (engineMode === 'native-arkit') {
+      setIsBuildingMesh(true);
       void nativeARRef.current?.finishScan();
       return;
     }
@@ -635,7 +640,10 @@ export default function IPhoneScannerScreen() {
   const activeKeyframes = nativeTelemetry?.keyframeCount || 0;
   const targetValid = engineMode === 'simulator' || (engineMode === 'native-arkit' ? Boolean(nativeTelemetry?.floorLocked) : phase === 'corners' ? floorReading.valid : ceilingReading.valid);
   return <View style={styles.cameraScreen}>
-      {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => setError(e.nativeEvent.message)} /> : engineMode === 'simulator' ? <View style={styles.simBackdrop}>
+      {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => {
+        setIsBuildingMesh(false);
+        setError(e.nativeEvent.message);
+      }} /> : engineMode === 'simulator' ? <View style={styles.simBackdrop}>
           <MaterialCommunityIcons name="home-floor-a" size={64} color="rgba(255,255,255,0.16)" />
           <Text style={styles.simLabel}>Interactive Demo Capture Mode</Text>
           <Text style={styles.simSub}>
@@ -787,18 +795,24 @@ export default function IPhoneScannerScreen() {
 
         <View style={styles.hudActionRow}>
           {isPanScanMode ? <>
-              <Pressable onPress={() => void nativeARRef.current?.resetScan()} style={styles.hudSecondaryBtn}>
+              <Pressable disabled={isBuildingMesh} onPress={() => {
+                setIsBuildingMesh(false);
+                void nativeARRef.current?.resetScan();
+              }} style={[styles.hudSecondaryBtn, isBuildingMesh && {
+                opacity: 0.45
+              }]}>
                 <Ionicons name="refresh" size={18} color="#ffffff" />
                 <Text style={styles.hudSecondaryText}>Restart</Text>
               </Pressable>
-              <Pressable onPress={handleBuildRoom} style={[styles.hudCaptureBtn, {
-            backgroundColor: '#4ade80'
+              <Pressable disabled={isBuildingMesh} onPress={handleBuildRoom} style={[styles.hudCaptureBtn, {
+            backgroundColor: '#4ade80',
+            opacity: isBuildingMesh ? 0.72 : 1
           }]}>
-                <Ionicons name="checkmark-circle" size={22} color="#141416" />
+                <Ionicons name={isBuildingMesh ? 'hourglass-outline' : 'checkmark-circle'} size={22} color="#141416" />
                 <Text style={[styles.hudCaptureText, {
               color: '#141416'
             }]}>
-                  Finish &amp; Build 3D Room
+                  {isBuildingMesh ? 'Building 3D Room…' : 'Finish & Build 3D Room'}
                 </Text>
               </Pressable>
             </> : phase === 'corners' ? <>

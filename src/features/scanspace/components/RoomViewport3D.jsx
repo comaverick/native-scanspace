@@ -36,16 +36,21 @@ uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
 uniform float uReplaceFloor;
+uniform vec3 uColorGain;
+uniform float uMaxY;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
 void main() {
+  if (vWorldY > uMaxY) {
+    discard;
+  }
   if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
     discard;
   }
-  vec3 tex = texture2D(uMap, vUv).rgb;
+  vec3 tex = clamp(texture2D(uMap, vUv).rgb * uColorGain, 0.0, 1.0);
   vec3 outCol = tex;
   if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
     float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);
@@ -307,10 +312,11 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   return new THREE.Mesh(geo, mat);
 }
 
-function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false) {
+function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false, maxY = 999.0) {
   const group = new THREE.Group();
   const materials = [];
   for (const chunk of assets.chunks) {
+    const g = Array.isArray(chunk.colorGain) && chunk.colorGain.length === 3 ? chunk.colorGain : [1, 1, 1];
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
@@ -331,6 +337,12 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
         },
         uReplaceFloor: {
           value: replaceFloor ? 1.0 : 0.0
+        },
+        uColorGain: {
+          value: new THREE.Vector3(g[0], g[1], g[2])
+        },
+        uMaxY: {
+          value: maxY
         }
       },
       vertexShader: SCAN_VERTEX_SHADER,
@@ -633,6 +645,7 @@ export function RoomViewport3D({
     }
     const showPaintVal = before ? 0.0 : 1.0;
     const replaceFloorVal = floorCustomized ? 1.0 : 0.0;
+    const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.22);
     for (const mat of scanShaderMatsRef.current) {
       if (mat.uniforms?.uShowPaint) {
         mat.uniforms.uShowPaint.value = showPaintVal;
@@ -640,8 +653,11 @@ export function RoomViewport3D({
       if (mat.uniforms?.uReplaceFloor) {
         mat.uniforms.uReplaceFloor.value = replaceFloorVal;
       }
+      if (mat.uniforms?.uMaxY) {
+        mat.uniforms.uMaxY.value = scanMaxY;
+      }
     }
-  }, [room.walls, originalRoom, before, floorCustomized, scanMeshVersion, showScanMesh, contextReady]);
+  }, [room.walls, room.ceilingHeight, originalRoom, before, floorCustomized, mode, scanMeshVersion, showScanMesh, contextReady]);
 
   // Preload 1K PBR wood & stone flooring textures asynchronously
   useEffect(() => {
@@ -778,9 +794,11 @@ export function RoomViewport3D({
 
     // 2. Parametric Clean Model walls & openings OR subtle sampled-color backing shell in 3D Scan mode
     if (showingTexturedScan) {
+      const floorDim = mode === 'first' ? 0.86 : 0.74;
+      const wallDim = mode === 'first' ? 0.92 : 0.78;
       if (!floorCustomized) {
         const backFloorMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(0.86),
+          color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(floorDim),
           roughness: 0.96,
           metalness: 0,
           depthWrite: false
@@ -805,7 +823,7 @@ export function RoomViewport3D({
 
         const backWallGeo = buildWallGeometry(wall, flip);
         const backWallMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(0.92),
+          color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(wallDim),
           roughness: 0.96,
           metalness: 0,
           side: THREE.FrontSide,
@@ -934,10 +952,11 @@ export function RoomViewport3D({
 
     // 4. Realistic photo-textured RGB-D scan mesh OR surfel fallback
     if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
+      const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.22);
       const {
         group,
         materials
-      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first');
+      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY);
       scanShaderMatsRef.current = materials;
       roomGroup.add(group);
     } else if (ghostForSurfels) {

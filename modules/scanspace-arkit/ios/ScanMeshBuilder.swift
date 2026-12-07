@@ -400,6 +400,33 @@ final class ScanMeshBuilder {
     return nz
   }
 
+  private static func sampleKeyframeRGB(
+    kf: CapturedDepthKeyframe,
+    fxGrid: Float,
+    fyGrid: Float
+  ) -> SIMD3<Float>? {
+    let cols = kf.gridCols
+    let rows = kf.gridRows
+    guard cols >= 2, rows >= 2, kf.rgbGrid.count == cols * rows,
+          fxGrid >= 0.0 && fxGrid < Float(cols - 1) &&
+          fyGrid >= 0.0 && fyGrid < Float(rows - 1) else {
+      return nil
+    }
+    let c0 = Int(floor(fxGrid))
+    let r0 = Int(floor(fyGrid))
+    let tx = fxGrid - Float(c0)
+    let ty = fyGrid - Float(r0)
+    let i00 = r0 * cols + c0
+    let i10 = i00 + 1
+    let i01 = i00 + cols
+    let i11 = i01 + 1
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    return kf.rgbGrid[i00] * w00 + kf.rgbGrid[i10] * w10 + kf.rgbGrid[i01] * w01 + kf.rgbGrid[i11] * w11
+  }
+
   /// Assumes `inputBuf` (kCVPixelFormatType_32BGRA) is already locked `.readOnly`.
   static func encodeCroppedJPEG(
     inputBuf: CVPixelBuffer,
@@ -1141,6 +1168,7 @@ final class ScanMeshBuilder {
     }
     var topCandidates = [[CandScore]](repeating: [], count: triCount)
     var assignedKf = [Int](repeating: -1, count: triCount)
+    var faceNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: triCount)
 
     let kCount = alignedInputs.count
     for t in 0..<triCount {
@@ -1156,6 +1184,7 @@ final class ScanMeshBuilder {
       let rawFN = simd_cross(p1 - p0, p2 - p0)
       let fnLen = simd_length(rawFN)
       let faceNormal = fnLen > 1e-6 ? (rawFN / fnLen) : fusedMesh.normals[i0]
+      faceNormals[t] = faceNormal
 
       var strictCands: [CandScore] = []
       var relaxedBestKf = -1
@@ -1271,26 +1300,28 @@ final class ScanMeshBuilder {
       }
     }
 
-    for _ in 0..<2 {
+    for _ in 0..<5 {
       var nextAssigned = assignedKf
       for t in 0..<triCount {
         let cur = assignedKf[t]
         let cands = topCandidates[t]
         guard cur >= 0, !cands.isEmpty else { continue }
         let bestScore = cands[0].score
+        let fnT = faceNormals[t]
         var votes: [Int: Int] = [:]
         for nb in triNeighbors[t] {
           let nbKf = assignedKf[nb]
           if nbKf >= 0 {
-            votes[nbKf, default: 0] += 1
+            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.92 ? 2 : 1
+            votes[nbKf, default: 0] += flatW
           }
         }
         let curVotes = votes[cur] ?? 0
         var chosen = cur
         var chosenVotes = curVotes
-        for cand in cands where cand.score >= bestScore * 0.55 {
+        for cand in cands where cand.score >= bestScore * 0.48 {
           let v = votes[cand.kfIdx] ?? 0
-          if (v >= 2 && v > chosenVotes) || (curVotes == 0 && v >= 1 && v > chosenVotes) {
+          if v > chosenVotes && (v >= 3 || (curVotes == 0 && v >= 1)) {
             chosen = cand.kfIdx
             chosenVotes = v
           }
@@ -1321,6 +1352,103 @@ final class ScanMeshBuilder {
         }
       }
       assignedKf = filled
+    }
+
+    // Global per-keyframe RGB exposure & white-balance equalization across shared texture seams
+    struct SeamColorPair {
+      let k0: Int
+      let k1: Int
+      let rgb0: SIMD3<Float>
+      let rgb1: SIMD3<Float>
+    }
+    var seamPairs: [SeamColorPair] = []
+    seamPairs.reserveCapacity(1024)
+
+    for (ek, pair) in edgeToTris where pair.1 >= 0 {
+      let k0 = assignedKf[pair.0]
+      let k1 = assignedKf[pair.1]
+      guard k0 >= 0 && k1 >= 0 && k0 != k1 && k0 < kCount && k1 < kCount else { continue }
+      let vA = Int(ek >> 32)
+      let vB = Int(ek & 0xFFFFFFFF)
+      guard vA < vCount && vB < vCount else { continue }
+      let pMid = (fusedMesh.vertices[vA] + fusedMesh.vertices[vB]) * 0.5
+      let kf0 = alignedInputs[k0].kf
+      let kf1 = alignedInputs[k1].kf
+      guard let pr0 = Self.projectWorldPoint(pMid, into: kf0),
+            let pr1 = Self.projectWorldPoint(pMid, into: kf1),
+            let rgb0 = Self.sampleKeyframeRGB(kf: kf0, fxGrid: pr0.fxGrid, fyGrid: pr0.fyGrid),
+            let rgb1 = Self.sampleKeyframeRGB(kf: kf1, fxGrid: pr1.fxGrid, fyGrid: pr1.fyGrid) else {
+        continue
+      }
+      let l0 = Self.luma(rgb0)
+      let l1 = Self.luma(rgb1)
+      guard l0 >= 0.06 && l0 <= 0.94 && l1 >= 0.06 && l1 <= 0.94 &&
+            min(rgb0.x, min(rgb0.y, rgb0.z)) >= 0.04 &&
+            min(rgb1.x, min(rgb1.y, rgb1.z)) >= 0.04 else {
+        continue
+      }
+      seamPairs.append(SeamColorPair(k0: k0, k1: k1, rgb0: rgb0, rgb1: rgb1))
+      if seamPairs.count >= 6000 { break }
+    }
+
+    var keyframeColorGains = [SIMD3<Float>](repeating: SIMD3<Float>(1.0, 1.0, 1.0), count: kCount)
+    if seamPairs.count >= 8 {
+      var activeKfs = Set<Int>()
+      for sp in seamPairs {
+        activeKfs.insert(sp.k0)
+        activeKfs.insert(sp.k1)
+      }
+      let reg: Float = 0.5
+      for _ in 0..<20 {
+        var num = [SIMD3<Float>](repeating: SIMD3<Float>(reg, reg, reg), count: kCount)
+        var den = [SIMD3<Float>](repeating: SIMD3<Float>(reg, reg, reg), count: kCount)
+        for sp in seamPairs {
+          let g0 = keyframeColorGains[sp.k0]
+          let g1 = keyframeColorGains[sp.k1]
+          let r0Sq = sp.rgb0 * sp.rgb0
+          let r1Sq = sp.rgb1 * sp.rgb1
+          let cross = sp.rgb0 * sp.rgb1
+          num[sp.k0] += cross * g1
+          den[sp.k0] += r0Sq
+          num[sp.k1] += cross * g0
+          den[sp.k1] += r1Sq
+        }
+        var nextGains = keyframeColorGains
+        var logSum = SIMD3<Float>(0, 0, 0)
+        var activeCount: Float = 0
+        for k in activeKfs {
+          let target = SIMD3<Float>(
+            num[k].x / max(1e-4, den[k].x),
+            num[k].y / max(1e-4, den[k].y),
+            num[k].z / max(1e-4, den[k].z)
+          )
+          let damped = keyframeColorGains[k] * 0.4 + target * 0.6
+          let clamped = SIMD3<Float>(
+            max(0.76, min(1.32, damped.x)),
+            max(0.76, min(1.32, damped.y)),
+            max(0.76, min(1.32, damped.z))
+          )
+          nextGains[k] = clamped
+          logSum += SIMD3<Float>(log(clamped.x), log(clamped.y), log(clamped.z))
+          activeCount += 1.0
+        }
+        if activeCount > 0 {
+          let meanInv = SIMD3<Float>(
+            exp(-logSum.x / activeCount),
+            exp(-logSum.y / activeCount),
+            exp(-logSum.z / activeCount)
+          )
+          for k in activeKfs {
+            let normG = nextGains[k] * meanInv
+            nextGains[k] = SIMD3<Float>(
+              max(0.76, min(1.32, normG.x)),
+              max(0.76, min(1.32, normG.y)),
+              max(0.76, min(1.32, normG.z))
+            )
+          }
+        }
+        keyframeColorGains = nextGains
+      }
     }
 
     // 5. Group triangles per keyframe & pack into SCM1 chunks (with UV projection)
@@ -1495,6 +1623,7 @@ final class ScanMeshBuilder {
         texURL = newURL
       }
 
+      let gain = keyframeColorGains[pc.kfIdx]
       kfManifests.append([
         "id": "kf-\(outIdx)",
         "textureUri": texURL.absoluteString,
@@ -1503,7 +1632,12 @@ final class ScanMeshBuilder {
         "vertexOffset": vertOffset,
         "vertexCount": pc.vertexCount,
         "indexOffset": indexOffset,
-        "indexCount": pc.indices.count
+        "indexCount": pc.indices.count,
+        "colorGain": [
+          Double(round(gain.x * 1000) / 1000),
+          Double(round(gain.y * 1000) / 1000),
+          Double(round(gain.z * 1000) / 1000)
+        ]
       ])
 
       vertOffset += pc.vertexCount

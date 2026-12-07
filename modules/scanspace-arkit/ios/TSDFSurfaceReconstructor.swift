@@ -17,13 +17,79 @@ struct AlignedKeyframeInput {
   let validMask: [Bool]
 }
 
+private struct TSDFWallSegment2D {
+  let a: SIMD2<Float>
+  let b: SIMD2<Float>
+  let dir: SIMD2<Float>
+  let len: Float
+  let inwardNormal: SIMD2<Float>
+}
+
 final class TSDFSurfaceReconstructor {
-  private static let voxelSize: Float = 0.06
-  private static let truncPos: Float = 0.24
-  private static let truncNeg: Float = 0.20
+  private static let voxelSize: Float = 0.05
+  private static let truncPos: Float = 0.22
+  private static let truncNeg: Float = 0.18
   private static let blockDim: Int32 = 8
   private static let blockVoxels: Int = 512
-  private static let maxBlocks: Int = 4500
+  private static let maxBlocks: Int = 5500
+
+  private static func signedArea2D(_ poly: [SIMD2<Float>]) -> Float {
+    var sum: Float = 0
+    for i in 0..<poly.count {
+      let a = poly[i]
+      let b = poly[(i + 1) % poly.count]
+      sum += a.x * b.y - b.x * a.y
+    }
+    return sum * 0.5
+  }
+
+  private static func buildWallSegments(from polygon: [SIMD2<Float>]) -> [TSDFWallSegment2D] {
+    guard polygon.count >= 3 else { return [] }
+    let areaSign: Float = signedArea2D(polygon) >= 0 ? 1.0 : -1.0
+    var walls: [TSDFWallSegment2D] = []
+    walls.reserveCapacity(min(16, polygon.count))
+    for i in 0..<min(16, polygon.count) {
+      let a = polygon[i]
+      let b = polygon[(i + 1) % polygon.count]
+      let diff = b - a
+      let len = simd_length(diff)
+      guard len > 1e-4 else { continue }
+      let dir = diff / len
+      let inward = areaSign >= 0
+        ? SIMD2<Float>(-dir.y, dir.x)
+        : SIMD2<Float>(dir.y, -dir.x)
+      walls.append(TSDFWallSegment2D(a: a, b: b, dir: dir, len: len, inwardNormal: inward))
+    }
+    return walls
+  }
+
+  private static func pointInsidePolygon2D(_ p: SIMD2<Float>, polygon: [SIMD2<Float>]) -> Bool {
+    guard polygon.count >= 3 else { return true }
+    var inside = false
+    var j = polygon.count - 1
+    for i in 0..<polygon.count {
+      let a = polygon[i]
+      let b = polygon[j]
+      if ((a.y > p.y) != (b.y > p.y)) &&
+          (p.x < (b.x - a.x) * (p.y - a.y) / ((b.y - a.y) + 1e-6) + a.x) {
+        inside.toggle()
+      }
+      j = i
+    }
+    return inside
+  }
+
+  private static func minWallDistance2D(_ p: SIMD2<Float>, walls: [TSDFWallSegment2D]) -> Float {
+    var best = Float.greatestFiniteMagnitude
+    for w in walls {
+      let rel = p - w.a
+      let proj = max(0.0, min(w.len, simd_dot(rel, w.dir)))
+      let closest = w.a + w.dir * proj
+      let d = simd_distance(p, closest)
+      if d < best { best = d }
+    }
+    return best
+  }
 
   private struct BlockKey: Hashable {
     let bx: Int32
@@ -95,9 +161,13 @@ final class TSDFSurfaceReconstructor {
 
   private static func removeSmallIslands(
     indices: [Int],
-    vertexCount: Int,
-    minTriangles: Int = 36
+    vertices: [SIMD3<Float>],
+    walls: [TSDFWallSegment2D],
+    floorY: Float,
+    ceilingY: Float,
+    minTriangles: Int = 24
   ) -> [Int] {
+    let vertexCount = vertices.count
     let triCount = indices.count / 3
     guard triCount >= 10, vertexCount > 0 else { return [] }
 
@@ -143,7 +213,27 @@ final class TSDFSurfaceReconstructor {
         }
       }
 
-      if component.count >= minTriangles {
+      var shouldKeep = component.count >= minTriangles
+      if shouldKeep && component.count < 120 {
+        var minY = Float.greatestFiniteMagnitude
+        var maxY = -Float.greatestFiniteMagnitude
+        var minWallDist = Float.greatestFiniteMagnitude
+        for t in component {
+          let base = t * 3
+          for k in 0..<3 {
+            let p = vertices[indices[base + k]]
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+            let wd = minWallDistance2D(SIMD2<Float>(p.x, p.z), walls: walls)
+            if wd < minWallDist { minWallDist = wd }
+          }
+        }
+        if minY > floorY + 0.28 && maxY < ceilingY - 0.15 && minWallDist > 0.28 {
+          shouldKeep = false
+        }
+      }
+
+      if shouldKeep {
         for t in component {
           keepTri[t] = true
         }
@@ -193,7 +283,9 @@ final class TSDFSurfaceReconstructor {
     let minBoundZ = minPolyZ - 1.4
     let maxBoundZ = maxPolyZ + 1.4
     let minBoundY = floorY - 0.18
-    let maxBoundY = floorY + Float(ceilingHeight) + 0.35
+    let ceilingY = floorY + Float(ceilingHeight)
+    let maxBoundY = ceilingY + 0.35
+    let walls = buildWallSegments(from: polygon)
 
     let vs = voxelSize
     let invVs = 1.0 / vs
@@ -201,7 +293,7 @@ final class TSDFSurfaceReconstructor {
     blocks.reserveCapacity(1024)
 
     // Step A: Sparse active block allocation around valid surface observations
-    let rayOffsets: [Float] = [-0.20, -0.10, 0.0, 0.11, 0.22]
+    let rayOffsets: [Float] = [-0.18, -0.09, 0.0, 0.10, 0.20]
     for input in inputs {
       let kf = input.kf
       let count = input.depths.count
@@ -456,7 +548,69 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step C1: Floor planar stabilization near floorY
+    // Step C1: Floor + color-gated Wall planar stabilization
+    var wallRSamples = [[Float]](repeating: [], count: walls.count)
+    var wallGSamples = [[Float]](repeating: [], count: walls.count)
+    var wallBSamples = [[Float]](repeating: [], count: walls.count)
+
+    if !walls.isEmpty {
+      for bKey in blockKeys {
+        guard let block = blocks[bKey] else { continue }
+        let baseGX = bKey.bx * blockDim
+        let baseGY = bKey.by * blockDim
+        let baseGZ = bKey.bz * blockDim
+
+        for lz in 0..<8 {
+          let gz = baseGZ + Int32(lz)
+          let vzPos = (Float(gz) + 0.5) * vs
+          for ly in 0..<8 {
+            let gy = baseGY + Int32(ly)
+            let vyPos = (Float(gy) + 0.5) * vs
+            guard vyPos >= floorY + 0.30 && vyPos <= ceilingY - 0.10 else { continue }
+            for lx in 0..<8 {
+              let gx = baseGX + Int32(lx)
+              let vIdx = (lz << 6) | (ly << 3) | lx
+              guard block.weight[vIdx] >= 0.25 else { continue }
+              let cw = block.colorWeight[vIdx]
+              guard cw > 1e-4 else { continue }
+              let vxPos = (Float(gx) + 0.5) * vs
+              let p2 = SIMD2<Float>(vxPos, vzPos)
+
+              var bestWall = -1
+              var bestAbsDist: Float = 0.14
+              for wIdx in 0..<walls.count {
+                let wall = walls[wIdx]
+                let rel = p2 - wall.a
+                let proj = simd_dot(rel, wall.dir)
+                guard proj >= -0.08 && proj <= wall.len + 0.08 else { continue }
+                let absD = abs(simd_dot(rel, wall.inwardNormal))
+                if absD <= bestAbsDist {
+                  bestAbsDist = absD
+                  bestWall = wIdx
+                }
+              }
+              if bestWall >= 0 {
+                wallRSamples[bestWall].append(block.colorR[vIdx] / cw)
+                wallGSamples[bestWall].append(block.colorG[vIdx] / cw)
+                wallBSamples[bestWall].append(block.colorB[vIdx] / cw)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    var wallBaseRGB = [SIMD3<Float>](repeating: SIMD3<Float>(0.88, 0.86, 0.83), count: walls.count)
+    var hasWallColor = [Bool](repeating: false, count: walls.count)
+    for w in 0..<walls.count where wallRSamples[w].count >= 12 {
+      wallRSamples[w].sort()
+      wallGSamples[w].sort()
+      wallBSamples[w].sort()
+      let mid = wallRSamples[w].count / 2
+      wallBaseRGB[w] = SIMD3<Float>(wallRSamples[w][mid], wallGSamples[w][mid], wallBSamples[w][mid])
+      hasWallColor[w] = true
+    }
+
     for bKey in blockKeys {
       guard let block = blocks[bKey] else { continue }
       let baseGX = bKey.bx * blockDim
@@ -465,36 +619,165 @@ final class TSDFSurfaceReconstructor {
 
       for lz in 0..<8 {
         let gz = baseGZ + Int32(lz)
+        let vzPos = (Float(gz) + 0.5) * vs
         for ly in 0..<8 {
           let gy = baseGY + Int32(ly)
           let vyPos = (Float(gy) + 0.5) * vs
-          guard abs(vyPos - floorY) <= 0.08 else { continue }
+          let nearFloor = abs(vyPos - floorY) <= 0.09
+          let inWallBand = vyPos >= floorY + 0.12 && vyPos <= ceilingY - 0.10
+          guard nearFloor || inWallBand else { continue }
+
           for lx in 0..<8 {
             let gx = baseGX + Int32(lx)
             let vIdx = (lz << 6) | (ly << 3) | lx
             guard block.weight[vIdx] >= 0.25 else { continue }
-            guard let up = sampleVoxel(gx, gy + 1, gz, in: blocks),
-                  let down = sampleVoxel(gx, gy - 1, gz, in: blocks),
-                  up.weight >= 0.25, down.weight >= 0.25,
-                  (up.tsdf - down.tsdf) > 0.15 else {
+
+            if nearFloor,
+               let up = sampleVoxel(gx, gy + 1, gz, in: blocks),
+               let down = sampleVoxel(gx, gy - 1, gz, in: blocks),
+               up.weight >= 0.25, down.weight >= 0.25,
+               (up.tsdf - down.tsdf) > 0.12 {
+              let targetTsdf = max(-1.0, min(1.0, (vyPos - floorY) / truncPos))
+              block.tsdf[vIdx] = block.tsdf[vIdx] * 0.65 + targetTsdf * 0.35
               continue
             }
-            let targetTsdf = max(-1.0, min(1.0, (vyPos - floorY) / truncPos))
-            block.tsdf[vIdx] = block.tsdf[vIdx] * 0.78 + targetTsdf * 0.22
+
+            if inWallBand && !walls.isEmpty {
+              let vxPos = (Float(gx) + 0.5) * vs
+              let p2 = SIMD2<Float>(vxPos, vzPos)
+              var bestWall = -1
+              var bestSignedDist: Float = 0
+              var bestAbsDist: Float = 0.10
+
+              for wIdx in 0..<walls.count {
+                let wall = walls[wIdx]
+                let rel = p2 - wall.a
+                let proj = simd_dot(rel, wall.dir)
+                guard proj >= -0.08 && proj <= wall.len + 0.08 else { continue }
+                let signedD = simd_dot(rel, wall.inwardNormal)
+                let absD = abs(signedD)
+                if absD <= bestAbsDist {
+                  bestAbsDist = absD
+                  bestSignedDist = signedD
+                  bestWall = wIdx
+                }
+              }
+
+              guard bestWall >= 0, hasWallColor[bestWall] else { continue }
+              let cw = block.colorWeight[vIdx]
+              guard cw > 1e-4 else { continue }
+              let vRGB = SIMD3<Float>(block.colorR[vIdx] / cw, block.colorG[vIdx] / cw, block.colorB[vIdx] / cw)
+              let baseRGB = wallBaseRGB[bestWall]
+              let vSum = max(0.05, vRGB.x + vRGB.y + vRGB.z)
+              let bSum = max(0.05, baseRGB.x + baseRGB.y + baseRGB.z)
+              let chromaDist = simd_length((vRGB / vSum) - (baseRGB / bSum))
+              guard chromaDist <= 0.16 else { continue }
+
+              guard let px = sampleVoxel(gx + 1, gy, gz, in: blocks), px.weight >= 0.25,
+                    let nx = sampleVoxel(gx - 1, gy, gz, in: blocks), nx.weight >= 0.25,
+                    let pz = sampleVoxel(gx, gy, gz + 1, in: blocks), pz.weight >= 0.25,
+                    let nz = sampleVoxel(gx, gy, gz - 1, in: blocks), nz.weight >= 0.25 else {
+                continue
+              }
+              let grad2 = SIMD2<Float>(px.tsdf - nx.tsdf, pz.tsdf - nz.tsdf)
+              let gradLen = simd_length(grad2)
+              guard gradLen > 0.08 else { continue }
+              guard simd_dot(grad2 / gradLen, walls[bestWall].inwardNormal) > 0.72 else { continue }
+
+              let targetTsdf = max(-1.0, min(1.0, bestSignedDist / truncPos))
+              block.tsdf[vIdx] = block.tsdf[vIdx] * 0.72 + targetTsdf * 0.28
+            }
           }
         }
       }
     }
 
-    // Step C2: Batched 1-pass small-hole morphological bridge (non-mutating read)
+    // Step C2: 2-pass morphological closing + adjacent planar wall/floor gap fill
     struct BridgePatch {
       let block: TSDFBlock
       let idx: Int
       let tsdf: Float
       let rgb: SIMD3<Float>
+      let weight: Float
     }
-    var bridgePatches: [BridgePatch] = []
-    bridgePatches.reserveCapacity(2048)
+
+    for pass in 0..<2 {
+      let minNeighbors = pass == 0 ? 4 : 3
+      var bridgePatches: [BridgePatch] = []
+      bridgePatches.reserveCapacity(2048)
+
+      for bKey in blockKeys {
+        guard let block = blocks[bKey] else { continue }
+        let baseGX = bKey.bx * blockDim
+        let baseGY = bKey.by * blockDim
+        let baseGZ = bKey.bz * blockDim
+
+        for lz in 0..<8 {
+          let gz = baseGZ + Int32(lz)
+          for ly in 0..<8 {
+            let gy = baseGY + Int32(ly)
+            for lx in 0..<8 {
+              let gx = baseGX + Int32(lx)
+              let vIdx = (lz << 6) | (ly << 3) | lx
+              guard block.weight[vIdx] == 0.0 else { continue }
+
+              let nPX = sampleVoxel(gx + 1, gy, gz, in: blocks)
+              let nNX = sampleVoxel(gx - 1, gy, gz, in: blocks)
+              let nPY = sampleVoxel(gx, gy + 1, gz, in: blocks)
+              let nNY = sampleVoxel(gx, gy - 1, gz, in: blocks)
+              let nPZ = sampleVoxel(gx, gy, gz + 1, in: blocks)
+              let nNZ = sampleVoxel(gx, gy, gz - 1, in: blocks)
+
+              let okPX = (nPX?.weight ?? 0) >= 0.22
+              let okNX = (nNX?.weight ?? 0) >= 0.22
+              let okPY = (nPY?.weight ?? 0) >= 0.22
+              let okNY = (nNY?.weight ?? 0) >= 0.22
+              let okPZ = (nPZ?.weight ?? 0) >= 0.22
+              let okNZ = (nNZ?.weight ?? 0) >= 0.22
+
+              let nbCount = (okPX ? 1 : 0) + (okNX ? 1 : 0) +
+                            (okPY ? 1 : 0) + (okNY ? 1 : 0) +
+                            (okPZ ? 1 : 0) + (okNZ ? 1 : 0)
+              let hasOppositePair = (okPX && okNX) || (okPY && okNY) || (okPZ && okNZ)
+              guard nbCount >= minNeighbors && hasOppositePair else { continue }
+
+              var sumT: Float = 0
+              var sumRGB = SIMD3<Float>(0, 0, 0)
+              var sumW: Float = 0
+              for (ok, nb) in [(okPX, nPX), (okNX, nNX), (okPY, nPY), (okNY, nNY), (okPZ, nPZ), (okNZ, nNZ)] {
+                if ok, let s = nb {
+                  sumT += s.tsdf * s.weight
+                  sumRGB += s.rgb * s.weight
+                  sumW += s.weight
+                }
+              }
+              if sumW > 0 {
+                bridgePatches.append(BridgePatch(
+                  block: block,
+                  idx: vIdx,
+                  tsdf: sumT / sumW,
+                  rgb: sumRGB / sumW,
+                  weight: 0.35
+                ))
+              }
+            }
+          }
+        }
+      }
+
+      for patch in bridgePatches {
+        patch.block.tsdf[patch.idx] = patch.tsdf
+        patch.block.weight[patch.idx] = patch.weight
+        patch.block.colorR[patch.idx] = patch.rgb.x * patch.weight
+        patch.block.colorG[patch.idx] = patch.rgb.y * patch.weight
+        patch.block.colorB[patch.idx] = patch.rgb.z * patch.weight
+        patch.block.colorWeight[patch.idx] = patch.weight
+      }
+    }
+
+    // Step C2b: Local adjacent planar wall/floor gap fill (within 2-voxel in-plane reach)
+    var planarPatches: [BridgePatch] = []
+    planarPatches.reserveCapacity(2048)
 
     for bKey in blockKeys {
       guard let block = blocks[bKey] else { continue }
@@ -504,63 +787,122 @@ final class TSDFSurfaceReconstructor {
 
       for lz in 0..<8 {
         let gz = baseGZ + Int32(lz)
+        let vzPos = (Float(gz) + 0.5) * vs
         for ly in 0..<8 {
           let gy = baseGY + Int32(ly)
+          let vyPos = (Float(gy) + 0.5) * vs
+          let onFloor = abs(vyPos - floorY) <= 0.055
+          let onWallBand = vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08
+          guard onFloor || onWallBand else { continue }
+
           for lx in 0..<8 {
             let gx = baseGX + Int32(lx)
             let vIdx = (lz << 6) | (ly << 3) | lx
             guard block.weight[vIdx] == 0.0 else { continue }
 
-            let nPX = sampleVoxel(gx + 1, gy, gz, in: blocks)
-            let nNX = sampleVoxel(gx - 1, gy, gz, in: blocks)
-            let nPY = sampleVoxel(gx, gy + 1, gz, in: blocks)
-            let nNY = sampleVoxel(gx, gy - 1, gz, in: blocks)
-            let nPZ = sampleVoxel(gx, gy, gz + 1, in: blocks)
-            let nNZ = sampleVoxel(gx, gy, gz - 1, in: blocks)
+            let vxPos = (Float(gx) + 0.5) * vs
+            let p2 = SIMD2<Float>(vxPos, vzPos)
 
-            let okPX = (nPX?.weight ?? 0) >= 0.25
-            let okNX = (nNX?.weight ?? 0) >= 0.25
-            let okPY = (nPY?.weight ?? 0) >= 0.25
-            let okNY = (nNY?.weight ?? 0) >= 0.25
-            let okPZ = (nPZ?.weight ?? 0) >= 0.25
-            let okNZ = (nNZ?.weight ?? 0) >= 0.25
-
-            let nbCount = (okPX ? 1 : 0) + (okNX ? 1 : 0) +
-                          (okPY ? 1 : 0) + (okNY ? 1 : 0) +
-                          (okPZ ? 1 : 0) + (okNZ ? 1 : 0)
-            let hasOppositePair = (okPX && okNX) || (okPY && okNY) || (okPZ && okNZ)
-            guard nbCount >= 4 && hasOppositePair else { continue }
-
-            var sumT: Float = 0
-            var sumRGB = SIMD3<Float>(0, 0, 0)
-            var sumW: Float = 0
-            for (ok, nb) in [(okPX, nPX), (okNX, nNX), (okPY, nPY), (okNY, nNY), (okPZ, nPZ), (okNZ, nNZ)] {
-              if ok, let s = nb {
-                sumT += s.tsdf * s.weight
-                sumRGB += s.rgb * s.weight
-                sumW += s.weight
+            if onFloor && pointInsidePolygon2D(p2, polygon: polygon) {
+              let fOffsets: [(Int32, Int32)] = [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)]
+              var hits = [Bool](repeating: false, count: 8)
+              var sumRGB = SIMD3<Float>(0, 0, 0)
+              var sumW: Float = 0
+              var hitCount = 0
+              for (idxOff, off) in fOffsets.enumerated() {
+                if let s = sampleVoxel(gx + off.0, gy, gz + off.1, in: blocks), s.weight >= 0.25 {
+                  hits[idxOff] = true
+                  sumRGB += s.rgb * s.weight
+                  sumW += s.weight
+                  hitCount += 1
+                }
               }
+              let opp = (hits[0] && hits[1]) || (hits[2] && hits[3]) ||
+                        (hits[4] && hits[5]) || (hits[6] && hits[7]) ||
+                        (hits[0] && hits[5]) || (hits[1] && hits[4]) ||
+                        (hits[2] && hits[7]) || (hits[3] && hits[6])
+              if (hitCount >= 3 || (hitCount >= 2 && opp)) && sumW > 0 {
+                let targetTsdf = max(-1.0, min(1.0, (vyPos - floorY) / truncPos))
+                planarPatches.append(BridgePatch(
+                  block: block,
+                  idx: vIdx,
+                  tsdf: targetTsdf,
+                  rgb: sumRGB / sumW,
+                  weight: 0.28
+                ))
+              }
+              continue
             }
-            if sumW > 0 {
-              bridgePatches.append(BridgePatch(
-                block: block,
-                idx: vIdx,
-                tsdf: sumT / sumW,
-                rgb: sumRGB / sumW
-              ))
+
+            if onWallBand && !walls.isEmpty {
+              var bestWall = -1
+              var bestSignedDist: Float = 0
+              var bestAbsDist: Float = 0.055
+              for wIdx in 0..<walls.count {
+                let wall = walls[wIdx]
+                let rel = p2 - wall.a
+                let proj = simd_dot(rel, wall.dir)
+                guard proj >= -0.05 && proj <= wall.len + 0.05 else { continue }
+                let signedD = simd_dot(rel, wall.inwardNormal)
+                let absD = abs(signedD)
+                if absD <= bestAbsDist {
+                  bestAbsDist = absD
+                  bestSignedDist = signedD
+                  bestWall = wIdx
+                }
+              }
+              guard bestWall >= 0 else { continue }
+              let wall = walls[bestWall]
+              let dx1 = Int32(round(wall.dir.x))
+              let dz1 = Int32(round(wall.dir.y))
+              let dx2 = Int32(round(wall.dir.x * 2.0))
+              let dz2 = Int32(round(wall.dir.y * 2.0))
+              let wOffsets: [(Int32, Int32, Int32)] = [
+                (dx1, 0, dz1), (-dx1, 0, -dz1),
+                (0, 1, 0), (0, -1, 0),
+                (dx2, 0, dz2), (-dx2, 0, -dz2),
+                (0, 2, 0), (0, -2, 0)
+              ]
+              var hits = [Bool](repeating: false, count: 8)
+              var sumRGB = SIMD3<Float>(0, 0, 0)
+              var sumW: Float = 0
+              var hitCount = 0
+              for (idxOff, off) in wOffsets.enumerated() {
+                if off.0 == 0 && off.1 == 0 && off.2 == 0 { continue }
+                if let s = sampleVoxel(gx + off.0, gy + off.1, gz + off.2, in: blocks), s.weight >= 0.25 {
+                  hits[idxOff] = true
+                  sumRGB += s.rgb * s.weight
+                  sumW += s.weight
+                  hitCount += 1
+                }
+              }
+              let opp = (hits[0] && hits[1]) || (hits[2] && hits[3]) ||
+                        (hits[4] && hits[5]) || (hits[6] && hits[7]) ||
+                        (hits[0] && hits[5]) || (hits[1] && hits[4]) ||
+                        (hits[2] && hits[7]) || (hits[3] && hits[6])
+              if (hitCount >= 3 || (hitCount >= 2 && opp)) && sumW > 0 {
+                let targetTsdf = max(-1.0, min(1.0, bestSignedDist / truncPos))
+                planarPatches.append(BridgePatch(
+                  block: block,
+                  idx: vIdx,
+                  tsdf: targetTsdf,
+                  rgb: sumRGB / sumW,
+                  weight: 0.28
+                ))
+              }
             }
           }
         }
       }
     }
 
-    for patch in bridgePatches {
+    for patch in planarPatches {
       patch.block.tsdf[patch.idx] = patch.tsdf
-      patch.block.weight[patch.idx] = 0.35
-      patch.block.colorR[patch.idx] = patch.rgb.x * 0.35
-      patch.block.colorG[patch.idx] = patch.rgb.y * 0.35
-      patch.block.colorB[patch.idx] = patch.rgb.z * 0.35
-      patch.block.colorWeight[patch.idx] = 0.35
+      patch.block.weight[patch.idx] = patch.weight
+      patch.block.colorR[patch.idx] = patch.rgb.x * patch.weight
+      patch.block.colorG[patch.idx] = patch.rgb.y * patch.weight
+      patch.block.colorB[patch.idx] = patch.rgb.z * patch.weight
+      patch.block.colorWeight[patch.idx] = patch.weight
     }
 
     // Step D: Dual Surface Nets extraction
@@ -726,8 +1068,15 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step E1: Connected-component dust pruning + vertex compaction
-    let cleanIndicesRaw = removeSmallIslands(indices: rawIndices, vertexCount: rawVerts.count, minTriangles: 24)
+    // Step E1: Connected-component dust + floating debris pruning & vertex compaction
+    let cleanIndicesRaw = removeSmallIslands(
+      indices: rawIndices,
+      vertices: rawVerts,
+      walls: walls,
+      floorY: floorY,
+      ceilingY: ceilingY,
+      minTriangles: 24
+    )
     guard cleanIndicesRaw.count >= 30 else { return nil }
 
     var remap = [Int](repeating: -1, count: rawVerts.count)
@@ -753,7 +1102,7 @@ final class TSDFSurfaceReconstructor {
     let triCount = indices.count / 3
     guard vCount >= 3, triCount >= 10 else { return nil }
 
-    // Step E2: Detect boundary vertices & build 1-ring adjacency for shrinkage-free Taubin smoothing
+    // Step E2: Detect boundary vertices & build 1-ring adjacency for shrinkage-free Taubin + tangential boundary smoothing
     var edgeTriCount: [UInt64: Int] = [:]
     edgeTriCount.reserveCapacity(triCount * 2)
     var neighbors = [Set<Int>](repeating: [], count: vCount)
@@ -779,11 +1128,16 @@ final class TSDFSurfaceReconstructor {
     }
 
     var isBoundary = [Bool](repeating: false, count: vCount)
+    var boundaryNeighbors = [[Int]](repeating: [], count: vCount)
     for (ek, count) in edgeTriCount where count == 1 {
       let a = Int(ek >> 32)
       let b = Int(ek & 0xFFFFFFFF)
-      if a < vCount { isBoundary[a] = true }
-      if b < vCount { isBoundary[b] = true }
+      if a < vCount && b < vCount {
+        isBoundary[a] = true
+        isBoundary[b] = true
+        boundaryNeighbors[a].append(b)
+        boundaryNeighbors[b].append(a)
+      }
     }
 
     func taubinPass(factor: Float) {
@@ -801,27 +1155,50 @@ final class TSDFSurfaceReconstructor {
       vertices = nextVerts
     }
 
+    for _ in 0..<3 {
+      taubinPass(factor: 0.42)
+      taubinPass(factor: -0.44)
+    }
+
+    func computeUnitNormals() -> [SIMD3<Float>] {
+      var nOut = [SIMD3<Float>](repeating: .zero, count: vCount)
+      for t in 0..<triCount {
+        let base = t * 3
+        let i0 = indices[base]
+        let i1 = indices[base + 1]
+        let i2 = indices[base + 2]
+        let fn = simd_cross(vertices[i1] - vertices[i0], vertices[i2] - vertices[i0])
+        nOut[i0] += fn
+        nOut[i1] += fn
+        nOut[i2] += fn
+      }
+      for v in 0..<vCount {
+        let len = simd_length(nOut[v])
+        nOut[v] = len > 1e-6 ? (nOut[v] / len) : SIMD3<Float>(0, 1, 0)
+      }
+      return nOut
+    }
+
+    let preNormals = computeUnitNormals()
     for _ in 0..<2 {
-      taubinPass(factor: 0.45)
-      taubinPass(factor: -0.47)
+      var nextVerts = vertices
+      for v in 0..<vCount where isBoundary[v] && boundaryNeighbors[v].count == 2 {
+        let b0 = boundaryNeighbors[v][0]
+        let b1 = boundaryNeighbors[v][1]
+        let rawDelta = (vertices[b0] + vertices[b1]) * 0.5 - vertices[v]
+        let n = preNormals[v]
+        var tanDelta = rawDelta - n * simd_dot(rawDelta, n)
+        let dLen = simd_length(tanDelta)
+        if dLen > 0.035 {
+          tanDelta *= (0.035 / dLen)
+        }
+        nextVerts[v] = vertices[v] + tanDelta * 0.35
+      }
+      vertices = nextVerts
     }
 
     // Step E3: Recompute smooth area-weighted vertex normals
-    var normals = [SIMD3<Float>](repeating: .zero, count: vCount)
-    for t in 0..<triCount {
-      let base = t * 3
-      let i0 = indices[base]
-      let i1 = indices[base + 1]
-      let i2 = indices[base + 2]
-      let fn = simd_cross(vertices[i1] - vertices[i0], vertices[i2] - vertices[i0])
-      normals[i0] += fn
-      normals[i1] += fn
-      normals[i2] += fn
-    }
-    for v in 0..<vCount {
-      let len = simd_length(normals[v])
-      normals[v] = len > 1e-6 ? (normals[v] / len) : SIMD3<Float>(0, 1, 0)
-    }
+    let normals = computeUnitNormals()
 
     return FusedSurfaceMesh(
       vertices: vertices,

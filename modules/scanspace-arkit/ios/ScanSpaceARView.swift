@@ -778,7 +778,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         if dt > 0.004 && dt < 0.5 {
           let linearSpeed = simd_distance(camPos, prevPos) / Float(dt)
           let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
-          isSteadyForKeyframe = (linearSpeed < 0.60 && angularSpeed < 0.85)
+          isSteadyForKeyframe = (linearSpeed < 0.52 && angularSpeed < 0.72)
         }
       }
       prevFrameCamPos = camPos

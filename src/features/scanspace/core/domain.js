@@ -54,6 +54,10 @@ function sanitizeScanMesh(raw) {
     ) {
       return null;
     }
+    const rawGain = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : null;
+    const colorGain = rawGain && rawGain.every(g => typeof g === 'number' && Number.isFinite(g))
+      ? rawGain.map(g => Math.max(0.65, Math.min(1.45, Math.round(g * 1000) / 1000)))
+      : [1, 1, 1];
     return {
       id: sanitizeText(kf.id || `kf-${idx}`, 40),
       textureUri,
@@ -62,7 +66,8 @@ function sanitizeScanMesh(raw) {
       vertexOffset,
       vertexCount,
       indexOffset,
-      indexCount
+      indexCount,
+      colorGain
     };
   }).filter(Boolean);
   if (keyframes.length === 0) return null;

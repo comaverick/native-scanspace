@@ -110,11 +110,17 @@ export function parseScanMeshBinary(bytes, manifest) {
       indices[k] = view.getUint16(idxBaseByte + (iOff + k) * 2, true);
     }
 
+    const rawGain = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : null;
+    const colorGain = rawGain && rawGain.every(g => typeof g === 'number' && Number.isFinite(g))
+      ? rawGain
+      : [1, 1, 1];
+
     chunks.push({
       id: kf.id,
       textureUri: kf.textureUri,
       width: kf.width,
       height: kf.height,
+      colorGain,
       positions,
       uvs,
       paintMasks,

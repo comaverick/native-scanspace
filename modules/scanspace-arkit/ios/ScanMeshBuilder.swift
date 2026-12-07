@@ -107,37 +107,46 @@ final class ScanMeshBuilder {
       return (kf.worldPoints, kf.depths)
     }
 
-    var outPoints = kf.worldPoints
-    var outDepths = kf.depths
+    var curDepths = kf.depths
+    var curPoints = kf.worldPoints
 
-    for r in 0..<rows {
-      for c in 0..<cols {
-        let idx = r * cols + c
-        let z = kf.depths[idx]
-        guard z >= 0.42 && z <= 5.2 else { continue }
-        var accZ: Float = z * 2.0
-        var wSum: Float = 2.0
-        for dr in -1...1 {
-          let nr = r + dr
-          guard nr >= 0 && nr < rows else { continue }
-          for dc in -1...1 {
-            if dr == 0 && dc == 0 { continue }
-            let nc = c + dc
-            guard nc >= 0 && nc < cols else { continue }
-            let nz = kf.depths[nr * cols + nc]
-            if nz >= 0.42 && nz <= 5.2 && abs(nz - z) <= 0.16 * z {
-              accZ += nz
-              wSum += 1.0
+    for _ in 0..<2 {
+      var nextPoints = curPoints
+      var nextDepths = curDepths
+
+      for r in 0..<rows {
+        for c in 0..<cols {
+          let idx = r * cols + c
+          let z = curDepths[idx]
+          guard z >= 0.42 && z <= 5.2 else { continue }
+          var accZ: Float = z * 4.0
+          var wSum: Float = 4.0
+          for dr in -1...1 {
+            let nr = r + dr
+            guard nr >= 0 && nr < rows else { continue }
+            for dc in -1...1 {
+              if dr == 0 && dc == 0 { continue }
+              let nc = c + dc
+              guard nc >= 0 && nc < cols else { continue }
+              let nz = curDepths[nr * cols + nc]
+              if nz >= 0.42 && nz <= 5.2 && abs(nz - z) <= 0.11 * z {
+                let weight: Float = (dr == 0 || dc == 0) ? 2.0 : 1.0
+                accZ += nz * weight
+                wSum += weight
+              }
             }
           }
+          let smoothZ = accZ / wSum
+          nextDepths[idx] = smoothZ
+          nextPoints[idx] = kf.cameraPos + (curPoints[idx] - kf.cameraPos) * (smoothZ / z)
         }
-        let smoothZ = accZ / wSum
-        outDepths[idx] = smoothZ
-        outPoints[idx] = kf.cameraPos + (kf.worldPoints[idx] - kf.cameraPos) * (smoothZ / z)
       }
+
+      curDepths = nextDepths
+      curPoints = nextPoints
     }
 
-    return (outPoints, outDepths)
+    return (curPoints, curDepths)
   }
 
   /// Assumes `inputBuf` (kCVPixelFormatType_32BGRA) is already locked `.readOnly`.
@@ -353,10 +362,10 @@ final class ScanMeshBuilder {
   private static func removeSmallIslands(
     rawIndices: [Int],
     vertexCount: Int,
-    minTriangles: Int = 18
+    minTriangles: Int = 36
   ) -> [Int] {
     let triCount = rawIndices.count / 3
-    guard triCount >= 6, vertexCount > 0 else { return [] }
+    guard triCount >= 10, vertexCount > 0 else { return [] }
 
     var vertToTris = [[Int]](repeating: [], count: vertexCount)
     for t in 0..<triCount {
@@ -410,7 +419,7 @@ final class ScanMeshBuilder {
     }
 
     let keptAny = keepTri.contains(true)
-    if !keptAny && largestComponent.count >= 6 {
+    if !keptAny && largestComponent.count >= 10 {
       for t in largestComponent {
         keepTri[t] = true
       }
@@ -425,6 +434,51 @@ final class ScanMeshBuilder {
       filtered.append(rawIndices[base + 2])
     }
     return filtered
+  }
+
+  /// Applies 1 lightweight Laplacian smoothing pass to ease sawtooth mesh silhouettes without shifting UVs.
+  private static func smoothMeshVertices(
+    positions: [SIMD3<Float>],
+    rawIndices: [Int],
+    alpha: Float = 0.35
+  ) -> [SIMD3<Float>] {
+    let vertCount = positions.count
+    let triCount = rawIndices.count / 3
+    guard vertCount > 0, triCount > 0 else { return positions }
+
+    var sumPos = [SIMD3<Float>](repeating: .zero, count: vertCount)
+    var counts = [Int](repeating: 0, count: vertCount)
+    var isUsed = [Bool](repeating: false, count: vertCount)
+
+    func accEdge(_ a: Int, _ b: Int) {
+      let pa = positions[a]
+      let pb = positions[b]
+      guard simd_distance(pa, pb) <= 0.16 else { return }
+      sumPos[a] += pb
+      counts[a] += 1
+      sumPos[b] += pa
+      counts[b] += 1
+    }
+
+    for t in 0..<triCount {
+      let base = t * 3
+      let i0 = rawIndices[base]
+      let i1 = rawIndices[base + 1]
+      let i2 = rawIndices[base + 2]
+      isUsed[i0] = true
+      isUsed[i1] = true
+      isUsed[i2] = true
+      accEdge(i0, i1)
+      accEdge(i1, i2)
+      accEdge(i2, i0)
+    }
+
+    var out = positions
+    for v in 0..<vertCount where isUsed[v] && counts[v] > 0 {
+      let avg = sumPos[v] / Float(counts[v])
+      out[v] = positions[v] * (1.0 - alpha) + avg * alpha
+    }
+    return out
   }
 
   func buildAndSaveScanMesh(
@@ -577,15 +631,15 @@ final class ScanMeshBuilder {
           voxelBest[key] = (kIdx, score)
         }
 
-        if p.y >= floorY + 0.02 && p.y <= maxWallY && abs(n.y) < 0.55 {
+        if p.y >= floorY + 0.02 && p.y <= maxWallY && abs(n.y) < 0.45 {
           let p2 = SIMD2<Float>(p.x, p.z)
           let n2 = SIMD2<Float>(n.x, n.z)
           var bestWall = -1
-          var bestAbsDist: Float = 0.24
+          var bestAbsDist: Float = 0.15
           var bestProj: Float = 0
           for wIdx in 0..<walls.count {
             let wall = walls[wIdx]
-            guard simd_dot(n2, wall.inwardNormal) > 0.25 else { continue }
+            guard simd_dot(n2, wall.inwardNormal) > 0.45 else { continue }
             let rel = p2 - wall.a
             let proj = simd_dot(rel, wall.dir)
             guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
@@ -615,6 +669,35 @@ final class ScanMeshBuilder {
       }
       perKfScores.append(scores)
       perKfWallPatch.append(patchKeys)
+    }
+
+    // Step B2: 3x3 spatial majority filter over wallPatchBest so whole wall spans belong to one keyframe
+    var smoothedWallPatchWinner: [WallPatchKey: Int] = [:]
+    smoothedWallPatchWinner.reserveCapacity(wallPatchBest.count)
+    for (centerKey, centerVal) in wallPatchBest {
+      var votes: [Int: Int] = [centerVal.kfIdx: 2]
+      for du in Int32(-1)...Int32(1) {
+        for dy in Int32(-1)...Int32(1) {
+          if du == 0 && dy == 0 { continue }
+          let nbKey = WallPatchKey(
+            wallIdx: centerKey.wallIdx,
+            uCell: centerKey.uCell + du,
+            yCell: centerKey.yCell + dy
+          )
+          if let nb = wallPatchBest[nbKey] {
+            votes[nb.kfIdx, default: 0] += 1
+          }
+        }
+      }
+      var bestKf = centerVal.kfIdx
+      var bestVotes = -1
+      for (kfIdx, v) in votes {
+        if v > bestVotes || (v == bestVotes && kfIdx == centerVal.kfIdx) {
+          bestVotes = v
+          bestKf = kfIdx
+        }
+      }
+      smoothedWallPatchWinner[centerKey] = bestKf
     }
 
     // Step C: Wall planar snapping, smooth paint mask, & triangle filtering
@@ -742,10 +825,10 @@ final class ScanMeshBuilder {
         let avgZ = (z0 + z1 + z2) / 3.0
         let minZVal = min(z0, min(z1, z2))
         let maxZVal = max(z0, max(z1, z2))
-        guard (maxZVal - minZVal) <= avgZ * 0.22 else { return }
+        guard (maxZVal - minZVal) <= avgZ * 0.18 else { return }
 
         let p0 = snappedPos[i0], p1 = snappedPos[i1], p2 = snappedPos[i2]
-        let maxEdge = max(0.24, avgZ * 0.16)
+        let maxEdge = max(0.18, avgZ * 0.12)
         guard simd_distance(p0, p1) <= maxEdge,
               simd_distance(p1, p2) <= maxEdge,
               simd_distance(p2, p0) <= maxEdge else {
@@ -762,13 +845,13 @@ final class ScanMeshBuilder {
         let toCamLen = simd_length(toCamRaw)
         guard toCamLen > 1e-4 else { return }
         let cosView = abs(simd_dot(triNormal, toCamRaw / toCamLen))
-        guard cosView >= 0.14 else { return }
+        guard cosView >= 0.16 else { return }
 
         // Suppress horizontal raw floor scraps so our 1K PBR floor renders cleanly underneath
         let floorThreshold = floorY + 0.10
         if (p0.y <= floorThreshold && p1.y <= floorThreshold && p2.y <= floorThreshold &&
             kf.worldNormals[i0].y > 0.72 && kf.worldNormals[i1].y > 0.72 && kf.worldNormals[i2].y > 0.72) ||
-           (triCenter.y < floorY + 0.04 && abs(triNormal.y) > 0.72) {
+           (triCenter.y < floorThreshold && abs(triNormal.y) > 0.58) {
           return
         }
 
@@ -778,7 +861,8 @@ final class ScanMeshBuilder {
         for vi in [i0, i1, i2] {
           if let wKey = patchKeys[vi] {
             wallPatchCount += 1
-            if wallPatchBest[wKey]?.kfIdx == kIdx {
+            let winner = smoothedWallPatchWinner[wKey] ?? wallPatchBest[wKey]?.kfIdx
+            if winner == kIdx {
               wallPatchWinner = true
             }
           }
@@ -819,8 +903,9 @@ final class ScanMeshBuilder {
         }
       }
 
-      rawIndices = Self.removeSmallIslands(rawIndices: rawIndices, vertexCount: count, minTriangles: 18)
+      rawIndices = Self.removeSmallIslands(rawIndices: rawIndices, vertexCount: count, minTriangles: 36)
       guard !rawIndices.isEmpty else { continue }
+      snappedPos = Self.smoothMeshVertices(positions: snappedPos, rawIndices: rawIndices, alpha: 0.35)
 
       // Compact referenced vertices and remap local UInt16 indices
       var remap = [Int](repeating: -1, count: count)

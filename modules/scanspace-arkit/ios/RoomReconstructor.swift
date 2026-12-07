@@ -35,17 +35,41 @@ struct CalibratedDepthBatch {
   let calibrationError: Float
   let inlierCount: Int
   let keyframe: CapturedDepthKeyframe?
+  let previewGrid: LiveDepthPreviewGrid?
 
   init(
     samples: [DepthPointSample],
     calibrationError: Float,
     inlierCount: Int,
-    keyframe: CapturedDepthKeyframe? = nil
+    keyframe: CapturedDepthKeyframe? = nil,
+    previewGrid: LiveDepthPreviewGrid? = nil
   ) {
     self.samples = samples
     self.calibrationError = calibrationError
     self.inlierCount = inlierCount
     self.keyframe = keyframe
+    self.previewGrid = previewGrid
+  }
+}
+
+struct LiveDepthPreviewGrid {
+  let cols: Int
+  let rows: Int
+  let worldPoints: [SIMD3<Float>]
+  let worldNormals: [SIMD3<Float>]
+  let depths: [Float]
+  let cameraPos: SIMD3<Float>
+}
+
+struct LivePreviewMesh {
+  let version: Int
+  let maskVerts: [SIMD3<Float>]
+  let triIndices: [Int32]
+  let wireVerts: [SIMD3<Float>]
+  let lineIndices: [Int32]
+
+  var triangleCount: Int {
+    triIndices.count / 3
   }
 }
 
@@ -72,7 +96,7 @@ struct ReconstructedRoomSnapshot {
   let keyframeCount: Int
   let pointCount: Int
   let confidence: Double
-  let previewSurfels: [PreviewSurfel]
+  let liveMesh: LivePreviewMesh
   let sampledWallColor: String
   let sampledFloorColor: String
   let placedSurfaces: [[String: Any]]
@@ -126,7 +150,14 @@ private struct DetectedWallLine {
 }
 
 final class RoomReconstructor {
-  private let voxelSize: Float = 0.08
+  private struct LiveCoverageCell: Hashable {
+    let gx: Int32
+    let gy: Int32
+    let gz: Int32
+    let nBin: Int8
+  }
+
+  private let voxelSize: Float = 0.10
   private var planes: [UUID: PlaneAnchorSnapshot] = [:]
 
   private var depthFloorVoxels: [VoxelKey: VoxelCell] = [:]
@@ -134,6 +165,13 @@ final class RoomReconstructor {
   private var depthCeilingVoxels: [VoxelKey: VoxelCell] = [:]
   private var depthSurfaceVoxels: [VoxelKey: VoxelCell] = [:]
   private var slamVoxels: [VoxelKey: VoxelCell] = [:]
+
+  private var liveCoveredCells: Set<LiveCoverageCell> = []
+  private var liveMaskVerts: [SIMD3<Float>] = []
+  private var liveWireVerts: [SIMD3<Float>] = []
+  private var liveTriIndices: [Int32] = []
+  private var liveLineIndices: [Int32] = []
+  private var liveMeshVersion: Int = 0
 
   private var cameraPathXZ: [SIMD2<Float>] = []
   private var latestCameraY: Float = 0.0
@@ -149,6 +187,12 @@ final class RoomReconstructor {
     depthCeilingVoxels.removeAll()
     depthSurfaceVoxels.removeAll()
     slamVoxels.removeAll()
+    liveCoveredCells.removeAll()
+    liveMaskVerts.removeAll()
+    liveWireVerts.removeAll()
+    liveTriIndices.removeAll()
+    liveLineIndices.removeAll()
+    liveMeshVersion = 0
     cameraPathXZ.removeAll()
     latestCameraY = 0.0
     minCameraY = 0.0
@@ -199,7 +243,7 @@ final class RoomReconstructor {
         normal: SIMD3<Float>(0, 1, 0),
         color: SIMD3<Float>(0.82, 0.80, 0.77),
         weight: 0.65,
-        cap: 4500
+        cap: 10000
       )
     }
   }
@@ -209,18 +253,154 @@ final class RoomReconstructor {
     if let kf = batch.keyframe {
       scanMeshBuilder.addKeyframe(kf)
     }
+    if let grid = batch.previewGrid {
+      appendLivePreviewGrid(grid)
+    }
     for s in batch.samples {
       let key = voxelKey(for: s.position)
       switch s.kind {
       case .floor:
-        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 3500)
+        accumulateVoxel(in: &depthFloorVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 10000)
       case .wall:
-        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 5000)
+        accumulateVoxel(in: &depthWallVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 16000)
       case .ceiling:
-        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 1500)
+        accumulateVoxel(in: &depthCeilingVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 6000)
       case .surface:
-        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 1500)
+        accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 6000)
       }
+    }
+  }
+
+  private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid) {
+    let cols = grid.cols
+    let rows = grid.rows
+    let count = cols * rows
+    guard cols >= 2, rows >= 2,
+          grid.worldPoints.count == count,
+          grid.worldNormals.count == count,
+          grid.depths.count == count,
+          liveTriIndices.count < 42000 else {
+      return
+    }
+
+    let cellSize: Float = 0.12
+    var localRemap = [Int32](repeating: -1, count: count)
+    var emittedEdges: Set<UInt64> = []
+    var addedAny = false
+
+    func mapVert(_ gridIdx: Int) -> Int32 {
+      let existing = localRemap[gridIdx]
+      if existing >= 0 {
+        return existing
+      }
+      let p = grid.worldPoints[gridIdx]
+      let n = grid.worldNormals[gridIdx]
+      let outIdx = Int32(liveMaskVerts.count)
+      liveMaskVerts.append(p - n * 0.014)
+      liveWireVerts.append(p + n * 0.006)
+      localRemap[gridIdx] = outIdx
+      return outIdx
+    }
+
+    func emitEdge(_ a: Int32, _ b: Int32) {
+      let lo = min(a, b)
+      let hi = max(a, b)
+      let key = (UInt64(UInt32(bitPattern: lo)) << 32) | UInt64(UInt32(bitPattern: hi))
+      if emittedEdges.insert(key).inserted {
+        liveLineIndices.append(a)
+        liveLineIndices.append(b)
+      }
+    }
+
+    for r in 0..<(rows - 1) {
+      for c in 0..<(cols - 1) {
+        guard liveTriIndices.count < 42000 else { break }
+
+        let tl = r * cols + c
+        let tr = tl + 1
+        let bl = (r + 1) * cols + c
+        let br = bl + 1
+
+        let z0 = grid.depths[tl], z1 = grid.depths[tr], z2 = grid.depths[bl], z3 = grid.depths[br]
+        guard z0 >= 0.40 && z0 <= 4.8 &&
+              z1 >= 0.40 && z1 <= 4.8 &&
+              z2 >= 0.40 && z2 <= 4.8 &&
+              z3 >= 0.40 && z3 <= 4.8 else {
+          continue
+        }
+
+        let avgZ = (z0 + z1 + z2 + z3) * 0.25
+        let minZ = min(min(z0, z1), min(z2, z3))
+        let maxZ = max(max(z0, z1), max(z2, z3))
+        guard (maxZ - minZ) <= avgZ * 0.16 else { continue }
+
+        let pTL = grid.worldPoints[tl]
+        let pTR = grid.worldPoints[tr]
+        let pBL = grid.worldPoints[bl]
+        let pBR = grid.worldPoints[br]
+
+        let maxEdge = max(0.28, avgZ * 0.18)
+        guard simd_distance(pTL, pTR) <= maxEdge,
+              simd_distance(pTR, pBR) <= maxEdge,
+              simd_distance(pBR, pBL) <= maxEdge,
+              simd_distance(pBL, pTL) <= maxEdge else {
+          continue
+        }
+
+        let nSum = grid.worldNormals[tl] + grid.worldNormals[tr] + grid.worldNormals[bl] + grid.worldNormals[br]
+        let nLen = simd_length(nSum)
+        guard nLen > 1e-4 else { continue }
+        let n = nSum / nLen
+
+        let center = (pTL + pTR + pBL + pBR) * 0.25
+        let toCamRaw = grid.cameraPos - center
+        let toCamLen = simd_length(toCamRaw)
+        guard toCamLen > 1e-4, abs(simd_dot(n, toCamRaw / toCamLen)) >= 0.16 else {
+          continue
+        }
+
+        let ax = abs(n.x), ay = abs(n.y), az = abs(n.z)
+        let nBin: Int8
+        if ax >= ay && ax >= az {
+          nBin = n.x >= 0 ? 0 : 1
+        } else if ay >= ax && ay >= az {
+          nBin = n.y >= 0 ? 2 : 3
+        } else {
+          nBin = n.z >= 0 ? 4 : 5
+        }
+
+        let cell = LiveCoverageCell(
+          gx: Int32(floor(center.x / cellSize)),
+          gy: Int32(floor(center.y / cellSize)),
+          gz: Int32(floor(center.z / cellSize)),
+          nBin: nBin
+        )
+        guard liveCoveredCells.insert(cell).inserted else { continue }
+
+        let mTL = mapVert(tl)
+        let mTR = mapVert(tr)
+        let mBL = mapVert(bl)
+        let mBR = mapVert(br)
+
+        liveTriIndices.append(mTL)
+        liveTriIndices.append(mBL)
+        liveTriIndices.append(mTR)
+
+        liveTriIndices.append(mTR)
+        liveTriIndices.append(mBL)
+        liveTriIndices.append(mBR)
+
+        emitEdge(mTL, mTR)
+        emitEdge(mTR, mBR)
+        emitEdge(mBR, mBL)
+        emitEdge(mBL, mTL)
+        emitEdge(mTR, mBL)
+        addedAny = true
+      }
+    }
+
+    if addedAny {
+      liveMeshVersion += 1
     }
   }
 
@@ -423,12 +603,12 @@ final class RoomReconstructor {
     let baseConfidence = depthFrameCount > 0 ? 0.72 : 0.62
     let confidence = min(0.95, baseConfidence + Double(coverage) * 0.0022)
 
-    let previewSurfels = buildSubsampledPreviewSurfels(
-      maxTotal: 2600,
-      polygon: polygon,
-      axisU: axisU,
-      axisV: axisV,
-      floorY: floorY
+    let liveMesh = LivePreviewMesh(
+      version: liveMeshVersion,
+      maskVerts: liveMaskVerts,
+      triIndices: liveTriIndices,
+      wireVerts: liveWireVerts,
+      lineIndices: liveLineIndices
     )
     let sampledWallColor = computeDominantHexColor(from: depthWallVoxels, minWeight: 1.2, minCount: 15, fallback: "#eee8dd")
     let sampledFloorColor = computeDominantHexColor(from: depthFloorVoxels, minWeight: 1.0, minCount: 15, fallback: "#b99d7a")
@@ -450,7 +630,7 @@ final class RoomReconstructor {
       keyframeCount: scanMeshBuilder.keyframeCount,
       pointCount: totalPointCount,
       confidence: round(confidence * 100) / 100,
-      previewSurfels: previewSurfels,
+      liveMesh: liveMesh,
       sampledWallColor: sampledWallColor,
       sampledFloorColor: sampledFloorColor,
       placedSurfaces: placedSurfaces,
@@ -656,6 +836,12 @@ final class RoomReconstructor {
       ))
     }
 
+    obs.sort { a, b in
+      let ax = Int(round(a.pos.x * 50.0))
+      let bx = Int(round(b.pos.x * 50.0))
+      if ax != bx { return ax < bx }
+      return Int(round(a.pos.y * 50.0)) < Int(round(b.pos.y * 50.0))
+    }
     return obs
   }
 
@@ -1101,16 +1287,27 @@ final class RoomReconstructor {
       !uNegScanned
     ]
 
-    // 7B. Sutherland-Hodgman clipping ONLY for tall, ARKit-verified non-orthogonal architectural walls
+    // 7B. Sutherland-Hodgman clipping ONLY for tall, ARKit-verified non-orthogonal outer walls
     let orthoLimitCos = cos(Float(18.0 * .pi / 180.0))
+    let rectArea = Self.polygonArea(poly)
+    let totalFloorWeightForClip = max(1.0, floorPoints.reduce(Float(0)) { $0 + $1.weight })
     let angledWalls = walls.filter { w in
       let maxDot = max(abs(simd_dot(w.normal, axisU)), abs(simd_dot(w.normal, axisV)))
-      return maxDot < orthoLimitCos &&
+      guard maxDot < orthoLimitCos &&
         w.hasVerticalPlane &&
         w.span >= 1.45 &&
         w.support >= 35.0 &&
         w.maxY >= floorY + 1.60 &&
-        (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.40
+        (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.40 else {
+        return false
+      }
+      var behindFloorW: Float = 0
+      for fp in floorPoints {
+        if (simd_dot(w.normal, fp.pos) - w.offset) < -0.30 {
+          behindFloorW += fp.weight
+        }
+      }
+      return behindFloorW <= totalFloorWeightForClip * 0.08
     }
     for aw in angledWalls {
       let (clipped, clippedInf) = clipPolygonWithHalfPlane(
@@ -1119,7 +1316,7 @@ final class RoomReconstructor {
         normal: aw.normal,
         offset: aw.offset
       )
-      if clipped.count >= 3 && Self.polygonArea(clipped) >= 0.85 {
+      if clipped.count >= 3 && Self.polygonArea(clipped) >= max(0.85, rectArea * 0.72) {
         poly = clipped
         inferred = clippedInf
       }
@@ -1308,186 +1505,7 @@ final class RoomReconstructor {
     return (pts, inf)
   }
 
-  // MARK: - Subsampled Preview Surfels, Colors & Captured Mesh Export
-
-  private func snapPreviewNormal(
-    _ rawNormal: SIMD3<Float>,
-    kind: UInt8,
-    axisU: SIMD2<Float>,
-    axisV: SIMD2<Float>
-  ) -> SIMD3<Float> {
-    if kind == SurfaceKind.floor.rawValue || kind == SurfaceKind.surface.rawValue {
-      return SIMD3<Float>(0, 1, 0)
-    }
-    if kind == SurfaceKind.ceiling.rawValue {
-      return SIMD3<Float>(0, -1, 0)
-    }
-    let n2 = SIMD2<Float>(rawNormal.x, rawNormal.z)
-    let len = simd_length(n2)
-    guard len > 1e-4 else {
-      return SIMD3<Float>(axisU.x, 0, axisU.y)
-    }
-    let unit2 = n2 / len
-    let snapCos = cos(Float(25.0 * .pi / 180.0))
-    for ax in [axisU, -axisU, axisV, -axisV] {
-      if simd_dot(unit2, ax) >= snapCos {
-        return SIMD3<Float>(ax.x, 0, ax.y)
-      }
-    }
-    return SIMD3<Float>(unit2.x, 0, unit2.y)
-  }
-
-  private func buildSubsampledPreviewSurfels(
-    maxTotal: Int,
-    polygon: [SIMD2<Float>],
-    axisU: SIMD2<Float>,
-    axisV: SIMD2<Float>,
-    floorY: Float
-  ) -> [PreviewSurfel] {
-    struct DisplayTileKey: Hashable {
-      let gx: Int32
-      let gy: Int32
-      let gz: Int32
-      let kind: UInt8
-    }
-
-    struct PreviewWallEdge {
-      let a: SIMD2<Float>
-      let dir: SIMD2<Float>
-      let len: Float
-      let normal: SIMD2<Float>
-    }
-
-    var wallEdges: [PreviewWallEdge] = []
-    if polygon.count >= 3 {
-      var areaSum: Float = 0
-      for i in 0..<polygon.count {
-        let a = polygon[i]
-        let b = polygon[(i + 1) % polygon.count]
-        areaSum += a.x * b.y - b.x * a.y
-      }
-      let areaSign: Float = areaSum >= 0 ? 1.0 : -1.0
-      for i in 0..<polygon.count {
-        let a = polygon[i]
-        let b = polygon[(i + 1) % polygon.count]
-        let diff = b - a
-        let len = simd_length(diff)
-        guard len > 0.1 else { continue }
-        let dir = diff / len
-        let inward = areaSign >= 0 ? SIMD2<Float>(-dir.y, dir.x) : SIMD2<Float>(dir.y, -dir.x)
-        wallEdges.append(PreviewWallEdge(a: a, dir: dir, len: len, normal: inward))
-      }
-    }
-
-    let gridSize: Float = 0.10
-    var seen: Set<DisplayTileKey> = []
-    var result: [PreviewSurfel] = []
-    result.reserveCapacity(maxTotal)
-
-    func appendSnapped(_ pos: SIMD3<Float>, _ normal: SIMD3<Float>, _ color: SIMD3<Float>, kind: UInt8) {
-      if kind == SurfaceKind.wall.rawValue && !wallEdges.isEmpty {
-        let p2 = SIMD2<Float>(pos.x, pos.z)
-        var bestIdx = -1
-        var bestAbsDist: Float = 0.22
-        var bestAlong: Float = 0
-        for (idx, edge) in wallEdges.enumerated() {
-          let rel = p2 - edge.a
-          let along = simd_dot(rel, edge.dir)
-          guard along >= -0.10 && along <= edge.len + 0.10 else { continue }
-          let dist = abs(simd_dot(rel, edge.normal))
-          if dist <= bestAbsDist {
-            bestAbsDist = dist
-            bestAlong = max(0.05, min(edge.len - 0.05, along))
-            bestIdx = idx
-          }
-        }
-        if bestIdx >= 0 {
-          let edge = wallEdges[bestIdx]
-          let alongCell = Int32(floor(bestAlong / gridSize))
-          let yCell = Int32(floor(pos.y / gridSize))
-          let key = DisplayTileKey(gx: Int32(10000 + bestIdx), gy: yCell, gz: alongCell, kind: kind)
-          guard seen.insert(key).inserted else { return }
-          let snappedAlong = (Float(alongCell) + 0.5) * gridSize
-          let xz = edge.a + edge.dir * min(edge.len, snappedAlong)
-          let sy = (Float(yCell) + 0.5) * gridSize
-          result.append(PreviewSurfel(
-            position: SIMD3<Float>(xz.x, sy, xz.y),
-            normal: SIMD3<Float>(edge.normal.x, 0, edge.normal.y),
-            color: color,
-            kind: kind
-          ))
-          return
-        }
-      }
-
-      let gx = Int32(floor(pos.x / gridSize))
-      let gz = Int32(floor(pos.z / gridSize))
-      let isFloorLevel = (kind == SurfaceKind.floor.rawValue && abs(pos.y - floorY) <= 0.14)
-      let gy = isFloorLevel ? Int32(round(floorY / gridSize)) : Int32(floor(pos.y / gridSize))
-      let key = DisplayTileKey(gx: gx, gy: gy, gz: gz, kind: kind)
-      guard seen.insert(key).inserted else { return }
-
-      let sx = (Float(gx) + 0.5) * gridSize
-      let sy = isFloorLevel ? floorY : (Float(gy) + 0.5) * gridSize
-      let sz = (Float(gz) + 0.5) * gridSize
-      let snappedNorm = snapPreviewNormal(normal, kind: kind, axisU: axisU, axisV: axisV)
-      result.append(PreviewSurfel(
-        position: SIMD3<Float>(sx, sy, sz),
-        normal: snappedNorm,
-        color: color,
-        kind: kind
-      ))
-    }
-
-    func appendFrom(_ dict: [VoxelKey: VoxelCell], kind: UInt8, minWeight: Float, budget: Int) {
-      guard !dict.isEmpty && budget > 0 && result.count < maxTotal else { return }
-      let qualifying = dict.values.filter { $0.weight >= minWeight }
-      guard !qualifying.isEmpty else { return }
-      let strideStep = max(1, qualifying.count / budget)
-      var added = 0
-      var idx = 0
-      while idx < qualifying.count && added < budget && result.count < maxTotal {
-        let cell = qualifying[idx]
-        let before = result.count
-        appendSnapped(cell.position, cell.normal, cell.color, kind: kind)
-        if result.count > before {
-          added += 1
-        }
-        idx += strideStep
-      }
-    }
-
-    appendFrom(depthWallVoxels, kind: SurfaceKind.wall.rawValue, minWeight: 1.5, budget: 1200)
-    appendFrom(depthFloorVoxels, kind: SurfaceKind.floor.rawValue, minWeight: 1.5, budget: 800)
-    appendFrom(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue, minWeight: 1.2, budget: 300)
-    appendFrom(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue, minWeight: 1.5, budget: 300)
-
-    // Synthesize oriented surfels from ARPlaneAnchors only before neural depth settles
-    if result.count < 40 && !planes.isEmpty {
-      for plane in planes.values where (plane.width * plane.height) >= 0.35 {
-        guard result.count < maxTotal else { break }
-        let halfX = min(2.0, max(0.2, plane.width * 0.45))
-        let halfZ = min(2.0, max(0.2, plane.height * 0.45))
-        let step: Float = 0.10
-        let kind: UInt8 = plane.isVertical ? SurfaceKind.wall.rawValue : SurfaceKind.floor.rawValue
-        let defaultColor = plane.isVertical
-          ? SIMD3<Float>(0.88, 0.85, 0.80)
-          : SIMD3<Float>(0.73, 0.62, 0.48)
-        var lx = -halfX
-        while lx <= halfX && result.count < maxTotal {
-          var lz = -halfZ
-          while lz <= halfZ && result.count < maxTotal {
-            let p4 = plane.transform * SIMD4<Float>(lx, 0, lz, 1.0)
-            appendSnapped(SIMD3<Float>(p4.x, p4.y, p4.z), plane.normalWorld, defaultColor, kind: kind)
-            lz += step
-          }
-          lx += step
-        }
-      }
-    }
-
-    return result
-  }
+  // MARK: - Colors & Captured Mesh Export
 
   private func computeDominantHexColor(
     from dict: [VoxelKey: VoxelCell],
@@ -1536,7 +1554,7 @@ final class RoomReconstructor {
     collect(depthSurfaceVoxels, kind: SurfaceKind.surface.rawValue)
     collect(depthCeilingVoxels, kind: SurfaceKind.ceiling.rawValue)
 
-    let surfels = pool.isEmpty ? snapshot.previewSurfels : pool
+    let surfels = pool
     guard !surfels.isEmpty else { return [] }
     let strideStep = max(1, surfels.count / maxCount)
     var out: [[Double]] = []

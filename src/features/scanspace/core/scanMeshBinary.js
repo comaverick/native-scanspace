@@ -46,6 +46,14 @@ export function parseScanMeshBinary(bytes, manifest) {
   const idxBaseByte = 16 + vertSectionBytes;
   const keyframes = Array.isArray(manifest?.keyframes) ? manifest.keyframes : [];
   const chunks = [];
+  let bandX = 0;
+  let bandY = 0;
+  let bandZ = 0;
+  let bandCount = 0;
+  let allX = 0;
+  let allY = 0;
+  let allZ = 0;
+  let allCount = 0;
 
   for (const kf of keyframes) {
     const vOff = Number(kf.vertexOffset) || 0;
@@ -72,14 +80,30 @@ export function parseScanMeshBinary(bytes, manifest) {
       const fByte = vertBaseByte + (vOff + v) * 32;
       const pBase = v * 3;
       const uvBase = v * 2;
-      positions[pBase] = view.getFloat32(fByte, true);
-      positions[pBase + 1] = view.getFloat32(fByte + 4, true);
-      positions[pBase + 2] = view.getFloat32(fByte + 8, true);
+      const px = view.getFloat32(fByte, true);
+      const py = view.getFloat32(fByte + 4, true);
+      const pz = view.getFloat32(fByte + 8, true);
+      positions[pBase] = px;
+      positions[pBase + 1] = py;
+      positions[pBase + 2] = pz;
       uvs[uvBase] = view.getFloat32(fByte + 12, true);
       uvs[uvBase + 1] = view.getFloat32(fByte + 16, true);
       paintMasks[v] = view.getFloat32(fByte + 20, true);
       wallIndices[v] = view.getFloat32(fByte + 24, true);
       wallLumas[v] = view.getFloat32(fByte + 28, true);
+
+      if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+        allX += px;
+        allY += py;
+        allZ += pz;
+        allCount += 1;
+        if (py >= 0.25 && py <= 2.4) {
+          bandX += px;
+          bandY += py;
+          bandZ += pz;
+          bandCount += 1;
+        }
+      }
     }
 
     for (let k = 0; k < iCount; k++) {
@@ -100,9 +124,16 @@ export function parseScanMeshBinary(bytes, manifest) {
     });
   }
 
+  const centroid = bandCount > 0
+    ? { x: bandX / bandCount, y: bandY / bandCount, z: bandZ / bandCount }
+    : allCount > 0
+      ? { x: allX / allCount, y: allY / allCount, z: allZ / allCount }
+      : null;
+
   return {
     totalVerts,
     totalIndices,
+    centroid,
     chunks
   };
 }

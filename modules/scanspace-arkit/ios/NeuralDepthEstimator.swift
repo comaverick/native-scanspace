@@ -536,6 +536,12 @@ final class NeuralDepthEstimator {
 
     var samples: [DepthPointSample] = []
     samples.reserveCapacity(cols * rows)
+    let pCols = cols / 2
+    let pRows = rows / 2
+    let pCount = pCols * pRows
+    var previewPoints = [SIMD3<Float>](repeating: .zero, count: pCount)
+    var previewNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: pCount)
+    var previewDepths = [Float](repeating: 0, count: pCount)
     let conf = max(0.35, min(1.0, 1.0 - cal.medianRelError * 3.5))
 
     for gx in 0..<cols {
@@ -563,6 +569,13 @@ final class NeuralDepthEstimator {
         var normal = crossN / crossLen
         if simd_dot(normal, camPos - cRes.world) < 0 {
           normal = -normal
+        }
+
+        if (gx & 1) == 0 && (gy & 1) == 0 {
+          let pIdx = (gy >> 1) * pCols + (gx >> 1)
+          previewPoints[pIdx] = cRes.world
+          previewNormals[pIdx] = normal
+          previewDepths[pIdx] = cRes.depth
         }
 
         let kind: SurfaceKind
@@ -617,8 +630,8 @@ final class NeuralDepthEstimator {
 
       if let texJPEG = encodedJPEG {
         let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
-        let gridCols = isPortrait ? 44 : 56
-        let gridRows = isPortrait ? 56 : 42
+        let gridCols = isPortrait ? 64 : 84
+        let gridRows = isPortrait ? 84 : 64
         let totalGrid = gridCols * gridRows
 
         var worldPoints = [SIMD3<Float>](repeating: .zero, count: totalGrid)
@@ -703,11 +716,21 @@ final class NeuralDepthEstimator {
     _hasProducedDepth = true
     lock.unlock()
 
+    let previewGrid = LiveDepthPreviewGrid(
+      cols: pCols,
+      rows: pRows,
+      worldPoints: previewPoints,
+      worldNormals: previewNormals,
+      depths: previewDepths,
+      cameraPos: camPos
+    )
+
     return CalibratedDepthBatch(
       samples: samples,
       calibrationError: cal.medianRelError,
       inlierCount: cal.inlierCount,
-      keyframe: capturedKeyframe
+      keyframe: capturedKeyframe,
+      previewGrid: previewGrid
     )
   }
 

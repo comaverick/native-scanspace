@@ -648,7 +648,7 @@ export default function IPhoneScannerScreen() {
         <View pointerEvents="none" style={styles.moveStartOverlay}>
           <MaterialCommunityIcons name="cellphone-screenshot" size={44} color="rgba(255,255,255,0.9)" />
           <Text style={styles.moveStartText}>
-            {nativeTelemetry?.trackingState !== 'normal' ? 'Move device slowly to start' : 'Sweep floor & walls to build 3D mesh'}
+            {nativeTelemetry?.trackingState !== 'normal' ? 'Move device slowly to start' : 'Tilt slightly down at floor & wall edge to start'}
           </Text>
         </View>
       )}

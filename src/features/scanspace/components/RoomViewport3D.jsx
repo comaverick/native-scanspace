@@ -450,6 +450,7 @@ export function RoomViewport3D({
   const scanShaderMatsRef = useRef([]);
   const roomRef = useRef(room);
   const lastRoomKeyRef = useRef('');
+  const lastAimedScanUriRef = useRef('');
   const joyOriginRef = useRef({
     x: 0,
     y: 0
@@ -510,10 +511,25 @@ export function RoomViewport3D({
     const roomKey = `${room.name}|${room.floorPolygon.map(p => `${p.x},${p.z}`).join(';')}`;
     if (lastRoomKeyRef.current !== roomKey) {
       lastRoomKeyRef.current = roomKey;
+      lastAimedScanUriRef.current = '';
       cam.fpX = defaultFpStart.x;
       cam.fpZ = defaultFpStart.z;
-      cam.fpYaw = defaultFpYaw;
-      cam.fpPitch = -0.08;
+      const loadedCentroid = scanMeshAssetsRef.current?.centroid;
+      if (loadedCentroid && room.scanMesh?.meshUri) {
+        const dx = loadedCentroid.x - cam.fpX;
+        const dz = loadedCentroid.z - cam.fpZ;
+        if (Math.hypot(dx, dz) > 0.15) {
+          lastAimedScanUriRef.current = room.scanMesh.meshUri;
+          cam.fpYaw = Math.atan2(-dx, -dz);
+          cam.fpPitch = -0.04;
+        } else {
+          cam.fpYaw = defaultFpYaw;
+          cam.fpPitch = -0.08;
+        }
+      } else {
+        cam.fpYaw = defaultFpYaw;
+        cam.fpPitch = -0.08;
+      }
     } else if (!walkable({
       x: cam.fpX,
       z: cam.fpZ
@@ -545,6 +561,16 @@ export function RoomViewport3D({
         return;
       }
       scanMeshAssetsRef.current = assets;
+      if (assets?.centroid && lastAimedScanUriRef.current !== manifest.meshUri) {
+        lastAimedScanUriRef.current = manifest.meshUri;
+        const cam = cameraStateRef.current;
+        const dx = assets.centroid.x - cam.fpX;
+        const dz = assets.centroid.z - cam.fpZ;
+        if (Math.hypot(dx, dz) > 0.15) {
+          cam.fpYaw = Math.atan2(-dx, -dz);
+          cam.fpPitch = -0.04;
+        }
+      }
       setScanMeshVersion(v => v + 1);
     });
     return () => {

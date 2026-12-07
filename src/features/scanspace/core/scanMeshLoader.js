@@ -81,6 +81,7 @@ export async function loadScanMeshAssets(manifest) {
     return {
       totalVerts: parsed.totalVerts,
       totalIndices: parsed.totalIndices,
+      centroid: parsed.centroid,
       chunks: loadedChunks,
       dispose() {
         for (const c of loadedChunks) {

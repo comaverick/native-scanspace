@@ -42,30 +42,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var prevFrameCamPos: SIMD3<Float>? = nil
   private var prevFrameCamFwd: SIMD3<Float>? = nil
   private var prevFrameTimestamp: TimeInterval = 0
-  private lazy var gridTileImage: UIImage = ScanSpaceARView.makeGridTileTexture()
-
-  private static func makeGridTileTexture() -> UIImage {
-    let size = CGSize(width: 64, height: 64)
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = 1.0
-    format.opaque = false
-    let renderer = UIGraphicsImageRenderer(size: size, format: format)
-    return renderer.image { ctx in
-      let cg = ctx.cgContext
-      cg.clear(CGRect(origin: .zero, size: size))
-      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.54).cgColor)
-      cg.setLineWidth(1.8)
-      cg.stroke(CGRect(x: 1, y: 1, width: 62, height: 62))
-
-      cg.setStrokeColor(UIColor(white: 1.0, alpha: 0.16).cgColor)
-      cg.setLineWidth(1.0)
-      cg.move(to: CGPoint(x: 32, y: 1))
-      cg.addLine(to: CGPoint(x: 32, y: 63))
-      cg.move(to: CGPoint(x: 1, y: 32))
-      cg.addLine(to: CGPoint(x: 63, y: 32))
-      cg.strokePath()
-    }
-  }
+  private var lastRenderedLiveMeshVersion: Int = -1
 
   // Tier 2B: ARKit 6-DoF SLAM Tap-to-Measure state (precision corner fallback)
   private var reticleNode: SCNNode?
@@ -211,6 +188,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    lastRenderedLiveMeshVersion = -1
     depthEstimator.resetSessionFlag()
 
     anchorLock.lock()
@@ -378,6 +356,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    lastRenderedLiveMeshVersion = -1
     depthEstimator.resetSessionFlag()
     depthEstimator.loadModelAsync(on: depthQueue)
 
@@ -409,7 +388,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     let veilGeo = SCNPlane(width: 60.0, height: 60.0)
     let veilMat = SCNMaterial()
-    veilMat.diffuse.contents = UIColor(red: 0.14, green: 0.27, blue: 0.95, alpha: 0.66)
+    veilMat.diffuse.contents = UIColor(red: 0.12, green: 0.30, blue: 0.96, alpha: 0.56)
     veilMat.lightingModel = .constant
     veilMat.readsFromDepthBuffer = true
     veilMat.writesToDepthBuffer = false
@@ -565,97 +544,46 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       veilNode.isHidden = (trackingStr != "normal")
     }
 
-    let surfels = snapshot.previewSurfels
-    if surfels.isEmpty {
-      scannedMaskNode?.geometry = nil
-      scannedWireNode?.geometry = nil
-    } else {
-      let halfMask: Float = 0.056
-      let halfWire: Float = 0.051
-      let maskInset: Float = 0.015
-      let wireOffset: Float = 0.012
+    let liveMesh = snapshot.liveMesh
+    if liveMesh.version != lastRenderedLiveMeshVersion {
+      lastRenderedLiveMeshVersion = liveMesh.version
+      if liveMesh.triIndices.isEmpty || liveMesh.maskVerts.isEmpty {
+        scannedMaskNode?.geometry = nil
+        scannedWireNode?.geometry = nil
+      } else {
+        let maskVerts = liveMesh.maskVerts.map { SCNVector3($0.x, $0.y, $0.z) }
+        if let maskNode = scannedMaskNode {
+          let mSrc = SCNGeometrySource(vertices: maskVerts)
+          let mElem = SCNGeometryElement(indices: liveMesh.triIndices, primitiveType: .triangles)
+          let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
+          let mMat = SCNMaterial()
+          mMat.diffuse.contents = UIColor.white
+          mMat.colorBufferWriteMask = []
+          mMat.writesToDepthBuffer = true
+          mMat.readsFromDepthBuffer = true
+          mMat.isDoubleSided = true
+          mMat.lightingModel = .constant
+          mGeo.materials = [mMat]
+          maskNode.geometry = mGeo
+        }
 
-      var maskVerts: [SCNVector3] = []
-      maskVerts.reserveCapacity(surfels.count * 4)
-      var maskIndices: [Int32] = []
-      maskIndices.reserveCapacity(surfels.count * 6)
-
-      var wireVerts: [SCNVector3] = []
-      wireVerts.reserveCapacity(surfels.count * 4)
-      var wireUVs: [CGPoint] = []
-      wireUVs.reserveCapacity(surfels.count * 4)
-      var wireIndices: [Int32] = []
-      wireIndices.reserveCapacity(surfels.count * 6)
-
-      for (idx, s) in surfels.enumerated() {
-        let nLen = simd_length(s.normal)
-        let n = nLen > 1e-4 ? (s.normal / nLen) : SIMD3<Float>(0, 1, 0)
-        let ref = abs(n.y) < 0.5 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
-        let t1 = simd_normalize(simd_cross(ref, n))
-        let t2 = simd_normalize(simd_cross(n, t1))
-
-        let p = s.position
-        let mp = p - n * maskInset
-        let m0 = mp - t1 * halfMask - t2 * halfMask
-        let m1 = mp + t1 * halfMask - t2 * halfMask
-        let m2 = mp + t1 * halfMask + t2 * halfMask
-        let m3 = mp - t1 * halfMask + t2 * halfMask
-        let base = Int32(idx * 4)
-        maskVerts.append(SCNVector3(m0.x, m0.y, m0.z))
-        maskVerts.append(SCNVector3(m1.x, m1.y, m1.z))
-        maskVerts.append(SCNVector3(m2.x, m2.y, m2.z))
-        maskVerts.append(SCNVector3(m3.x, m3.y, m3.z))
-        maskIndices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
-
-        let wp = p + n * wireOffset
-        let w0 = wp - t1 * halfWire - t2 * halfWire
-        let w1 = wp + t1 * halfWire - t2 * halfWire
-        let w2 = wp + t1 * halfWire + t2 * halfWire
-        let w3 = wp - t1 * halfWire + t2 * halfWire
-        wireVerts.append(SCNVector3(w0.x, w0.y, w0.z))
-        wireVerts.append(SCNVector3(w1.x, w1.y, w1.z))
-        wireVerts.append(SCNVector3(w2.x, w2.y, w2.z))
-        wireVerts.append(SCNVector3(w3.x, w3.y, w3.z))
-        wireUVs.append(contentsOf: [
-          CGPoint(x: 0, y: 0),
-          CGPoint(x: 1, y: 0),
-          CGPoint(x: 1, y: 1),
-          CGPoint(x: 0, y: 1)
-        ])
-        wireIndices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
-      }
-
-      if let maskNode = scannedMaskNode {
-        let mSrc = SCNGeometrySource(vertices: maskVerts)
-        let mElem = SCNGeometryElement(indices: maskIndices, primitiveType: .triangles)
-        let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
-        let mMat = SCNMaterial()
-        mMat.diffuse.contents = UIColor.white
-        mMat.colorBufferWriteMask = []
-        mMat.writesToDepthBuffer = true
-        mMat.readsFromDepthBuffer = true
-        mMat.isDoubleSided = true
-        mMat.lightingModel = .constant
-        mGeo.materials = [mMat]
-        maskNode.geometry = mGeo
-      }
-
-      if let wireNode = scannedWireNode {
-        let wSrc = SCNGeometrySource(vertices: wireVerts)
-        let uvSrc = SCNGeometrySource(textureCoordinates: wireUVs)
-        let wElem = SCNGeometryElement(indices: wireIndices, primitiveType: .triangles)
-        let wGeo = SCNGeometry(sources: [wSrc, uvSrc], elements: [wElem])
-        let wMat = SCNMaterial()
-        wMat.diffuse.contents = gridTileImage
-        wMat.diffuse.minificationFilter = .linear
-        wMat.diffuse.mipFilter = .linear
-        wMat.transparencyMode = .aOne
-        wMat.isDoubleSided = true
-        wMat.lightingModel = .constant
-        wMat.readsFromDepthBuffer = true
-        wMat.writesToDepthBuffer = false
-        wGeo.materials = [wMat]
-        wireNode.geometry = wGeo
+        if let wireNode = scannedWireNode,
+           !liveMesh.lineIndices.isEmpty && !liveMesh.wireVerts.isEmpty {
+          let wireVerts = liveMesh.wireVerts.map { SCNVector3($0.x, $0.y, $0.z) }
+          let wSrc = SCNGeometrySource(vertices: wireVerts)
+          let wElem = SCNGeometryElement(indices: liveMesh.lineIndices, primitiveType: .line)
+          let wGeo = SCNGeometry(sources: [wSrc], elements: [wElem])
+          let wMat = SCNMaterial()
+          wMat.diffuse.contents = UIColor(white: 1.0, alpha: 0.34)
+          wMat.isDoubleSided = true
+          wMat.lightingModel = .constant
+          wMat.readsFromDepthBuffer = true
+          wMat.writesToDepthBuffer = false
+          wGeo.materials = [wMat]
+          wireNode.geometry = wGeo
+        } else {
+          scannedWireNode?.geometry = nil
+        }
       }
     }
 
@@ -730,7 +658,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     if trackingStr != "normal" {
       guidance = "Move your iPhone slowly to start scanning."
     } else if !snapshot.floorLocked {
-      guidance = "Sweep slowly across the floor and walls to clear the blue areas into 3D mesh."
+      guidance = "Tilt slightly down at the floor and wall edge to lock 3D scale."
     } else if snapshot.scannedWallCount < 2 {
       guidance = "Floor locked! Sweep across each wall to replace the blue tint with white 3D mesh."
     } else if snapshot.scannedWallCount >= 2 && snapshot.inferredWallCount > 0 && snapshot.keyframeCount < 4 {
@@ -750,7 +678,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "liveCeilingHeight": snapshot.ceilingHeight,
       "roomWidth": snapshot.roomWidth,
       "roomLength": snapshot.roomLength,
-      "scannedSurfelCount": snapshot.previewSurfels.count,
+      "scannedSurfelCount": snapshot.liveMesh.triangleCount,
       "cornerCount": mappedCorners.count,
       "wallCount": snapshot.scannedWallCount,
       "inferredWallCount": snapshot.inferredWallCount,
@@ -1305,6 +1233,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    lastRenderedLiveMeshVersion = -1
     depthEstimator.resetSessionFlag()
 
     cornerPoints.removeAll()

@@ -566,7 +566,7 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
             metaA.cameraFwd[0] * metaB.cameraFwd[0] +
             metaA.cameraFwd[1] * metaB.cameraFwd[1] +
             metaA.cameraFwd[2] * metaB.cameraFwd[2];
-          if (camDist >= 2.8 || fwdDot <= 0.05) continue;
+          if (camDist >= 2.8 || fwdDot <= -0.65) continue;
 
           const baseProx = 1.0 / (0.35 + camDist * camDist);
           const ptsB = alignedPoints[b];
@@ -674,12 +674,12 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
         const fB = keyframes[j].meta.cameraFwd;
         const camDist = Math.hypot(pA[0] - pB[0], pA[1] - pB[1], pA[2] - pB[2]);
         const fwdDot = fA[0] * fB[0] + fA[1] * fB[1] + fA[2] * fB[2];
-        if (camDist < 2.8 && fwdDot > 0.05) {
-          scored.push({ idx: j, dist: viewPairDistance(pA, fA, pB, fB) });
+        if (camDist < 2.8 && fwdDot > -0.65) {
+          scored.push({ idx: j, dist: camDist + Math.acos(clamp(fwdDot, -1, 1)) * 0.6 });
         }
       }
       scored.sort((a, b) => a.dist - b.dist);
-      neighborLists.push(scored.slice(0, 16).map(s => s.idx));
+      neighborLists.push(scored.slice(0, 24).map(s => s.idx));
     }
 
     const qualW = keyframes.map(kf => 1.0 / (0.03 + Math.max(0, kf.meta.medianRelError ?? 0.05)));
@@ -947,10 +947,10 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   }
 
   const ceilingY = floorY + ceilingHeight;
-  const minBoundX = minPolyX - 1.4;
-  const maxBoundX = maxPolyX + 1.4;
-  const minBoundZ = minPolyZ - 1.4;
-  const maxBoundZ = maxPolyZ + 1.4;
+  const minBoundX = minPolyX - 0.45;
+  const maxBoundX = maxPolyX + 0.45;
+  const minBoundZ = minPolyZ - 0.45;
+  const maxBoundZ = maxPolyZ + 0.45;
   const minBoundY = floorY - 0.18;
   const maxBoundY = ceilingY + 0.85;
   const walls = buildWallSegments(polygon);
@@ -1123,31 +1123,6 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
             }
 
             const sdf = zObs - zCam;
-            if (sdf > TRUNC_POS + 0.14 && sdf < 2.2 && zCam >= 0.45 && zObs <= 4.5) {
-              const vIdxC = (lz << 6) | (ly << 3) | lx;
-              const oldWC = block.weight[vIdxC];
-              const oldTC = block.tsdf[vIdxC];
-              if (oldWC > 0 && oldTC < 0.35) {
-                const nLenC = Math.hypot(nxObs, nyObs, nzObs);
-                const tcxC = camX - vxPos, tcyC = camY - vyPos, tczC = camZ - vzPos;
-                const tcLenC = Math.hypot(tcxC, tcyC, tczC);
-                if (nLenC > 1e-4 && tcLenC > 1e-4) {
-                  const cosVC = (nxObs * tcxC + nyObs * tcyC + nzObs * tczC) / (nLenC * tcLenC);
-                  if (cosVC >= 0.25) {
-                    const mxDC = Math.abs((mx - centerMX) / halfMX);
-                    const myDC = Math.abs((my - centerMY) / halfMY);
-                    const centerBC = Math.max(0.55, 1.0 - 0.35 * Math.max(mxDC, myDC));
-                    const viewBC = 0.35 + 0.65 * cosVC * cosVC;
-                    const baseWC = clamp((viewBC * centerBC) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
-                    const carveW = clamp(baseWC * 0.18, 0.05, 0.25);
-                    const newWC = oldWC + carveW;
-                    block.tsdf[vIdxC] = (oldTC * oldWC + 1.0 * carveW) / newWC;
-                    block.weight[vIdxC] = Math.min(40.0, newWC);
-                  }
-                }
-              }
-              continue;
-            }
             if (sdf < -TRUNC_NEG || sdf > TRUNC_POS) continue;
             const nLen = Math.hypot(nxObs, nyObs, nzObs);
             if (nLen <= 1e-4) continue;
@@ -1676,8 +1651,17 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
   }
 
-  // Step E1: Island + floating debris pruning & compaction
-  const cleanIndicesRaw = removeSmallIslands(rawIndices, rawVerts, walls, floorY, ceilingY, 36);
+  // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon, then island pruning & compaction
+  const clippedIndices = [];
+  for (let i = 0; i + 2 < rawIndices.length; i += 3) {
+    const a = rawIndices[i], b = rawIndices[i + 1], c = rawIndices[i + 2];
+    const mx = (rawVerts[a * 3] + rawVerts[b * 3] + rawVerts[c * 3]) / 3;
+    const mz = (rawVerts[a * 3 + 2] + rawVerts[b * 3 + 2] + rawVerts[c * 3 + 2]) / 3;
+    if (polygon.length < 3 || pointInsidePolygon2D(mx, mz, polygon) || minWallDistance2D(mx, mz, walls) <= 0.24) {
+      clippedIndices.push(a, b, c);
+    }
+  }
+  const cleanIndicesRaw = removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36);
   if (cleanIndicesRaw.length < 30) return null;
 
   const rawVertCount = rawVerts.length / 3;
@@ -2334,7 +2318,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       const tcLen = Math.hypot(tcx, tcy, tcz);
       if (tcLen <= 1e-4) continue;
       const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
-      if (cosView < -0.15) continue;
+      if (cosView < 0.0) continue;
 
       const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
       const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
@@ -2357,26 +2341,29 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
 
       const centerDist = Math.max(Math.abs(prC.u - 0.5), Math.abs(prC.v - 0.5)) * 2.0;
       const centerFactor = Math.max(0.35, 1.0 - 0.45 * centerDist);
-      const calPen = 1.0 + meta.medianRelError * 1.5;
+      const calPen = 1.0 + meta.medianRelError * 2.5;
       let pitchFactor = 1.0;
       if (Math.abs(fny) < 0.50) {
         const absFwdY = Math.abs(meta.cameraFwd[1]);
         if (absFwdY > 0.38) {
-          pitchFactor = Math.max(0.20, 1.0 - (absFwdY - 0.38) * 1.65);
+          pitchFactor = Math.max(0.12, 1.0 - (absFwdY - 0.38) * 2.0);
         }
       } else if (fny < -0.60) {
-        if (meta.cameraFwd[1] < 0.25) {
-          pitchFactor = Math.max(0.20, 1.0 - (0.25 - meta.cameraFwd[1]) * 1.4);
+        if (meta.cameraFwd[1] < 0.38) {
+          pitchFactor = Math.max(0.06, 1.0 - (0.38 - meta.cameraFwd[1]) * 2.5);
         }
       } else if (fny > 0.60) {
-        if (meta.cameraFwd[1] > -0.25) {
-          pitchFactor = Math.max(0.20, 1.0 - (meta.cameraFwd[1] + 0.25) * 1.4);
+        if (meta.cameraFwd[1] > -0.35) {
+          pitchFactor = Math.max(0.06, 1.0 - (meta.cameraFwd[1] + 0.35) * 2.2);
         }
       }
 
-      const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
-      const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
-      if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
+      const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
+      if (cosView >= 0.04 && (zKf === null || (prC.zCam - zKf) <= Math.max(0.24, 0.11 * prC.zCam))) {
+        const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
+        const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
+        if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
+      }
 
       const inBoundsStrict =
         pr0.u >= 0.015 && pr0.u <= 0.985 && pr0.v >= 0.015 && pr0.v <= 0.985 &&
@@ -2386,11 +2373,10 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         pr1.zCam >= 0.35 && pr1.zCam <= 5.4 &&
         pr2.zCam >= 0.35 && pr2.zCam <= 5.4;
 
-      const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
       if (inBoundsStrict && cosView >= 0.15) {
         if (zKf !== null) {
           const occTol = Math.max(0.24, 0.15 * prC.zCam);
-          if (Math.abs(prC.zCam - zKf) <= occTol) {
+          if (Math.abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= Math.max(0.18, 0.08 * prC.zCam)) {
             const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
@@ -2399,7 +2385,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const nc = clamp(Math.round(prC.fxGrid), 0, meta.gridCols - 1);
           const nr = clamp(Math.round(prC.fyGrid), 0, meta.gridRows - 1);
           const rawZ = input.depths[nr * meta.gridCols + nc];
-          if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam)) {
+          if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam) && (prC.zCam - rawZ) <= Math.max(0.20, 0.09 * prC.zCam)) {
             const score = (0.65 * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
@@ -2414,11 +2400,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         pr0.zCam >= 0.25 && pr0.zCam <= 6.2 &&
         pr1.zCam >= 0.25 && pr1.zCam <= 6.2 &&
         pr2.zCam >= 0.25 && pr2.zCam <= 6.2;
-      if (cosView >= 0.18 && inBoundsRelaxed) {
+      if (cosView >= 0.12 && inBoundsRelaxed) {
         let occOk = true;
-        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam);
+        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam) && (prC.zCam - zKf) <= Math.max(0.22, 0.10 * prC.zCam);
         if (occOk) {
-          const score = (Math.pow(cosView, 2.0) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
+          const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
           relaxedCands.push({ kfIdx: k, score });
         }
       }
@@ -2472,14 +2458,14 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const nbKf = assignedKf[nb];
           if (nbKf >= 0) {
             const dot = fnx * faceNormals[nb * 3] + fny * faceNormals[nb * 3 + 1] + fnz * faceNormals[nb * 3 + 2];
-            const flatW = dot > 0.72 ? 4 : (dot > 0.35 ? 2 : 1);
+            const flatW = dot > 0.72 ? 5 : (dot > 0.35 ? 2 : 1);
             votes.set(nbKf, (votes.get(nbKf) || 0) + flatW);
           }
         }
         const curVotes = votes.get(cur) || 0;
         let chosen = cur, chosenVotes = curVotes;
         for (const cand of cands) {
-          if (cand.score < bestScore * 0.22) continue;
+          if (cand.score < bestScore * 0.16) continue;
           const v = votes.get(cand.kfIdx) || 0;
           if (v > chosenVotes && (v >= 2 || (curVotes === 0 && v >= 1))) {
             chosen = cand.kfIdx; chosenVotes = v;
@@ -2539,20 +2525,20 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const tcLen = Math.hypot(tcx, tcy, tcz);
           if (tcLen <= 1e-4) continue;
           const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
-          if (cosView < 0.02) continue;
+          if (cosView < 0.12) continue;
 
           const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
           const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
           const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
           const prC = projectWorldPoint(cx, cy, cz, meta, true);
           if (!pr0 || !pr1 || !pr2 || !prC) continue;
-          if (pr0.u < -0.02 || pr0.u > 1.02 || pr0.v < -0.02 || pr0.v > 1.02 ||
-              pr1.u < -0.02 || pr1.u > 1.02 || pr1.v < -0.02 || pr1.v > 1.02 ||
-              pr2.u < -0.02 || pr2.u > 1.02 || pr2.v < -0.02 || pr2.v > 1.02) continue;
+          if (pr0.u < -0.01 || pr0.u > 1.01 || pr0.v < -0.01 || pr0.v > 1.01 ||
+              pr1.u < -0.01 || pr1.u > 1.01 || pr1.v < -0.01 || pr1.v > 1.01 ||
+              pr2.u < -0.01 || pr2.u > 1.01 || pr2.v < -0.01 || pr2.v > 1.01) continue;
           if (pr0.zCam < 0.25 || pr0.zCam > 6.2 || pr1.zCam < 0.25 || pr1.zCam > 6.2 || pr2.zCam < 0.25 || pr2.zCam > 6.2) continue;
 
           const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && Math.abs(prC.zCam - zKf) > Math.max(0.65, 0.38 * prC.zCam)) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.55, 0.32 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.20, 0.09 * prC.zCam))) continue;
 
           assignedKf[t] = candKf;
           break;
@@ -2561,8 +2547,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
   }
 
-  runMRFPasses(16);
-  absorbSmallTexturePatches(36);
+  runMRFPasses(20);
+  absorbSmallTexturePatches(96);
 
   for (let pass = 0; pass < 24; pass++) {
     const filled = new Int32Array(assignedKf);
@@ -2584,8 +2570,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         const tcx = meta.cameraPos[0] - cx, tcy = meta.cameraPos[1] - cy, tcz = meta.cameraPos[2] - cz;
         const tcLen = Math.hypot(tcx, tcy, tcz);
         if (tcLen <= 1e-4) continue;
+        const nDot = fnx * faceNormals[nb * 3] + fny * faceNormals[nb * 3 + 1] + fnz * faceNormals[nb * 3 + 2];
         const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
-        if (cosView < 0.20) continue;
+        if (cosView < (nDot >= 0.35 ? -0.05 : 0.12)) continue;
         const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
         const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
         const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
@@ -2595,7 +2582,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
             pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04 &&
             pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04) {
           const zKf = sampleAlignedDepth(meta, inputNb.depths, inputNb.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && Math.abs(prC.zCam - zKf) > Math.max(0.65, 0.38 * prC.zCam)) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.75, 0.42 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.22, 0.10 * prC.zCam))) continue;
           filled[t] = nbKf; changed = true; break;
         }
       }
@@ -2609,8 +2596,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       assignedKf[t] = anyFallbackKf[t];
     }
   }
-  runMRFPasses(6);
-  absorbSmallTexturePatches(24);
+  runMRFPasses(8);
+  absorbSmallTexturePatches(64);
 
   // Compute highlight-safe maximum gain cap per keyframe from 90th-percentile luminance
   const kfMaxSafeGain = new Float64Array(kCount).fill(1.28);
@@ -2689,6 +2676,10 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const maxG = kfMaxSafeGain[k];
           for (let ch = 0; ch < 3; ch++) {
             nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.78, maxG);
+          }
+          const gLum = 0.2126 * nextGains[k][0] + 0.7152 * nextGains[k][1] + 0.0722 * nextGains[k][2];
+          for (let ch = 0; ch < 3; ch++) {
+            nextGains[k][ch] = clamp(nextGains[k][ch], Math.max(0.78, gLum * 0.94), Math.min(maxG, gLum * 1.06));
           }
         }
       }
@@ -2883,10 +2874,15 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       const pc = packedChunks[cIdx];
       pc.isPinned[lv] = 1;
       const hiDamp = lumC > 0.72 ? clamp((0.92 - lumC) / 0.20, 0.0, 1.0) : 1.0;
+      const rawLogs = [0, 0, 0];
       for (let ch = 0; ch < 3; ch++) {
         let rawLog = Math.log(Math.max(0.04, cMean[ch]) / Math.max(0.04, c[ch]));
         if (rawLog > 0) rawLog *= hiDamp;
-        pc.logGains[lv * 3 + ch] = clamp(rawLog, loLog, hiLog);
+        rawLogs[ch] = rawLog;
+      }
+      const mLog = (rawLogs[0] + rawLogs[1] + rawLogs[2]) / 3.0;
+      for (let ch = 0; ch < 3; ch++) {
+        pc.logGains[lv * 3 + ch] = clamp(clamp(rawLogs[ch], mLog - 0.08, mLog + 0.08), loLog, hiLog);
       }
     }
   }

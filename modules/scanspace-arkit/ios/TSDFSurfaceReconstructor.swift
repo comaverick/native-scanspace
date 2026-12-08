@@ -278,10 +278,10 @@ final class TSDFSurfaceReconstructor {
       if p.y > maxPolyZ { maxPolyZ = p.y }
     }
 
-    let minBoundX = minPolyX - 1.4
-    let maxBoundX = maxPolyX + 1.4
-    let minBoundZ = minPolyZ - 1.4
-    let maxBoundZ = maxPolyZ + 1.4
+    let minBoundX = minPolyX - 0.45
+    let maxBoundX = maxPolyX + 0.45
+    let minBoundZ = minPolyZ - 0.45
+    let maxBoundZ = maxPolyZ + 0.45
     let minBoundY = floorY - 0.18
     let ceilingY = floorY + Float(ceilingHeight)
     let maxBoundY = ceilingY + 0.85
@@ -510,31 +510,6 @@ final class TSDFSurfaceReconstructor {
               }
 
               let sdf = zObs - zCam
-              if sdf > truncPos + 0.14 && sdf < 2.2 && zCam >= 0.45 && zObs <= 4.5 {
-                let vIdxC = (lz << 6) | (ly << 3) | lx
-                let oldWC = block.weight[vIdxC]
-                let oldTC = block.tsdf[vIdxC]
-                if oldWC > 0 && oldTC < 0.35 {
-                  let nLenC = simd_length(nRaw)
-                  let toCamRawC = kf.cameraPos - vPos
-                  let toCamLenC = simd_length(toCamRawC)
-                  if nLenC > 1e-4 && toCamLenC > 1e-4 {
-                    let cosVC = simd_dot(nRaw / nLenC, toCamRawC / toCamLenC)
-                    if cosVC >= 0.25 {
-                      let nxC = abs((mx - centerMX) / halfMX)
-                      let nyC = abs((my - centerMY) / halfMY)
-                      let centerBC = max(Float(0.55), Float(1.0) - Float(0.35) * max(nxC, nyC))
-                      let viewBC = Float(0.35) + Float(0.65) * cosVC * cosVC
-                      let baseWC = max(Float(0.35), min(Float(1.6), (viewBC * centerBC) / (Float(0.65) + Float(0.22) * zCam) / calFactor))
-                      let carveW = max(Float(0.05), min(Float(0.25), baseWC * Float(0.18)))
-                      let newWC = oldWC + carveW
-                      block.tsdf[vIdxC] = (oldTC * oldWC + Float(1.0) * carveW) / newWC
-                      block.weight[vIdxC] = min(Float(40.0), newWC)
-                    }
-                  }
-                }
-                continue
-              }
               guard sdf >= -truncNeg && sdf <= truncPos else { continue }
 
               let nLen = simd_length(nRaw)
@@ -1216,9 +1191,29 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step E1: Connected-component dust + floating debris pruning & vertex compaction
+    // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon, then island pruning & vertex compaction
+    var clippedIndices: [Int] = []
+    clippedIndices.reserveCapacity(rawIndices.count)
+    var triIdx = 0
+    while triIdx + 2 < rawIndices.count {
+      let a = rawIndices[triIdx]
+      let b = rawIndices[triIdx + 1]
+      let c = rawIndices[triIdx + 2]
+      let pA = rawVerts[a]
+      let pB = rawVerts[b]
+      let pC = rawVerts[c]
+      let mx = (pA.x + pB.x + pC.x) / Float(3.0)
+      let mz = (pA.z + pB.z + pC.z) / Float(3.0)
+      let mp = SIMD2<Float>(mx, mz)
+      if polygon.count < 3 || pointInsidePolygon2D(mp, polygon: polygon) || minWallDistance2D(mp, walls: walls) <= 0.24 {
+        clippedIndices.append(a)
+        clippedIndices.append(b)
+        clippedIndices.append(c)
+      }
+      triIdx += 3
+    }
     let cleanIndicesRaw = removeSmallIslands(
-      indices: rawIndices,
+      indices: clippedIndices,
       vertices: rawVerts,
       walls: walls,
       floorY: floorY,

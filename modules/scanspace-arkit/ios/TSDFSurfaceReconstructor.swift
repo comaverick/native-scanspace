@@ -31,7 +31,7 @@ final class TSDFSurfaceReconstructor {
   private static let truncNeg: Float = 0.24
   private static let blockDim: Int32 = 8
   private static let blockVoxels: Int = 512
-  private static let maxBlocks: Int = 10000
+  private static let maxBlocks: Int = 12000
 
   private static func signedArea2D(_ poly: [SIMD2<Float>]) -> Float {
     var sum: Float = 0
@@ -700,40 +700,43 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step C2a: Allocate missing 6-neighbor boundary blocks within room bounds before closing
-    for bKey in blockKeys {
-      if blocks.count >= maxBlocks { break }
-      guard let block = blocks[bKey] else { continue }
-      let baseGX = bKey.bx * blockDim
-      let baseGY = bKey.by * blockDim
-      let baseGZ = bKey.bz * blockDim
+    // Step C2a: 2-pass allocation of missing 6-neighbor boundary blocks within room bounds before closing
+    for _ in 0..<2 {
+      let c2aKeys = Array(blocks.keys)
+      for bKey in c2aKeys {
+        if blocks.count >= maxBlocks { break }
+        guard let block = blocks[bKey] else { continue }
+        let baseGX = bKey.bx * blockDim
+        let baseGY = bKey.by * blockDim
+        let baseGZ = bKey.bz * blockDim
 
-      for lz in 0..<8 {
-        let vzPos = (Float(baseGZ + Int32(lz)) + 0.5) * vs
-        guard vzPos >= minPolyZ - 0.5 && vzPos <= maxPolyZ + 0.5 else { continue }
-        for ly in 0..<8 {
-          let vyPos = (Float(baseGY + Int32(ly)) + 0.5) * vs
-          guard vyPos >= floorY - 0.12 && vyPos <= ceilingY + 0.65 else { continue }
-          for lx in 0..<8 {
-            if blocks.count >= maxBlocks { break }
-            let vxPos = (Float(baseGX + Int32(lx)) + 0.5) * vs
-            guard vxPos >= minPolyX - 0.5 && vxPos <= maxPolyX + 0.5 else { continue }
-            let vIdx = (lz << 6) | (ly << 3) | lx
-            guard block.weight[vIdx] >= 0.25 else { continue }
-            if lx == 0 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx - 1, by: bKey.by, bz: bKey.bz), in: &blocks)
-            } else if lx == 7 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx + 1, by: bKey.by, bz: bKey.bz), in: &blocks)
-            }
-            if ly == 0 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by - 1, bz: bKey.bz), in: &blocks)
-            } else if ly == 7 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by + 1, bz: bKey.bz), in: &blocks)
-            }
-            if lz == 0 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by, bz: bKey.bz - 1), in: &blocks)
-            } else if lz == 7 {
-              allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by, bz: bKey.bz + 1), in: &blocks)
+        for lz in 0..<8 {
+          let vzPos = (Float(baseGZ + Int32(lz)) + 0.5) * vs
+          guard vzPos >= minPolyZ - 0.5 && vzPos <= maxPolyZ + 0.5 else { continue }
+          for ly in 0..<8 {
+            let vyPos = (Float(baseGY + Int32(ly)) + 0.5) * vs
+            guard vyPos >= floorY - 0.12 && vyPos <= ceilingY + 0.65 else { continue }
+            for lx in 0..<8 {
+              if blocks.count >= maxBlocks { break }
+              let vxPos = (Float(baseGX + Int32(lx)) + 0.5) * vs
+              guard vxPos >= minPolyX - 0.5 && vxPos <= maxPolyX + 0.5 else { continue }
+              let vIdx = (lz << 6) | (ly << 3) | lx
+              guard block.weight[vIdx] >= 0.25 else { continue }
+              if lx == 0 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx - 1, by: bKey.by, bz: bKey.bz), in: &blocks)
+              } else if lx == 7 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx + 1, by: bKey.by, bz: bKey.bz), in: &blocks)
+              }
+              if ly == 0 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by - 1, bz: bKey.bz), in: &blocks)
+              } else if ly == 7 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by + 1, bz: bKey.bz), in: &blocks)
+              }
+              if lz == 0 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by, bz: bKey.bz - 1), in: &blocks)
+              } else if lz == 7 {
+                allocateBlockIfRoom(BlockKey(bx: bKey.bx, by: bKey.by, bz: bKey.bz + 1), in: &blocks)
+              }
             }
           }
         }
@@ -741,7 +744,7 @@ final class TSDFSurfaceReconstructor {
     }
     let activeBlockKeys = Array(blocks.keys)
 
-    // Step C2b: 4-pass 18-neighborhood isotropic 3D morphological closing + local planar gap fill
+    // Step C2b: 7-pass 18-neighborhood isotropic 3D morphological closing + local planar gap fill
     struct BridgePatch {
       let block: TSDFBlock
       let idx: Int
@@ -788,7 +791,7 @@ final class TSDFSurfaceReconstructor {
       ((0, 1, -1), (0, -1, 1), 0.707)
     ]
 
-    for pass in 0..<5 {
+    for pass in 0..<7 {
       let minNeighbors = pass == 0 ? 4 : 3
       var bridgePatches: [BridgePatch] = []
       bridgePatches.reserveCapacity(4096)
@@ -868,14 +871,15 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step C2c: 2 passes of local adjacent planar wall/floor gap fill (within 3-voxel in-plane reach)
-    let floorOffsets3: [(Int32, Int32)] = [
+    // Step C2c: 3 passes of local adjacent planar wall/floor gap fill (within 4-voxel in-plane reach)
+    let floorOffsets4: [(Int32, Int32)] = [
       (1, 0), (-1, 0), (0, 1), (0, -1),
       (2, 0), (-2, 0), (0, 2), (0, -2),
-      (3, 0), (-3, 0), (0, 3), (0, -3)
+      (3, 0), (-3, 0), (0, 3), (0, -3),
+      (4, 0), (-4, 0), (0, 4), (0, -4)
     ]
 
-    for _ in 0..<2 {
+    for _ in 0..<3 {
       var planarPatches: [BridgePatch] = []
       planarPatches.reserveCapacity(2048)
 
@@ -912,7 +916,7 @@ final class TSDFSurfaceReconstructor {
                 var sumRGB = SIMD3<Float>(0, 0, 0)
                 var sumW: Float = 0
                 var hitCount = 0
-                for off in floorOffsets3 {
+                for off in floorOffsets4 {
                   if let s = sampleVoxel(gx + off.0, gy, gz + off.1, in: blocks), s.weight >= 0.25 {
                     if off.0 > 0 { hasPosX = true }
                     if off.0 < 0 { hasNegX = true }
@@ -963,13 +967,17 @@ final class TSDFSurfaceReconstructor {
                 let dz2 = Int32(round(wall.dir.y * 2.0))
                 let dx3 = Int32(round(wall.dir.x * 3.0))
                 let dz3 = Int32(round(wall.dir.y * 3.0))
+                let dx4 = Int32(round(wall.dir.x * 4.0))
+                let dz4 = Int32(round(wall.dir.y * 4.0))
                 let wOffsets: [(Int32, Int32, Int32, Int)] = [
                   (dx1, 0, dz1, 1), (-dx1, 0, -dz1, 2),
                   (0, 1, 0, 3), (0, -1, 0, 4),
                   (dx2, 0, dz2, 1), (-dx2, 0, -dz2, 2),
                   (0, 2, 0, 3), (0, -2, 0, 4),
                   (dx3, 0, dz3, 1), (-dx3, 0, -dz3, 2),
-                  (0, 3, 0, 3), (0, -3, 0, 4)
+                  (0, 3, 0, 3), (0, -3, 0, 4),
+                  (dx4, 0, dz4, 1), (-dx4, 0, -dz4, 2),
+                  (0, 4, 0, 3), (0, -4, 0, 4)
                 ]
                 var hasPosU = false
                 var hasNegU = false
@@ -1348,8 +1356,10 @@ final class TSDFSurfaceReconstructor {
     taubinPass(factor: -0.26)
 
     func computeUnitNormals() -> [SIMD3<Float>] {
-      var nOut = [SIMD3<Float>](repeating: .zero, count: vCount)
-      for t in 0..<triCount {
+      let vc = vertices.count
+      let tc = indices.count / 3
+      var nOut = [SIMD3<Float>](repeating: .zero, count: vc)
+      for t in 0..<tc {
         let base = t * 3
         let i0 = indices[base]
         let i1 = indices[base + 1]
@@ -1359,7 +1369,7 @@ final class TSDFSurfaceReconstructor {
         nOut[i1] += fn
         nOut[i2] += fn
       }
-      for v in 0..<vCount {
+      for v in 0..<vc {
         let len = simd_length(nOut[v])
         nOut[v] = len > 1e-6 ? (nOut[v] / len) : SIMD3<Float>(0, 1, 0)
       }
@@ -1384,7 +1394,242 @@ final class TSDFSurfaceReconstructor {
       vertices = nextVerts
     }
 
-    // Step E3: Recompute smooth area-weighted vertex normals
+    // Step E3: Seal closed boundary loops & elevated blind spots via simple-cycle extraction
+    func fillClosedMeshHoles(_ postNormals: [SIMD3<Float>]) {
+      @inline(__always)
+      func dirEdgeKey(_ a: Int, _ b: Int) -> UInt64 {
+        return (UInt64(UInt32(a)) << 32) | UInt64(UInt32(b))
+      }
+
+      let baseVertCount = vertices.count
+      let tc = indices.count / 3
+      var dirSet = Set<UInt64>()
+      dirSet.reserveCapacity(tc * 3)
+      for t in 0..<tc {
+        let base = t * 3
+        let a = indices[base]
+        let b = indices[base + 1]
+        let c = indices[base + 2]
+        dirSet.insert(dirEdgeKey(a, b))
+        dirSet.insert(dirEdgeKey(b, c))
+        dirSet.insert(dirEdgeKey(c, a))
+      }
+
+      var boundaryNext: [Int: [Int]] = [:]
+      for t in 0..<tc {
+        let base = t * 3
+        let vsTri = [indices[base], indices[base + 1], indices[base + 2]]
+        for e in 0..<3 {
+          let a = vsTri[e]
+          let b = vsTri[(e + 1) % 3]
+          if !dirSet.contains(dirEdgeKey(b, a)) {
+            boundaryNext[a, default: []].append(b)
+          }
+        }
+      }
+
+      var usedEdges = Set<UInt64>()
+      var extraVerts: [SIMD3<Float>] = []
+      var extraColors: [SIMD3<Float>] = []
+      var extraIndices: [Int] = []
+      var nextVertIdx = baseVertCount
+
+      @inline(__always)
+      func getPos(_ idx: Int) -> SIMD3<Float> {
+        return idx < baseVertCount ? vertices[idx] : extraVerts[idx - baseVertCount]
+      }
+
+      for (startA, outs) in boundaryNext {
+        for firstB in outs {
+          let firstKey = dirEdgeKey(startA, firstB)
+          if usedEdges.contains(firstKey) { continue }
+
+          var walkPath: [Int] = [startA]
+          var posInWalk: [Int: Int] = [startA: 0]
+          var cur = firstB
+          var prev = startA
+          var loop: [Int]? = nil
+          let maxWalk = 260
+
+          while walkPath.count < maxWalk {
+            if let cycStart = posInWalk[cur] {
+              loop = Array(walkPath[cycStart..<walkPath.count])
+              break
+            }
+            posInWalk[cur] = walkPath.count
+            walkPath.append(cur)
+            guard let nextCandidates = boundaryNext[cur], !nextCandidates.isEmpty else { break }
+            var picked = -1
+            for cand in nextCandidates {
+              if !usedEdges.contains(dirEdgeKey(cur, cand)) && cand != prev {
+                picked = cand
+                break
+              }
+            }
+            if picked < 0 { break }
+            prev = cur
+            cur = picked
+          }
+
+          usedEdges.insert(firstKey)
+          guard let cycle = loop else { continue }
+          let m = cycle.count
+          for i in 0..<m {
+            usedEdges.insert(dirEdgeKey(cycle[i], cycle[(i + 1) % m]))
+          }
+          guard m >= 3 && m <= 180 else { continue }
+
+          var perim: Float = 0.0
+          var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+          var maxP = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+          var centroid = SIMD3<Float>.zero
+          var meanColor = SIMD3<Float>.zero
+          var avgNorm = SIMD3<Float>.zero
+
+          for i in 0..<m {
+            let vi = cycle[i]
+            let vj = cycle[(i + 1) % m]
+            let p = vertices[vi]
+            let q = vertices[vj]
+            perim += simd_length(q - p)
+            minP = simd_min(minP, p)
+            maxP = simd_max(maxP, p)
+            centroid += p
+            meanColor += colors[vi]
+            avgNorm += postNormals[vi]
+          }
+
+          let spanVec = maxP - minP
+          let bboxSpan = max(spanVec.x, max(spanVec.y, spanVec.z))
+          let isGeneralHole = perim <= 4.5 && bboxSpan <= 1.6
+          let isElevatedBlindSpot = minP.y > floorY + 0.15 && perim <= 7.0 && bboxSpan <= 2.0
+          guard isGeneralHole || isElevatedBlindSpot else { continue }
+
+          let normLen = simd_length(avgNorm)
+          guard normLen >= 1e-4 else { continue }
+          let unitAvgNorm = avgNorm / normLen
+          let invM = 1.0 / Float(m)
+          centroid *= invM
+          meanColor *= invM
+
+          func emitCapOriented(_ rawTris: [(Int, Int, Int)]) {
+            var sumArea = SIMD3<Float>.zero
+            for (a, b, c) in rawTris {
+              let pa = getPos(a)
+              let pb = getPos(b)
+              let pc = getPos(c)
+              sumArea += simd_cross(pb - pa, pc - pa)
+            }
+            let flip = simd_dot(sumArea, unitAvgNorm) < 0.0
+            for (a, b, c) in rawTris {
+              if flip {
+                extraIndices.append(a)
+                extraIndices.append(c)
+                extraIndices.append(b)
+              } else {
+                extraIndices.append(a)
+                extraIndices.append(b)
+                extraIndices.append(c)
+              }
+            }
+          }
+
+          if m == 3 {
+            emitCapOriented([(cycle[2], cycle[1], cycle[0])])
+            continue
+          }
+
+          if m < 10 {
+            let cIdx = nextVertIdx
+            nextVertIdx += 1
+            extraVerts.append(centroid)
+            extraColors.append(meanColor)
+            var rawTris: [(Int, Int, Int)] = []
+            rawTris.reserveCapacity(m)
+            for i in 0..<m {
+              rawTris.append((cIdx, cycle[(i + 1) % m], cycle[i]))
+            }
+            emitCapOriented(rawTris)
+            continue
+          }
+
+          // 2-ring Laplacian-smoothed patch (position + RGB) for larger holes & elevated blind spots
+          let cIdx = nextVertIdx
+          nextVertIdx += 1
+          extraVerts.append(centroid)
+          extraColors.append(meanColor)
+
+          let ringStartIdx = nextVertIdx
+          var ringPos = [SIMD3<Double>](repeating: .zero, count: m)
+          var ringCol = [SIMD3<Double>](repeating: .zero, count: m)
+          let cD = SIMD3<Double>(Double(centroid.x), Double(centroid.y), Double(centroid.z))
+          let colD = SIMD3<Double>(Double(meanColor.x), Double(meanColor.y), Double(meanColor.z))
+          for i in 0..<m {
+            let bp = vertices[cycle[i]]
+            let bc = colors[cycle[i]]
+            ringPos[i] = 0.5 * (SIMD3<Double>(Double(bp.x), Double(bp.y), Double(bp.z)) + cD)
+            ringCol[i] = 0.5 * (SIMD3<Double>(Double(bc.x), Double(bc.y), Double(bc.z)) + colD)
+            nextVertIdx += 1
+          }
+
+          var scPos = cD
+          var scCol = colD
+          for _ in 0..<6 {
+            var nextRing = ringPos
+            var nextRingCol = ringCol
+            var ncPos = SIMD3<Double>.zero
+            var ncCol = SIMD3<Double>.zero
+            for i in 0..<m {
+              let prevI = (i - 1 + m) % m
+              let nextI = (i + 1) % m
+              let bp = vertices[cycle[i]]
+              let bc = colors[cycle[i]]
+              let bpD = SIMD3<Double>(Double(bp.x), Double(bp.y), Double(bp.z))
+              let bcD = SIMD3<Double>(Double(bc.x), Double(bc.y), Double(bc.z))
+              nextRing[i] = (ringPos[prevI] + ringPos[nextI] + bpD + scPos) * 0.25
+              nextRingCol[i] = (ringCol[prevI] + ringCol[nextI] + bcD + scCol) * 0.25
+              ncPos += nextRing[i]
+              ncCol += nextRingCol[i]
+            }
+            ringPos = nextRing
+            ringCol = nextRingCol
+            scPos = ncPos / Double(m)
+            scCol = ncCol / Double(m)
+          }
+
+          extraVerts[cIdx - baseVertCount] = SIMD3<Float>(Float(scPos.x), Float(scPos.y), Float(scPos.z))
+          extraColors[cIdx - baseVertCount] = SIMD3<Float>(Float(scCol.x), Float(scCol.y), Float(scCol.z))
+          for i in 0..<m {
+            extraVerts.append(SIMD3<Float>(Float(ringPos[i].x), Float(ringPos[i].y), Float(ringPos[i].z)))
+            extraColors.append(SIMD3<Float>(Float(ringCol[i].x), Float(ringCol[i].y), Float(ringCol[i].z)))
+          }
+
+          var rawTris: [(Int, Int, Int)] = []
+          rawTris.reserveCapacity(m * 3)
+          for i in 0..<m {
+            let iNext = (i + 1) % m
+            let b0 = cycle[i]
+            let b1 = cycle[iNext]
+            let r0 = ringStartIdx + i
+            let r1 = ringStartIdx + iNext
+            rawTris.append((b1, b0, r0))
+            rawTris.append((b1, r0, r1))
+            rawTris.append((r1, r0, cIdx))
+          }
+          emitCapOriented(rawTris)
+        }
+      }
+
+      if !extraIndices.isEmpty {
+        vertices.append(contentsOf: extraVerts)
+        colors.append(contentsOf: extraColors)
+        indices.append(contentsOf: extraIndices)
+      }
+    }
+
+    fillClosedMeshHoles(computeUnitNormals())
+
+    // Step E4: Recompute smooth area-weighted vertex normals
     let normals = computeUnitNormals()
 
     return FusedSurfaceMesh(

@@ -715,30 +715,72 @@ final class ScanMeshBuilder {
     return false
   }
 
-  private static func applyAffineDepthTransform(
+  private static func applySpatialAffineDepthTransform(
     _ kf: CapturedDepthKeyframe,
     points: [SIMD3<Float>],
     depths: [Float],
     s: Float,
-    t: Float
+    t: Float,
+    gu: Float = 0.0,
+    gv: Float = 0.0
   ) -> (points: [SIMD3<Float>], depths: [Float]) {
+    let cols = max(1, kf.gridCols)
+    let rows = max(1, kf.gridRows)
+    let denomC = Float(max(1, cols - 1))
+    let denomR = Float(max(1, rows - 1))
+    let limit = min(depths.count, points.count)
     var outPoints = points
     var outDepths = depths
-    for i in 0..<depths.count {
-      let z = depths[i]
-      guard z >= 0.40 && z <= 5.2 else { continue }
-      let invZNew = s * (1.0 / z) + t
-      guard invZNew > 0.14 else { continue }
-      let zNew = max(0.38, min(5.4, 1.0 / invZNew))
-      outDepths[i] = zNew
-      outPoints[i] = kf.cameraPos + (points[i] - kf.cameraPos) * (zNew / z)
+
+    for r in 0..<rows {
+      let vn = Float(r) / denomR - 0.5
+      for c in 0..<cols {
+        let i = r * cols + c
+        guard i < limit else { continue }
+        let z = depths[i]
+        guard z >= 0.40 && z <= 5.2 else { continue }
+        let un = Float(c) / denomC - 0.5
+        let sLocal = max(Float(0.45), min(Float(2.20), s + gu * un + gv * vn))
+        let invZNew = sLocal * (1.0 / z) + t
+        guard invZNew > 0.14 else { continue }
+        let zNew = max(Float(0.38), min(Float(5.4), 1.0 / invZNew))
+        outDepths[i] = zNew
+        outPoints[i] = kf.cameraPos + (points[i] - kf.cameraPos) * (zNew / z)
+      }
     }
     return (outPoints, outDepths)
   }
 
-  /// 2-pass global inverse-depth alignment:
-  /// Pass 1 fits Huber-weighted affine `(s, t)` per keyframe to room floor/wall planes.
-  /// Pass 2 propagates scale from aligned keyframes to cluttered/doorway frames via reprojection.
+  private static func solve4x4(_ A: [[Double]], _ b: [Double]) -> [Double]? {
+    var M = [[Double]](repeating: [Double](repeating: 0.0, count: 5), count: 4)
+    for r in 0..<4 {
+      for c in 0..<4 { M[r][c] = A[r][c] }
+      M[r][4] = b[r]
+    }
+    for i in 0..<4 {
+      var piv = i
+      for r in (i + 1)..<4 {
+        if abs(M[r][i]) > abs(M[piv][i]) { piv = r }
+      }
+      if piv != i { M.swapAt(i, piv) }
+      guard abs(M[i][i]) >= 1e-9 else { return nil }
+      for r in (i + 1)..<4 {
+        let factor = M[r][i] / M[i][i]
+        for c in i..<5 { M[r][c] -= factor * M[i][c] }
+      }
+    }
+    var x = [Double](repeating: 0.0, count: 4)
+    for i in stride(from: 3, through: 0, by: -1) {
+      var sum = M[i][4]
+      for c in (i + 1)..<4 { sum -= M[i][c] * x[c] }
+      x[i] = sum / M[i][i]
+    }
+    return x
+  }
+
+  /// 2-stage global multi-view alignment:
+  /// Stage 1 solves a global log-scale graph anchored strictly to clean flat floor views.
+  /// Stage 2 runs 4-DOF Huber-Ridge bundle adjustment over scale, inverse-depth shift, and spatial tilt.
   private static func alignAllKeyframes(
     keyframes: [CapturedDepthKeyframe],
     filtered: [(points: [SIMD3<Float>], depths: [Float], validMask: [Bool])],
@@ -746,184 +788,168 @@ final class ScanMeshBuilder {
     floorY: Float,
     maxWallY: Float
   ) -> [AlignedKeyframeInput] {
+    _ = walls
+    _ = maxWallY
     let kCount = keyframes.count
-    var alignedPoints = filtered.map(\.points)
-    var alignedDepths = filtered.map(\.depths)
-    var isAligned = [Bool](repeating: false, count: kCount)
+    let rawPoints = filtered.map(\.points)
+    let rawDepths = filtered.map(\.depths)
+    let validMasks = filtered.map(\.validMask)
+    var alignedPoints = rawPoints
+    var alignedDepths = rawDepths
 
-    // Pass 1: Align against locked floor and room wall planes
+    // Stage 0: Strict flat floor anchors (only keyframes with crisp flat floor views, IQR < 0.15)
+    var floorAnchor = [Double](repeating: 0.0, count: kCount)
+    var floorWeight = [Double](repeating: 0.0, count: kCount)
+    typealias Obs4 = (x0: Double, x1: Double, x2: Double, x3: Double, y: Double, w: Double)
+    var floorObsPerKf = [[Obs4]](repeating: [], count: kCount)
+
     for k in 0..<kCount {
       let kf = keyframes[k]
-      let pts = alignedPoints[k]
-      let dps = alignedDepths[k]
-      let valid = filtered[k].validMask
-      let count = dps.count
-      guard count > 0, pts.count == count, kf.worldNormals.count == count else { continue }
+      let pts = rawPoints[k]
+      let dps = rawDepths[k]
+      let valid = validMasks[k]
+      let count = min(dps.count, min(pts.count, min(valid.count, kf.worldNormals.count)))
+      let cols = max(1, kf.gridCols)
+      let rows = max(1, kf.gridRows)
+      let denomC = Double(max(1, cols - 1))
+      let denomR = Double(max(1, rows - 1))
+      let cy = kf.cameraPos.y
+      var lms: [Double] = []
+      var obsList: [Obs4] = []
 
-      var pairs: [(obsInvZ: Float, tgtInvZ: Float)] = []
-      pairs.reserveCapacity(count / 2)
-      let cam2 = SIMD2<Float>(kf.cameraPos.x, kf.cameraPos.z)
-      let targetFloorDy = kf.cameraPos.y - floorY
-
-      for i in 0..<count where valid[i] {
-        let z = dps[i]
-        guard z >= 0.40 && z <= 5.2 else { continue }
-        let p = pts[i]
-        let n = kf.worldNormals[i]
-        let rayLen = simd_length(p - kf.cameraPos)
-        guard rayLen > 1e-4 else { continue }
-
-        if n.y > 0.75 && abs(p.y - floorY) <= 0.32 {
-          let dy = kf.cameraPos.y - p.y
-          if dy > 0.32 && targetFloorDy > 0.32 {
-            let ratio = targetFloorDy / dy
-            if ratio >= 0.72 && ratio <= 1.38 {
-              let zTarget = z * ratio
-              pairs.append((obsInvZ: 1.0 / z, tgtInvZ: 1.0 / zTarget))
-            }
-          }
-          continue
-        }
-
-        guard abs(n.y) < 0.45 && p.y >= floorY + 0.22 && p.y <= maxWallY else { continue }
-        let p2 = SIMD2<Float>(p.x, p.z)
-        let n2 = SIMD2<Float>(n.x, n.z)
-        var bestSignedDist: Float = 0
-        var bestAbsDist: Float = 0.32
-        var bestWallIdx = -1
-
-        for wIdx in 0..<walls.count {
-          let wall = walls[wIdx]
-          guard simd_dot(n2, wall.inwardNormal) > 0.42 else { continue }
-          let rel = p2 - wall.a
-          let proj = simd_dot(rel, wall.dir)
-          guard proj >= -0.10 && proj <= wall.len + 0.10 else { continue }
-          let signedD = simd_dot(rel, wall.inwardNormal)
-          let absD = abs(signedD)
-          if absD <= bestAbsDist {
-            bestAbsDist = absD
-            bestSignedDist = signedD
-            bestWallIdx = wIdx
-          }
-        }
-
-        if bestWallIdx >= 0 {
-          let wall = walls[bestWallIdx]
-          let camSigned = simd_dot(cam2 - wall.a, wall.inwardNormal)
-          let denom = camSigned - bestSignedDist
-          if camSigned > 0.25 && denom > 0.25 {
-            let ratio = camSigned / denom
-            if ratio >= 0.72 && ratio <= 1.38 {
-              let zTarget = z * ratio
-              pairs.append((obsInvZ: 1.0 / z, tgtInvZ: 1.0 / zTarget))
-            }
-          }
-        }
-      }
-
-      if pairs.count >= 24 {
-        var minX = Float.greatestFiniteMagnitude
-        var maxX = -Float.greatestFiniteMagnitude
-        for pr in pairs {
-          if pr.obsInvZ < minX { minX = pr.obsInvZ }
-          if pr.obsInvZ > maxX { maxX = pr.obsInvZ }
-        }
-        if (maxX - minX) > 0.08 {
-          var s: Double = 1.0
-          var t: Double = 0.0
-          var w = [Double](repeating: 1.0, count: pairs.count)
-          let delta = 0.06
-          for _ in 0..<3 {
-            var sw: Double = 0, sx: Double = 0, sy: Double = 0
-            for idx in 0..<pairs.count {
-              let wi = w[idx]
-              sw += wi
-              sx += wi * Double(pairs[idx].obsInvZ)
-              sy += wi * Double(pairs[idx].tgtInvZ)
-            }
-            guard sw > 1e-6 else { break }
-            let mx = sx / sw
-            let my = sy / sw
-            var num: Double = 0, den: Double = 0
-            for idx in 0..<pairs.count {
-              let wi = w[idx]
-              let dx = Double(pairs[idx].obsInvZ) - mx
-              let dy = Double(pairs[idx].tgtInvZ) - my
-              num += wi * dx * dy
-              den += wi * dx * dx
-            }
-            if den > 1e-6 {
-              s = num / den
-              t = my - s * mx
-            }
-            for idx in 0..<pairs.count {
-              let r = abs(Double(pairs[idx].tgtInvZ) - (s * Double(pairs[idx].obsInvZ) + t))
-              w[idx] = r <= delta ? 1.0 : (delta / r)
-            }
-          }
-          let clampedS = max(Float(0.84), min(Float(1.18), Float(s)))
-          let clampedT = max(Float(-0.08), min(Float(0.08), Float(t)))
-          let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: clampedS, t: clampedT)
-          alignedPoints[k] = res.points
-          alignedDepths[k] = res.depths
-          isAligned[k] = true
-          continue
-        }
-      }
-
-      if pairs.count >= 12 {
-        var ratios = pairs.map { $0.tgtInvZ / max(1e-4, $0.obsInvZ) }
-        ratios.sort()
-        let s = max(Float(0.84), min(Float(1.18), ratios[ratios.count / 2]))
-        let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: s, t: 0.0)
-        alignedPoints[k] = res.points
-        alignedDepths[k] = res.depths
-        isAligned[k] = true
-      }
-    }
-
-    // Pass 2: Cross-keyframe scale propagation for cluttered/doorway frames without plane locks
-    let alignedIndices = (0..<kCount).filter { isAligned[$0] }
-    if !alignedIndices.isEmpty {
-      for k in 0..<kCount where !isAligned[k] {
-        let kf = keyframes[k]
-        let pts = alignedPoints[k]
-        let dps = alignedDepths[k]
-        let valid = filtered[k].validMask
-        var ratios: [Float] = []
-        ratios.reserveCapacity(120)
-
-        for ak in alignedIndices {
-          let refPts = alignedPoints[ak]
-          let refDps = alignedDepths[ak]
-          let refValid = filtered[ak].validMask
-          var idx = 0
-          while idx < refPts.count {
-            if refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2 {
-              if let proj = projectWorldPoint(refPts[idx], into: kf),
-                 let zObs = sampleAlignedDepth(kf: kf, depths: dps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                let r = zObs / proj.zCam
-                if r >= 0.68 && r <= 1.42 {
-                  ratios.append(r)
+      var r = 0
+      while r < rows {
+        let vn = Double(r) / denomR - 0.5
+        var c = 0
+        while c < cols {
+          let i = r * cols + c
+          if i < count && valid[i] {
+            let z = dps[i]
+            if z >= 0.40 && z <= 5.2 {
+              let py = pts[i].y
+              if kf.worldNormals[i].y > 0.75 && abs(py - floorY) <= 0.45 {
+                let dy = cy - py
+                let tdy = cy - floorY
+                if dy > 0.30 && tdy > 0.30 {
+                  let mult = tdy / dy
+                  if mult >= 0.65 && mult <= 1.55 {
+                    lms.append(log(Double(mult)))
+                    let un = Double(c) / denomC - 0.5
+                    let iz = 1.0 / Double(z)
+                    obsList.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(z * mult), 1.0))
+                  }
                 }
               }
             }
-            idx += 6
           }
+          c += 2
         }
+        r += 2
+      }
 
-        if ratios.count >= 15 {
-          ratios.sort()
-          let s = max(Float(0.84), min(Float(1.18), ratios[ratios.count / 2]))
-          let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: s, t: 0.0)
-          alignedPoints[k] = res.points
-          alignedDepths[k] = res.depths
-          isAligned[k] = true
+      if lms.count >= 400 {
+        lms.sort()
+        let iqr = lms[(lms.count * 3) / 4] - lms[lms.count / 4]
+        if iqr < 0.15 {
+          floorAnchor[k] = lms[lms.count / 2]
+          floorWeight[k] = 5.0
+          floorObsPerKf[k] = obsList
         }
       }
     }
 
-    // Pass 2b: Global iterative multi-view bundle alignment across all overlapping keyframes
+    // Stage 1: Global Log-Scale Graph (2 outer re-projections x 50 Huber Gauss-Seidel passes)
+    var logM = [Double](repeating: 0.0, count: kCount)
+    if kCount >= 2 {
+      for _ in 0..<2 {
+        var edges: [(a: Int, b: Int, logRatio: Double, w: Double)] = []
+        for a in 0..<kCount {
+          let kfA = keyframes[a]
+          let dpsA = alignedDepths[a]
+          let validA = validMasks[a]
+          for b in 0..<kCount where b != a {
+            let kfB = keyframes[b]
+            let camDist = simd_distance(kfA.cameraPos, kfB.cameraPos)
+            let fwdDot = simd_dot(kfA.cameraFwd, kfB.cameraFwd)
+            guard camDist < 5.5 && fwdDot > 0.05 else { continue }
+
+            let ptsB = alignedPoints[b]
+            let dpsB = alignedDepths[b]
+            let validB = validMasks[b]
+            let limitB = min(ptsB.count, min(dpsB.count, validB.count))
+            var lrs: [Double] = []
+            var idx = 0
+            while idx < limitB {
+              if validB[idx] && dpsB[idx] >= 0.40 && dpsB[idx] <= 5.2 {
+                if let proj = projectWorldPoint(ptsB[idx], into: kfA),
+                   let zA = sampleAlignedDepth(kf: kfA, depths: dpsA, validMask: validA, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                  let ratio = zA / proj.zCam
+                  if ratio >= 0.40 && ratio <= 2.50 {
+                    lrs.append(log(Double(ratio)))
+                  }
+                }
+              }
+              idx += 10
+            }
+
+            if lrs.count >= 25 {
+              lrs.sort()
+              let med = lrs[lrs.count / 2]
+              let iqr = lrs[(lrs.count * 3) / 4] - lrs[lrs.count / 4]
+              let edgeW = min(1.0, Double(lrs.count) / 150.0) / (0.04 + iqr)
+              edges.append((a: a, b: b, logRatio: med + (logM[b] - logM[a]), w: edgeW))
+            }
+          }
+        }
+
+        for _ in 0..<50 {
+          for k in 0..<kCount {
+            var num: Double = 0.0
+            var den: Double = 0.04 / (0.02 + Double(max(0.0, keyframes[k].medianRelError)))
+            if floorWeight[k] > 0.0 {
+              num += floorWeight[k] * floorAnchor[k]
+              den += floorWeight[k]
+            }
+            for e in edges {
+              let resid = (logM[e.a] - logM[e.b]) + e.logRatio
+              let absR = abs(resid)
+              let hw = e.w * (absR <= 0.06 ? 1.0 : (0.06 / absR))
+              if e.a == k {
+                num += hw * (logM[e.b] - e.logRatio)
+                den += hw
+              } else if e.b == k {
+                num += hw * (logM[e.a] + e.logRatio)
+                den += hw
+              }
+            }
+            if den > 1e-6 {
+              logM[k] = max(-0.65, min(0.65, num / den))
+            }
+          }
+        }
+
+        for k in 0..<kCount {
+          let res = applySpatialAffineDepthTransform(
+            keyframes[k],
+            points: rawPoints[k],
+            depths: rawDepths[k],
+            s: Float(exp(-logM[k])),
+            t: 0.0,
+            gu: 0.0,
+            gv: 0.0
+          )
+          alignedPoints[k] = res.points
+          alignedDepths[k] = res.depths
+        }
+      }
+    }
+
+    // Stage 2: 4-DOF Scale+Shift+Tilt Bundle Adjustment (10 Gauss-Seidel passes, up to 16 neighbors)
+    var sArr = logM.map { Float(exp(-$0)) }
+    var tArr = [Float](repeating: 0.0, count: kCount)
+    var guArr = [Float](repeating: 0.0, count: kCount)
+    var gvArr = [Float](repeating: 0.0, count: kCount)
+
     if kCount >= 2 {
       var neighborLists = [[Int]](repeating: [], count: kCount)
       for k in 0..<kCount {
@@ -931,7 +957,7 @@ final class ScanMeshBuilder {
         for j in 0..<kCount where j != k {
           let camDist = simd_distance(keyframes[k].cameraPos, keyframes[j].cameraPos)
           let fwdDot = simd_dot(keyframes[k].cameraFwd, keyframes[j].cameraFwd)
-          if camDist < 5.0 && fwdDot > 0.10 {
+          if camDist < 5.5 && fwdDot > 0.05 {
             let vd = viewPairDistance(
               posA: keyframes[k].cameraPos,
               fwdA: keyframes[k].cameraFwd,
@@ -942,98 +968,125 @@ final class ScanMeshBuilder {
           }
         }
         scoredNeighbors.sort { $0.dist < $1.dist }
-        neighborLists[k] = scoredNeighbors.prefix(12).map(\.idx)
+        neighborLists[k] = scoredNeighbors.prefix(16).map(\.idx)
       }
 
-      for _ in 0..<4 {
+      let qualW = keyframes.map { 1.0 / (0.03 + Double(max(0.0, $0.medianRelError))) }
+
+      for _ in 0..<10 {
         for k in 0..<kCount {
           let neighbors = neighborLists[k]
           guard !neighbors.isEmpty else { continue }
           let kf = keyframes[k]
-          let pts = alignedPoints[k]
-          let dps = alignedDepths[k]
-          let valid = filtered[k].validMask
-          var pairs: [(obsInvZ: Float, tgtInvZ: Float)] = []
-          pairs.reserveCapacity(180)
+          let rawPts = rawPoints[k]
+          let rawDps = rawDepths[k]
+          let curDps = alignedDepths[k]
+          let valid = validMasks[k]
+          let cols = max(1, kf.gridCols)
+          let rows = max(1, kf.gridRows)
+          let denomC = Double(max(1, cols - 1))
+          let denomR = Double(max(1, rows - 1))
+          var obs: [Obs4] = []
+          obs.reserveCapacity(360)
+          var nbWSum: Double = 0.0
 
-          for ak in neighbors {
-            let refPts = alignedPoints[ak]
-            let refDps = alignedDepths[ak]
-            let refValid = filtered[ak].validMask
+          for j in neighbors {
+            let ptsJ = alignedPoints[j]
+            let dpsJ = alignedDepths[j]
+            let validJ = validMasks[j]
+            let limitJ = min(ptsJ.count, min(dpsJ.count, validJ.count))
+            let qW = qualW[j]
             var idx = 0
-            while idx < refPts.count {
-              if refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2 {
-                if let proj = projectWorldPoint(refPts[idx], into: kf),
-                   let zObs = sampleAlignedDepth(kf: kf, depths: dps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                  let r = zObs / proj.zCam
-                  if r >= 0.76 && r <= 1.32 {
-                    pairs.append((obsInvZ: 1.0 / zObs, tgtInvZ: 1.0 / proj.zCam))
+            while idx < limitJ {
+              if validJ[idx] && dpsJ[idx] >= 0.40 && dpsJ[idx] <= 5.2 {
+                if let proj = projectWorldPoint(ptsJ[idx], into: kf),
+                   let zCur = sampleAlignedDepth(kf: kf, depths: curDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                  let rCur = zCur / proj.zCam
+                  if rCur >= 0.55 && rCur <= 1.80,
+                     let zRaw = sampleAlignedDepth(kf: kf, depths: rawDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                    let un = Double(max(Float(0.0), min(Float(denomC), proj.fxGrid))) / denomC - 0.5
+                    let vn = Double(max(Float(0.0), min(Float(denomR), proj.fyGrid))) / denomR - 0.5
+                    let iz = 1.0 / Double(zRaw)
+                    obs.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(proj.zCam), qW))
+                    nbWSum += qW
                   }
                 }
               }
-              idx += 12
+              idx += 8
             }
           }
 
-          guard pairs.count >= 20 else { continue }
-          var minX = Float.greatestFiniteMagnitude
-          var maxX = -Float.greatestFiniteMagnitude
-          for pr in pairs {
-            if pr.obsInvZ < minX { minX = pr.obsInvZ }
-            if pr.obsInvZ > maxX { maxX = pr.obsInvZ }
+          let fObs = floorObsPerKf[k]
+          if !fObs.isEmpty {
+            let fw = (0.45 * max(200.0, nbWSum)) / Double(fObs.count)
+            for fo in fObs {
+              obs.append((fo.x0, fo.x1, fo.x2, fo.x3, fo.y, fw))
+            }
           }
-          let blend: Float = isAligned[k] ? 0.55 : 0.70
 
-          if (maxX - minX) > 0.08 {
-            var s: Double = 1.0
-            var t: Double = 0.0
-            var w = [Double](repeating: 1.0, count: pairs.count)
-            let delta = 0.05
-            for _ in 0..<2 {
-              var sw: Double = 0, sx: Double = 0, sy: Double = 0
-              for idx in 0..<pairs.count {
-                let wi = w[idx]
-                sw += wi
-                sx += wi * Double(pairs[idx].obsInvZ)
-                sy += wi * Double(pairs[idx].tgtInvZ)
-              }
-              guard sw > 1e-6 else { break }
-              let mx = sx / sw
-              let my = sy / sw
-              var num: Double = 0, den: Double = 0
-              for idx in 0..<pairs.count {
-                let wi = w[idx]
-                let dx = Double(pairs[idx].obsInvZ) - mx
-                let dy = Double(pairs[idx].tgtInvZ) - my
-                num += wi * dx * dy
-                den += wi * dx * dx
-              }
-              if den > 1e-6 {
-                s = num / den
-                t = my - s * mx
-              }
-              for idx in 0..<pairs.count {
-                let r = abs(Double(pairs[idx].tgtInvZ) - (s * Double(pairs[idx].obsInvZ) + t))
-                w[idx] = r <= delta ? 1.0 : (delta / r)
+          guard obs.count >= 40 else { continue }
+
+          var pS = Double(sArr[k])
+          var pT = Double(tArr[k])
+          var pU = Double(guArr[k])
+          var pV = Double(gvArr[k])
+          let sPrior = exp(-logM[k])
+          var w = obs.map(\.w)
+
+          for _ in 0..<3 {
+            var A = [[Double]](repeating: [Double](repeating: 0.0, count: 4), count: 4)
+            var b = [Double](repeating: 0.0, count: 4)
+            var sw: Double = 0.0
+            for idx in 0..<obs.count {
+              let wi = w[idx]
+              let o = obs[idx]
+              sw += wi
+              let ox = [o.x0, o.x1, o.x2, o.x3]
+              for r in 0..<4 {
+                b[r] += wi * ox[r] * o.y
+                for c in 0..<4 {
+                  A[r][c] += wi * ox[r] * ox[c]
+                }
               }
             }
-            let dampedS = Float(1.0) + (Float(s) - Float(1.0)) * blend
-            let dampedT = Float(t) * blend
-            let clampedS = max(Float(0.91), min(Float(1.10), dampedS))
-            let clampedT = max(Float(-0.035), min(Float(0.035), dampedT))
-            let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: clampedS, t: clampedT)
-            alignedPoints[k] = res.points
-            alignedDepths[k] = res.depths
-          } else {
-            var ratios = pairs.map { $0.tgtInvZ / max(1e-4, $0.obsInvZ) }
-            ratios.sort()
-            let medS = ratios[ratios.count / 2]
-            let dampedS = Float(1.0) + (medS - Float(1.0)) * blend
-            let clampedS = max(Float(0.91), min(Float(1.10), dampedS))
-            let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: clampedS, t: 0.0)
-            alignedPoints[k] = res.points
-            alignedDepths[k] = res.depths
+            guard sw > 1e-6 else { break }
+            let lS = sw * 0.004
+            let lT = sw * 0.04
+            let lG = sw * 0.008
+            A[0][0] += lS
+            b[0] += lS * sPrior
+            A[1][1] += lT
+            A[2][2] += lG
+            A[3][3] += lG
+            guard let sol = solve4x4(A, b) else { break }
+            pS = max(0.50, min(1.90, sol[0]))
+            pT = max(-0.18, min(0.18, sol[1]))
+            pU = max(-0.50, min(0.50, sol[2]))
+            pV = max(-0.50, min(0.50, sol[3]))
+            for idx in 0..<obs.count {
+              let o = obs[idx]
+              let resid = abs(o.y - (pS * o.x0 + pT * o.x1 + pU * o.x2 + pV * o.x3))
+              w[idx] = o.w * (resid <= 0.035 ? 1.0 : (0.035 / resid))
+            }
           }
+
+          let alpha: Float = 0.65
+          sArr[k] = max(Float(0.50), min(Float(1.90), sArr[k] + (Float(pS) - sArr[k]) * alpha))
+          tArr[k] = max(Float(-0.18), min(Float(0.18), tArr[k] + (Float(pT) - tArr[k]) * alpha))
+          guArr[k] = max(Float(-0.50), min(Float(0.50), guArr[k] + (Float(pU) - guArr[k]) * alpha))
+          gvArr[k] = max(Float(-0.50), min(Float(0.50), gvArr[k] + (Float(pV) - gvArr[k]) * alpha))
+
+          let res = applySpatialAffineDepthTransform(
+            kf,
+            points: rawPts,
+            depths: rawDps,
+            s: sArr[k],
+            t: tArr[k],
+            gu: guArr[k],
+            gv: gvArr[k]
+          )
+          alignedPoints[k] = res.points
+          alignedDepths[k] = res.depths
         }
       }
     }
@@ -1043,7 +1096,7 @@ final class ScanMeshBuilder {
         kf: keyframes[k],
         depths: alignedDepths[k],
         points: alignedPoints[k],
-        validMask: filtered[k].validMask
+        validMask: validMasks[k]
       )
     }
   }

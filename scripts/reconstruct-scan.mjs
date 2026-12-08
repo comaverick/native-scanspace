@@ -389,10 +389,8 @@ function solve4x4(A, b) {
 
 function measureAlignmentStats(keyframes, pointsArr, depthsArr, validMasks, floorY) {
   const kCount = keyframes.length;
-  let totalPairs = 0;
-  let over10 = 0;
-  let over20 = 0;
-  let over40 = 0;
+  let totalPairs = 0, over10 = 0, over20 = 0, over40 = 0;
+  let closePairs = 0, closeOver10 = 0, closeOver20 = 0, closeOver40 = 0;
   const floorMedians = [];
 
   for (let k = 0; k < kCount; k++) {
@@ -417,6 +415,8 @@ function measureAlignmentStats(keyframes, pointsArr, depthsArr, validMasks, floo
 
   for (let k = 0; k < kCount; k++) {
     const metaA = keyframes[k].meta;
+    const normsA = keyframes[k].worldNormals;
+    const colsA = metaA.gridCols, rowsA = metaA.gridRows;
     for (let j = k + 1; j < kCount; j++) {
       const metaB = keyframes[j].meta;
       const pA = metaA.cameraPos, pB = metaB.cameraPos;
@@ -427,6 +427,7 @@ function measureAlignmentStats(keyframes, pointsArr, depthsArr, validMasks, floo
       const refPts = pointsArr[j];
       const refDps = depthsArr[j];
       const refValid = validMasks[j];
+      const normsB = keyframes[j].worldNormals;
       const dpsA = depthsArr[k];
       const validA = validMasks[k];
       for (let idx = 0; idx < refDps.length; idx += 16) {
@@ -441,16 +442,36 @@ function measureAlignmentStats(keyframes, pointsArr, depthsArr, validMasks, floo
         if (diff > 0.10) over10++;
         if (diff > 0.20) over20++;
         if (diff > 0.40) over40++;
+        if (camDist < 1.2) {
+          const nc = clamp(Math.round(proj.fxGrid), 0, colsA - 1);
+          const nr = clamp(Math.round(proj.fyGrid), 0, rowsA - 1);
+          const idxA = (nr * colsA + nc) * 3;
+          const dn = normsA[idxA] * normsB[pOff] + normsA[idxA + 1] * normsB[pOff + 1] + normsA[idxA + 2] * normsB[pOff + 2];
+          if (dn >= 0.65) {
+            closePairs++;
+            if (diff > 0.10) closeOver10++;
+            if (diff > 0.20) closeOver20++;
+            if (diff > 0.40) closeOver40++;
+          }
+        }
       }
     }
   }
 
   floorMedians.sort((a, b) => a - b);
   return {
-    totalPairs,
-    pctOver10cm: totalPairs > 0 ? Number(((100 * over10) / totalPairs).toFixed(2)) : 0,
-    pctOver20cm: totalPairs > 0 ? Number(((100 * over20) / totalPairs).toFixed(2)) : 0,
-    pctOver40cm: totalPairs > 0 ? Number(((100 * over40) / totalPairs).toFixed(2)) : 0,
+    all: {
+      totalPairs,
+      pctOver10cm: totalPairs > 0 ? Number(((100 * over10) / totalPairs).toFixed(2)) : 0,
+      pctOver20cm: totalPairs > 0 ? Number(((100 * over20) / totalPairs).toFixed(2)) : 0,
+      pctOver40cm: totalPairs > 0 ? Number(((100 * over40) / totalPairs).toFixed(2)) : 0
+    },
+    closeSameN: {
+      totalPairs: closePairs,
+      pctOver10cm: closePairs > 0 ? Number(((100 * closeOver10) / closePairs).toFixed(2)) : 0,
+      pctOver20cm: closePairs > 0 ? Number(((100 * closeOver20) / closePairs).toFixed(2)) : 0,
+      pctOver40cm: closePairs > 0 ? Number(((100 * closeOver40) / closePairs).toFixed(2)) : 0
+    },
     floorSpreadM: floorMedians.length >= 2 ? Number((floorMedians[floorMedians.length - 1] - floorMedians[0]).toFixed(3)) : 0
   };
 }
@@ -521,7 +542,7 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
     }
   }
 
-  // Stage 1: Global Log-Scale Graph (2 outer re-projections x 50 Huber Gauss-Seidel passes)
+  // Stage 1: Global Log-Scale Graph (2 outer re-projections x 50 Huber Gauss-Seidel passes, occlusion-safe)
   const logM = new Float64Array(kCount);
   if (kCount >= 2) {
     for (let outer = 0; outer < 2; outer++) {
@@ -530,6 +551,9 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
         const metaA = keyframes[a].meta;
         const dpsA = alignedDepths[a];
         const validA = validMasks[a];
+        const normsA = keyframes[a].worldNormals;
+        const rgbA = keyframes[a].rgbGrid;
+        const colsA = metaA.gridCols, rowsA = metaA.gridRows;
         for (let b = 0; b < kCount; b++) {
           if (a === b) continue;
           const metaB = keyframes[b].meta;
@@ -542,17 +566,28 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
             metaA.cameraFwd[0] * metaB.cameraFwd[0] +
             metaA.cameraFwd[1] * metaB.cameraFwd[1] +
             metaA.cameraFwd[2] * metaB.cameraFwd[2];
-          if (camDist >= 5.5 || fwdDot <= 0.05) continue;
+          if (camDist >= 2.8 || fwdDot <= 0.05) continue;
 
+          const baseProx = 1.0 / (0.35 + camDist * camDist);
           const ptsB = alignedPoints[b];
           const dpsB = alignedDepths[b];
           const validB = validMasks[b];
+          const normsB = keyframes[b].worldNormals;
+          const rgbB = keyframes[b].rgbGrid;
           const lrs = [];
           for (let idx = 0; idx < dpsB.length; idx += 10) {
             if (!validB[idx] || dpsB[idx] < 0.40 || dpsB[idx] > 5.2) continue;
             const pOff = idx * 3;
             const proj = projectWorldPoint(ptsB[pOff], ptsB[pOff + 1], ptsB[pOff + 2], metaA, false);
             if (!proj) continue;
+            const nc = clamp(Math.round(proj.fxGrid), 0, colsA - 1);
+            const nr = clamp(Math.round(proj.fyGrid), 0, rowsA - 1);
+            const offA = (nr * colsA + nc) * 3;
+            const dn = normsA[offA] * normsB[pOff] + normsA[offA + 1] * normsB[pOff + 1] + normsA[offA + 2] * normsB[pOff + 2];
+            if (dn < 0.60) continue;
+            const lA = 0.2126 * rgbA[offA] + 0.7152 * rgbA[offA + 1] + 0.0722 * rgbA[offA + 2];
+            const lB = 0.2126 * rgbB[pOff] + 0.7152 * rgbB[pOff + 1] + 0.0722 * rgbB[pOff + 2];
+            if (Math.abs(lA - lB) > 0.35) continue;
             const zA = sampleAlignedDepth(metaA, dpsA, validA, proj.fxGrid, proj.fyGrid);
             if (zA !== null) {
               const ratio = zA / proj.zCam;
@@ -569,7 +604,7 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
               a,
               b,
               logRatio: med + (logM[b] - logM[a]),
-              w: Math.min(1.0, lrs.length / 150.0) / (0.04 + iqr)
+              w: (Math.min(1.0, lrs.length / 150.0) / (0.04 + iqr)) * baseProx
             });
           }
         }
@@ -639,7 +674,7 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
         const fB = keyframes[j].meta.cameraFwd;
         const camDist = Math.hypot(pA[0] - pB[0], pA[1] - pB[1], pA[2] - pB[2]);
         const fwdDot = fA[0] * fB[0] + fA[1] * fB[1] + fA[2] * fB[2];
-        if (camDist < 5.5 && fwdDot > 0.05) {
+        if (camDist < 2.8 && fwdDot > 0.05) {
           scored.push({ idx: j, dist: viewPairDistance(pA, fA, pB, fB) });
         }
       }
@@ -654,6 +689,8 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
         const neighbors = neighborLists[k];
         if (!neighbors.length) continue;
         const meta = keyframes[k].meta;
+        const normsK = keyframes[k].worldNormals;
+        const rgbK = keyframes[k].rgbGrid;
         const rawPts = rawPoints[k];
         const rawDps = rawDepths[k];
         const curDps = alignedDepths[k];
@@ -666,15 +703,32 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
         let nbWSum = 0.0;
 
         for (const j of neighbors) {
+          const metaJ = keyframes[j].meta;
+          const camDist = Math.hypot(
+            meta.cameraPos[0] - metaJ.cameraPos[0],
+            meta.cameraPos[1] - metaJ.cameraPos[1],
+            meta.cameraPos[2] - metaJ.cameraPos[2]
+          );
+          const baseProx = 1.0 / (0.35 + camDist * camDist);
           const ptsJ = alignedPoints[j];
           const dpsJ = alignedDepths[j];
           const validJ = validMasks[j];
-          const qW = qualW[j];
+          const normsJ = keyframes[j].worldNormals;
+          const rgbJ = keyframes[j].rgbGrid;
+          const qW = qualW[j] * baseProx;
           for (let idx = 0; idx < dpsJ.length; idx += 8) {
             if (!validJ[idx] || dpsJ[idx] < 0.40 || dpsJ[idx] > 5.2) continue;
             const pOff = idx * 3;
             const proj = projectWorldPoint(ptsJ[pOff], ptsJ[pOff + 1], ptsJ[pOff + 2], meta, false);
             if (!proj) continue;
+            const nc = clamp(Math.round(proj.fxGrid), 0, cols - 1);
+            const nr = clamp(Math.round(proj.fyGrid), 0, rows - 1);
+            const offK = (nr * cols + nc) * 3;
+            const dn = normsK[offK] * normsJ[pOff] + normsK[offK + 1] * normsJ[pOff + 1] + normsK[offK + 2] * normsJ[pOff + 2];
+            if (dn < 0.60) continue;
+            const lK = 0.2126 * rgbK[offK] + 0.7152 * rgbK[offK + 1] + 0.0722 * rgbK[offK + 2];
+            const lJ = 0.2126 * rgbJ[pOff] + 0.7152 * rgbJ[pOff + 1] + 0.0722 * rgbJ[pOff + 2];
+            if (Math.abs(lK - lJ) > 0.35) continue;
             const zCur = sampleAlignedDepth(meta, curDps, valid, proj.fxGrid, proj.fyGrid);
             if (zCur === null) continue;
             const rCur = zCur / proj.zCam;
@@ -1069,6 +1123,31 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
             }
 
             const sdf = zObs - zCam;
+            if (sdf > TRUNC_POS + 0.14 && sdf < 2.2 && zCam >= 0.45 && zObs <= 4.5) {
+              const vIdxC = (lz << 6) | (ly << 3) | lx;
+              const oldWC = block.weight[vIdxC];
+              const oldTC = block.tsdf[vIdxC];
+              if (oldWC > 0 && oldTC < 0.35) {
+                const nLenC = Math.hypot(nxObs, nyObs, nzObs);
+                const tcxC = camX - vxPos, tcyC = camY - vyPos, tczC = camZ - vzPos;
+                const tcLenC = Math.hypot(tcxC, tcyC, tczC);
+                if (nLenC > 1e-4 && tcLenC > 1e-4) {
+                  const cosVC = (nxObs * tcxC + nyObs * tcyC + nzObs * tczC) / (nLenC * tcLenC);
+                  if (cosVC >= 0.25) {
+                    const mxDC = Math.abs((mx - centerMX) / halfMX);
+                    const myDC = Math.abs((my - centerMY) / halfMY);
+                    const centerBC = Math.max(0.55, 1.0 - 0.35 * Math.max(mxDC, myDC));
+                    const viewBC = 0.35 + 0.65 * cosVC * cosVC;
+                    const baseWC = clamp((viewBC * centerBC) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
+                    const carveW = clamp(baseWC * 0.18, 0.05, 0.25);
+                    const newWC = oldWC + carveW;
+                    block.tsdf[vIdxC] = (oldTC * oldWC + 1.0 * carveW) / newWC;
+                    block.weight[vIdxC] = Math.min(40.0, newWC);
+                  }
+                }
+              }
+              continue;
+            }
             if (sdf < -TRUNC_NEG || sdf > TRUNC_POS) continue;
             const nLen = Math.hypot(nxObs, nyObs, nzObs);
             if (nLen <= 1e-4) continue;
@@ -2285,9 +2364,18 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         if (absFwdY > 0.38) {
           pitchFactor = Math.max(0.20, 1.0 - (absFwdY - 0.38) * 1.65);
         }
+      } else if (fny < -0.60) {
+        if (meta.cameraFwd[1] < 0.25) {
+          pitchFactor = Math.max(0.20, 1.0 - (0.25 - meta.cameraFwd[1]) * 1.4);
+        }
+      } else if (fny > 0.60) {
+        if (meta.cameraFwd[1] > -0.25) {
+          pitchFactor = Math.max(0.20, 1.0 - (meta.cameraFwd[1] + 0.25) * 1.4);
+        }
       }
 
-      const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor) / Math.max(0.5, prC.zCam);
+      const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
+      const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
       if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
 
       const inBoundsStrict =
@@ -2326,12 +2414,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         pr0.zCam >= 0.25 && pr0.zCam <= 6.2 &&
         pr1.zCam >= 0.25 && pr1.zCam <= 6.2 &&
         pr2.zCam >= 0.25 && pr2.zCam <= 6.2;
-      if (cosView >= -0.08 && inBoundsRelaxed) {
+      if (cosView >= 0.18 && inBoundsRelaxed) {
         let occOk = true;
         if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam);
         if (occOk) {
-          const adjCos = Math.max(0.05, cosView + 0.10);
-          const score = (Math.pow(adjCos, 1.4) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
+          const score = (Math.pow(cosView, 2.0) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
           relaxedCands.push({ kfIdx: k, score });
         }
       }
@@ -2484,17 +2571,31 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (assignedKf[t] >= 0) continue;
       const base = t * 3;
       const i0 = fusedMesh.indices[base] * 3, i1 = fusedMesh.indices[base + 1] * 3, i2 = fusedMesh.indices[base + 2] * 3;
+      const p0x = fusedMesh.vertices[i0], p0y = fusedMesh.vertices[i0 + 1], p0z = fusedMesh.vertices[i0 + 2];
+      const p1x = fusedMesh.vertices[i1], p1y = fusedMesh.vertices[i1 + 1], p1z = fusedMesh.vertices[i1 + 2];
+      const p2x = fusedMesh.vertices[i2], p2y = fusedMesh.vertices[i2 + 1], p2z = fusedMesh.vertices[i2 + 2];
+      const cx = (p0x + p1x + p2x) / 3, cy = (p0y + p1y + p2y) / 3, cz = (p0z + p1z + p2z) / 3;
+      const fnx = faceNormals[t * 3], fny = faceNormals[t * 3 + 1], fnz = faceNormals[t * 3 + 2];
       for (const nb of triNeighbors[t]) {
         const nbKf = assignedKf[nb];
         if (nbKf < 0) continue;
-        const meta = alignedInputs[nbKf].kf.meta;
-        const pr0 = projectWorldPoint(fusedMesh.vertices[i0], fusedMesh.vertices[i0 + 1], fusedMesh.vertices[i0 + 2], meta, true);
-        const pr1 = projectWorldPoint(fusedMesh.vertices[i1], fusedMesh.vertices[i1 + 1], fusedMesh.vertices[i1 + 2], meta, true);
-        const pr2 = projectWorldPoint(fusedMesh.vertices[i2], fusedMesh.vertices[i2 + 1], fusedMesh.vertices[i2 + 2], meta, true);
-        if (pr0 && pr1 && pr2 &&
+        const inputNb = alignedInputs[nbKf];
+        const meta = inputNb.kf.meta;
+        const tcx = meta.cameraPos[0] - cx, tcy = meta.cameraPos[1] - cy, tcz = meta.cameraPos[2] - cz;
+        const tcLen = Math.hypot(tcx, tcy, tcz);
+        if (tcLen <= 1e-4) continue;
+        const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
+        if (cosView < 0.20) continue;
+        const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
+        const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
+        const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
+        const prC = projectWorldPoint(cx, cy, cz, meta, true);
+        if (pr0 && pr1 && pr2 && prC &&
             pr0.u >= -0.04 && pr0.u <= 1.04 && pr0.v >= -0.04 && pr0.v <= 1.04 &&
             pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04 &&
             pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04) {
+          const zKf = sampleAlignedDepth(meta, inputNb.depths, inputNb.validMask, prC.fxGrid, prC.fyGrid);
+          if (zKf !== null && Math.abs(prC.zCam - zKf) > Math.max(0.65, 0.38 * prC.zCam)) continue;
           filled[t] = nbKf; changed = true; break;
         }
       }
@@ -2511,7 +2612,22 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   runMRFPasses(6);
   absorbSmallTexturePatches(24);
 
-  // Global per-keyframe RGB exposure & white-balance equalization
+  // Compute highlight-safe maximum gain cap per keyframe from 90th-percentile luminance
+  const kfMaxSafeGain = new Float64Array(kCount).fill(1.28);
+  for (let k = 0; k < kCount; k++) {
+    const rgb = alignedInputs[k].kf.rgbGrid;
+    const lumas = [];
+    for (let i = 0; i < rgb.length; i += 9) {
+      lumas.push(luma(rgb[i], rgb[i + 1], rgb[i + 2]));
+    }
+    if (lumas.length >= 20) {
+      lumas.sort((a, b) => a - b);
+      const p90 = lumas[Math.floor(lumas.length * 0.9)];
+      kfMaxSafeGain[k] = clamp(0.90 / Math.max(0.15, p90), 1.0, 1.28);
+    }
+  }
+
+  // Global per-keyframe RGB exposure & white-balance equalization (Huber-weighted, highlight-capped)
   const seamPairs = [];
   for (const [ek, pair] of edgeToTris.entries()) {
     if (pair[1] < 0) continue;
@@ -2530,7 +2646,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     const rgb1 = sampleKeyframeRGB(kf1.meta, kf1.rgbGrid, pr1.fxGrid, pr1.fyGrid);
     if (!rgb0 || !rgb1) continue;
     const l0 = luma(rgb0[0], rgb0[1], rgb0[2]), l1 = luma(rgb1[0], rgb1[1], rgb1[2]);
-    if (l0 < 0.04 || l0 > 0.96 || l1 < 0.04 || l1 > 0.96) continue;
+    if (l0 < 0.04 || l0 > 0.94 || l1 < 0.04 || l1 > 0.94) continue;
     if (Math.min(...rgb0) < 0.03 || Math.min(...rgb1) < 0.03) continue;
     seamPairs.push([k0, k1, rgb0, rgb1]);
     if (seamPairs.length >= 10000) break;
@@ -2547,19 +2663,22 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       for (const [k0, k1, r0, r1] of seamPairs) {
         const g0 = keyframeColorGains[k0], g1 = keyframeColorGains[k1];
         for (let ch = 0; ch < 3; ch++) {
-          const cross = r0[ch] * r1[ch];
-          num[k0][ch] += cross * g1[ch]; den[k0][ch] += r0[ch] * r0[ch];
-          num[k1][ch] += cross * g0[ch]; den[k1][ch] += r1[ch] * r1[ch];
+          const diff = Math.abs(g0[ch] * r0[ch] - g1[ch] * r1[ch]);
+          const hw = diff <= 0.10 ? 1.0 : (0.10 / diff);
+          const cross = hw * r0[ch] * r1[ch];
+          num[k0][ch] += cross * g1[ch]; den[k0][ch] += hw * r0[ch] * r0[ch];
+          num[k1][ch] += cross * g0[ch]; den[k1][ch] += hw * r1[ch] * r1[ch];
         }
       }
       const nextGains = keyframeColorGains.map(g => [...g]);
       const logSum = [0, 0, 0];
       let activeCount = 0;
       for (const k of activeKfs) {
+        const maxG = kfMaxSafeGain[k];
         for (let ch = 0; ch < 3; ch++) {
           const target = num[k][ch] / Math.max(1e-4, den[k][ch]);
           const damped = keyframeColorGains[k][ch] * 0.4 + target * 0.6;
-          nextGains[k][ch] = clamp(damped, 0.52, 1.95);
+          nextGains[k][ch] = clamp(damped, 0.78, maxG);
           logSum[ch] += Math.log(nextGains[k][ch]);
         }
         activeCount++;
@@ -2567,8 +2686,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (activeCount > 0) {
         const meanInv = logSum.map(ls => Math.exp(-ls / activeCount));
         for (const k of activeKfs) {
+          const maxG = kfMaxSafeGain[k];
           for (let ch = 0; ch < 3; ch++) {
-            nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.52, 1.95);
+            nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.78, maxG);
           }
         }
       }
@@ -2729,7 +2849,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   let seamVertsCount = 0;
   let seamDeltaSum = 0;
   let seamSamplesCount = 0;
-  const loLog = Math.log(0.55), hiLog = Math.log(1.82);
+  const loLog = Math.log(0.72), hiLog = Math.log(1.36);
 
   for (const [ov, refs] of origVertRefs.entries()) {
     if (refs.length < 2) continue;
@@ -2746,8 +2866,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (!rgb) continue;
       const c = [rgb[0] * pc.colorGain[0], rgb[1] * pc.colorGain[1], rgb[2] * pc.colorGain[2]];
       const lum = luma(c[0], c[1], c[2]);
-      if (Math.min(c[0], c[1], c[2]) >= 0.03 && lum >= 0.03 && lum <= 0.97) {
-        samples.push([cIdx, lv, c]);
+      if (Math.min(c[0], c[1], c[2]) >= 0.03 && lum >= 0.03 && lum <= 0.94) {
+        samples.push([cIdx, lv, c, lum]);
       }
     }
     if (samples.length < 2) continue;
@@ -2757,13 +2877,16 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
     cMean[0] /= samples.length; cMean[1] /= samples.length; cMean[2] /= samples.length;
     seamVertsCount++;
-    for (const [cIdx, lv, c] of samples) {
+    for (const [cIdx, lv, c, lumC] of samples) {
       seamDeltaSum += (Math.abs(c[0] - cMean[0]) + Math.abs(c[1] - cMean[1]) + Math.abs(c[2] - cMean[2])) / 3;
       seamSamplesCount++;
       const pc = packedChunks[cIdx];
       pc.isPinned[lv] = 1;
+      const hiDamp = lumC > 0.72 ? clamp((0.92 - lumC) / 0.20, 0.0, 1.0) : 1.0;
       for (let ch = 0; ch < 3; ch++) {
-        pc.logGains[lv * 3 + ch] = clamp(Math.log(Math.max(0.04, cMean[ch]) / Math.max(0.04, c[ch])), loLog, hiLog);
+        let rawLog = Math.log(Math.max(0.04, cMean[ch]) / Math.max(0.04, c[ch]));
+        if (rawLog > 0) rawLog *= hiDamp;
+        pc.logGains[lv * 3 + ch] = clamp(rawLog, loLog, hiLog);
       }
     }
   }
@@ -2819,7 +2942,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
       for (let ch = 0; ch < 3; ch++) {
         const gainVal = pc.kfIdx >= 0
-          ? clamp(g[ch] * Math.exp(pc.logGains[v * 3 + ch]), 0.45, 2.25)
+          ? clamp(g[ch] * Math.exp(pc.logGains[v * 3 + ch]), 0.68, 1.42)
           : (pc.fallbackVertGains ? pc.fallbackVertGains[v * 3 + ch] : 1.0);
         binBuf.writeFloatLE(gainVal, fOff);
         fOff += 4;

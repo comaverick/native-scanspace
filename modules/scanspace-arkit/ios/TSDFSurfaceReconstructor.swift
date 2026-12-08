@@ -510,6 +510,31 @@ final class TSDFSurfaceReconstructor {
               }
 
               let sdf = zObs - zCam
+              if sdf > truncPos + 0.14 && sdf < 2.2 && zCam >= 0.45 && zObs <= 4.5 {
+                let vIdxC = (lz << 6) | (ly << 3) | lx
+                let oldWC = block.weight[vIdxC]
+                let oldTC = block.tsdf[vIdxC]
+                if oldWC > 0 && oldTC < 0.35 {
+                  let nLenC = simd_length(nRaw)
+                  let toCamRawC = kf.cameraPos - vPos
+                  let toCamLenC = simd_length(toCamRawC)
+                  if nLenC > 1e-4 && toCamLenC > 1e-4 {
+                    let cosVC = simd_dot(nRaw / nLenC, toCamRawC / toCamLenC)
+                    if cosVC >= 0.25 {
+                      let nxC = abs((mx - centerMX) / halfMX)
+                      let nyC = abs((my - centerMY) / halfMY)
+                      let centerBC = max(Float(0.55), Float(1.0) - Float(0.35) * max(nxC, nyC))
+                      let viewBC = Float(0.35) + Float(0.65) * cosVC * cosVC
+                      let baseWC = max(Float(0.35), min(Float(1.6), (viewBC * centerBC) / (Float(0.65) + Float(0.22) * zCam) / calFactor))
+                      let carveW = max(Float(0.05), min(Float(0.25), baseWC * Float(0.18)))
+                      let newWC = oldWC + carveW
+                      block.tsdf[vIdxC] = (oldTC * oldWC + Float(1.0) * carveW) / newWC
+                      block.weight[vIdxC] = min(Float(40.0), newWC)
+                    }
+                  }
+                }
+                continue
+              }
               guard sdf >= -truncNeg && sdf <= truncPos else { continue }
 
               let nLen = simd_length(nRaw)

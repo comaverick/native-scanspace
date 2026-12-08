@@ -53,7 +53,10 @@ void main() {
   if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
     discard;
   }
-  vec3 tex = clamp(texture2D(uMap, vUv).rgb * vVertGain, 0.0, 1.0);
+  vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
+  vec3 over = max(vec3(0.0), lit - 0.85);
+  vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
+  vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
   vec3 outCol = tex;
   if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
     float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);

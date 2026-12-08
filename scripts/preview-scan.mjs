@@ -109,7 +109,10 @@ function renderHtml(scanId) {
       varying vec3 vVertGain;
       void main() {
         if (vWorldY > uMaxY) discard;
-        vec3 tex = clamp(texture2D(uMap, vUv).rgb * vVertGain, 0.0, 1.0);
+        vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
+        vec3 over = max(vec3(0.0), lit - 0.85);
+        vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
+        vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
         gl_FragColor = vec4(tex, 1.0);
       }
     \`;

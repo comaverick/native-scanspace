@@ -68,7 +68,7 @@ struct ProjectedPoint {
 
 final class ScanMeshBuilder {
   private var keyframes: [CapturedDepthKeyframe] = []
-  private let maxKeyframes = 56
+  private let maxKeyframes = 64
 
   var keyframeCount: Int {
     keyframes.count
@@ -105,13 +105,13 @@ final class ScanMeshBuilder {
     )
     let fLen = simd_length(rawFwd)
     let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
-    let cos15 = cos(Float(15.0 * .pi / 180.0))
+    let cos13 = cos(Float(13.0 * .pi / 180.0))
 
     var minNewScore = Float.greatestFiniteMagnitude
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
       let dot = simd_dot(camFwd, kf.cameraFwd)
-      if dist < 0.42 && dot > cos15 {
+      if dist < 0.35 && dot > cos13 {
         return kf.medianRelError > 0.09
       }
       let pairScore = Self.viewPairDistance(posA: camPos, fwdA: camFwd, posB: kf.cameraPos, fwdB: kf.cameraFwd)
@@ -142,13 +142,13 @@ final class ScanMeshBuilder {
   }
 
   func addKeyframe(_ kf: CapturedDepthKeyframe) {
-    let cos15 = cos(Float(15.0 * .pi / 180.0))
+    let cos13 = cos(Float(13.0 * .pi / 180.0))
     var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<keyframes.count {
       let ex = keyframes[i]
       let dist = simd_distance(kf.cameraPos, ex.cameraPos)
       let dot = simd_dot(kf.cameraFwd, ex.cameraFwd)
-      if dist < 0.42 && dot > cos15 {
+      if dist < 0.35 && dot > cos13 {
         if kf.medianRelError < ex.medianRelError * 0.85 {
           keyframes[i] = kf
         }
@@ -858,7 +858,7 @@ final class ScanMeshBuilder {
       }
     }
 
-    // Stage 1: Global Log-Scale Graph (2 outer re-projections x 50 Huber Gauss-Seidel passes)
+    // Stage 1: Global Log-Scale Graph (2 outer re-projections x 50 Huber Gauss-Seidel passes, occlusion-safe)
     var logM = [Double](repeating: 0.0, count: kCount)
     if kCount >= 2 {
       for _ in 0..<2 {
@@ -867,25 +867,40 @@ final class ScanMeshBuilder {
           let kfA = keyframes[a]
           let dpsA = alignedDepths[a]
           let validA = validMasks[a]
+          let colsA = kfA.gridCols
+          let rowsA = kfA.gridRows
+          guard colsA > 0, rowsA > 0,
+                kfA.worldNormals.count == colsA * rowsA,
+                kfA.rgbGrid.count == colsA * rowsA else {
+            continue
+          }
           for b in 0..<kCount where b != a {
             let kfB = keyframes[b]
             let camDist = simd_distance(kfA.cameraPos, kfB.cameraPos)
             let fwdDot = simd_dot(kfA.cameraFwd, kfB.cameraFwd)
-            guard camDist < 5.5 && fwdDot > 0.05 else { continue }
+            guard camDist < 2.8 && fwdDot > 0.05 else { continue }
 
+            let baseProx = 1.0 / (0.35 + Double(camDist * camDist))
             let ptsB = alignedPoints[b]
             let dpsB = alignedDepths[b]
             let validB = validMasks[b]
-            let limitB = min(ptsB.count, min(dpsB.count, validB.count))
+            let limitB = min(ptsB.count, min(dpsB.count, min(validB.count, min(kfB.worldNormals.count, kfB.rgbGrid.count))))
             var lrs: [Double] = []
             var idx = 0
             while idx < limitB {
               if validB[idx] && dpsB[idx] >= 0.40 && dpsB[idx] <= 5.2 {
-                if let proj = projectWorldPoint(ptsB[idx], into: kfA),
-                   let zA = sampleAlignedDepth(kf: kfA, depths: dpsA, validMask: validA, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                  let ratio = zA / proj.zCam
-                  if ratio >= 0.40 && ratio <= 2.50 {
-                    lrs.append(log(Double(ratio)))
+                if let proj = projectWorldPoint(ptsB[idx], into: kfA) {
+                  let nc = max(0, min(colsA - 1, Int(round(proj.fxGrid))))
+                  let nr = max(0, min(rowsA - 1, Int(round(proj.fyGrid))))
+                  let idxA = nr * colsA + nc
+                  let dn = simd_dot(kfA.worldNormals[idxA], kfB.worldNormals[idx])
+                  let lumDiff = abs(Self.luma(kfA.rgbGrid[idxA]) - Self.luma(kfB.rgbGrid[idx]))
+                  if dn >= 0.60 && lumDiff <= 0.35,
+                     let zA = sampleAlignedDepth(kf: kfA, depths: dpsA, validMask: validA, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                    let ratio = zA / proj.zCam
+                    if ratio >= 0.40 && ratio <= 2.50 {
+                      lrs.append(log(Double(ratio)))
+                    }
                   }
                 }
               }
@@ -896,7 +911,7 @@ final class ScanMeshBuilder {
               lrs.sort()
               let med = lrs[lrs.count / 2]
               let iqr = lrs[(lrs.count * 3) / 4] - lrs[lrs.count / 4]
-              let edgeW = min(1.0, Double(lrs.count) / 150.0) / (0.04 + iqr)
+              let edgeW = (min(1.0, Double(lrs.count) / 150.0) / (0.04 + iqr)) * baseProx
               edges.append((a: a, b: b, logRatio: med + (logM[b] - logM[a]), w: edgeW))
             }
           }
@@ -957,7 +972,7 @@ final class ScanMeshBuilder {
         for j in 0..<kCount where j != k {
           let camDist = simd_distance(keyframes[k].cameraPos, keyframes[j].cameraPos)
           let fwdDot = simd_dot(keyframes[k].cameraFwd, keyframes[j].cameraFwd)
-          if camDist < 5.5 && fwdDot > 0.05 {
+          if camDist < 2.8 && fwdDot > 0.05 {
             let vd = viewPairDistance(
               posA: keyframes[k].cameraPos,
               fwdA: keyframes[k].cameraFwd,
@@ -982,8 +997,13 @@ final class ScanMeshBuilder {
           let rawDps = rawDepths[k]
           let curDps = alignedDepths[k]
           let valid = validMasks[k]
-          let cols = max(1, kf.gridCols)
-          let rows = max(1, kf.gridRows)
+          let cols = kf.gridCols
+          let rows = kf.gridRows
+          guard cols > 0, rows > 0,
+                kf.worldNormals.count == cols * rows,
+                kf.rgbGrid.count == cols * rows else {
+            continue
+          }
           let denomC = Double(max(1, cols - 1))
           let denomR = Double(max(1, rows - 1))
           var obs: [Obs4] = []
@@ -991,24 +1011,34 @@ final class ScanMeshBuilder {
           var nbWSum: Double = 0.0
 
           for j in neighbors {
+            let kfJ = keyframes[j]
+            let camDist = simd_distance(kf.cameraPos, kfJ.cameraPos)
+            let baseProx = 1.0 / (0.35 + Double(camDist * camDist))
             let ptsJ = alignedPoints[j]
             let dpsJ = alignedDepths[j]
             let validJ = validMasks[j]
-            let limitJ = min(ptsJ.count, min(dpsJ.count, validJ.count))
-            let qW = qualW[j]
+            let limitJ = min(ptsJ.count, min(dpsJ.count, min(validJ.count, min(kfJ.worldNormals.count, kfJ.rgbGrid.count))))
+            let qW = qualW[j] * baseProx
             var idx = 0
             while idx < limitJ {
               if validJ[idx] && dpsJ[idx] >= 0.40 && dpsJ[idx] <= 5.2 {
-                if let proj = projectWorldPoint(ptsJ[idx], into: kf),
-                   let zCur = sampleAlignedDepth(kf: kf, depths: curDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                  let rCur = zCur / proj.zCam
-                  if rCur >= 0.55 && rCur <= 1.80,
-                     let zRaw = sampleAlignedDepth(kf: kf, depths: rawDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
-                    let un = Double(max(Float(0.0), min(Float(denomC), proj.fxGrid))) / denomC - 0.5
-                    let vn = Double(max(Float(0.0), min(Float(denomR), proj.fyGrid))) / denomR - 0.5
-                    let iz = 1.0 / Double(zRaw)
-                    obs.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(proj.zCam), qW))
-                    nbWSum += qW
+                if let proj = projectWorldPoint(ptsJ[idx], into: kf) {
+                  let nc = max(0, min(cols - 1, Int(round(proj.fxGrid))))
+                  let nr = max(0, min(rows - 1, Int(round(proj.fyGrid))))
+                  let idxK = nr * cols + nc
+                  let dn = simd_dot(kf.worldNormals[idxK], kfJ.worldNormals[idx])
+                  let lumDiff = abs(Self.luma(kf.rgbGrid[idxK]) - Self.luma(kfJ.rgbGrid[idx]))
+                  if dn >= 0.60 && lumDiff <= 0.35,
+                     let zCur = sampleAlignedDepth(kf: kf, depths: curDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                    let rCur = zCur / proj.zCam
+                    if rCur >= 0.55 && rCur <= 1.80,
+                       let zRaw = sampleAlignedDepth(kf: kf, depths: rawDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                      let un = Double(max(Float(0.0), min(Float(denomC), proj.fxGrid))) / denomC - 0.5
+                      let vn = Double(max(Float(0.0), min(Float(denomR), proj.fyGrid))) / denomR - 0.5
+                      let iz = 1.0 / Double(zRaw)
+                      obs.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(proj.zCam), qW))
+                      nbWSum += qW
+                    }
                   }
                 }
               }
@@ -1734,9 +1764,18 @@ final class ScanMeshBuilder {
           if absFwdY > 0.38 {
             pitchFactor = max(Float(0.20), Float(1.0) - (absFwdY - Float(0.38)) * Float(1.65))
           }
+        } else if faceNormal.y < -0.60 {
+          if kf.cameraFwd.y < 0.25 {
+            pitchFactor = max(Float(0.20), Float(1.0) - (Float(0.25) - kf.cameraFwd.y) * Float(1.4))
+          }
+        } else if faceNormal.y > 0.60 {
+          if kf.cameraFwd.y > -0.25 {
+            pitchFactor = max(Float(0.20), Float(1.0) - (kf.cameraFwd.y + Float(0.25)) * Float(1.4))
+          }
         }
 
-        let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor) / max(Float(0.5), prC.zCam)
+        let obliquePenalty: Float = cosView >= 0.12 ? 1.0 : 0.20
+        let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor * obliquePenalty) / max(Float(0.5), prC.zCam)
         if anyScore > anyBestScore {
           anyBestScore = anyScore
           anyBestKf = k
@@ -1786,14 +1825,13 @@ final class ScanMeshBuilder {
           pr0.zCam >= 0.25 && pr0.zCam <= 6.2 &&
           pr1.zCam >= 0.25 && pr1.zCam <= 6.2 &&
           pr2.zCam >= 0.25 && pr2.zCam <= 6.2
-        if cosView >= -0.08 && inBoundsRelaxed {
+        if cosView >= 0.18 && inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
             occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam)
           }
           if occOk {
-            let adjCos = max(Float(0.05), cosView + Float(0.10))
-            let score = (pow(adjCos, Float(1.4)) * centerFactor * expW * pitchFactor) / (max(Float(0.5), prC.zCam) * calPen)
+            let score = (pow(cosView, Float(2.0)) * centerFactor * expW * pitchFactor) / (max(Float(0.5), prC.zCam) * calPen)
             relaxedCands.append(CandScore(kfIdx: k, score: score))
           }
         }
@@ -1960,7 +1998,7 @@ final class ScanMeshBuilder {
     runMRFPasses(16)
     absorbSmallTexturePatches(36)
 
-    // Connected neighbor keyframe propagation across up to 24 passes (stopping early)
+    // Connected neighbor keyframe propagation across up to 24 passes (stopping early, anti-oblique + depth-gated)
     for _ in 0..<24 {
       var filled = assignedKf
       var changed = false
@@ -1969,16 +2007,34 @@ final class ScanMeshBuilder {
         let p0 = fusedMesh.vertices[fusedMesh.indices[base]]
         let p1 = fusedMesh.vertices[fusedMesh.indices[base + 1]]
         let p2 = fusedMesh.vertices[fusedMesh.indices[base + 2]]
+        let c = (p0 + p1 + p2) * (1.0 / 3.0)
+        let fnT = faceNormals[t]
         for nb in triNeighbors[t] {
           let nbKf = assignedKf[nb]
           guard nbKf >= 0 else { continue }
-          let kf = alignedInputs[nbKf].kf
+          let inputNb = alignedInputs[nbKf]
+          let kf = inputNb.kf
+          let toCamRaw = kf.cameraPos - c
+          let toCamLen = simd_length(toCamRaw)
+          guard toCamLen > 1e-4 else { continue }
+          let cosView = simd_dot(fnT, toCamRaw / toCamLen)
+          guard cosView >= 0.20 else { continue }
           if let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
              let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
              let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
+             let prC = Self.projectWorldPointAllowEdge(c, into: kf),
              pr0.u >= -0.04 && pr0.u <= 1.04 && pr0.v >= -0.04 && pr0.v <= 1.04,
              pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04,
              pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04 {
+            if let zKf = Self.sampleAlignedDepth(
+              kf: kf,
+              depths: inputNb.depths,
+              validMask: inputNb.validMask,
+              fxGrid: prC.fxGrid,
+              fyGrid: prC.fyGrid
+            ), abs(prC.zCam - zKf) > max(Float(0.65), Float(0.38) * prC.zCam) {
+              continue
+            }
             filled[t] = nbKf
             changed = true
             break
@@ -1999,6 +2055,24 @@ final class ScanMeshBuilder {
     // Quick 6-pass MRF cleanup + small-patch absorption after propagation so borders stay cohesive
     runMRFPasses(6)
     absorbSmallTexturePatches(24)
+
+    // Compute highlight-safe maximum gain cap per keyframe from 90th-percentile luminance
+    var kfMaxSafeGain = [Float](repeating: 1.28, count: kCount)
+    for k in 0..<kCount {
+      let rgb = alignedInputs[k].kf.rgbGrid
+      var lumas: [Float] = []
+      lumas.reserveCapacity(rgb.count / 3 + 1)
+      var i = 0
+      while i < rgb.count {
+        lumas.append(Self.luma(rgb[i]))
+        i += 3
+      }
+      if lumas.count >= 20 {
+        lumas.sort()
+        let p90 = lumas[(lumas.count * 9) / 10]
+        kfMaxSafeGain[k] = max(Float(1.0), min(Float(1.28), Float(0.90) / max(Float(0.15), p90)))
+      }
+    }
 
     // Global per-keyframe RGB exposure & white-balance equalization across shared texture seams
     struct SeamColorPair {
@@ -2028,7 +2102,7 @@ final class ScanMeshBuilder {
       }
       let l0 = Self.luma(rgb0)
       let l1 = Self.luma(rgb1)
-      guard l0 >= 0.04 && l0 <= 0.96 && l1 >= 0.04 && l1 <= 0.96 &&
+      guard l0 >= 0.04 && l0 <= 0.94 && l1 >= 0.04 && l1 <= 0.94 &&
             min(rgb0.x, min(rgb0.y, rgb0.z)) >= 0.03 &&
             min(rgb1.x, min(rgb1.y, rgb1.z)) >= 0.03 else {
         continue
@@ -2051,18 +2125,27 @@ final class ScanMeshBuilder {
         for sp in seamPairs {
           let g0 = keyframeColorGains[sp.k0]
           let g1 = keyframeColorGains[sp.k1]
+          let diffX = abs(g0.x * sp.rgb0.x - g1.x * sp.rgb1.x)
+          let diffY = abs(g0.y * sp.rgb0.y - g1.y * sp.rgb1.y)
+          let diffZ = abs(g0.z * sp.rgb0.z - g1.z * sp.rgb1.z)
+          let hw = SIMD3<Float>(
+            diffX <= 0.10 ? 1.0 : (0.10 / diffX),
+            diffY <= 0.10 ? 1.0 : (0.10 / diffY),
+            diffZ <= 0.10 ? 1.0 : (0.10 / diffZ)
+          )
           let r0Sq = sp.rgb0 * sp.rgb0
           let r1Sq = sp.rgb1 * sp.rgb1
-          let cross = sp.rgb0 * sp.rgb1
+          let cross = hw * sp.rgb0 * sp.rgb1
           num[sp.k0] += cross * g1
-          den[sp.k0] += r0Sq
+          den[sp.k0] += hw * r0Sq
           num[sp.k1] += cross * g0
-          den[sp.k1] += r1Sq
+          den[sp.k1] += hw * r1Sq
         }
         var nextGains = keyframeColorGains
         var logSum = SIMD3<Float>(0, 0, 0)
         var activeCount: Float = 0
         for k in activeKfs {
+          let maxG = kfMaxSafeGain[k]
           let target = SIMD3<Float>(
             num[k].x / max(1e-4, den[k].x),
             num[k].y / max(1e-4, den[k].y),
@@ -2070,9 +2153,9 @@ final class ScanMeshBuilder {
           )
           let damped = keyframeColorGains[k] * 0.4 + target * 0.6
           let clamped = SIMD3<Float>(
-            max(0.52, min(1.95, damped.x)),
-            max(0.52, min(1.95, damped.y)),
-            max(0.52, min(1.95, damped.z))
+            max(0.78, min(maxG, damped.x)),
+            max(0.78, min(maxG, damped.y)),
+            max(0.78, min(maxG, damped.z))
           )
           nextGains[k] = clamped
           logSum += SIMD3<Float>(log(clamped.x), log(clamped.y), log(clamped.z))
@@ -2085,11 +2168,12 @@ final class ScanMeshBuilder {
             exp(-logSum.z / activeCount)
           )
           for k in activeKfs {
+            let maxG = kfMaxSafeGain[k]
             let normG = nextGains[k] * meanInv
             nextGains[k] = SIMD3<Float>(
-              max(0.52, min(1.95, normG.x)),
-              max(0.52, min(1.95, normG.y)),
-              max(0.52, min(1.95, normG.z))
+              max(0.78, min(maxG, normG.x)),
+              max(0.78, min(maxG, normG.y)),
+              max(0.78, min(maxG, normG.z))
             )
           }
         }
@@ -2311,11 +2395,11 @@ final class ScanMeshBuilder {
       }
     }
 
-    let loLog = log(Float(0.55))
-    let hiLog = log(Float(1.82))
+    let loLog = log(Float(0.72))
+    let hiLog = log(Float(1.36))
     for (ov, refs) in origVertRefs where refs.count >= 2 {
       let p = fusedMesh.vertices[ov]
-      var samples: [(cIdx: Int, lv: Int, col: SIMD3<Float>)] = []
+      var samples: [(cIdx: Int, lv: Int, col: SIMD3<Float>, lum: Float)] = []
       samples.reserveCapacity(refs.count)
 
       for (cIdx, lv) in refs {
@@ -2332,8 +2416,8 @@ final class ScanMeshBuilder {
         }
         let c = rgb * pc.colorGain
         let lum = Self.luma(c)
-        if min(c.x, min(c.y, c.z)) >= 0.03 && lum >= 0.03 && lum <= 0.97 {
-          samples.append((cIdx: cIdx, lv: lv, col: c))
+        if min(c.x, min(c.y, c.z)) >= 0.03 && lum >= 0.03 && lum <= 0.94 {
+          samples.append((cIdx: cIdx, lv: lv, col: c, lum: lum))
         }
       }
 
@@ -2347,9 +2431,16 @@ final class ScanMeshBuilder {
       for s in samples {
         chunkIsPinned[s.cIdx][s.lv] = true
         let base = s.lv * 3
-        chunkLogGains[s.cIdx][base] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.x) / max(Float(0.04), s.col.x))))
-        chunkLogGains[s.cIdx][base + 1] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.y) / max(Float(0.04), s.col.y))))
-        chunkLogGains[s.cIdx][base + 2] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.z) / max(Float(0.04), s.col.z))))
+        let hiDamp: Float = s.lum > 0.72 ? max(Float(0.0), min(Float(1.0), (Float(0.92) - s.lum) / Float(0.20))) : Float(1.0)
+        var rawLogR = log(max(Float(0.04), cMean.x) / max(Float(0.04), s.col.x))
+        var rawLogG = log(max(Float(0.04), cMean.y) / max(Float(0.04), s.col.y))
+        var rawLogB = log(max(Float(0.04), cMean.z) / max(Float(0.04), s.col.z))
+        if rawLogR > 0 { rawLogR *= hiDamp }
+        if rawLogG > 0 { rawLogG *= hiDamp }
+        if rawLogB > 0 { rawLogB *= hiDamp }
+        chunkLogGains[s.cIdx][base] = max(loLog, min(hiLog, rawLogR))
+        chunkLogGains[s.cIdx][base + 1] = max(loLog, min(hiLog, rawLogG))
+        chunkLogGains[s.cIdx][base + 2] = max(loLog, min(hiLog, rawLogB))
       }
     }
 
@@ -2434,9 +2525,9 @@ final class ScanMeshBuilder {
         }
         if pc.kfIdx >= 0 {
           let b3 = v * 3
-          let gr = max(Float(0.45), min(Float(2.25), g.x * exp(logs[b3])))
-          let gg = max(Float(0.45), min(Float(2.25), g.y * exp(logs[b3 + 1])))
-          let gb = max(Float(0.45), min(Float(2.25), g.z * exp(logs[b3 + 2])))
+          let gr = max(Float(0.68), min(Float(1.42), g.x * exp(logs[b3])))
+          let gg = max(Float(0.68), min(Float(1.42), g.y * exp(logs[b3 + 1])))
+          let gb = max(Float(0.68), min(Float(1.42), g.z * exp(logs[b3 + 2])))
           appendUInt32LE(gr.bitPattern)
           appendUInt32LE(gg.bitPattern)
           appendUInt32LE(gb.bitPattern)

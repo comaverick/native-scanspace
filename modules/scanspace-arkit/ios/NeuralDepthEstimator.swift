@@ -28,10 +28,10 @@ final class NeuralDepthEstimator {
   static let preloadQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth.preload", qos: .utility)
   static let modelWidth = 518
   static let modelHeight = 392
-  static let highResPortraitWidth = 720
-  static let highResPortraitHeight = 960
-  static let highResLandscapeWidth = 960
-  static let highResLandscapeHeight = 720
+  static let highResPortraitWidth = 1080
+  static let highResPortraitHeight = 1440
+  static let highResLandscapeWidth = 1440
+  static let highResLandscapeHeight = 1080
 
   private let lock = NSLock()
   private var model: MLModel?

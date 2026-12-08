@@ -257,7 +257,7 @@ final class ScanMeshBuilder {
           validMask[idx] = false
           continue
         }
-        let thresh = 0.13 * z
+        let thresh = 0.11 * z
         var hasJump = false
         for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
           let nr = r + dr
@@ -338,6 +338,130 @@ final class ScanMeshBuilder {
       v: vCoord,
       fxGrid: fxGrid,
       fyGrid: fyGrid
+    )
+  }
+
+  /// Projection allowing points near or slightly outside image borders so mesh triangles are never dropped.
+  static func projectWorldPointAllowEdge(
+    _ p: SIMD3<Float>,
+    into kf: CapturedDepthKeyframe
+  ) -> ProjectedPoint? {
+    let pCam = kf.invCameraTransform * SIMD4<Float>(p.x, p.y, p.z, 1.0)
+    let zCam = -pCam.z
+    guard zCam >= 0.15 && zCam <= 8.0 else { return nil }
+
+    let fx = kf.intrinsics[0][0]
+    let fy = kf.intrinsics[1][1]
+    let cx = kf.intrinsics[2][0]
+    let cy = kf.intrinsics[2][1]
+    guard fx > 1, fy > 1 else { return nil }
+
+    let su = fx * (pCam.x / zCam) + cx
+    let sv = cy - fy * (pCam.y / zCam)
+
+    let mPt = NeuralDepthEstimator.sensorToModel(
+      u: su,
+      v: sv,
+      origW: kf.imageWidth,
+      origH: kf.imageHeight,
+      orientation: kf.orientation,
+      fitW: kf.fitWidth,
+      padX: kf.padX
+    )
+    let mx = mPt.x
+    let my = mPt.y
+    let modelH = Float(NeuralDepthEstimator.modelHeight)
+
+    let uCoord: Float
+    let vCoord: Float
+    if kf.uvIsUnpadded {
+      uCoord = (mx - kf.padX) / max(1.0, kf.fitWidth)
+      vCoord = my / modelH
+    } else {
+      uCoord = (mx - Float(kf.cropX0)) / max(1.0, Float(kf.texWidth))
+      vCoord = my / max(1.0, Float(kf.texHeight))
+    }
+
+    let xMin = kf.padX + 8.0
+    let xMax = kf.padX + kf.fitWidth - 8.0
+    let yMin: Float = 8.0
+    let yMax = modelH - 8.0
+    let fxGrid = ((mx - xMin) / max(1.0, xMax - xMin)) * Float(kf.gridCols) - 0.5
+    let fyGrid = ((my - yMin) / max(1.0, yMax - yMin)) * Float(kf.gridRows) - 0.5
+
+    return ProjectedPoint(
+      zCam: zCam,
+      mx: mx,
+      my: my,
+      u: uCoord,
+      v: vCoord,
+      fxGrid: fxGrid,
+      fyGrid: fyGrid
+    )
+  }
+
+  /// Generates a 256x256 quantized 16x16x16 RGB color-cube atlas (4x4 tiles) for gap-fill triangles.
+  private static func makeColorCubeAtlasJPEG() -> Data? {
+    let dim = 256
+    let bpr = dim * 4
+    var bgra = [UInt8](repeating: 255, count: bpr * dim)
+
+    for b4 in 0..<16 {
+      for g4 in 0..<16 {
+        for r4 in 0..<16 {
+          let tileX = (b4 & 3) * 16 + r4
+          let tileY = (b4 >> 2) * 16 + g4
+          let rVal = UInt8(r4 * 17)
+          let gVal = UInt8(g4 * 17)
+          let bVal = UInt8(b4 * 17)
+          for py in (tileY * 4)..<(tileY * 4 + 4) {
+            let rowBase = py * bpr
+            for px in (tileX * 4)..<(tileX * 4 + 4) {
+              let off = rowBase + px * 4
+              bgra[off] = bVal
+              bgra[off + 1] = gVal
+              bgra[off + 2] = rVal
+              bgra[off + 3] = 255
+            }
+          }
+        }
+      }
+    }
+
+    let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    guard let cgImg: CGImage = bgra.withUnsafeMutableBytes({ rawPtr -> CGImage? in
+      guard let ptr = rawPtr.baseAddress,
+            let ctx = CGContext(
+              data: ptr,
+              width: dim,
+              height: dim,
+              bitsPerComponent: 8,
+              bytesPerRow: bpr,
+              space: colorSpace,
+              bitmapInfo: bitmapInfo
+            ) else {
+        return nil
+      }
+      return ctx.makeImage()
+    }) else {
+      return nil
+    }
+
+    return UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.90)
+  }
+
+  @inline(__always)
+  private static func colorCubeUV(for rgb: SIMD3<Float>) -> (Float, Float) {
+    let r4 = max(0, min(15, Int(round(max(Float(0.0), min(Float(1.0), rgb.x)) * Float(15.0)))))
+    let g4 = max(0, min(15, Int(round(max(Float(0.0), min(Float(1.0), rgb.y)) * Float(15.0)))))
+    let b4 = max(0, min(15, Int(round(max(Float(0.0), min(Float(1.0), rgb.z)) * Float(15.0)))))
+    let tileX = (b4 & 3) * 16 + r4
+    let tileY = (b4 >> 2) * 16 + g4
+    return (
+      (Float(tileX) * 4.0 + 2.0) / 256.0,
+      (Float(tileY) * 4.0 + 2.0) / 256.0
     )
   }
 
@@ -780,7 +904,7 @@ final class ScanMeshBuilder {
                 }
               }
             }
-            idx += 4
+            idx += 6
           }
         }
 
@@ -791,6 +915,121 @@ final class ScanMeshBuilder {
           alignedPoints[k] = res.points
           alignedDepths[k] = res.depths
           isAligned[k] = true
+        }
+      }
+    }
+
+    // Pass 2b: Global iterative multi-view bundle alignment across all overlapping keyframes
+    if kCount >= 2 {
+      var neighborLists = [[Int]](repeating: [], count: kCount)
+      for k in 0..<kCount {
+        var scoredNeighbors: [(idx: Int, dist: Float)] = []
+        for j in 0..<kCount where j != k {
+          let camDist = simd_distance(keyframes[k].cameraPos, keyframes[j].cameraPos)
+          let fwdDot = simd_dot(keyframes[k].cameraFwd, keyframes[j].cameraFwd)
+          if camDist < 4.2 && fwdDot > 0.20 {
+            let vd = viewPairDistance(
+              posA: keyframes[k].cameraPos,
+              fwdA: keyframes[k].cameraFwd,
+              posB: keyframes[j].cameraPos,
+              fwdB: keyframes[j].cameraFwd
+            )
+            scoredNeighbors.append((idx: j, dist: vd))
+          }
+        }
+        scoredNeighbors.sort { $0.dist < $1.dist }
+        neighborLists[k] = scoredNeighbors.prefix(8).map(\.idx)
+      }
+
+      for _ in 0..<3 {
+        for k in 0..<kCount {
+          let neighbors = neighborLists[k]
+          guard !neighbors.isEmpty else { continue }
+          let kf = keyframes[k]
+          let pts = alignedPoints[k]
+          let dps = alignedDepths[k]
+          let valid = filtered[k].validMask
+          var pairs: [(obsInvZ: Float, tgtInvZ: Float)] = []
+          pairs.reserveCapacity(160)
+
+          for ak in neighbors {
+            let refPts = alignedPoints[ak]
+            let refDps = alignedDepths[ak]
+            let refValid = filtered[ak].validMask
+            var idx = 0
+            while idx < refPts.count {
+              if refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2 {
+                if let proj = projectWorldPoint(refPts[idx], into: kf),
+                   let zObs = sampleAlignedDepth(kf: kf, depths: dps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                  let r = zObs / proj.zCam
+                  if r >= 0.76 && r <= 1.32 {
+                    pairs.append((obsInvZ: 1.0 / zObs, tgtInvZ: 1.0 / proj.zCam))
+                  }
+                }
+              }
+              idx += 16
+            }
+          }
+
+          guard pairs.count >= 20 else { continue }
+          var minX = Float.greatestFiniteMagnitude
+          var maxX = -Float.greatestFiniteMagnitude
+          for pr in pairs {
+            if pr.obsInvZ < minX { minX = pr.obsInvZ }
+            if pr.obsInvZ > maxX { maxX = pr.obsInvZ }
+          }
+          let blend: Float = isAligned[k] ? 0.55 : 0.70
+
+          if (maxX - minX) > 0.08 {
+            var s: Double = 1.0
+            var t: Double = 0.0
+            var w = [Double](repeating: 1.0, count: pairs.count)
+            let delta = 0.05
+            for _ in 0..<2 {
+              var sw: Double = 0, sx: Double = 0, sy: Double = 0
+              for idx in 0..<pairs.count {
+                let wi = w[idx]
+                sw += wi
+                sx += wi * Double(pairs[idx].obsInvZ)
+                sy += wi * Double(pairs[idx].tgtInvZ)
+              }
+              guard sw > 1e-6 else { break }
+              let mx = sx / sw
+              let my = sy / sw
+              var num: Double = 0, den: Double = 0
+              for idx in 0..<pairs.count {
+                let wi = w[idx]
+                let dx = Double(pairs[idx].obsInvZ) - mx
+                let dy = Double(pairs[idx].tgtInvZ) - my
+                num += wi * dx * dy
+                den += wi * dx * dx
+              }
+              if den > 1e-6 {
+                s = num / den
+                t = my - s * mx
+              }
+              for idx in 0..<pairs.count {
+                let r = abs(Double(pairs[idx].tgtInvZ) - (s * Double(pairs[idx].obsInvZ) + t))
+                w[idx] = r <= delta ? 1.0 : (delta / r)
+              }
+            }
+            let dampedS = Float(1.0) + (Float(s) - Float(1.0)) * blend
+            let dampedT = Float(t) * blend
+            let clampedS = max(Float(0.91), min(Float(1.10), dampedS))
+            let clampedT = max(Float(-0.035), min(Float(0.035), dampedT))
+            let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: clampedS, t: clampedT)
+            alignedPoints[k] = res.points
+            alignedDepths[k] = res.depths
+          } else {
+            var ratios = pairs.map { $0.tgtInvZ / max(1e-4, $0.obsInvZ) }
+            ratios.sort()
+            let medS = ratios[ratios.count / 2]
+            let dampedS = Float(1.0) + (medS - Float(1.0)) * blend
+            let clampedS = max(Float(0.91), min(Float(1.10), dampedS))
+            let res = applyAffineDepthTransform(kf, points: pts, depths: dps, s: clampedS, t: 0.0)
+            alignedPoints[k] = res.points
+            alignedDepths[k] = res.depths
+          }
         }
       }
     }
@@ -979,19 +1218,7 @@ final class ScanMeshBuilder {
       maxWallY: maxWallY
     )
 
-    // Step 1: Primary — 100% watertight, crisp photo-baked architectural room
-    if let bakedResult = ArchitecturalPhotoBaker.buildAndSave(
-      alignedInputs: alignedInputs,
-      polygon: polygon,
-      floorY: floorY,
-      ceilingHeight: ceilingHeight,
-      minX: minX,
-      minZ: minZ
-    ) {
-      return bakedResult
-    }
-
-    // Step 2: Fallback — Unified Volumetric TSDF Fusion + Surface Nets
+    // Step 1: Primary — Unified Volumetric TSDF Fusion + Surface Nets (true 3D geometry)
     if let fusedMesh = TSDFSurfaceReconstructor.reconstruct(
       inputs: alignedInputs,
       polygon: polygon,
@@ -1238,10 +1465,10 @@ final class ScanMeshBuilder {
           fyGrid: prC.fyGrid
         )
 
-        if inBoundsStrict && cosView >= 0.12, let zKf = zKfOpt {
-          let occTol = max(0.28, 0.18 * prC.zCam)
+        if inBoundsStrict && cosView >= 0.22, let zKf = zKfOpt {
+          let occTol = max(Float(0.20), Float(0.12) * prC.zCam)
           if abs(prC.zCam - zKf) <= occTol {
-            let score = (cosView * centerFactor) / (max(0.5, prC.zCam) * calPen)
+            let score = (cosView * cosView * centerFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
             strictCands.append(CandScore(kfIdx: k, score: score))
             continue
           }
@@ -1252,14 +1479,14 @@ final class ScanMeshBuilder {
           pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02 &&
           pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02 &&
           pr2.u >= -0.02 && pr2.u <= 1.02 && pr2.v >= -0.02 && pr2.v <= 1.02
-        if inBoundsRelaxed {
+        if cosView >= -0.02 && inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
-            occOk = abs(prC.zCam - zKf) <= max(0.65, 0.35 * prC.zCam)
+            occOk = abs(prC.zCam - zKf) <= max(Float(0.45), Float(0.25) * prC.zCam)
           }
           if occOk {
-            let adjCos = max(0.05, cosView + 0.10)
-            let score = (adjCos * centerFactor) / (max(0.5, prC.zCam) * calPen)
+            let adjCos = max(Float(0.05), cosView + Float(0.05))
+            let score = (pow(adjCos, Float(1.5)) * centerFactor) / (max(Float(0.5), prC.zCam) * calPen)
             if score > relaxedBestScore {
               relaxedBestScore = score
               relaxedBestKf = k
@@ -1270,8 +1497,8 @@ final class ScanMeshBuilder {
 
       if !strictCands.isEmpty {
         strictCands.sort { $0.score > $1.score }
-        if strictCands.count > 3 {
-          strictCands = Array(strictCands.prefix(3))
+        if strictCands.count > 4 {
+          strictCands = Array(strictCands.prefix(4))
         }
         topCandidates[t] = strictCands
         assignedKf[t] = strictCands[0].kfIdx
@@ -1344,7 +1571,7 @@ final class ScanMeshBuilder {
     }
 
     // Propagate neighbor keyframe to any remaining unassigned triangles
-    for _ in 0..<2 {
+    for _ in 0..<5 {
       var filled = assignedKf
       for t in 0..<triCount where assignedKf[t] < 0 {
         let base = t * 3
@@ -1355,9 +1582,12 @@ final class ScanMeshBuilder {
           let nbKf = assignedKf[nb]
           guard nbKf >= 0 else { continue }
           let kf = alignedInputs[nbKf].kf
-          if Self.projectWorldPoint(p0, into: kf) != nil &&
-             Self.projectWorldPoint(p1, into: kf) != nil &&
-             Self.projectWorldPoint(p2, into: kf) != nil {
+          if let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
+             let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
+             let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
+             pr0.u >= -0.04 && pr0.u <= 1.04 && pr0.v >= -0.04 && pr0.v <= 1.04,
+             pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04,
+             pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04 {
             filled[t] = nbKf
             break
           }
@@ -1463,30 +1693,37 @@ final class ScanMeshBuilder {
       }
     }
 
-    // 5. Group triangles per keyframe & pack into SCM1 chunks (with UV projection)
+    // 5. Group triangles per keyframe & pack into SCM1 chunks (zero dropped triangles)
     var trisByKf = [[Int]](repeating: [], count: kCount)
+    var fallbackTris: [Int] = []
     for t in 0..<triCount {
       let k = assignedKf[t]
       if k >= 0 && k < kCount {
         trisByKf[k].append(t)
+      } else {
+        fallbackTris.append(t)
       }
     }
 
     struct PackedFusedChunk {
       let kfIdx: Int
-      let kf: CapturedDepthKeyframe
+      let jpegData: Data
+      let texWidth: Int
+      let texHeight: Int
+      let colorGain: SIMD3<Float>
       let floats: [Float]
       let indices: [UInt16]
       let vertexCount: Int
     }
 
     var packedChunks: [PackedFusedChunk] = []
-    packedChunks.reserveCapacity(kCount)
+    packedChunks.reserveCapacity(kCount + 2)
 
     for k in 0..<kCount {
       let triList = trisByKf[k]
       guard !triList.isEmpty else { continue }
       let kf = alignedInputs[k].kf
+      let gain = keyframeColorGains[k]
 
       var remap = [Int](repeating: -1, count: vCount)
       var chunkFloats: [Float] = []
@@ -1501,7 +1738,10 @@ final class ScanMeshBuilder {
           }
           packedChunks.append(PackedFusedChunk(
             kfIdx: k,
-            kf: kf,
+            jpegData: kf.jpegData,
+            texWidth: kf.texWidth,
+            texHeight: kf.texHeight,
+            colorGain: gain,
             floats: chunkFloats,
             indices: chunkIndices,
             vertexCount: nextVert
@@ -1532,7 +1772,7 @@ final class ScanMeshBuilder {
           var mapped = remap[origV]
           if mapped < 0 {
             let p = fusedMesh.vertices[origV]
-            guard let proj = Self.projectWorldPoint(p, into: kf) else {
+            guard let proj = Self.projectWorldPointAllowEdge(p, into: kf) else {
               validTri = false
               break
             }
@@ -1559,10 +1799,69 @@ final class ScanMeshBuilder {
           chunkIndices.append(localIdx[0])
           chunkIndices.append(localIdx[1])
           chunkIndices.append(localIdx[2])
+        } else {
+          fallbackTris.append(t)
         }
       }
 
       flushChunk()
+    }
+
+    if !fallbackTris.isEmpty, let colorCubeJPEG = Self.makeColorCubeAtlasJPEG() {
+      var chunkFloats: [Float] = []
+      var chunkIndices: [UInt16] = []
+      var nextVert = 0
+
+      func flushFallbackChunk() {
+        let triAligned = (chunkIndices.count / 3) * 3
+        if triAligned >= 3 && nextVert >= 3 {
+          if triAligned < chunkIndices.count {
+            chunkIndices.removeLast(chunkIndices.count - triAligned)
+          }
+          packedChunks.append(PackedFusedChunk(
+            kfIdx: -1,
+            jpegData: colorCubeJPEG,
+            texWidth: 256,
+            texHeight: 256,
+            colorGain: SIMD3<Float>(1.0, 1.0, 1.0),
+            floats: chunkFloats,
+            indices: chunkIndices,
+            vertexCount: nextVert
+          ))
+        }
+        chunkFloats = []
+        chunkIndices = []
+        nextVert = 0
+      }
+
+      for t in fallbackTris {
+        if nextVert + 3 >= 65500 {
+          flushFallbackChunk()
+        }
+        let base = t * 3
+        let i0 = fusedMesh.indices[base]
+        let i1 = fusedMesh.indices[base + 1]
+        let i2 = fusedMesh.indices[base + 2]
+        let avgCol = (fusedMesh.colors[i0] + fusedMesh.colors[i1] + fusedMesh.colors[i2]) * (1.0 / 3.0)
+        let (uTile, vTile) = Self.colorCubeUV(for: avgCol)
+
+        for origV in [i0, i1, i2] {
+          let p = fusedMesh.vertices[origV]
+          let vIdx = nextVert
+          nextVert += 1
+          chunkFloats.append(p.x - minX)
+          chunkFloats.append(max(-0.05, p.y - floorY))
+          chunkFloats.append(p.z - minZ)
+          chunkFloats.append(uTile)
+          chunkFloats.append(vTile)
+          chunkFloats.append(smoothedMask[origV])
+          chunkFloats.append(Float(vertWallIdx[origV]))
+          chunkFloats.append(vertLuma[origV])
+          chunkIndices.append(UInt16(vIdx))
+        }
+      }
+
+      flushFallbackChunk()
     }
 
     guard !packedChunks.isEmpty else { return nil }
@@ -1625,9 +1924,10 @@ final class ScanMeshBuilder {
       if let existingURL = writtenTexByKf[pc.kfIdx] {
         texURL = existingURL
       } else {
-        let newURL = scanDir.appendingPathComponent("kf_\(pc.kfIdx).jpg")
+        let filename = pc.kfIdx >= 0 ? "kf_\(pc.kfIdx).jpg" : "hole_fill.jpg"
+        let newURL = scanDir.appendingPathComponent(filename)
         do {
-          try pc.kf.jpegData.write(to: newURL, options: .atomic)
+          try pc.jpegData.write(to: newURL, options: .atomic)
         } catch {
           return nil
         }
@@ -1635,12 +1935,12 @@ final class ScanMeshBuilder {
         texURL = newURL
       }
 
-      let gain = keyframeColorGains[pc.kfIdx]
+      let gain = pc.colorGain
       kfManifests.append([
         "id": "kf-\(outIdx)",
         "textureUri": texURL.absoluteString,
-        "width": pc.kf.texWidth,
-        "height": pc.kf.texHeight,
+        "width": pc.texWidth,
+        "height": pc.texHeight,
         "vertexOffset": vertOffset,
         "vertexCount": pc.vertexCount,
         "indexOffset": indexOffset,

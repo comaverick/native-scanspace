@@ -628,9 +628,10 @@ final class NeuralDepthEstimator {
 
       if let texJPEG = encodedJPEG {
         let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
-        let gridCols = isPortrait ? 64 : 84
-        let gridRows = isPortrait ? 84 : 64
+        let gridCols = isPortrait ? 96 : 128
+        let gridRows = isPortrait ? 128 : 96
         let totalGrid = gridCols * gridRows
+        let kfStep: Float = 3.0
 
         var worldPoints = [SIMD3<Float>](repeating: .zero, count: totalGrid)
         var worldNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: totalGrid)
@@ -661,10 +662,10 @@ final class NeuralDepthEstimator {
             }
 
             var normal = simd_normalize(camPos - cRes.world)
-            if let lRes = unprojectModelPoint(mx: mx - step, my: my),
-               let rRes = unprojectModelPoint(mx: mx + step, my: my),
-               let uRes = unprojectModelPoint(mx: mx, my: my - step),
-               let dRes = unprojectModelPoint(mx: mx, my: my + step) {
+            if let lRes = unprojectModelPoint(mx: mx - kfStep, my: my),
+               let rRes = unprojectModelPoint(mx: mx + kfStep, my: my),
+               let uRes = unprojectModelPoint(mx: mx, my: my - kfStep),
+               let dRes = unprojectModelPoint(mx: mx, my: my + kfStep) {
               let tangentX = rRes.world - lRes.world
               let tangentY = dRes.world - uRes.world
               let crossN = simd_cross(tangentX, tangentY)

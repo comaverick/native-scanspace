@@ -257,7 +257,11 @@ final class ScanMeshBuilder {
           validMask[idx] = false
           continue
         }
-        let thresh = 0.11 * z
+        if Float(r) / Float(max(1, rows)) >= 0.88 && z < 0.75 {
+          validMask[idx] = false
+          continue
+        }
+        let thresh = 0.14 * z
         var hasJump = false
         for (dr, dc) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
           let nr = r + dr
@@ -1400,16 +1404,45 @@ final class ScanMeshBuilder {
       smoothedMask = nextMask
     }
 
-    // 3. Projective multi-view texture selection + top-3 candidates per triangle
+    // 3. Projective multi-view texture selection + exposure quality weighting
     struct CandScore {
       let kfIdx: Int
       let score: Float
     }
     var topCandidates = [[CandScore]](repeating: [], count: triCount)
     var assignedKf = [Int](repeating: -1, count: triCount)
+    var anyFallbackKf = [Int](repeating: -1, count: triCount)
     var faceNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: triCount)
 
     let kCount = alignedInputs.count
+    var kfExposureWeight = [Float](repeating: 1.0, count: kCount)
+    for k in 0..<kCount {
+      let rgbGrid = alignedInputs[k].kf.rgbGrid
+      guard !rgbGrid.isEmpty else { continue }
+      var lumaSum: Float = 0
+      var blownCount = 0
+      var sampleCount = 0
+      var idx = 0
+      while idx < rgbGrid.count {
+        let l = Self.luma(rgbGrid[idx])
+        lumaSum += l
+        if l > 0.94 { blownCount += 1 }
+        sampleCount += 1
+        idx += 4
+      }
+      guard sampleCount > 0 else { continue }
+      let meanLuma = lumaSum / Float(sampleCount)
+      let blownFrac = Float(blownCount) / Float(sampleCount)
+      var eq: Float = 1.0
+      if meanLuma < 0.24 {
+        eq *= max(Float(0.55), meanLuma / Float(0.24))
+      }
+      if blownFrac > 0.12 {
+        eq *= max(Float(0.60), Float(1.0) - (blownFrac - Float(0.12)) * Float(1.6))
+      }
+      kfExposureWeight[k] = eq
+    }
+
     for t in 0..<triCount {
       let base = t * 3
       let i0 = fusedMesh.indices[base]
@@ -1426,8 +1459,9 @@ final class ScanMeshBuilder {
       faceNormals[t] = faceNormal
 
       var strictCands: [CandScore] = []
-      var relaxedBestKf = -1
-      var relaxedBestScore: Float = -Float.greatestFiniteMagnitude
+      var relaxedCands: [CandScore] = []
+      var anyBestKf = -1
+      var anyBestScore: Float = -Float.greatestFiniteMagnitude
 
       for k in 0..<kCount {
         let input = alignedInputs[k]
@@ -1436,13 +1470,31 @@ final class ScanMeshBuilder {
         let toCamLen = simd_length(toCamRaw)
         guard toCamLen > 1e-4 else { continue }
         let cosView = simd_dot(faceNormal, toCamRaw / toCamLen)
-        guard cosView >= -0.05 else { continue }
+        guard cosView >= -0.15 else { continue }
 
-        guard let pr0 = Self.projectWorldPoint(p0, into: kf),
-              let pr1 = Self.projectWorldPoint(p1, into: kf),
-              let pr2 = Self.projectWorldPoint(p2, into: kf),
-              let prC = Self.projectWorldPoint(c, into: kf) else {
+        guard let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
+              let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
+              let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
+              let prC = Self.projectWorldPointAllowEdge(c, into: kf) else {
           continue
+        }
+
+        let inBoundsAny =
+          prC.u >= 0.0 && prC.u <= 1.0 && prC.v >= 0.0 && prC.v <= 1.0 &&
+          pr0.u >= -0.08 && pr0.u <= 1.08 && pr0.v >= -0.08 && pr0.v <= 1.08 &&
+          pr1.u >= -0.08 && pr1.u <= 1.08 && pr1.v >= -0.08 && pr1.v <= 1.08 &&
+          pr2.u >= -0.08 && pr2.u <= 1.08 && pr2.v >= -0.08 && pr2.v <= 1.08
+        guard inBoundsAny else { continue }
+
+        let expW = kfExposureWeight[k]
+        let centerDist = max(abs(prC.u - 0.5), abs(prC.v - 0.5)) * 2.0
+        let centerFactor = max(Float(0.35), Float(1.0) - Float(0.45) * centerDist)
+        let calPen = Float(1.0) + kf.medianRelError * Float(3.0)
+
+        let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW) / max(Float(0.5), prC.zCam)
+        if anyScore > anyBestScore {
+          anyBestScore = anyScore
+          anyBestKf = k
         }
 
         let inBoundsStrict =
@@ -1453,10 +1505,6 @@ final class ScanMeshBuilder {
           pr1.zCam >= 0.35 && pr1.zCam <= 5.4 &&
           pr2.zCam >= 0.35 && pr2.zCam <= 5.4
 
-        let centerDist = max(abs(prC.u - 0.5), abs(prC.v - 0.5)) * 2.0
-        let centerFactor = max(0.35, 1.0 - 0.45 * centerDist)
-        let calPen = 1.0 + kf.medianRelError * 3.0
-
         let zKfOpt = Self.sampleAlignedDepth(
           kf: kf,
           depths: input.depths,
@@ -1465,36 +1513,48 @@ final class ScanMeshBuilder {
           fyGrid: prC.fyGrid
         )
 
-        if inBoundsStrict && cosView >= 0.22, let zKf = zKfOpt {
-          let occTol = max(Float(0.20), Float(0.12) * prC.zCam)
-          if abs(prC.zCam - zKf) <= occTol {
-            let score = (cosView * cosView * centerFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
-            strictCands.append(CandScore(kfIdx: k, score: score))
-            continue
+        if inBoundsStrict && cosView >= 0.15 {
+          if let zKf = zKfOpt {
+            let occTol = max(Float(0.24), Float(0.15) * prC.zCam)
+            if abs(prC.zCam - zKf) <= occTol {
+              let score = (pow(cosView, Float(1.8)) * centerFactor * expW) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
+              strictCands.append(CandScore(kfIdx: k, score: score))
+              continue
+            }
+          } else if cosView >= 0.20, kf.gridCols > 0, kf.gridRows > 0, !input.depths.isEmpty {
+            let nc = max(0, min(kf.gridCols - 1, Int(round(prC.fxGrid))))
+            let nr = max(0, min(kf.gridRows - 1, Int(round(prC.fyGrid))))
+            let rawZ = input.depths[nr * kf.gridCols + nc]
+            if rawZ >= 0.40 && rawZ <= 5.2 && abs(prC.zCam - rawZ) <= max(Float(0.32), Float(0.20) * prC.zCam) {
+              let score = (Float(0.65) * pow(cosView, Float(1.8)) * centerFactor * expW) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
+              strictCands.append(CandScore(kfIdx: k, score: score))
+              continue
+            }
           }
         }
 
         // Relaxed fallback candidate
         let inBoundsRelaxed =
-          pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02 &&
-          pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02 &&
-          pr2.u >= -0.02 && pr2.u <= 1.02 && pr2.v >= -0.02 && pr2.v <= 1.02
-        if cosView >= -0.02 && inBoundsRelaxed {
+          pr0.u >= -0.03 && pr0.u <= 1.03 && pr0.v >= -0.03 && pr0.v <= 1.03 &&
+          pr1.u >= -0.03 && pr1.u <= 1.03 && pr1.v >= -0.03 && pr1.v <= 1.03 &&
+          pr2.u >= -0.03 && pr2.u <= 1.03 && pr2.v >= -0.03 && pr2.v <= 1.03 &&
+          pr0.zCam >= 0.25 && pr0.zCam <= 6.2 &&
+          pr1.zCam >= 0.25 && pr1.zCam <= 6.2 &&
+          pr2.zCam >= 0.25 && pr2.zCam <= 6.2
+        if cosView >= -0.08 && inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
-            occOk = abs(prC.zCam - zKf) <= max(Float(0.45), Float(0.25) * prC.zCam)
+            occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam)
           }
           if occOk {
-            let adjCos = max(Float(0.05), cosView + Float(0.05))
-            let score = (pow(adjCos, Float(1.5)) * centerFactor) / (max(Float(0.5), prC.zCam) * calPen)
-            if score > relaxedBestScore {
-              relaxedBestScore = score
-              relaxedBestKf = k
-            }
+            let adjCos = max(Float(0.05), cosView + Float(0.10))
+            let score = (pow(adjCos, Float(1.4)) * centerFactor * expW) / (max(Float(0.5), prC.zCam) * calPen)
+            relaxedCands.append(CandScore(kfIdx: k, score: score))
           }
         }
       }
 
+      anyFallbackKf[t] = anyBestKf
       if !strictCands.isEmpty {
         strictCands.sort { $0.score > $1.score }
         if strictCands.count > 4 {
@@ -1502,14 +1562,17 @@ final class ScanMeshBuilder {
         }
         topCandidates[t] = strictCands
         assignedKf[t] = strictCands[0].kfIdx
-      } else if relaxedBestKf >= 0 {
-        let fallback = [CandScore(kfIdx: relaxedBestKf, score: relaxedBestScore)]
-        topCandidates[t] = fallback
-        assignedKf[t] = relaxedBestKf
+      } else if !relaxedCands.isEmpty {
+        relaxedCands.sort { $0.score > $1.score }
+        if relaxedCands.count > 3 {
+          relaxedCands = Array(relaxedCands.prefix(3))
+        }
+        topCandidates[t] = relaxedCands
+        assignedKf[t] = relaxedCands[0].kfIdx
       }
     }
 
-    // 4. Edge-based triangle adjacency & 2-pass spatial texture label smoothing
+    // 4. Edge-based triangle adjacency & 12-pass planar MRF texture label smoothing
     var edgeToTris: [UInt64: (Int, Int)] = [:]
     edgeToTris.reserveCapacity(triCount * 2)
     var triNeighbors = [[Int]](repeating: [], count: triCount)
@@ -1539,7 +1602,7 @@ final class ScanMeshBuilder {
       }
     }
 
-    for _ in 0..<5 {
+    for _ in 0..<12 {
       var nextAssigned = assignedKf
       for t in 0..<triCount {
         let cur = assignedKf[t]
@@ -1551,14 +1614,14 @@ final class ScanMeshBuilder {
         for nb in triNeighbors[t] {
           let nbKf = assignedKf[nb]
           if nbKf >= 0 {
-            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.92 ? 2 : 1
+            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.90 ? 3 : 1
             votes[nbKf, default: 0] += flatW
           }
         }
         let curVotes = votes[cur] ?? 0
         var chosen = cur
         var chosenVotes = curVotes
-        for cand in cands where cand.score >= bestScore * 0.48 {
+        for cand in cands where cand.score >= bestScore * 0.35 {
           let v = votes[cand.kfIdx] ?? 0
           if v > chosenVotes && (v >= 3 || (curVotes == 0 && v >= 1)) {
             chosen = cand.kfIdx
@@ -1570,9 +1633,10 @@ final class ScanMeshBuilder {
       assignedKf = nextAssigned
     }
 
-    // Propagate neighbor keyframe to any remaining unassigned triangles
-    for _ in 0..<5 {
+    // Connected neighbor keyframe propagation across up to 24 passes (stopping early)
+    for _ in 0..<24 {
       var filled = assignedKf
+      var changed = false
       for t in 0..<triCount where assignedKf[t] < 0 {
         let base = t * 3
         let p0 = fusedMesh.vertices[fusedMesh.indices[base]]
@@ -1589,11 +1653,52 @@ final class ScanMeshBuilder {
              pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04,
              pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04 {
             filled[t] = nbKf
+            changed = true
             break
           }
         }
       }
       assignedKf = filled
+      if !changed { break }
+    }
+
+    // Any-frustum fallback ONLY after connected propagation, keeping hole_fill strictly for true blind spots
+    for t in 0..<triCount where assignedKf[t] < 0 {
+      if anyFallbackKf[t] >= 0 {
+        assignedKf[t] = anyFallbackKf[t]
+      }
+    }
+
+    // Quick 4-pass MRF cleanup after propagation so borders stay cohesive
+    for _ in 0..<4 {
+      var nextAssigned = assignedKf
+      for t in 0..<triCount {
+        let cur = assignedKf[t]
+        let cands = topCandidates[t]
+        guard cur >= 0, !cands.isEmpty else { continue }
+        let bestScore = cands[0].score
+        let fnT = faceNormals[t]
+        var votes: [Int: Int] = [:]
+        for nb in triNeighbors[t] {
+          let nbKf = assignedKf[nb]
+          if nbKf >= 0 {
+            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.90 ? 3 : 1
+            votes[nbKf, default: 0] += flatW
+          }
+        }
+        let curVotes = votes[cur] ?? 0
+        var chosen = cur
+        var chosenVotes = curVotes
+        for cand in cands where cand.score >= bestScore * 0.35 {
+          let v = votes[cand.kfIdx] ?? 0
+          if v > chosenVotes && (v >= 3 || (curVotes == 0 && v >= 1)) {
+            chosen = cand.kfIdx
+            chosenVotes = v
+          }
+        }
+        nextAssigned[t] = chosen
+      }
+      assignedKf = nextAssigned
     }
 
     // Global per-keyframe RGB exposure & white-balance equalization across shared texture seams
@@ -1604,7 +1709,7 @@ final class ScanMeshBuilder {
       let rgb1: SIMD3<Float>
     }
     var seamPairs: [SeamColorPair] = []
-    seamPairs.reserveCapacity(1024)
+    seamPairs.reserveCapacity(2048)
 
     for (ek, pair) in edgeToTris where pair.1 >= 0 {
       let k0 = assignedKf[pair.0]
@@ -1616,21 +1721,21 @@ final class ScanMeshBuilder {
       let pMid = (fusedMesh.vertices[vA] + fusedMesh.vertices[vB]) * 0.5
       let kf0 = alignedInputs[k0].kf
       let kf1 = alignedInputs[k1].kf
-      guard let pr0 = Self.projectWorldPoint(pMid, into: kf0),
-            let pr1 = Self.projectWorldPoint(pMid, into: kf1),
+      guard let pr0 = Self.projectWorldPointAllowEdge(pMid, into: kf0),
+            let pr1 = Self.projectWorldPointAllowEdge(pMid, into: kf1),
             let rgb0 = Self.sampleKeyframeRGB(kf: kf0, fxGrid: pr0.fxGrid, fyGrid: pr0.fyGrid),
             let rgb1 = Self.sampleKeyframeRGB(kf: kf1, fxGrid: pr1.fxGrid, fyGrid: pr1.fyGrid) else {
         continue
       }
       let l0 = Self.luma(rgb0)
       let l1 = Self.luma(rgb1)
-      guard l0 >= 0.06 && l0 <= 0.94 && l1 >= 0.06 && l1 <= 0.94 &&
-            min(rgb0.x, min(rgb0.y, rgb0.z)) >= 0.04 &&
-            min(rgb1.x, min(rgb1.y, rgb1.z)) >= 0.04 else {
+      guard l0 >= 0.04 && l0 <= 0.96 && l1 >= 0.04 && l1 <= 0.96 &&
+            min(rgb0.x, min(rgb0.y, rgb0.z)) >= 0.03 &&
+            min(rgb1.x, min(rgb1.y, rgb1.z)) >= 0.03 else {
         continue
       }
       seamPairs.append(SeamColorPair(k0: k0, k1: k1, rgb0: rgb0, rgb1: rgb1))
-      if seamPairs.count >= 6000 { break }
+      if seamPairs.count >= 10000 { break }
     }
 
     var keyframeColorGains = [SIMD3<Float>](repeating: SIMD3<Float>(1.0, 1.0, 1.0), count: kCount)
@@ -1640,8 +1745,8 @@ final class ScanMeshBuilder {
         activeKfs.insert(sp.k0)
         activeKfs.insert(sp.k1)
       }
-      let reg: Float = 0.5
-      for _ in 0..<20 {
+      let reg: Float = 0.25
+      for _ in 0..<32 {
         var num = [SIMD3<Float>](repeating: SIMD3<Float>(reg, reg, reg), count: kCount)
         var den = [SIMD3<Float>](repeating: SIMD3<Float>(reg, reg, reg), count: kCount)
         for sp in seamPairs {
@@ -1666,9 +1771,9 @@ final class ScanMeshBuilder {
           )
           let damped = keyframeColorGains[k] * 0.4 + target * 0.6
           let clamped = SIMD3<Float>(
-            max(0.76, min(1.32, damped.x)),
-            max(0.76, min(1.32, damped.y)),
-            max(0.76, min(1.32, damped.z))
+            max(0.52, min(1.95, damped.x)),
+            max(0.52, min(1.95, damped.y)),
+            max(0.52, min(1.95, damped.z))
           )
           nextGains[k] = clamped
           logSum += SIMD3<Float>(log(clamped.x), log(clamped.y), log(clamped.z))
@@ -1683,9 +1788,9 @@ final class ScanMeshBuilder {
           for k in activeKfs {
             let normG = nextGains[k] * meanInv
             nextGains[k] = SIMD3<Float>(
-              max(0.76, min(1.32, normG.x)),
-              max(0.76, min(1.32, normG.y)),
-              max(0.76, min(1.32, normG.z))
+              max(0.52, min(1.95, normG.x)),
+              max(0.52, min(1.95, normG.y)),
+              max(0.52, min(1.95, normG.z))
             )
           }
         }

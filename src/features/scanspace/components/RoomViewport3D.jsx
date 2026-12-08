@@ -398,6 +398,7 @@ export function RoomViewport3D({
     colors,
     isDark
   } = useShopTheme();
+  const hudGlassTint = isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)';
   const [size, setSize] = useState({
     width: 340,
     height: 284
@@ -1430,7 +1431,7 @@ export function RoomViewport3D({
       <View style={[styles.topOverlay, {
       top: topOffset
     }]}>
-        <GlassSurface style={styles.modePill}>
+        <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
           {[['orbit', 'Dollhouse'], ['top', 'Top down'], ['first', 'Walk']].map(([id, label]) => {
           const active = mode === id;
           return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
@@ -1445,7 +1446,7 @@ export function RoomViewport3D({
         })}
         </GlassSurface>
 
-        <GlassSurface style={styles.topRightPill}>
+        <GlassSurface tintColor={hudGlassTint} style={styles.topRightPill}>
           {mode !== 'first' && <>
               <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
                 <Ionicons name="add" size={17} color={colors.ink} />
@@ -1466,7 +1467,7 @@ export function RoomViewport3D({
         bottom: bottomOffset + 50
       }]}>
             <View style={styles.joyHitBox} hitSlop={10} {...joyTouchHandlers}>
-              <GlassSurface style={styles.joyCircle}>
+              <GlassSurface tintColor={hudGlassTint} style={styles.joyCircle}>
                 <View style={[styles.joyKnob, {
               transform: [{
                 translateX: joyKnob.x
@@ -1479,7 +1480,7 @@ export function RoomViewport3D({
             <Text style={styles.joyLabel}>Move</Text>
           </View>
 
-          <GlassSurface style={[styles.elevPill, {
+          <GlassSurface tintColor={hudGlassTint} style={[styles.elevPill, {
         bottom: bottomOffset + 52
       }]}>
             <Pressable onPressIn={() => {
@@ -1512,7 +1513,7 @@ export function RoomViewport3D({
       {!controlsHidden && <View style={[styles.bottomOverlay, {
       bottom: bottomOffset
     }]}>
-          <GlassSurface interactive style={styles.actionGroupPill}>
+          <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
             <Pressable onPress={onToggleBefore} style={[styles.actionSegBtn, before && {
           backgroundColor: colors.ink
         }]}>
@@ -1539,7 +1540,7 @@ export function RoomViewport3D({
               </Pressable>}
           </GlassSurface>
 
-          <GlassSurface style={styles.hintPill}>
+          <GlassSurface tintColor={hudGlassTint} style={styles.hintPill}>
             <Text style={[styles.hintText, {
           color: colors.muted
         }]} numberOfLines={1}>

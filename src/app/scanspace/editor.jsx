@@ -20,8 +20,10 @@ import { computeReservedStockMap, useReservationsStore } from '@/store/reservati
 export default function RoomEditorScreen() {
   const insets = useSafeAreaInsets();
   const {
-    colors
+    colors,
+    isDark
   } = useShopTheme();
+  const hudGlassTint = isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)';
   const room = useScanSpaceStore(s => s.room);
   const original = useScanSpaceStore(s => s.original);
   const history = useScanSpaceStore(s => s.history);
@@ -226,13 +228,13 @@ export default function RoomEditorScreen() {
         <View style={[styles.floatingHeader, {
         top: safeTop
       }]}>
-          <GlassSurface interactive style={styles.floatingBackPill}>
+          <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingBackPill}>
             <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={styles.fillCenterBtn}>
               <Ionicons name="arrow-back" size={19} color={colors.ink} />
             </Pressable>
           </GlassSurface>
 
-          <GlassSurface style={styles.floatingTitlePill}>
+          <GlassSurface tintColor={hudGlassTint} style={styles.floatingTitlePill}>
             <Text style={[styles.roomTitle, {
             color: colors.ink
           }]} numberOfLines={1}>
@@ -245,7 +247,7 @@ export default function RoomEditorScreen() {
             </Text>
           </GlassSurface>
 
-          <GlassSurface style={styles.floatingActionsPill}>
+          <GlassSurface tintColor={hudGlassTint} style={styles.floatingActionsPill}>
             <Pressable disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
             opacity: history.length ? 1 : 0.4
           }]}>
@@ -1077,7 +1079,7 @@ export default function RoomEditorScreen() {
         <View style={[styles.floatingNavWrap, {
         bottom: safeBottom
       }]}>
-          <GlassSurface interactive style={styles.floatingNavBar}>
+          <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingNavBar}>
             {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
             const active = sheetOpen && tab === id;
             const tint = active ? colors.accent : colors.ink;

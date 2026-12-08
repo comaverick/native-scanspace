@@ -26,12 +26,12 @@ private struct TSDFWallSegment2D {
 }
 
 final class TSDFSurfaceReconstructor {
-  private static let voxelSize: Float = 0.045
-  private static let truncPos: Float = 0.15
-  private static let truncNeg: Float = 0.13
+  private static let voxelSize: Float = 0.05
+  private static let truncPos: Float = 0.19
+  private static let truncNeg: Float = 0.16
   private static let blockDim: Int32 = 8
   private static let blockVoxels: Int = 512
-  private static let maxBlocks: Int = 7500
+  private static let maxBlocks: Int = 8500
 
   private static func signedArea2D(_ poly: [SIMD2<Float>]) -> Float {
     var sum: Float = 0
@@ -293,7 +293,7 @@ final class TSDFSurfaceReconstructor {
     blocks.reserveCapacity(1024)
 
     // Step A: Sparse active block allocation around valid surface observations
-    let rayOffsets: [Float] = [-0.12, -0.06, 0.0, 0.07, 0.14]
+    let rayOffsets: [Float] = [-0.15, -0.075, 0.0, 0.08, 0.16]
     for input in inputs {
       let kf = input.kf
       let count = input.depths.count
@@ -533,10 +533,10 @@ final class TSDFSurfaceReconstructor {
               let oldW = block.weight[vIdx]
               let oldT = block.tsdf[vIdx]
               var effW = baseW
-              if oldW >= 2.2 {
+              if oldW >= 2.8 {
                 let diff = abs(tsdfVal - oldT)
-                if diff > 0.45 {
-                  effW *= max(Float(0.12), min(Float(1.0), Float(0.45) / (diff * diff * 2.2)))
+                if diff > 0.55 {
+                  effW *= max(Float(0.18), min(Float(1.0), Float(0.55) / (diff * diff * 2.0)))
                 }
               }
               let newW = oldW + effW
@@ -892,8 +892,9 @@ final class TSDFSurfaceReconstructor {
             let gy = baseGY + Int32(ly)
             let vyPos = (Float(gy) + 0.5) * vs
             let onFloor = abs(vyPos - floorY) <= 0.055
+            let onCeiling = abs(vyPos - ceilingY) <= 0.075
             let onWallBand = vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08
-            guard onFloor || onWallBand else { continue }
+            guard onFloor || onCeiling || onWallBand else { continue }
 
             for lx in 0..<8 {
               let gx = baseGX + Int32(lx)
@@ -903,7 +904,7 @@ final class TSDFSurfaceReconstructor {
               let vxPos = (Float(gx) + 0.5) * vs
               let p2 = SIMD2<Float>(vxPos, vzPos)
 
-              if onFloor && pointInsidePolygon2D(p2, polygon: polygon) {
+              if (onFloor || onCeiling) && pointInsidePolygon2D(p2, polygon: polygon) {
                 var hasPosX = false
                 var hasNegX = false
                 var hasPosZ = false
@@ -924,7 +925,8 @@ final class TSDFSurfaceReconstructor {
                 }
                 let opp = (hasPosX && hasNegX) || (hasPosZ && hasNegZ)
                 if (hitCount >= 3 || (hitCount >= 2 && opp)) && opp && sumW > 0 {
-                  let targetTsdf = max(-1.0, min(1.0, (vyPos - floorY) / truncPos))
+                  let targetRaw = onFloor ? (vyPos - floorY) : (ceilingY - vyPos)
+                  let targetTsdf = max(-1.0, min(1.0, targetRaw / truncPos))
                   planarPatches.append(BridgePatch(
                     block: block,
                     idx: vIdx,

@@ -27,11 +27,11 @@ private struct TSDFWallSegment2D {
 
 final class TSDFSurfaceReconstructor {
   private static let voxelSize: Float = 0.05
-  private static let truncPos: Float = 0.19
-  private static let truncNeg: Float = 0.16
+  private static let truncPos: Float = 0.16
+  private static let truncNeg: Float = 0.24
   private static let blockDim: Int32 = 8
   private static let blockVoxels: Int = 512
-  private static let maxBlocks: Int = 8500
+  private static let maxBlocks: Int = 10000
 
   private static func signedArea2D(_ poly: [SIMD2<Float>]) -> Float {
     var sum: Float = 0
@@ -165,7 +165,7 @@ final class TSDFSurfaceReconstructor {
     walls: [TSDFWallSegment2D],
     floorY: Float,
     ceilingY: Float,
-    minTriangles: Int = 24
+    minTriangles: Int = 36
   ) -> [Int] {
     let vertexCount = vertices.count
     let triCount = indices.count / 3
@@ -214,7 +214,7 @@ final class TSDFSurfaceReconstructor {
       }
 
       var shouldKeep = component.count >= minTriangles
-      if shouldKeep && component.count < 120 {
+      if shouldKeep && component.count < 240 {
         var minY = Float.greatestFiniteMagnitude
         var maxY = -Float.greatestFiniteMagnitude
         var minWallDist = Float.greatestFiniteMagnitude
@@ -228,7 +228,7 @@ final class TSDFSurfaceReconstructor {
             if wd < minWallDist { minWallDist = wd }
           }
         }
-        if minY > floorY + 0.28 && maxY < ceilingY - 0.15 && minWallDist > 0.28 {
+        if minY > floorY + 0.25 && maxY < ceilingY - 0.15 && minWallDist > 0.28 {
           shouldKeep = false
         }
       }
@@ -284,7 +284,7 @@ final class TSDFSurfaceReconstructor {
     let maxBoundZ = maxPolyZ + 1.4
     let minBoundY = floorY - 0.18
     let ceilingY = floorY + Float(ceilingHeight)
-    let maxBoundY = ceilingY + 0.35
+    let maxBoundY = ceilingY + 0.85
     let walls = buildWallSegments(from: polygon)
 
     let vs = voxelSize
@@ -293,7 +293,7 @@ final class TSDFSurfaceReconstructor {
     blocks.reserveCapacity(1024)
 
     // Step A: Sparse active block allocation around valid surface observations
-    let rayOffsets: [Float] = [-0.15, -0.075, 0.0, 0.08, 0.16]
+    let rayOffsets: [Float] = [-0.14, -0.07, 0.0, 0.08, 0.16, 0.23]
     for input in inputs {
       let kf = input.kf
       let count = input.depths.count
@@ -713,7 +713,7 @@ final class TSDFSurfaceReconstructor {
         guard vzPos >= minPolyZ - 0.5 && vzPos <= maxPolyZ + 0.5 else { continue }
         for ly in 0..<8 {
           let vyPos = (Float(baseGY + Int32(ly)) + 0.5) * vs
-          guard vyPos >= floorY - 0.12 && vyPos <= ceilingY + 0.28 else { continue }
+          guard vyPos >= floorY - 0.12 && vyPos <= ceilingY + 0.65 else { continue }
           for lx in 0..<8 {
             if blocks.count >= maxBlocks { break }
             let vxPos = (Float(baseGX + Int32(lx)) + 0.5) * vs
@@ -788,7 +788,7 @@ final class TSDFSurfaceReconstructor {
       ((0, 1, -1), (0, -1, 1), 0.707)
     ]
 
-    for pass in 0..<4 {
+    for pass in 0..<5 {
       let minNeighbors = pass == 0 ? 4 : 3
       var bridgePatches: [BridgePatch] = []
       bridgePatches.reserveCapacity(4096)
@@ -1190,7 +1190,7 @@ final class TSDFSurfaceReconstructor {
       walls: walls,
       floorY: floorY,
       ceilingY: ceilingY,
-      minTriangles: 24
+      minTriangles: 36
     )
     guard cleanIndicesRaw.count >= 30 else { return nil }
 

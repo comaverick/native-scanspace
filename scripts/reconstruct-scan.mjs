@@ -1,0 +1,2401 @@
+#!/usr/bin/env node
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseSCR1Bundle } from './pull-scan.mjs';
+
+const MODEL_WIDTH = 518;
+const MODEL_HEIGHT = 392;
+
+// Tuned Interior-Biased TSDF + Higher Ceiling Bound parameters
+const VOXEL_SIZE = 0.05;
+const TRUNC_POS = 0.16;
+const TRUNC_NEG = 0.24;
+const BLOCK_DIM = 8;
+const BLOCK_VOXELS = 512;
+const MAX_BLOCKS = 10000;
+
+function blockKeyInt(bx, by, bz) {
+  return ((bz + 512) * 1048576) + ((by + 512) * 1024) + (bx + 512);
+}
+
+function cellKeyStr(gx, gy, gz) {
+  return `${gx},${gy},${gz}`;
+}
+
+function edgeKeyBig(a, b) {
+  const lo = a < b ? a : b;
+  const hi = a < b ? b : a;
+  return hi * 4294967296 + lo;
+}
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function luma(r, g, b) {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function smoothFalloff(x, fullBelow, zeroAbove) {
+  if (x <= fullBelow) return 1.0;
+  if (x >= zeroAbove) return 0.0;
+  const t = (x - fullBelow) / Math.max(1e-5, zeroAbove - fullBelow);
+  return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+
+function signedArea2D(poly) {
+  let sum = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+function buildWallSegments(polygon) {
+  if (!polygon || polygon.length < 3) return [];
+  const areaSign = signedArea2D(polygon) >= 0 ? 1.0 : -1.0;
+  const walls = [];
+  const limit = Math.min(16, polygon.length);
+  for (let i = 0; i < limit; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    const dx = b[0] - a[0];
+    const dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    if (len <= 1e-4) continue;
+    const dirX = dx / len;
+    const dirZ = dz / len;
+    const inX = areaSign >= 0 ? -dirZ : dirZ;
+    const inZ = areaSign >= 0 ? dirX : -dirX;
+    walls.push({ ax: a[0], az: a[1], bx: b[0], bz: b[1], dirX, dirZ, len, inX, inZ });
+  }
+  return walls;
+}
+
+function pointInsidePolygon2D(px, pz, poly) {
+  if (!poly || poly.length < 3) return true;
+  let inside = false;
+  let j = poly.length - 1;
+  for (let i = 0; i < poly.length; i++) {
+    const ax = poly[i][0], az = poly[i][1];
+    const bx = poly[j][0], bz = poly[j][1];
+    if (((az > pz) !== (bz > pz)) && (px < (bx - ax) * (pz - az) / ((bz - az) + 1e-6) + ax)) {
+      inside = !inside;
+    }
+    j = i;
+  }
+  return inside;
+}
+
+function minWallDistance2D(px, pz, walls) {
+  let best = Number.MAX_VALUE;
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    const rx = px - w.ax;
+    const rz = pz - w.az;
+    const proj = clamp(rx * w.dirX + rz * w.dirZ, 0, w.len);
+    const cx = w.ax + w.dirX * proj;
+    const cz = w.az + w.dirZ * proj;
+    const d = Math.hypot(px - cx, pz - cz);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function sensorToModel(u, v, origW, origH, orientation, fitW, padX) {
+  const h = MODEL_HEIGHT;
+  const w = MODEL_WIDTH;
+  switch (orientation) {
+    case 6: // .right
+      return [padX + (1.0 - v / origH) * fitW, (u / origW) * h];
+    case 8: // .left
+      return [padX + (v / origH) * fitW, (1.0 - u / origW) * h];
+    case 3: // .down
+      return [(1.0 - u / origW) * w, (1.0 - v / origH) * h];
+    default: // .up (1)
+      return [(u / origW) * w, (v / origH) * h];
+  }
+}
+
+function viewPairDistance(posA, fwdA, posB, fwdB) {
+  const dist = Math.hypot(posA[0] - posB[0], posA[1] - posB[1], posA[2] - posB[2]);
+  const dot = clamp(fwdA[0] * fwdB[0] + fwdA[1] * fwdB[1] + fwdA[2] * fwdB[2], -1, 1);
+  return dist + Math.acos(dot) * 1.4;
+}
+
+function projectWorldPoint(px, py, pz, meta, allowEdge = false) {
+  const m = meta.invCameraTransform;
+  const cxCam = m[0] * px + m[4] * py + m[8] * pz + m[12];
+  const cyCam = m[1] * px + m[5] * py + m[9] * pz + m[13];
+  const czCam = m[2] * px + m[6] * py + m[10] * pz + m[14];
+  const zCam = -czCam;
+  if (allowEdge) {
+    if (zCam < 0.15 || zCam > 8.0) return null;
+  } else {
+    if (zCam < 0.30 || zCam > 5.6) return null;
+  }
+
+  const intr = meta.intrinsics;
+  const fx = intr[0];
+  const fy = intr[4];
+  const cx = intr[6];
+  const cy = intr[7];
+  if (fx <= 1 || fy <= 1) return null;
+
+  const su = fx * (cxCam / zCam) + cx;
+  const sv = cy - fy * (cyCam / zCam);
+  if (!allowEdge) {
+    if (su < 2.0 || su > meta.imageWidth - 2.0 || sv < 2.0 || sv > meta.imageHeight - 2.0) {
+      return null;
+    }
+  }
+
+  const [mx, my] = sensorToModel(
+    su,
+    sv,
+    meta.imageWidth,
+    meta.imageHeight,
+    meta.orientation,
+    meta.fitWidth,
+    meta.padX
+  );
+
+  let uCoord, vCoord;
+  if (meta.uvIsUnpadded) {
+    uCoord = (mx - meta.padX) / Math.max(1.0, meta.fitWidth);
+    vCoord = my / MODEL_HEIGHT;
+  } else {
+    uCoord = (mx - meta.cropX0) / Math.max(1.0, meta.texWidth);
+    vCoord = my / Math.max(1.0, meta.texHeight);
+  }
+
+  const xMin = meta.padX + 8.0;
+  const xMax = meta.padX + meta.fitWidth - 8.0;
+  const yMin = 8.0;
+  const yMax = MODEL_HEIGHT - 8.0;
+  const fxGrid = ((mx - xMin) / Math.max(1.0, xMax - xMin)) * meta.gridCols - 0.5;
+  const fyGrid = ((my - yMin) / Math.max(1.0, yMax - yMin)) * meta.gridRows - 0.5;
+
+  return { zCam, mx, my, u: uCoord, v: vCoord, fxGrid, fyGrid };
+}
+
+function sampleAlignedDepth(meta, depths, validMask, fxGrid, fyGrid) {
+  const cols = meta.gridCols;
+  const rows = meta.gridRows;
+  if (fxGrid < -0.49 || fxGrid > cols - 1 + 0.49 || fyGrid < -0.49 || fyGrid > rows - 1 + 0.49) {
+    return null;
+  }
+  const c0 = Math.floor(fxGrid);
+  const r0 = Math.floor(fyGrid);
+  const c1 = c0 + 1;
+  const r1 = r0 + 1;
+  if (c0 >= 0 && r0 >= 0 && c1 < cols && r1 < rows) {
+    const tx = fxGrid - c0;
+    const ty = fyGrid - r0;
+    const i00 = r0 * cols + c0;
+    const i10 = i00 + 1;
+    const i01 = i00 + cols;
+    const i11 = i01 + 1;
+    if (validMask[i00] && validMask[i10] && validMask[i01] && validMask[i11]) {
+      const z00 = depths[i00], z10 = depths[i10], z01 = depths[i01], z11 = depths[i11];
+      if (z00 >= 0.40 && z00 <= 5.2 && z10 >= 0.40 && z10 <= 5.2 &&
+          z01 >= 0.40 && z01 <= 5.2 && z11 >= 0.40 && z11 <= 5.2) {
+        const minZ = Math.min(z00, z10, z01, z11);
+        const maxZ = Math.max(z00, z10, z01, z11);
+        if (maxZ - minZ <= 0.16 * minZ) {
+          const w00 = (1 - tx) * (1 - ty);
+          const w10 = tx * (1 - ty);
+          const w01 = (1 - tx) * ty;
+          const w11 = tx * ty;
+          return z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+        }
+      }
+    }
+  }
+  const nc = clamp(Math.round(fxGrid), 0, cols - 1);
+  const nr = clamp(Math.round(fyGrid), 0, rows - 1);
+  const nIdx = nr * cols + nc;
+  const nz = depths[nIdx];
+  return validMask[nIdx] && nz >= 0.40 && nz <= 5.2 ? nz : null;
+}
+
+function sampleKeyframeRGB(meta, rgbGrid, fxGrid, fyGrid) {
+  const cols = meta.gridCols;
+  const rows = meta.gridRows;
+  if (cols < 2 || rows < 2 || fxGrid < 0 || fxGrid >= cols - 1 || fyGrid < 0 || fyGrid >= rows - 1) {
+    return null;
+  }
+  const c0 = Math.floor(fxGrid);
+  const r0 = Math.floor(fyGrid);
+  const tx = fxGrid - c0;
+  const ty = fyGrid - r0;
+  const i00 = r0 * cols + c0;
+  const i10 = i00 + 1;
+  const i01 = i00 + cols;
+  const i11 = i01 + 1;
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+  return [
+    rgbGrid[i00 * 3] * w00 + rgbGrid[i10 * 3] * w10 + rgbGrid[i01 * 3] * w01 + rgbGrid[i11 * 3] * w11,
+    rgbGrid[i00 * 3 + 1] * w00 + rgbGrid[i10 * 3 + 1] * w10 + rgbGrid[i01 * 3 + 1] * w01 + rgbGrid[i11 * 3 + 1] * w11,
+    rgbGrid[i00 * 3 + 2] * w00 + rgbGrid[i10 * 3 + 2] * w10 + rgbGrid[i01 * 3 + 2] * w01 + rgbGrid[i11 * 3 + 2] * w11
+  ];
+}
+
+function filterKeyframeGrid(kf) {
+  const cols = kf.meta.gridCols;
+  const rows = kf.meta.gridRows;
+  const count = cols * rows;
+  const [camX, camY, camZ] = kf.meta.cameraPos;
+  let curDepths = new Float32Array(kf.depths);
+  let curPoints = new Float32Array(kf.worldPoints);
+
+  for (let pass = 0; pass < 2; pass++) {
+    const nextDepths = new Float32Array(curDepths);
+    const nextPoints = new Float32Array(curPoints);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const z = curDepths[idx];
+        if (z < 0.40 || z > 5.2) continue;
+        const maxDelta = 0.06 * z;
+        const sigma = Math.max(1e-4, 0.03 * z);
+        let accZ = z * 4.0;
+        let wSum = 4.0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const nr = r + dr;
+          if (nr < 0 || nr >= rows) continue;
+          for (let dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const nc = c + dc;
+            if (nc < 0 || nc >= cols) continue;
+            const nz = curDepths[nr * cols + nc];
+            const dz = Math.abs(nz - z);
+            if (nz >= 0.40 && nz <= 5.2 && dz <= maxDelta) {
+              const spatialW = (dr === 0 || dc === 0) ? 2.0 : 1.0;
+              const ratio = dz / sigma;
+              const w = spatialW * Math.exp(-0.5 * ratio * ratio);
+              accZ += nz * w;
+              wSum += w;
+            }
+          }
+        }
+        const smoothZ = accZ / wSum;
+        nextDepths[idx] = smoothZ;
+        const scale = smoothZ / z;
+        const pOff = idx * 3;
+        nextPoints[pOff] = camX + (curPoints[pOff] - camX) * scale;
+        nextPoints[pOff + 1] = camY + (curPoints[pOff + 1] - camY) * scale;
+        nextPoints[pOff + 2] = camZ + (curPoints[pOff + 2] - camZ) * scale;
+      }
+    }
+    curDepths = nextDepths;
+    curPoints = nextPoints;
+  }
+
+  const validMask = new Uint8Array(count);
+  validMask.fill(1);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const idx = r * cols + c;
+      const z = curDepths[idx];
+      if (z < 0.40 || z > 5.2) {
+        validMask[idx] = 0;
+        continue;
+      }
+      if (r / Math.max(1, rows) >= 0.88 && z < 0.75) {
+        validMask[idx] = 0;
+        continue;
+      }
+      const thresh = 0.14 * z;
+      let hasJump = false;
+      for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const nr = r + dr;
+        const nc = c + dc;
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+        const nz = curDepths[nr * cols + nc];
+        if (nz < 0.40 || nz > 5.2 || Math.abs(nz - z) > thresh) {
+          hasJump = true;
+          break;
+        }
+      }
+      if (hasJump) validMask[idx] = 0;
+    }
+  }
+  return { points: curPoints, depths: curDepths, validMask };
+}
+
+function applyAffineDepthTransform(meta, points, depths, s, t) {
+  const [camX, camY, camZ] = meta.cameraPos;
+  const outPoints = new Float32Array(points);
+  const outDepths = new Float32Array(depths);
+  for (let i = 0; i < depths.length; i++) {
+    const z = depths[i];
+    if (z < 0.40 || z > 5.2) continue;
+    const invZNew = s * (1.0 / z) + t;
+    if (invZNew <= 0.14) continue;
+    const zNew = clamp(1.0 / invZNew, 0.38, 5.4);
+    outDepths[i] = zNew;
+    const sc = zNew / z;
+    const pOff = i * 3;
+    outPoints[pOff] = camX + (points[pOff] - camX) * sc;
+    outPoints[pOff + 1] = camY + (points[pOff + 1] - camY) * sc;
+    outPoints[pOff + 2] = camZ + (points[pOff + 2] - camZ) * sc;
+  }
+  return { points: outPoints, depths: outDepths };
+}
+
+function fitHuberAffine(pairs, iters, delta) {
+  const n = pairs.length;
+  let s = 1.0;
+  let t = 0.0;
+  const w = new Float64Array(n).fill(1.0);
+  for (let it = 0; it < iters; it++) {
+    let sw = 0, sx = 0, sy = 0;
+    for (let i = 0; i < n; i++) {
+      const wi = w[i];
+      sw += wi;
+      sx += wi * pairs[i][0];
+      sy += wi * pairs[i][1];
+    }
+    if (sw <= 1e-6) break;
+    const mx = sx / sw;
+    const my = sy / sw;
+    let num = 0, den = 0;
+    for (let i = 0; i < n; i++) {
+      const wi = w[i];
+      const dx = pairs[i][0] - mx;
+      const dy = pairs[i][1] - my;
+      num += wi * dx * dy;
+      den += wi * dx * dx;
+    }
+    if (den > 1e-6) {
+      s = num / den;
+      t = my - s * mx;
+    }
+    for (let i = 0; i < n; i++) {
+      const r = Math.abs(pairs[i][1] - (s * pairs[i][0] + t));
+      w[i] = r <= delta ? 1.0 : (delta / r);
+    }
+  }
+  return { s, t };
+}
+
+function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
+  const kCount = keyframes.length;
+  const alignedPoints = filtered.map(f => f.points);
+  const alignedDepths = filtered.map(f => f.depths);
+  const isAligned = new Uint8Array(kCount);
+
+  // Pass 1: Align against locked floor and room wall planes
+  for (let k = 0; k < kCount; k++) {
+    const kf = keyframes[k];
+    const meta = kf.meta;
+    const pts = alignedPoints[k];
+    const dps = alignedDepths[k];
+    const valid = filtered[k].validMask;
+    const norms = kf.worldNormals;
+    const [camX, camY, camZ] = meta.cameraPos;
+    const targetFloorDy = camY - floorY;
+    const pairs = [];
+
+    for (let i = 0; i < dps.length; i++) {
+      if (!valid[i]) continue;
+      const z = dps[i];
+      if (z < 0.40 || z > 5.2) continue;
+      const pOff = i * 3;
+      const px = pts[pOff], py = pts[pOff + 1], pz = pts[pOff + 2];
+      const nx = norms[pOff], ny = norms[pOff + 1], nz = norms[pOff + 2];
+      const rayLen = Math.hypot(px - camX, py - camY, pz - camZ);
+      if (rayLen <= 1e-4) continue;
+
+      if (ny > 0.75 && Math.abs(py - floorY) <= 0.32) {
+        const dy = camY - py;
+        if (dy > 0.32 && targetFloorDy > 0.32) {
+          const ratio = targetFloorDy / dy;
+          if (ratio >= 0.72 && ratio <= 1.38) {
+            pairs.push([1.0 / z, 1.0 / (z * ratio)]);
+          }
+        }
+        continue;
+      }
+
+      if (Math.abs(ny) >= 0.45 || py < floorY + 0.22 || py > maxWallY) continue;
+      let bestSignedDist = 0;
+      let bestAbsDist = 0.32;
+      let bestWallIdx = -1;
+
+      for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+        const wall = walls[wIdx];
+        if (nx * wall.inX + nz * wall.inZ <= 0.42) continue;
+        const rx = px - wall.ax;
+        const rz = pz - wall.az;
+        const proj = rx * wall.dirX + rz * wall.dirZ;
+        if (proj < -0.10 || proj > wall.len + 0.10) continue;
+        const signedD = rx * wall.inX + rz * wall.inZ;
+        const absD = Math.abs(signedD);
+        if (absD <= bestAbsDist) {
+          bestAbsDist = absD;
+          bestSignedDist = signedD;
+          bestWallIdx = wIdx;
+        }
+      }
+
+      if (bestWallIdx >= 0) {
+        const wall = walls[bestWallIdx];
+        const camSigned = (camX - wall.ax) * wall.inX + (camZ - wall.az) * wall.inZ;
+        const denom = camSigned - bestSignedDist;
+        if (camSigned > 0.25 && denom > 0.25) {
+          const ratio = camSigned / denom;
+          if (ratio >= 0.72 && ratio <= 1.38) {
+            pairs.push([1.0 / z, 1.0 / (z * ratio)]);
+          }
+        }
+      }
+    }
+
+    if (pairs.length >= 24) {
+      let minX = Number.MAX_VALUE, maxX = -Number.MAX_VALUE;
+      for (const pr of pairs) {
+        if (pr[0] < minX) minX = pr[0];
+        if (pr[0] > maxX) maxX = pr[0];
+      }
+      if (maxX - minX > 0.08) {
+        const fit = fitHuberAffine(pairs, 3, 0.06);
+        const res = applyAffineDepthTransform(meta, pts, dps, clamp(fit.s, 0.84, 1.18), clamp(fit.t, -0.08, 0.08));
+        alignedPoints[k] = res.points;
+        alignedDepths[k] = res.depths;
+        isAligned[k] = 1;
+        continue;
+      }
+    }
+
+    if (pairs.length >= 12) {
+      const ratios = pairs.map(pr => pr[1] / Math.max(1e-4, pr[0])).sort((a, b) => a - b);
+      const s = clamp(ratios[Math.floor(ratios.length / 2)], 0.84, 1.18);
+      const res = applyAffineDepthTransform(meta, pts, dps, s, 0.0);
+      alignedPoints[k] = res.points;
+      alignedDepths[k] = res.depths;
+      isAligned[k] = 1;
+    }
+  }
+
+  // Pass 2a: Cross-keyframe propagation to unaligned frames
+  const alignedIndices = [];
+  for (let k = 0; k < kCount; k++) if (isAligned[k]) alignedIndices.push(k);
+  if (alignedIndices.length > 0) {
+    for (let k = 0; k < kCount; k++) {
+      if (isAligned[k]) continue;
+      const meta = keyframes[k].meta;
+      const pts = alignedPoints[k];
+      const dps = alignedDepths[k];
+      const valid = filtered[k].validMask;
+      const ratios = [];
+      for (const ak of alignedIndices) {
+        const refPts = alignedPoints[ak];
+        const refDps = alignedDepths[ak];
+        const refValid = filtered[ak].validMask;
+        for (let idx = 0; idx < refDps.length; idx += 6) {
+          if (refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2) {
+            const pOff = idx * 3;
+            const proj = projectWorldPoint(refPts[pOff], refPts[pOff + 1], refPts[pOff + 2], meta, false);
+            if (!proj) continue;
+            const zObs = sampleAlignedDepth(meta, dps, valid, proj.fxGrid, proj.fyGrid);
+            if (zObs !== null) {
+              const r = zObs / proj.zCam;
+              if (r >= 0.68 && r <= 1.42) ratios.push(r);
+            }
+          }
+        }
+      }
+      if (ratios.length >= 15) {
+        ratios.sort((a, b) => a - b);
+        const s = clamp(ratios[Math.floor(ratios.length / 2)], 0.84, 1.18);
+        const res = applyAffineDepthTransform(meta, pts, dps, s, 0.0);
+        alignedPoints[k] = res.points;
+        alignedDepths[k] = res.depths;
+        isAligned[k] = 1;
+      }
+    }
+  }
+
+  // Pass 2b: Upgraded Global Iterative Multi-View Bundle Alignment (4 iterations, up to 12 neighbors)
+  if (kCount >= 2) {
+    const neighborLists = [];
+    for (let k = 0; k < kCount; k++) {
+      const scored = [];
+      for (let j = 0; j < kCount; j++) {
+        if (j === k) continue;
+        const pA = keyframes[k].meta.cameraPos;
+        const pB = keyframes[j].meta.cameraPos;
+        const fA = keyframes[k].meta.cameraFwd;
+        const fB = keyframes[j].meta.cameraFwd;
+        const camDist = Math.hypot(pA[0] - pB[0], pA[1] - pB[1], pA[2] - pB[2]);
+        const fwdDot = fA[0] * fB[0] + fA[1] * fB[1] + fA[2] * fB[2];
+        if (camDist < 5.0 && fwdDot > 0.10) {
+          scored.push({ idx: j, dist: viewPairDistance(pA, fA, pB, fB) });
+        }
+      }
+      scored.sort((a, b) => a.dist - b.dist);
+      neighborLists.push(scored.slice(0, 12).map(s => s.idx));
+    }
+
+    for (let iter = 0; iter < 4; iter++) {
+      for (let k = 0; k < kCount; k++) {
+        const neighbors = neighborLists[k];
+        if (!neighbors.length) continue;
+        const meta = keyframes[k].meta;
+        const pts = alignedPoints[k];
+        const dps = alignedDepths[k];
+        const valid = filtered[k].validMask;
+        const pairs = [];
+
+        for (const ak of neighbors) {
+          const refPts = alignedPoints[ak];
+          const refDps = alignedDepths[ak];
+          const refValid = filtered[ak].validMask;
+          for (let idx = 0; idx < refDps.length; idx += 12) {
+            if (refValid[idx] && refDps[idx] >= 0.40 && refDps[idx] <= 5.2) {
+              const pOff = idx * 3;
+              const proj = projectWorldPoint(refPts[pOff], refPts[pOff + 1], refPts[pOff + 2], meta, false);
+              if (!proj) continue;
+              const zObs = sampleAlignedDepth(meta, dps, valid, proj.fxGrid, proj.fyGrid);
+              if (zObs !== null) {
+                const r = zObs / proj.zCam;
+                if (r >= 0.76 && r <= 1.32) {
+                  pairs.push([1.0 / zObs, 1.0 / proj.zCam]);
+                }
+              }
+            }
+          }
+        }
+
+        if (pairs.length < 20) continue;
+        let minX = Number.MAX_VALUE, maxX = -Number.MAX_VALUE;
+        for (const pr of pairs) {
+          if (pr[0] < minX) minX = pr[0];
+          if (pr[0] > maxX) maxX = pr[0];
+        }
+        const blend = isAligned[k] ? 0.55 : 0.70;
+
+        if (maxX - minX > 0.08) {
+          const fit = fitHuberAffine(pairs, 2, 0.05);
+          const dampedS = 1.0 + (fit.s - 1.0) * blend;
+          const dampedT = fit.t * blend;
+          const res = applyAffineDepthTransform(meta, pts, dps, clamp(dampedS, 0.91, 1.10), clamp(dampedT, -0.035, 0.035));
+          alignedPoints[k] = res.points;
+          alignedDepths[k] = res.depths;
+        } else {
+          const ratios = pairs.map(pr => pr[1] / Math.max(1e-4, pr[0])).sort((a, b) => a - b);
+          const medS = ratios[Math.floor(ratios.length / 2)];
+          const dampedS = 1.0 + (medS - 1.0) * blend;
+          const res = applyAffineDepthTransform(meta, pts, dps, clamp(dampedS, 0.91, 1.10), 0.0);
+          alignedPoints[k] = res.points;
+          alignedDepths[k] = res.depths;
+        }
+      }
+    }
+  }
+
+  return keyframes.map((kf, k) => ({
+    kf,
+    depths: alignedDepths[k],
+    points: alignedPoints[k],
+    validMask: filtered[k].validMask
+  }));
+}
+
+function makeTSDFBlock() {
+  const tsdf = new Float32Array(BLOCK_VOXELS);
+  tsdf.fill(1.0);
+  return {
+    tsdf,
+    weight: new Float32Array(BLOCK_VOXELS),
+    colorR: new Float32Array(BLOCK_VOXELS),
+    colorG: new Float32Array(BLOCK_VOXELS),
+    colorB: new Float32Array(BLOCK_VOXELS),
+    colorWeight: new Float32Array(BLOCK_VOXELS)
+  };
+}
+
+function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTriangles = 36) {
+  const vertexCount = Math.floor(vertices.length / 3);
+  const triCount = Math.floor(indices.length / 3);
+  if (triCount < 10 || vertexCount <= 0) return [];
+
+  const vertToTris = Array.from({ length: vertexCount }, () => []);
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    vertToTris[indices[base]].push(t);
+    vertToTris[indices[base + 1]].push(t);
+    vertToTris[indices[base + 2]].push(t);
+  }
+
+  const visited = new Uint8Array(triCount);
+  const keepTri = new Uint8Array(triCount);
+  let largestComp = [];
+
+  for (let startTri = 0; startTri < triCount; startTri++) {
+    if (visited[startTri]) continue;
+    visited[startTri] = 1;
+    const queue = [startTri];
+    let head = 0;
+    while (head < queue.length) {
+      const t = queue[head++];
+      const base = t * 3;
+      for (let k = 0; k < 3; k++) {
+        const v = indices[base + k];
+        const nbs = vertToTris[v];
+        for (let ni = 0; ni < nbs.length; ni++) {
+          const nb = nbs[ni];
+          if (!visited[nb]) {
+            visited[nb] = 1;
+            queue.push(nb);
+          }
+        }
+      }
+    }
+
+    let shouldKeep = queue.length >= minTriangles;
+    if (shouldKeep && queue.length < 240) {
+      let minY = Number.MAX_VALUE;
+      let maxY = -Number.MAX_VALUE;
+      let minWD = Number.MAX_VALUE;
+      for (let ci = 0; ci < queue.length; ci++) {
+        const base = queue[ci] * 3;
+        for (let k = 0; k < 3; k++) {
+          const vOff = indices[base + k] * 3;
+          const px = vertices[vOff], py = vertices[vOff + 1], pz = vertices[vOff + 2];
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+          const wd = minWallDistance2D(px, pz, walls);
+          if (wd < minWD) minWD = wd;
+        }
+      }
+      if (minY > floorY + 0.25 && maxY < ceilingY - 0.15 && minWD > 0.28) {
+        shouldKeep = false;
+      }
+    }
+
+    if (shouldKeep) {
+      for (let ci = 0; ci < queue.length; ci++) keepTri[queue[ci]] = 1;
+    } else if (queue.length > largestComp.length) {
+      largestComp = queue;
+    }
+  }
+
+  let keptAny = false;
+  for (let t = 0; t < triCount; t++) if (keepTri[t]) { keptAny = true; break; }
+  if (!keptAny && largestComp.length >= 10) {
+    for (let ci = 0; ci < largestComp.length; ci++) keepTri[largestComp[ci]] = 1;
+  }
+
+  const out = [];
+  for (let t = 0; t < triCount; t++) {
+    if (!keepTri[t]) continue;
+    const base = t * 3;
+    out.push(indices[base], indices[base + 1], indices[base + 2]);
+  }
+  return out;
+}
+
+function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
+  if (!inputs.length || polygon.length < 3) return null;
+  let minPolyX = Number.MAX_VALUE, maxPolyX = -Number.MAX_VALUE;
+  let minPolyZ = Number.MAX_VALUE, maxPolyZ = -Number.MAX_VALUE;
+  for (const p of polygon) {
+    if (p[0] < minPolyX) minPolyX = p[0];
+    if (p[0] > maxPolyX) maxPolyX = p[0];
+    if (p[1] < minPolyZ) minPolyZ = p[1];
+    if (p[1] > maxPolyZ) maxPolyZ = p[1];
+  }
+
+  const ceilingY = floorY + ceilingHeight;
+  const minBoundX = minPolyX - 1.4;
+  const maxBoundX = maxPolyX + 1.4;
+  const minBoundZ = minPolyZ - 1.4;
+  const maxBoundZ = maxPolyZ + 1.4;
+  const minBoundY = floorY - 0.18;
+  const maxBoundY = ceilingY + 0.85;
+  const walls = buildWallSegments(polygon);
+
+  const vs = VOXEL_SIZE;
+  const invVs = 1.0 / vs;
+  const blocks = new Map();
+  const blockCoords = new Map();
+
+  function allocBlock(bx, by, bz) {
+    const key = blockKeyInt(bx, by, bz);
+    if (!blocks.has(key) && blocks.size < MAX_BLOCKS) {
+      blocks.set(key, makeTSDFBlock());
+      blockCoords.set(key, [bx, by, bz]);
+    }
+  }
+
+  function sampleVoxel(gx, gy, gz) {
+    const bx = gx >> 3, by = gy >> 3, bz = gz >> 3;
+    const block = blocks.get(blockKeyInt(bx, by, bz));
+    if (!block) return null;
+    const idx = ((gz & 7) << 6) | ((gy & 7) << 3) | (gx & 7);
+    const w = block.weight[idx];
+    if (w <= 0) return null;
+    const cw = block.colorWeight[idx];
+    const rgb = cw > 1e-4
+      ? [block.colorR[idx] / cw, block.colorG[idx] / cw, block.colorB[idx] / cw]
+      : [0.78, 0.76, 0.72];
+    return { tsdf: block.tsdf[idx], weight: w, rgb };
+  }
+
+  // Step A: Sparse active block allocation
+  const rayOffsets = [-0.14, -0.07, 0.0, 0.08, 0.16, 0.23];
+  for (const input of inputs) {
+    const meta = input.kf.meta;
+    const [camX, camY, camZ] = meta.cameraPos;
+    const count = input.depths.length;
+    for (let i = 0; i < count; i++) {
+      if (!input.validMask[i]) continue;
+      const z = input.depths[i];
+      if (z < 0.40 || z > 5.2) continue;
+      const pOff = i * 3;
+      const px = input.points[pOff], py = input.points[pOff + 1], pz = input.points[pOff + 2];
+      if (px < minBoundX || px > maxBoundX || pz < minBoundZ || pz > maxBoundZ || py < minBoundY || py > maxBoundY) {
+        continue;
+      }
+      const rx = px - camX, ry = py - camY, rz = pz - camZ;
+      const rayLen = Math.hypot(rx, ry, rz);
+      if (rayLen <= 1e-4) continue;
+      const dx = rx / rayLen, dy = ry / rayLen, dz = rz / rayLen;
+
+      for (const off of rayOffsets) {
+        if (blocks.size >= MAX_BLOCKS) break;
+        const gx = Math.floor((px + dx * off) * invVs);
+        const gy = Math.floor((py + dy * off) * invVs);
+        const gz = Math.floor((pz + dz * off) * invVs);
+        const bx = gx >> 3, by = gy >> 3, bz = gz >> 3;
+        allocBlock(bx, by, bz);
+        const lx = gx & 7, ly = gy & 7, lz = gz & 7;
+        if (lx === 0) allocBlock(bx - 1, by, bz); else if (lx === 7) allocBlock(bx + 1, by, bz);
+        if (ly === 0) allocBlock(bx, by - 1, bz); else if (ly === 7) allocBlock(bx, by + 1, bz);
+        if (lz === 0) allocBlock(bx, by, bz - 1); else if (lz === 7) allocBlock(bx, by, bz + 1);
+      }
+      if (blocks.size >= MAX_BLOCKS) break;
+    }
+    if (blocks.size >= MAX_BLOCKS) break;
+  }
+
+  if (blocks.size === 0) return null;
+  const blockEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
+
+  // Step B: Projective TSDF + RGB integration
+  for (const input of inputs) {
+    const kf = input.kf;
+    const meta = kf.meta;
+    const cols = meta.gridCols, rows = meta.gridRows;
+    const intr = meta.intrinsics;
+    const fx = intr[0], fy = intr[4], cx = intr[6], cy = intr[7];
+    if (fx <= 1 || fy <= 1) continue;
+    const m = meta.invCameraTransform;
+    const [camX, camY, camZ] = meta.cameraPos;
+    const calFactor = 1.0 + meta.medianRelError * 3.5;
+    const xMin = meta.padX + 8.0, xMax = meta.padX + meta.fitWidth - 8.0;
+    const yMin = 8.0, yMax = MODEL_HEIGHT - 8.0;
+    const spanX = Math.max(1.0, xMax - xMin);
+    const spanY = Math.max(1.0, yMax - yMin);
+    const centerMX = meta.padX + meta.fitWidth * 0.5;
+    const halfMX = Math.max(1.0, meta.fitWidth * 0.5);
+    const centerMY = MODEL_HEIGHT * 0.5;
+    const halfMY = Math.max(1.0, MODEL_HEIGHT * 0.5);
+
+    for (const [, block, bx, by, bz] of blockEntries) {
+      const bcX = (bx * BLOCK_DIM + 4.0) * vs;
+      const bcY = (by * BLOCK_DIM + 4.0) * vs;
+      const bcZ = (bz * BLOCK_DIM + 4.0) * vs;
+      const ccx = m[0] * bcX + m[4] * bcY + m[8] * bcZ + m[12];
+      const ccy = m[1] * bcX + m[5] * bcY + m[9] * bcZ + m[13];
+      const ccz = m[2] * bcX + m[6] * bcY + m[10] * bcZ + m[14];
+      const zCamCenter = -ccz;
+      if (zCamCenter < 0.15 || zCamCenter > 5.7 ||
+          Math.abs(ccx) > zCamCenter * 1.30 + 0.60 ||
+          Math.abs(ccy) > zCamCenter * 1.30 + 0.60) {
+        continue;
+      }
+
+      const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+      for (let lz = 0; lz < 8; lz++) {
+        const vzPos = (baseGZ + lz + 0.5) * vs;
+        for (let ly = 0; ly < 8; ly++) {
+          const vyPos = (baseGY + ly + 0.5) * vs;
+          for (let lx = 0; lx < 8; lx++) {
+            const vxPos = (baseGX + lx + 0.5) * vs;
+            const pcx = m[0] * vxPos + m[4] * vyPos + m[8] * vzPos + m[12];
+            const pcy = m[1] * vxPos + m[5] * vyPos + m[9] * vzPos + m[13];
+            const pcz = m[2] * vxPos + m[6] * vyPos + m[10] * vzPos + m[14];
+            const zCam = -pcz;
+            if (zCam < 0.35 || zCam > 5.3) continue;
+
+            const u = fx * (pcx / zCam) + cx;
+            const v = cy - fy * (pcy / zCam);
+            if (u < 4.0 || u > meta.imageWidth - 4.0 || v < 4.0 || v > meta.imageHeight - 4.0) continue;
+
+            const [mx, my] = sensorToModel(u, v, meta.imageWidth, meta.imageHeight, meta.orientation, meta.fitWidth, meta.padX);
+            const fxGrid = ((mx - xMin) / spanX) * cols - 0.5;
+            const fyGrid = ((my - yMin) / spanY) * rows - 0.5;
+            if (fxGrid < -0.49 || fxGrid > cols - 1 + 0.49 || fyGrid < -0.49 || fyGrid > rows - 1 + 0.49) continue;
+
+            const c0 = Math.floor(fxGrid), r0 = Math.floor(fyGrid);
+            const c1 = c0 + 1, r1 = r0 + 1;
+            let zObs = 0, nxObs = 0, nyObs = 0, nzObs = 0, rObs = 0, gObs = 0, bObs = 0;
+            let usedBilinear = false;
+
+            if (c0 >= 0 && r0 >= 0 && c1 < cols && r1 < rows) {
+              const tx = fxGrid - c0, ty = fyGrid - r0;
+              const i00 = r0 * cols + c0, i10 = i00 + 1, i01 = i00 + cols, i11 = i01 + 1;
+              if (input.validMask[i00] && input.validMask[i10] && input.validMask[i01] && input.validMask[i11]) {
+                const z00 = input.depths[i00], z10 = input.depths[i10], z01 = input.depths[i01], z11 = input.depths[i11];
+                if (z00 >= 0.40 && z00 <= 5.2 && z10 >= 0.40 && z10 <= 5.2 &&
+                    z01 >= 0.40 && z01 <= 5.2 && z11 >= 0.40 && z11 <= 5.2) {
+                  const minZ4 = Math.min(z00, z10, z01, z11);
+                  const maxZ4 = Math.max(z00, z10, z01, z11);
+                  if (maxZ4 - minZ4 <= 0.14 * minZ4) {
+                    const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+                    zObs = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+                    nxObs = kf.worldNormals[i00 * 3] * w00 + kf.worldNormals[i10 * 3] * w10 + kf.worldNormals[i01 * 3] * w01 + kf.worldNormals[i11 * 3] * w11;
+                    nyObs = kf.worldNormals[i00 * 3 + 1] * w00 + kf.worldNormals[i10 * 3 + 1] * w10 + kf.worldNormals[i01 * 3 + 1] * w01 + kf.worldNormals[i11 * 3 + 1] * w11;
+                    nzObs = kf.worldNormals[i00 * 3 + 2] * w00 + kf.worldNormals[i10 * 3 + 2] * w10 + kf.worldNormals[i01 * 3 + 2] * w01 + kf.worldNormals[i11 * 3 + 2] * w11;
+                    rObs = kf.rgbGrid[i00 * 3] * w00 + kf.rgbGrid[i10 * 3] * w10 + kf.rgbGrid[i01 * 3] * w01 + kf.rgbGrid[i11 * 3] * w11;
+                    gObs = kf.rgbGrid[i00 * 3 + 1] * w00 + kf.rgbGrid[i10 * 3 + 1] * w10 + kf.rgbGrid[i01 * 3 + 1] * w01 + kf.rgbGrid[i11 * 3 + 1] * w11;
+                    bObs = kf.rgbGrid[i00 * 3 + 2] * w00 + kf.rgbGrid[i10 * 3 + 2] * w10 + kf.rgbGrid[i01 * 3 + 2] * w01 + kf.rgbGrid[i11 * 3 + 2] * w11;
+                    usedBilinear = true;
+                  }
+                }
+              }
+            }
+
+            if (!usedBilinear) {
+              const nc = clamp(Math.round(fxGrid), 0, cols - 1);
+              const nr = clamp(Math.round(fyGrid), 0, rows - 1);
+              const nIdx = nr * cols + nc;
+              const nz = input.depths[nIdx];
+              if (!input.validMask[nIdx] || nz < 0.40 || nz > 5.2) continue;
+              zObs = nz;
+              nxObs = kf.worldNormals[nIdx * 3];
+              nyObs = kf.worldNormals[nIdx * 3 + 1];
+              nzObs = kf.worldNormals[nIdx * 3 + 2];
+              rObs = kf.rgbGrid[nIdx * 3];
+              gObs = kf.rgbGrid[nIdx * 3 + 1];
+              bObs = kf.rgbGrid[nIdx * 3 + 2];
+            }
+
+            const sdf = zObs - zCam;
+            if (sdf < -TRUNC_NEG || sdf > TRUNC_POS) continue;
+            const nLen = Math.hypot(nxObs, nyObs, nzObs);
+            if (nLen <= 1e-4) continue;
+            nxObs /= nLen; nyObs /= nLen; nzObs /= nLen;
+
+            const tcx = camX - vxPos, tcy = camY - vyPos, tcz = camZ - vzPos;
+            const tcLen = Math.hypot(tcx, tcy, tcz);
+            if (tcLen <= 1e-4) continue;
+            const cosView = (nxObs * tcx + nyObs * tcy + nzObs * tcz) / tcLen;
+            if (cosView < 0.08) continue;
+
+            const mxDist = Math.abs((mx - centerMX) / halfMX);
+            const myDist = Math.abs((my - centerMY) / halfMY);
+            const centerBoost = Math.max(0.55, 1.0 - 0.35 * Math.max(mxDist, myDist));
+            const viewBoost = 0.35 + 0.65 * cosView * cosView;
+            const baseW = clamp((viewBoost * centerBoost) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
+
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            const tsdfVal = sdf >= 0.0 ? Math.min(1.0, sdf / TRUNC_POS) : Math.max(-1.0, sdf / TRUNC_NEG);
+            const oldW = block.weight[vIdx];
+            const oldT = block.tsdf[vIdx];
+            let effW = baseW;
+            if (oldW >= 2.8) {
+              const diff = Math.abs(tsdfVal - oldT);
+              if (diff > 0.55) {
+                effW *= clamp(0.55 / (diff * diff * 2.0), 0.18, 1.0);
+              }
+            }
+            const newW = oldW + effW;
+            block.tsdf[vIdx] = (oldT * oldW + tsdfVal * effW) / newW;
+            block.weight[vIdx] = Math.min(40.0, newW);
+
+            if (Math.abs(sdf) <= TRUNC_POS * 0.65) {
+              block.colorR[vIdx] += rObs * effW;
+              block.colorG[vIdx] += gObs * effW;
+              block.colorB[vIdx] += bObs * effW;
+              block.colorWeight[vIdx] += effW;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Step C1: Floor + color-gated Wall planar stabilization
+  const wallRSamples = walls.map(() => []);
+  const wallGSamples = walls.map(() => []);
+  const wallBSamples = walls.map(() => []);
+  if (walls.length > 0) {
+    for (const [, block, bx, by, bz] of blockEntries) {
+      const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+      for (let lz = 0; lz < 8; lz++) {
+        const vzPos = (baseGZ + lz + 0.5) * vs;
+        for (let ly = 0; ly < 8; ly++) {
+          const vyPos = (baseGY + ly + 0.5) * vs;
+          if (vyPos < floorY + 0.30 || vyPos > ceilingY - 0.10) continue;
+          for (let lx = 0; lx < 8; lx++) {
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            if (block.weight[vIdx] < 0.25) continue;
+            const cw = block.colorWeight[vIdx];
+            if (cw <= 1e-4) continue;
+            const vxPos = (baseGX + lx + 0.5) * vs;
+            let bestWall = -1, bestAbsDist = 0.14;
+            for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+              const wall = walls[wIdx];
+              const rx = vxPos - wall.ax, rz = vzPos - wall.az;
+              const proj = rx * wall.dirX + rz * wall.dirZ;
+              if (proj < -0.08 || proj > wall.len + 0.08) continue;
+              const absD = Math.abs(rx * wall.inX + rz * wall.inZ);
+              if (absD <= bestAbsDist) {
+                bestAbsDist = absD;
+                bestWall = wIdx;
+              }
+            }
+            if (bestWall >= 0) {
+              wallRSamples[bestWall].push(block.colorR[vIdx] / cw);
+              wallGSamples[bestWall].push(block.colorG[vIdx] / cw);
+              wallBSamples[bestWall].push(block.colorB[vIdx] / cw);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const wallBaseRGB = walls.map(() => [0.88, 0.86, 0.83]);
+  const hasWallColor = walls.map(() => false);
+  for (let w = 0; w < walls.length; w++) {
+    if (wallRSamples[w].length >= 12) {
+      wallRSamples[w].sort((a, b) => a - b);
+      wallGSamples[w].sort((a, b) => a - b);
+      wallBSamples[w].sort((a, b) => a - b);
+      const mid = Math.floor(wallRSamples[w].length / 2);
+      wallBaseRGB[w] = [wallRSamples[w][mid], wallGSamples[w][mid], wallBSamples[w][mid]];
+      hasWallColor[w] = true;
+    }
+  }
+
+  for (const [, block, bx, by, bz] of blockEntries) {
+    const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+    for (let lz = 0; lz < 8; lz++) {
+      const gz = baseGZ + lz;
+      const vzPos = (gz + 0.5) * vs;
+      for (let ly = 0; ly < 8; ly++) {
+        const gy = baseGY + ly;
+        const vyPos = (gy + 0.5) * vs;
+        const nearFloor = Math.abs(vyPos - floorY) <= 0.075;
+        const inWallBand = vyPos >= floorY + 0.12 && vyPos <= ceilingY - 0.10;
+        if (!nearFloor && !inWallBand) continue;
+        for (let lx = 0; lx < 8; lx++) {
+          const gx = baseGX + lx;
+          const vIdx = (lz << 6) | (ly << 3) | lx;
+          if (block.weight[vIdx] < 0.25) continue;
+
+          if (nearFloor) {
+            const up = sampleVoxel(gx, gy + 1, gz);
+            const down = sampleVoxel(gx, gy - 1, gz);
+            if (up && down && up.weight >= 0.25 && down.weight >= 0.25 && (up.tsdf - down.tsdf) > 0.12) {
+              const targetTsdf = clamp((vyPos - floorY) / TRUNC_POS, -1.0, 1.0);
+              block.tsdf[vIdx] = block.tsdf[vIdx] * 0.75 + targetTsdf * 0.25;
+              continue;
+            }
+          }
+
+          if (inWallBand && walls.length > 0) {
+            const vxPos = (gx + 0.5) * vs;
+            let bestWall = -1, bestSignedDist = 0, bestAbsDist = 0.085;
+            for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+              const wall = walls[wIdx];
+              const rx = vxPos - wall.ax, rz = vzPos - wall.az;
+              const proj = rx * wall.dirX + rz * wall.dirZ;
+              if (proj < -0.08 || proj > wall.len + 0.08) continue;
+              const signedD = rx * wall.inX + rz * wall.inZ;
+              const absD = Math.abs(signedD);
+              if (absD <= bestAbsDist) {
+                bestAbsDist = absD;
+                bestSignedDist = signedD;
+                bestWall = wIdx;
+              }
+            }
+            if (bestWall < 0 || !hasWallColor[bestWall]) continue;
+            const cw = block.colorWeight[vIdx];
+            if (cw <= 1e-4) continue;
+            const vr = block.colorR[vIdx] / cw, vg = block.colorG[vIdx] / cw, vb = block.colorB[vIdx] / cw;
+            const [br, bg, bb] = wallBaseRGB[bestWall];
+            const vSum = Math.max(0.05, vr + vg + vb);
+            const bSum = Math.max(0.05, br + bg + bb);
+            const chromaDist = Math.hypot(vr / vSum - br / bSum, vg / vSum - bg / bSum, vb / vSum - bb / bSum);
+            if (chromaDist > 0.16) continue;
+
+            const px = sampleVoxel(gx + 1, gy, gz);
+            const nx = sampleVoxel(gx - 1, gy, gz);
+            const pz = sampleVoxel(gx, gy, gz + 1);
+            const nz = sampleVoxel(gx, gy, gz - 1);
+            if (!px || px.weight < 0.25 || !nx || nx.weight < 0.25 || !pz || pz.weight < 0.25 || !nz || nz.weight < 0.25) continue;
+            const gx2 = px.tsdf - nx.tsdf, gz2 = pz.tsdf - nz.tsdf;
+            const gLen = Math.hypot(gx2, gz2);
+            if (gLen <= 0.08) continue;
+            if ((gx2 / gLen) * walls[bestWall].inX + (gz2 / gLen) * walls[bestWall].inZ <= 0.80) continue;
+            const targetTsdf = clamp(bestSignedDist / TRUNC_POS, -1.0, 1.0);
+            block.tsdf[vIdx] = block.tsdf[vIdx] * 0.76 + targetTsdf * 0.24;
+          }
+        }
+      }
+    }
+  }
+
+  // Step C2a: Allocate missing 6-neighbor boundary blocks before closing
+  for (const [, block, bx, by, bz] of blockEntries) {
+    if (blocks.size >= MAX_BLOCKS) break;
+    const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+    for (let lz = 0; lz < 8; lz++) {
+      const vzPos = (baseGZ + lz + 0.5) * vs;
+      if (vzPos < minPolyZ - 0.5 || vzPos > maxPolyZ + 0.5) continue;
+      for (let ly = 0; ly < 8; ly++) {
+        const vyPos = (baseGY + ly + 0.5) * vs;
+        if (vyPos < floorY - 0.12 || vyPos > ceilingY + 0.65) continue;
+        for (let lx = 0; lx < 8; lx++) {
+          if (blocks.size >= MAX_BLOCKS) break;
+          const vxPos = (baseGX + lx + 0.5) * vs;
+          if (vxPos < minPolyX - 0.5 || vxPos > maxPolyX + 0.5) continue;
+          const vIdx = (lz << 6) | (ly << 3) | lx;
+          if (block.weight[vIdx] < 0.25) continue;
+          if (lx === 0) allocBlock(bx - 1, by, bz); else if (lx === 7) allocBlock(bx + 1, by, bz);
+          if (ly === 0) allocBlock(bx, by - 1, bz); else if (ly === 7) allocBlock(bx, by + 1, bz);
+          if (lz === 0) allocBlock(bx, by, bz - 1); else if (lz === 7) allocBlock(bx, by, bz + 1);
+        }
+      }
+    }
+  }
+  const activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
+
+  // Step C2b: 5-pass 18-neighborhood isotropic 3D morphological closing
+  function sampleLocal18(nbBlocks, lx, ly, lz, ox, oy, oz) {
+    let rx = lx + ox, bxOff = 1;
+    if (rx < 0) { rx += 8; bxOff = 0; } else if (rx >= 8) { rx -= 8; bxOff = 2; }
+    let ry = ly + oy, byOff = 1;
+    if (ry < 0) { ry += 8; byOff = 0; } else if (ry >= 8) { ry -= 8; byOff = 2; }
+    let rz = lz + oz, bzOff = 1;
+    if (rz < 0) { rz += 8; bzOff = 0; } else if (rz >= 8) { rz -= 8; bzOff = 2; }
+    const b = nbBlocks[bzOff * 9 + byOff * 3 + bxOff];
+    if (!b) return null;
+    const idx = (rz << 6) | (ry << 3) | rx;
+    const w = b.weight[idx];
+    if (w <= 0) return null;
+    const cw = b.colorWeight[idx];
+    const r = cw > 1e-4 ? b.colorR[idx] / cw : 0.78;
+    const g = cw > 1e-4 ? b.colorG[idx] / cw : 0.76;
+    const bl = cw > 1e-4 ? b.colorB[idx] / cw : 0.72;
+    return { tsdf: b.tsdf[idx], weight: w, r, g, b: bl };
+  }
+
+  const pairs18 = [
+    [[1, 0, 0], [-1, 0, 0], 1.0],
+    [[0, 1, 0], [0, -1, 0], 1.0],
+    [[0, 0, 1], [0, 0, -1], 1.0],
+    [[1, 1, 0], [-1, -1, 0], 0.707],
+    [[1, -1, 0], [-1, 1, 0], 0.707],
+    [[1, 0, 1], [-1, 0, -1], 0.707],
+    [[1, 0, -1], [-1, 0, 1], 0.707],
+    [[0, 1, 1], [0, -1, -1], 0.707],
+    [[0, 1, -1], [0, -1, 1], 0.707]
+  ];
+
+  for (let pass = 0; pass < 5; pass++) {
+    const minNeighbors = pass === 0 ? 4 : 3;
+    const patches = [];
+    for (const [, block, bx, by, bz] of activeEntries) {
+      const nbBlocks = new Array(27).fill(null);
+      let anyPop = false;
+      for (let bzo = -1; bzo <= 1; bzo++) {
+        for (let byo = -1; byo <= 1; byo++) {
+          for (let bxo = -1; bxo <= 1; bxo++) {
+            const nb = blocks.get(blockKeyInt(bx + bxo, by + byo, bz + bzo));
+            if (nb) {
+              nbBlocks[(bzo + 1) * 9 + (byo + 1) * 3 + (bxo + 1)] = nb;
+              anyPop = true;
+            }
+          }
+        }
+      }
+      if (!anyPop) continue;
+      for (let lz = 0; lz < 8; lz++) {
+        for (let ly = 0; ly < 8; ly++) {
+          for (let lx = 0; lx < 8; lx++) {
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            if (block.weight[vIdx] !== 0) continue;
+            let nbCount = 0;
+            let hasConsistentOpp = false;
+            let sumT = 0, sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+            for (const [posOff, negOff, distW] of pairs18) {
+              const sA = sampleLocal18(nbBlocks, lx, ly, lz, posOff[0], posOff[1], posOff[2]);
+              const sB = sampleLocal18(nbBlocks, lx, ly, lz, negOff[0], negOff[1], negOff[2]);
+              const okA = sA !== null && sA.weight >= 0.22;
+              const okB = sB !== null && sB.weight >= 0.22;
+              if (okA) {
+                nbCount++;
+                const effW = sA.weight * distW;
+                sumT += sA.tsdf * effW;
+                sumR += sA.r * effW; sumG += sA.g * effW; sumB += sA.b * effW;
+                sumW += effW;
+              }
+              if (okB) {
+                nbCount++;
+                const effW = sB.weight * distW;
+                sumT += sB.tsdf * effW;
+                sumR += sB.r * effW; sumG += sB.g * effW; sumB += sB.b * effW;
+                sumW += effW;
+              }
+              if (okA && okB && Math.abs(sA.tsdf - sB.tsdf) <= 0.75) {
+                hasConsistentOpp = true;
+              }
+            }
+            if (nbCount >= minNeighbors && hasConsistentOpp && sumW > 0) {
+              patches.push([block, vIdx, sumT / sumW, sumR / sumW, sumG / sumW, sumB / sumW, 0.32]);
+            }
+          }
+        }
+      }
+    }
+    for (const [blk, vIdx, ts, rr, gg, bb, w] of patches) {
+      blk.tsdf[vIdx] = ts;
+      blk.weight[vIdx] = w;
+      blk.colorR[vIdx] = rr * w;
+      blk.colorG[vIdx] = gg * w;
+      blk.colorB[vIdx] = bb * w;
+      blk.colorWeight[vIdx] = w;
+    }
+  }
+
+  // Step C2c: 2 passes of local 3-voxel planar floor / ceiling / wall gap fill
+  const floorOffsets3 = [
+    [1, 0], [-1, 0], [0, 1], [0, -1],
+    [2, 0], [-2, 0], [0, 2], [0, -2],
+    [3, 0], [-3, 0], [0, 3], [0, -3]
+  ];
+  for (let pass = 0; pass < 2; pass++) {
+    const patches = [];
+    for (const [, block, bx, by, bz] of activeEntries) {
+      const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+      for (let lz = 0; lz < 8; lz++) {
+        const gz = baseGZ + lz;
+        const vzPos = (gz + 0.5) * vs;
+        for (let ly = 0; ly < 8; ly++) {
+          const gy = baseGY + ly;
+          const vyPos = (gy + 0.5) * vs;
+          const onFloor = Math.abs(vyPos - floorY) <= 0.055;
+          const onCeiling = Math.abs(vyPos - ceilingY) <= 0.075;
+          const onWallBand = vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08;
+          if (!onFloor && !onCeiling && !onWallBand) continue;
+          for (let lx = 0; lx < 8; lx++) {
+            const gx = baseGX + lx;
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            if (block.weight[vIdx] !== 0) continue;
+            const vxPos = (gx + 0.5) * vs;
+            if ((onFloor || onCeiling) && pointInsidePolygon2D(vxPos, vzPos, polygon)) {
+              let hasPosX = false, hasNegX = false, hasPosZ = false, hasNegZ = false;
+              let sumR = 0, sumG = 0, sumB = 0, sumW = 0, hitCount = 0;
+              for (const [ox, oz] of floorOffsets3) {
+                const s = sampleVoxel(gx + ox, gy, gz + oz);
+                if (s && s.weight >= 0.25) {
+                  if (ox > 0) hasPosX = true; if (ox < 0) hasNegX = true;
+                  if (oz > 0) hasPosZ = true; if (oz < 0) hasNegZ = true;
+                  sumR += s.rgb[0] * s.weight; sumG += s.rgb[1] * s.weight; sumB += s.rgb[2] * s.weight;
+                  sumW += s.weight; hitCount++;
+                }
+              }
+              const opp = (hasPosX && hasNegX) || (hasPosZ && hasNegZ);
+              if ((hitCount >= 3 || (hitCount >= 2 && opp)) && opp && sumW > 0) {
+                const targetRaw = onFloor ? (vyPos - floorY) : (ceilingY - vyPos);
+                patches.push([block, vIdx, clamp(targetRaw / TRUNC_POS, -1.0, 1.0), sumR / sumW, sumG / sumW, sumB / sumW, 0.28]);
+              }
+              continue;
+            }
+            if (onWallBand && walls.length > 0) {
+              let bestWall = -1, bestSignedDist = 0, bestAbsDist = 0.055;
+              for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+                const wall = walls[wIdx];
+                const rx = vxPos - wall.ax, rz = vzPos - wall.az;
+                const proj = rx * wall.dirX + rz * wall.dirZ;
+                if (proj < -0.05 || proj > wall.len + 0.05) continue;
+                const signedD = rx * wall.inX + rz * wall.inZ;
+                const absD = Math.abs(signedD);
+                if (absD <= bestAbsDist) {
+                  bestAbsDist = absD; bestSignedDist = signedD; bestWall = wIdx;
+                }
+              }
+              if (bestWall < 0) continue;
+              const wall = walls[bestWall];
+              const dx1 = Math.round(wall.dirX), dz1 = Math.round(wall.dirZ);
+              const dx2 = Math.round(wall.dirX * 2), dz2 = Math.round(wall.dirZ * 2);
+              const dx3 = Math.round(wall.dirX * 3), dz3 = Math.round(wall.dirZ * 3);
+              const wOffsets = [
+                [dx1, 0, dz1, 1], [-dx1, 0, -dz1, 2], [0, 1, 0, 3], [0, -1, 0, 4],
+                [dx2, 0, dz2, 1], [-dx2, 0, -dz2, 2], [0, 2, 0, 3], [0, -2, 0, 4],
+                [dx3, 0, dz3, 1], [-dx3, 0, -dz3, 2], [0, 3, 0, 3], [0, -3, 0, 4]
+              ];
+              let hasPosU = false, hasNegU = false, hasPosY = false, hasNegY = false;
+              let sumR = 0, sumG = 0, sumB = 0, sumW = 0, hitCount = 0;
+              for (const [ox, oy, oz, tag] of wOffsets) {
+                if (ox === 0 && oy === 0 && oz === 0) continue;
+                const s = sampleVoxel(gx + ox, gy + oy, gz + oz);
+                if (s && s.weight >= 0.25) {
+                  if (tag === 1) hasPosU = true; else if (tag === 2) hasNegU = true;
+                  else if (tag === 3) hasPosY = true; else if (tag === 4) hasNegY = true;
+                  sumR += s.rgb[0] * s.weight; sumG += s.rgb[1] * s.weight; sumB += s.rgb[2] * s.weight;
+                  sumW += s.weight; hitCount++;
+                }
+              }
+              const opp = (hasPosU && hasNegU) || (hasPosY && hasNegY);
+              if ((hitCount >= 3 || (hitCount >= 2 && opp)) && opp && sumW > 0) {
+                patches.push([block, vIdx, clamp(bestSignedDist / TRUNC_POS, -1.0, 1.0), sumR / sumW, sumG / sumW, sumB / sumW, 0.28]);
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const [blk, vIdx, ts, rr, gg, bb, w] of patches) {
+      blk.tsdf[vIdx] = ts;
+      blk.weight[vIdx] = w;
+      blk.colorR[vIdx] = rr * w;
+      blk.colorG[vIdx] = gg * w;
+      blk.colorB[vIdx] = bb * w;
+      blk.colorWeight[vIdx] = w;
+    }
+  }
+
+  // Step D: Dual Surface Nets extraction
+  const edgePairs = [
+    [0, 1], [2, 3], [4, 5], [6, 7],
+    [0, 2], [1, 3], [4, 6], [5, 7],
+    [0, 4], [1, 5], [2, 6], [3, 7]
+  ];
+  const rawVerts = [];
+  const rawColors = [];
+  const cellToVert = new Map();
+
+  for (const [, , bx, by, bz] of activeEntries) {
+    const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+    for (let lz = 0; lz < 8; lz++) {
+      const gz = baseGZ + lz;
+      for (let ly = 0; ly < 8; ly++) {
+        const gy = baseGY + ly;
+        for (let lx = 0; lx < 8; lx++) {
+          const gx = baseGX + lx;
+          const c0 = sampleVoxel(gx, gy, gz); if (!c0 || c0.weight < 0.18) continue;
+          const c1 = sampleVoxel(gx + 1, gy, gz); if (!c1 || c1.weight < 0.18) continue;
+          const c2 = sampleVoxel(gx, gy + 1, gz); if (!c2 || c2.weight < 0.18) continue;
+          const c3 = sampleVoxel(gx + 1, gy + 1, gz); if (!c3 || c3.weight < 0.18) continue;
+          const c4 = sampleVoxel(gx, gy, gz + 1); if (!c4 || c4.weight < 0.18) continue;
+          const c5 = sampleVoxel(gx + 1, gy, gz + 1); if (!c5 || c5.weight < 0.18) continue;
+          const c6 = sampleVoxel(gx, gy + 1, gz + 1); if (!c6 || c6.weight < 0.18) continue;
+          const c7 = sampleVoxel(gx + 1, gy + 1, gz + 1); if (!c7 || c7.weight < 0.18) continue;
+
+          const vals = [c0.tsdf, c1.tsdf, c2.tsdf, c3.tsdf, c4.tsdf, c5.tsdf, c6.tsdf, c7.tsdf];
+          let hasNeg = false, hasPos = false;
+          for (let vi = 0; vi < 8; vi++) {
+            if (vals[vi] < 0) hasNeg = true; else hasPos = true;
+          }
+          if (!hasNeg || !hasPos) continue;
+
+          const rgbs = [c0.rgb, c1.rgb, c2.rgb, c3.rgb, c4.rgb, c5.rgb, c6.rgb, c7.rgb];
+          const corners = [
+            [(gx + 0.5) * vs, (gy + 0.5) * vs, (gz + 0.5) * vs],
+            [(gx + 1.5) * vs, (gy + 0.5) * vs, (gz + 0.5) * vs],
+            [(gx + 0.5) * vs, (gy + 1.5) * vs, (gz + 0.5) * vs],
+            [(gx + 1.5) * vs, (gy + 1.5) * vs, (gz + 0.5) * vs],
+            [(gx + 0.5) * vs, (gy + 0.5) * vs, (gz + 1.5) * vs],
+            [(gx + 1.5) * vs, (gy + 0.5) * vs, (gz + 1.5) * vs],
+            [(gx + 0.5) * vs, (gy + 1.5) * vs, (gz + 1.5) * vs],
+            [(gx + 1.5) * vs, (gy + 1.5) * vs, (gz + 1.5) * vs]
+          ];
+          let ax = 0, ay = 0, az = 0, ar = 0, ag = 0, ab = 0, crossCount = 0;
+          for (const [ia, ib] of edgePairs) {
+            const sA = vals[ia], sB = vals[ib];
+            if ((sA < 0) !== (sB < 0)) {
+              const denom = sA - sB;
+              const t = Math.abs(denom) > 1e-6 ? clamp(sA / denom, 0.02, 0.98) : 0.5;
+              const oma = 1.0 - t;
+              ax += corners[ia][0] * oma + corners[ib][0] * t;
+              ay += corners[ia][1] * oma + corners[ib][1] * t;
+              az += corners[ia][2] * oma + corners[ib][2] * t;
+              ar += rgbs[ia][0] * oma + rgbs[ib][0] * t;
+              ag += rgbs[ia][1] * oma + rgbs[ib][1] * t;
+              ab += rgbs[ia][2] * oma + rgbs[ib][2] * t;
+              crossCount++;
+            }
+          }
+          if (crossCount <= 0) continue;
+          const vertIdx = rawVerts.length / 3;
+          rawVerts.push(ax / crossCount, ay / crossCount, az / crossCount);
+          rawColors.push(ar / crossCount, ag / crossCount, ab / crossCount);
+          cellToVert.set(cellKeyStr(gx, gy, gz), vertIdx);
+        }
+      }
+    }
+  }
+
+  if (rawVerts.length < 36) return null;
+  const rawIndices = [];
+  function emitQuad(a, b, c, d) {
+    const ax = rawVerts[a * 3], ay = rawVerts[a * 3 + 1], az = rawVerts[a * 3 + 2];
+    const bx = rawVerts[b * 3], by = rawVerts[b * 3 + 1], bz = rawVerts[b * 3 + 2];
+    const cx = rawVerts[c * 3], cy = rawVerts[c * 3 + 1], cz = rawVerts[c * 3 + 2];
+    const dx = rawVerts[d * 3], dy = rawVerts[d * 3 + 1], dz = rawVerts[d * 3 + 2];
+    const dAC = (ax - cx) ** 2 + (ay - cy) ** 2 + (az - cz) ** 2;
+    const dBD = (bx - dx) ** 2 + (by - dy) ** 2 + (bz - dz) ** 2;
+    if (dAC <= dBD) {
+      rawIndices.push(a, b, c, a, c, d);
+    } else {
+      rawIndices.push(a, b, d, b, c, d);
+    }
+  }
+
+  for (const [, , bx, by, bz] of activeEntries) {
+    const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+    for (let lz = 0; lz < 8; lz++) {
+      const gz = baseGZ + lz;
+      for (let ly = 0; ly < 8; ly++) {
+        const gy = baseGY + ly;
+        for (let lx = 0; lx < 8; lx++) {
+          const gx = baseGX + lx;
+          const c0 = sampleVoxel(gx, gy, gz);
+          if (!c0 || c0.weight < 0.18) continue;
+          const s0 = c0.tsdf;
+
+          const cx = sampleVoxel(gx + 1, gy, gz);
+          if (cx && cx.weight >= 0.18 && ((s0 < 0) !== (cx.tsdf < 0))) {
+            const v00 = cellToVert.get(cellKeyStr(gx, gy - 1, gz - 1));
+            const v10 = cellToVert.get(cellKeyStr(gx, gy, gz - 1));
+            const v11 = cellToVert.get(cellKeyStr(gx, gy, gz));
+            const v01 = cellToVert.get(cellKeyStr(gx, gy - 1, gz));
+            if (v00 !== undefined && v10 !== undefined && v11 !== undefined && v01 !== undefined) {
+              if (s0 < 0) emitQuad(v00, v10, v11, v01); else emitQuad(v00, v01, v11, v10);
+            }
+          }
+          const cy = sampleVoxel(gx, gy + 1, gz);
+          if (cy && cy.weight >= 0.18 && ((s0 < 0) !== (cy.tsdf < 0))) {
+            const v00 = cellToVert.get(cellKeyStr(gx - 1, gy, gz - 1));
+            const v10 = cellToVert.get(cellKeyStr(gx, gy, gz - 1));
+            const v11 = cellToVert.get(cellKeyStr(gx, gy, gz));
+            const v01 = cellToVert.get(cellKeyStr(gx - 1, gy, gz));
+            if (v00 !== undefined && v10 !== undefined && v11 !== undefined && v01 !== undefined) {
+              if (s0 < 0) emitQuad(v00, v01, v11, v10); else emitQuad(v00, v10, v11, v01);
+            }
+          }
+          const cz = sampleVoxel(gx, gy, gz + 1);
+          if (cz && cz.weight >= 0.18 && ((s0 < 0) !== (cz.tsdf < 0))) {
+            const v00 = cellToVert.get(cellKeyStr(gx - 1, gy - 1, gz));
+            const v10 = cellToVert.get(cellKeyStr(gx, gy - 1, gz));
+            const v11 = cellToVert.get(cellKeyStr(gx, gy, gz));
+            const v01 = cellToVert.get(cellKeyStr(gx - 1, gy, gz));
+            if (v00 !== undefined && v10 !== undefined && v11 !== undefined && v01 !== undefined) {
+              if (s0 < 0) emitQuad(v00, v10, v11, v01); else emitQuad(v00, v01, v11, v10);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Step E1: Island + floating debris pruning & compaction
+  const cleanIndicesRaw = removeSmallIslands(rawIndices, rawVerts, walls, floorY, ceilingY, 36);
+  if (cleanIndicesRaw.length < 30) return null;
+
+  const rawVertCount = rawVerts.length / 3;
+  const remap = new Int32Array(rawVertCount).fill(-1);
+  const verticesList = [];
+  const colorsList = [];
+  const indices = new Int32Array(cleanIndicesRaw.length);
+
+  for (let i = 0; i < cleanIndicesRaw.length; i++) {
+    const oldIdx = cleanIndicesRaw[i];
+    let mapped = remap[oldIdx];
+    if (mapped < 0) {
+      mapped = verticesList.length / 3;
+      remap[oldIdx] = mapped;
+      verticesList.push(rawVerts[oldIdx * 3], rawVerts[oldIdx * 3 + 1], rawVerts[oldIdx * 3 + 2]);
+      colorsList.push(rawColors[oldIdx * 3], rawColors[oldIdx * 3 + 1], rawColors[oldIdx * 3 + 2]);
+    }
+    indices[i] = mapped;
+  }
+
+  let vertices = new Float32Array(verticesList);
+  const colors = new Float32Array(colorsList);
+  const vCount = vertices.length / 3;
+  const triCount = indices.length / 3;
+  if (vCount < 3 || triCount < 10) return null;
+
+  // Step E2: Feature-preserving bilateral mesh denoising + gentle Taubin pass + boundary tangential smoothing
+  const edgeTriCount = new Map();
+  const neighbors = Array.from({ length: vCount }, () => new Set());
+  const vertToTris = Array.from({ length: vCount }, () => []);
+
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    const a = indices[base], b = indices[base + 1], c = indices[base + 2];
+    const e1 = edgeKeyBig(a, b), e2 = edgeKeyBig(b, c), e3 = edgeKeyBig(c, a);
+    edgeTriCount.set(e1, (edgeTriCount.get(e1) || 0) + 1);
+    edgeTriCount.set(e2, (edgeTriCount.get(e2) || 0) + 1);
+    edgeTriCount.set(e3, (edgeTriCount.get(e3) || 0) + 1);
+    neighbors[a].add(b); neighbors[a].add(c);
+    neighbors[b].add(a); neighbors[b].add(c);
+    neighbors[c].add(a); neighbors[c].add(b);
+    vertToTris[a].push(t); vertToTris[b].push(t); vertToTris[c].push(t);
+  }
+
+  const isBoundary = new Uint8Array(vCount);
+  const boundaryNeighbors = Array.from({ length: vCount }, () => []);
+  for (const [ek, cnt] of edgeTriCount.entries()) {
+    if (cnt === 1) {
+      const a = ek % 4294967296;
+      const b = Math.floor(ek / 4294967296);
+      if (a < vCount && b < vCount) {
+        isBoundary[a] = 1; isBoundary[b] = 1;
+        boundaryNeighbors[a].push(b); boundaryNeighbors[b].push(a);
+      }
+    }
+  }
+
+  let triNormals = new Float32Array(triCount * 3);
+  const triAreas = new Float32Array(triCount);
+  const triCentroids = new Float32Array(triCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
+    const p0x = vertices[i0], p0y = vertices[i0 + 1], p0z = vertices[i0 + 2];
+    const p1x = vertices[i1], p1y = vertices[i1 + 1], p1z = vertices[i1 + 2];
+    const p2x = vertices[i2], p2y = vertices[i2 + 1], p2z = vertices[i2 + 2];
+    const ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
+    const vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
+    const rnx = uy * vz - uz * vy, rny = uz * vx - ux * vz, rnz = ux * vy - uy * vx;
+    const len = Math.hypot(rnx, rny, rnz);
+    if (len > 1e-6) {
+      triNormals[t * 3] = rnx / len; triNormals[t * 3 + 1] = rny / len; triNormals[t * 3 + 2] = rnz / len;
+    } else {
+      triNormals[t * 3 + 1] = 1.0;
+    }
+    triAreas[t] = Math.max(1e-6, len * 0.5);
+    triCentroids[t * 3] = (p0x + p1x + p2x) / 3;
+    triCentroids[t * 3 + 1] = (p0y + p1y + p2y) / 3;
+    triCentroids[t * 3 + 2] = (p0z + p1z + p2z) / 3;
+  }
+
+  let filteredNormals = new Float32Array(triNormals);
+  const sigmaN = 0.14;
+  const invTwoSigmaSq = -0.5 / (sigmaN * sigmaN);
+  for (let pass = 0; pass < 3; pass++) {
+    const nextNormals = new Float32Array(filteredNormals);
+    for (let t = 0; t < triCount; t++) {
+      const nxT = filteredNormals[t * 3], nyT = filteredNormals[t * 3 + 1], nzT = filteredNormals[t * 3 + 2];
+      let ax = nxT * triAreas[t], ay = nyT * triAreas[t], az = nzT * triAreas[t];
+      const base = t * 3;
+      for (let k = 0; k < 3; k++) {
+        const inc = vertToTris[indices[base + k]];
+        for (let j = 0; j < inc.length; j++) {
+          const nb = inc[j];
+          if (nb === t) continue;
+          const nbx = filteredNormals[nb * 3], nby = filteredNormals[nb * 3 + 1], nbz = filteredNormals[nb * 3 + 2];
+          const d = clamp(nxT * nbx + nyT * nby + nzT * nbz, -1.0, 1.0);
+          const diff = 1.0 - d;
+          const w = triAreas[nb] * Math.exp(invTwoSigmaSq * diff * diff);
+          ax += nbx * w; ay += nby * w; az += nbz * w;
+        }
+      }
+      const accLen = Math.hypot(ax, ay, az);
+      if (accLen > 1e-6) {
+        nextNormals[t * 3] = ax / accLen; nextNormals[t * 3 + 1] = ay / accLen; nextNormals[t * 3 + 2] = az / accLen;
+      }
+    }
+    filteredNormals = nextNormals;
+  }
+
+  for (let pass = 0; pass < 3; pass++) {
+    for (let t = 0; t < triCount; t++) {
+      const base = t * 3;
+      const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
+      triCentroids[t * 3] = (vertices[i0] + vertices[i1] + vertices[i2]) / 3;
+      triCentroids[t * 3 + 1] = (vertices[i0 + 1] + vertices[i1 + 1] + vertices[i2 + 1]) / 3;
+      triCentroids[t * 3 + 2] = (vertices[i0 + 2] + vertices[i1 + 2] + vertices[i2 + 2]) / 3;
+    }
+    const nextVerts = new Float32Array(vertices);
+    for (let v = 0; v < vCount; v++) {
+      if (isBoundary[v]) continue;
+      const inc = vertToTris[v];
+      if (!inc.length) continue;
+      let ax = 0, ay = 0, az = 0, wSum = 0;
+      const pvx = vertices[v * 3], pvy = vertices[v * 3 + 1], pvz = vertices[v * 3 + 2];
+      for (let j = 0; j < inc.length; j++) {
+        const t = inc[j];
+        const nx = filteredNormals[t * 3], ny = filteredNormals[t * 3 + 1], nz = filteredNormals[t * 3 + 2];
+        const a = triAreas[t];
+        const dotP = nx * (triCentroids[t * 3] - pvx) + ny * (triCentroids[t * 3 + 1] - pvy) + nz * (triCentroids[t * 3 + 2] - pvz);
+        const s = dotP * a;
+        ax += nx * s; ay += ny * s; az += nz * s; wSum += a;
+      }
+      if (wSum <= 1e-7) continue;
+      let sx = (ax / wSum) * 0.70, sy = (ay / wSum) * 0.70, sz = (az / wSum) * 0.70;
+      const sLen = Math.hypot(sx, sy, sz);
+      if (sLen > 0.025) {
+        const sc = 0.025 / sLen;
+        sx *= sc; sy *= sc; sz *= sc;
+      }
+      nextVerts[v * 3] = pvx + sx; nextVerts[v * 3 + 1] = pvy + sy; nextVerts[v * 3 + 2] = pvz + sz;
+    }
+    vertices = nextVerts;
+  }
+
+  function taubinPass(factor) {
+    const nextVerts = new Float32Array(vertices);
+    for (let v = 0; v < vCount; v++) {
+      if (isBoundary[v]) continue;
+      const nbSet = neighbors[v];
+      if (nbSet.size === 0) continue;
+      let ax = 0, ay = 0, az = 0;
+      for (const nb of nbSet) {
+        ax += vertices[nb * 3]; ay += vertices[nb * 3 + 1]; az += vertices[nb * 3 + 2];
+      }
+      ax /= nbSet.size; ay /= nbSet.size; az /= nbSet.size;
+      nextVerts[v * 3] = vertices[v * 3] + (ax - vertices[v * 3]) * factor;
+      nextVerts[v * 3 + 1] = vertices[v * 3 + 1] + (ay - vertices[v * 3 + 1]) * factor;
+      nextVerts[v * 3 + 2] = vertices[v * 3 + 2] + (az - vertices[v * 3 + 2]) * factor;
+    }
+    vertices = nextVerts;
+  }
+  taubinPass(0.25);
+  taubinPass(-0.26);
+
+  function computeUnitNormals() {
+    const nOut = new Float32Array(vCount * 3);
+    for (let t = 0; t < triCount; t++) {
+      const base = t * 3;
+      const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
+      const ux = vertices[i1] - vertices[i0], uy = vertices[i1 + 1] - vertices[i0 + 1], uz = vertices[i1 + 2] - vertices[i0 + 2];
+      const vx = vertices[i2] - vertices[i0], vy = vertices[i2 + 1] - vertices[i0 + 1], vz = vertices[i2 + 2] - vertices[i0 + 2];
+      const fnx = uy * vz - uz * vy, fny = uz * vx - ux * vz, fnz = ux * vy - uy * vx;
+      nOut[i0] += fnx; nOut[i0 + 1] += fny; nOut[i0 + 2] += fnz;
+      nOut[i1] += fnx; nOut[i1 + 1] += fny; nOut[i1 + 2] += fnz;
+      nOut[i2] += fnx; nOut[i2 + 1] += fny; nOut[i2 + 2] += fnz;
+    }
+    for (let v = 0; v < vCount; v++) {
+      const o = v * 3;
+      const len = Math.hypot(nOut[o], nOut[o + 1], nOut[o + 2]);
+      if (len > 1e-6) {
+        nOut[o] /= len; nOut[o + 1] /= len; nOut[o + 2] /= len;
+      } else {
+        nOut[o + 1] = 1.0;
+      }
+    }
+    return nOut;
+  }
+
+  const preNormals = computeUnitNormals();
+  for (let pass = 0; pass < 2; pass++) {
+    const nextVerts = new Float32Array(vertices);
+    for (let v = 0; v < vCount; v++) {
+      if (!isBoundary[v] || boundaryNeighbors[v].length !== 2) continue;
+      const b0 = boundaryNeighbors[v][0] * 3, b1 = boundaryNeighbors[v][1] * 3;
+      const vo = v * 3;
+      const rdx = (vertices[b0] + vertices[b1]) * 0.5 - vertices[vo];
+      const rdy = (vertices[b0 + 1] + vertices[b1 + 1]) * 0.5 - vertices[vo + 1];
+      const rdz = (vertices[b0 + 2] + vertices[b1 + 2]) * 0.5 - vertices[vo + 2];
+      const nx = preNormals[vo], ny = preNormals[vo + 1], nz = preNormals[vo + 2];
+      const dotN = rdx * nx + rdy * ny + rdz * nz;
+      let tx = rdx - nx * dotN, ty = rdy - ny * dotN, tz = rdz - nz * dotN;
+      const dLen = Math.hypot(tx, ty, tz);
+      if (dLen > 0.035) {
+        const sc = 0.035 / dLen;
+        tx *= sc; ty *= sc; tz *= sc;
+      }
+      nextVerts[vo] = vertices[vo] + tx * 0.35;
+      nextVerts[vo + 1] = vertices[vo + 1] + ty * 0.35;
+      nextVerts[vo + 2] = vertices[vo + 2] + tz * 0.35;
+    }
+    vertices = nextVerts;
+  }
+
+  return { vertices, normals: computeUnitNormals(), colors, indices };
+}
+
+function colorCubeUV(r, g, b) {
+  const r4 = clamp(Math.round(clamp(r, 0, 1) * 15), 0, 15);
+  const g4 = clamp(Math.round(clamp(g, 0, 1) * 15), 0, 15);
+  const b4 = clamp(Math.round(clamp(b, 0, 1) * 15), 0, 15);
+  const tileX = (b4 & 3) * 16 + r4;
+  const tileY = (b4 >> 2) * 16 + g4;
+  return [(tileX * 4.0 + 2.0) / 256.0, (tileY * 4.0 + 2.0) / 256.0];
+}
+
+function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ) {
+  const vCount = fusedMesh.vertices.length / 3;
+  const triCount = fusedMesh.indices.length / 3;
+  const maxWallY = floorY + ceilingHeight + 0.15;
+
+  // 1. Per-wall dominant base paint RGB
+  const wallRSamples = walls.map(() => []);
+  const wallGSamples = walls.map(() => []);
+  const wallBSamples = walls.map(() => []);
+  for (let v = 0; v < vCount; v++) {
+    const o = v * 3;
+    const px = fusedMesh.vertices[o], py = fusedMesh.vertices[o + 1], pz = fusedMesh.vertices[o + 2];
+    const nx = fusedMesh.normals[o], ny = fusedMesh.normals[o + 1], nz = fusedMesh.normals[o + 2];
+    if (py < floorY + 0.35 || py > floorY + ceilingHeight - 0.08 || Math.abs(ny) >= 0.48) continue;
+    let bestWall = -1, bestAbsDist = 0.16;
+    for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+      const wall = walls[wIdx];
+      if (nx * wall.inX + nz * wall.inZ <= 0.35) continue;
+      const rx = px - wall.ax, rz = pz - wall.az;
+      const proj = rx * wall.dirX + rz * wall.dirZ;
+      if (proj < -0.10 || proj > wall.len + 0.10) continue;
+      const dist = Math.abs(rx * wall.inX + rz * wall.inZ);
+      if (dist <= bestAbsDist) {
+        bestAbsDist = dist; bestWall = wIdx;
+      }
+    }
+    if (bestWall >= 0) {
+      wallRSamples[bestWall].push(fusedMesh.colors[o]);
+      wallGSamples[bestWall].push(fusedMesh.colors[o + 1]);
+      wallBSamples[bestWall].push(fusedMesh.colors[o + 2]);
+    }
+  }
+
+  const wallBaseRGB = walls.map(() => [0.886, 0.867, 0.835]);
+  const wallBaseLuma = walls.map(() => 0.85);
+  const wallBaseHex = walls.map(() => '#e2ddd5');
+  for (let w = 0; w < walls.length; w++) {
+    if (wallRSamples[w].length >= 12) {
+      wallRSamples[w].sort((a, b) => a - b);
+      wallGSamples[w].sort((a, b) => a - b);
+      wallBSamples[w].sort((a, b) => a - b);
+      const mid = Math.floor(wallRSamples[w].length / 2);
+      const r = wallRSamples[w][mid], g = wallGSamples[w][mid], b = wallBSamples[w][mid];
+      wallBaseRGB[w] = [r, g, b];
+      wallBaseLuma[w] = clamp(luma(r, g, b), 0.18, 0.95);
+      const hex = [r, g, b].map(c => clamp(Math.round(c * 255), 31, 245).toString(16).padStart(2, '0')).join('');
+      wallBaseHex[w] = '#' + hex;
+    }
+  }
+
+  // 2. Per-vertex paint mask
+  const vertWallIdx = new Int32Array(vCount).fill(-1);
+  const rawMask = new Float32Array(vCount);
+  const vertLuma = new Float32Array(vCount).fill(0.85);
+  for (let v = 0; v < vCount; v++) {
+    const o = v * 3;
+    const px = fusedMesh.vertices[o], py = fusedMesh.vertices[o + 1], pz = fusedMesh.vertices[o + 2];
+    const nx = fusedMesh.normals[o], ny = fusedMesh.normals[o + 1], nz = fusedMesh.normals[o + 2];
+    if (py >= floorY + 0.01 && py <= maxWallY && Math.abs(ny) < 0.48) {
+      let bestWall = -1, bestAbsDist = 0.16;
+      for (let wIdx = 0; wIdx < walls.length; wIdx++) {
+        const wall = walls[wIdx];
+        if (nx * wall.inX + nz * wall.inZ <= 0.35) continue;
+        const rx = px - wall.ax, rz = pz - wall.az;
+        const proj = rx * wall.dirX + rz * wall.dirZ;
+        if (proj < -0.10 || proj > wall.len + 0.10) continue;
+        const absD = Math.abs(rx * wall.inX + rz * wall.inZ);
+        if (absD <= bestAbsDist) {
+          bestAbsDist = absD; bestWall = wIdx;
+        }
+      }
+      if (bestWall >= 0) {
+        vertWallIdx[v] = bestWall;
+        vertLuma[v] = wallBaseLuma[bestWall];
+        const planeFactor = smoothFalloff(bestAbsDist, 0.07, 0.16);
+        const cr = fusedMesh.colors[o], cg = fusedMesh.colors[o + 1], cb = fusedMesh.colors[o + 2];
+        const [br, bg, bb] = wallBaseRGB[bestWall];
+        const rgbSum = Math.max(0.05, cr + cg + cb);
+        const baseSum = Math.max(0.05, br + bg + bb);
+        const chromaDist = Math.hypot(cr / rgbSum - br / baseSum, cg / rgbSum - bg / baseSum, cb / rgbSum - bb / baseSum);
+        const chromaFactor = smoothFalloff(chromaDist, 0.055, 0.14);
+        const lumaFactor = smoothFalloff(Math.abs(luma(cr, cg, cb) - wallBaseLuma[bestWall]), 0.16, 0.42);
+        rawMask[v] = planeFactor * chromaFactor * lumaFactor;
+        continue;
+      }
+    }
+    if (Math.abs(py - floorY) <= 0.11 && ny > 0.72) {
+      vertWallIdx[v] = -2;
+      rawMask[v] = smoothFalloff(Math.abs(py - floorY), 0.05, 0.11);
+    }
+  }
+
+  const vertNeighbors = Array.from({ length: vCount }, () => new Set());
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    const a = fusedMesh.indices[base], b = fusedMesh.indices[base + 1], c = fusedMesh.indices[base + 2];
+    vertNeighbors[a].add(b); vertNeighbors[a].add(c);
+    vertNeighbors[b].add(a); vertNeighbors[b].add(c);
+    vertNeighbors[c].add(a); vertNeighbors[c].add(b);
+  }
+  let smoothedMask = new Float32Array(rawMask);
+  for (let pass = 0; pass < 2; pass++) {
+    const nextMask = new Float32Array(smoothedMask);
+    for (let v = 0; v < vCount; v++) {
+      const wIdx = vertWallIdx[v];
+      if (wIdx < 0 && wIdx !== -2) continue;
+      let acc = smoothedMask[v] * 2.0, wSum = 2.0;
+      for (const nb of vertNeighbors[v]) {
+        if (vertWallIdx[nb] === wIdx) { acc += smoothedMask[nb]; wSum += 1.0; }
+      }
+      nextMask[v] = acc / wSum;
+    }
+    smoothedMask = nextMask;
+  }
+
+  // 3. Projective multi-view texture selection + blown-out highlight penalty
+  const kCount = alignedInputs.length;
+  const kfExposureWeight = new Float32Array(kCount).fill(1.0);
+  for (let k = 0; k < kCount; k++) {
+    const rgbGrid = alignedInputs[k].kf.rgbGrid;
+    let lumaSum = 0, blownCount = 0, sampleCount = 0;
+    for (let idx = 0; idx < rgbGrid.length; idx += 12) {
+      const l = luma(rgbGrid[idx], rgbGrid[idx + 1], rgbGrid[idx + 2]);
+      lumaSum += l;
+      if (l > 0.94) blownCount++;
+      sampleCount++;
+    }
+    if (sampleCount > 0) {
+      const meanLuma = lumaSum / sampleCount;
+      const blownFrac = blownCount / sampleCount;
+      let eq = 1.0;
+      if (meanLuma < 0.24) eq *= Math.max(0.55, meanLuma / 0.24);
+      if (blownFrac > 0.12) eq *= Math.max(0.60, 1.0 - (blownFrac - 0.12) * 1.6);
+      kfExposureWeight[k] = eq;
+    }
+  }
+
+  const topCandidates = Array.from({ length: triCount }, () => []);
+  const assignedKf = new Int32Array(triCount).fill(-1);
+  const anyFallbackKf = new Int32Array(triCount).fill(-1);
+  const faceNormals = new Float32Array(triCount * 3);
+
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    const i0 = fusedMesh.indices[base] * 3, i1 = fusedMesh.indices[base + 1] * 3, i2 = fusedMesh.indices[base + 2] * 3;
+    const p0x = fusedMesh.vertices[i0], p0y = fusedMesh.vertices[i0 + 1], p0z = fusedMesh.vertices[i0 + 2];
+    const p1x = fusedMesh.vertices[i1], p1y = fusedMesh.vertices[i1 + 1], p1z = fusedMesh.vertices[i1 + 2];
+    const p2x = fusedMesh.vertices[i2], p2y = fusedMesh.vertices[i2 + 1], p2z = fusedMesh.vertices[i2 + 2];
+    const cx = (p0x + p1x + p2x) / 3, cy = (p0y + p1y + p2y) / 3, cz = (p0z + p1z + p2z) / 3;
+    const ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
+    const vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
+    let fnx = uy * vz - uz * vy, fny = uz * vx - ux * vz, fnz = ux * vy - uy * vx;
+    const fnLen = Math.hypot(fnx, fny, fnz);
+    if (fnLen > 1e-6) { fnx /= fnLen; fny /= fnLen; fnz /= fnLen; }
+    else { fnx = fusedMesh.normals[i0]; fny = fusedMesh.normals[i0 + 1]; fnz = fusedMesh.normals[i0 + 2]; }
+    faceNormals[t * 3] = fnx; faceNormals[t * 3 + 1] = fny; faceNormals[t * 3 + 2] = fnz;
+
+    const strictCands = [];
+    const relaxedCands = [];
+    let anyBestKf = -1, anyBestScore = -Number.MAX_VALUE;
+
+    for (let k = 0; k < kCount; k++) {
+      const input = alignedInputs[k];
+      const kf = input.kf;
+      const meta = kf.meta;
+      const tcx = meta.cameraPos[0] - cx, tcy = meta.cameraPos[1] - cy, tcz = meta.cameraPos[2] - cz;
+      const tcLen = Math.hypot(tcx, tcy, tcz);
+      if (tcLen <= 1e-4) continue;
+      const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
+      if (cosView < -0.15) continue;
+
+      const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
+      const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
+      const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
+      const prC = projectWorldPoint(cx, cy, cz, meta, true);
+      if (!pr0 || !pr1 || !pr2 || !prC) continue;
+
+      const inBoundsAny =
+        prC.u >= 0 && prC.u <= 1 && prC.v >= 0 && prC.v <= 1 &&
+        pr0.u >= -0.08 && pr0.u <= 1.08 && pr0.v >= -0.08 && pr0.v <= 1.08 &&
+        pr1.u >= -0.08 && pr1.u <= 1.08 && pr1.v >= -0.08 && pr1.v <= 1.08 &&
+        pr2.u >= -0.08 && pr2.u <= 1.08 && pr2.v >= -0.08 && pr2.v <= 1.08;
+      if (!inBoundsAny) continue;
+
+      let expW = kfExposureWeight[k];
+      const cRGB = sampleKeyframeRGB(meta, kf.rgbGrid, clamp(prC.fxGrid, 0, meta.gridCols - 1.001), clamp(prC.fyGrid, 0, meta.gridRows - 1.001));
+      if (cRGB && luma(cRGB[0], cRGB[1], cRGB[2]) > 0.95) {
+        expW *= 0.25;
+      }
+
+      const centerDist = Math.max(Math.abs(prC.u - 0.5), Math.abs(prC.v - 0.5)) * 2.0;
+      const centerFactor = Math.max(0.35, 1.0 - 0.45 * centerDist);
+      const calPen = 1.0 + meta.medianRelError * 3.0;
+
+      const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW) / Math.max(0.5, prC.zCam);
+      if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
+
+      const inBoundsStrict =
+        pr0.u >= 0.015 && pr0.u <= 0.985 && pr0.v >= 0.015 && pr0.v <= 0.985 &&
+        pr1.u >= 0.015 && pr1.u <= 0.985 && pr1.v >= 0.015 && pr1.v <= 0.985 &&
+        pr2.u >= 0.015 && pr2.u <= 0.985 && pr2.v >= 0.015 && pr2.v <= 0.985 &&
+        pr0.zCam >= 0.35 && pr0.zCam <= 5.4 &&
+        pr1.zCam >= 0.35 && pr1.zCam <= 5.4 &&
+        pr2.zCam >= 0.35 && pr2.zCam <= 5.4;
+
+      const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
+      if (inBoundsStrict && cosView >= 0.15) {
+        if (zKf !== null) {
+          const occTol = Math.max(0.24, 0.15 * prC.zCam);
+          if (Math.abs(prC.zCam - zKf) <= occTol) {
+            const score = (Math.pow(cosView, 1.8) * centerFactor * expW) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
+            strictCands.push({ kfIdx: k, score });
+            continue;
+          }
+        } else if (cosView >= 0.20 && meta.gridCols > 0 && meta.gridRows > 0) {
+          const nc = clamp(Math.round(prC.fxGrid), 0, meta.gridCols - 1);
+          const nr = clamp(Math.round(prC.fyGrid), 0, meta.gridRows - 1);
+          const rawZ = input.depths[nr * meta.gridCols + nc];
+          if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam)) {
+            const score = (0.65 * Math.pow(cosView, 1.8) * centerFactor * expW) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
+            strictCands.push({ kfIdx: k, score });
+            continue;
+          }
+        }
+      }
+
+      const inBoundsRelaxed =
+        pr0.u >= -0.03 && pr0.u <= 1.03 && pr0.v >= -0.03 && pr0.v <= 1.03 &&
+        pr1.u >= -0.03 && pr1.u <= 1.03 && pr1.v >= -0.03 && pr1.v <= 1.03 &&
+        pr2.u >= -0.03 && pr2.u <= 1.03 && pr2.v >= -0.03 && pr2.v <= 1.03 &&
+        pr0.zCam >= 0.25 && pr0.zCam <= 6.2 &&
+        pr1.zCam >= 0.25 && pr1.zCam <= 6.2 &&
+        pr2.zCam >= 0.25 && pr2.zCam <= 6.2;
+      if (cosView >= -0.08 && inBoundsRelaxed) {
+        let occOk = true;
+        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam);
+        if (occOk) {
+          const adjCos = Math.max(0.05, cosView + 0.10);
+          const score = (Math.pow(adjCos, 1.4) * centerFactor * expW) / (Math.max(0.5, prC.zCam) * calPen);
+          relaxedCands.push({ kfIdx: k, score });
+        }
+      }
+    }
+
+    anyFallbackKf[t] = anyBestKf;
+    if (strictCands.length > 0) {
+      strictCands.sort((a, b) => b.score - a.score);
+      topCandidates[t] = strictCands.slice(0, 4);
+      assignedKf[t] = strictCands[0].kfIdx;
+    } else if (relaxedCands.length > 0) {
+      relaxedCands.sort((a, b) => b.score - a.score);
+      topCandidates[t] = relaxedCands.slice(0, 3);
+      assignedKf[t] = relaxedCands[0].kfIdx;
+    }
+  }
+
+  // 4. Edge-based adjacency + 12-pass MRF + 24-pass connected propagation + 4-pass cleanup
+  const edgeToTris = new Map();
+  const triNeighbors = Array.from({ length: triCount }, () => []);
+  for (let t = 0; t < triCount; t++) {
+    const base = t * 3;
+    const a = fusedMesh.indices[base], b = fusedMesh.indices[base + 1], c = fusedMesh.indices[base + 2];
+    for (const ek of [edgeKeyBig(a, b), edgeKeyBig(b, c), edgeKeyBig(c, a)]) {
+      const ex = edgeToTris.get(ek);
+      if (ex) {
+        if (ex[1] < 0) {
+          ex[1] = t;
+          triNeighbors[ex[0]].push(t);
+          triNeighbors[t].push(ex[0]);
+        }
+      } else {
+        edgeToTris.set(ek, [t, -1]);
+      }
+    }
+  }
+
+  function runMRFPasses(passes) {
+    for (let pass = 0; pass < passes; pass++) {
+      const nextAssigned = new Int32Array(assignedKf);
+      for (let t = 0; t < triCount; t++) {
+        const cur = assignedKf[t];
+        const cands = topCandidates[t];
+        if (cur < 0 || !cands.length) continue;
+        const bestScore = cands[0].score;
+        const fnx = faceNormals[t * 3], fny = faceNormals[t * 3 + 1], fnz = faceNormals[t * 3 + 2];
+        const votes = new Map();
+        const nbs = triNeighbors[t];
+        for (let j = 0; j < nbs.length; j++) {
+          const nb = nbs[j];
+          const nbKf = assignedKf[nb];
+          if (nbKf >= 0) {
+            const dot = fnx * faceNormals[nb * 3] + fny * faceNormals[nb * 3 + 1] + fnz * faceNormals[nb * 3 + 2];
+            const flatW = dot > 0.90 ? 3 : 1;
+            votes.set(nbKf, (votes.get(nbKf) || 0) + flatW);
+          }
+        }
+        const curVotes = votes.get(cur) || 0;
+        let chosen = cur, chosenVotes = curVotes;
+        for (const cand of cands) {
+          if (cand.score < bestScore * 0.35) continue;
+          const v = votes.get(cand.kfIdx) || 0;
+          if (v > chosenVotes && (v >= 3 || (curVotes === 0 && v >= 1))) {
+            chosen = cand.kfIdx; chosenVotes = v;
+          }
+        }
+        nextAssigned[t] = chosen;
+      }
+      assignedKf.set(nextAssigned);
+    }
+  }
+
+  runMRFPasses(12);
+
+  for (let pass = 0; pass < 24; pass++) {
+    const filled = new Int32Array(assignedKf);
+    let changed = false;
+    for (let t = 0; t < triCount; t++) {
+      if (assignedKf[t] >= 0) continue;
+      const base = t * 3;
+      const i0 = fusedMesh.indices[base] * 3, i1 = fusedMesh.indices[base + 1] * 3, i2 = fusedMesh.indices[base + 2] * 3;
+      for (const nb of triNeighbors[t]) {
+        const nbKf = assignedKf[nb];
+        if (nbKf < 0) continue;
+        const meta = alignedInputs[nbKf].kf.meta;
+        const pr0 = projectWorldPoint(fusedMesh.vertices[i0], fusedMesh.vertices[i0 + 1], fusedMesh.vertices[i0 + 2], meta, true);
+        const pr1 = projectWorldPoint(fusedMesh.vertices[i1], fusedMesh.vertices[i1 + 1], fusedMesh.vertices[i1 + 2], meta, true);
+        const pr2 = projectWorldPoint(fusedMesh.vertices[i2], fusedMesh.vertices[i2 + 1], fusedMesh.vertices[i2 + 2], meta, true);
+        if (pr0 && pr1 && pr2 &&
+            pr0.u >= -0.04 && pr0.u <= 1.04 && pr0.v >= -0.04 && pr0.v <= 1.04 &&
+            pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04 &&
+            pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04) {
+          filled[t] = nbKf; changed = true; break;
+        }
+      }
+    }
+    assignedKf.set(filled);
+    if (!changed) break;
+  }
+
+  for (let t = 0; t < triCount; t++) {
+    if (assignedKf[t] < 0 && anyFallbackKf[t] >= 0) {
+      assignedKf[t] = anyFallbackKf[t];
+    }
+  }
+  runMRFPasses(4);
+
+  // Global per-keyframe RGB exposure & white-balance equalization
+  const seamPairs = [];
+  for (const [ek, pair] of edgeToTris.entries()) {
+    if (pair[1] < 0) continue;
+    const k0 = assignedKf[pair[0]], k1 = assignedKf[pair[1]];
+    if (k0 < 0 || k1 < 0 || k0 === k1 || k0 >= kCount || k1 >= kCount) continue;
+    const vA = ek % 4294967296, vB = Math.floor(ek / 4294967296);
+    if (vA >= vCount || vB >= vCount) continue;
+    const mx = (fusedMesh.vertices[vA * 3] + fusedMesh.vertices[vB * 3]) * 0.5;
+    const my = (fusedMesh.vertices[vA * 3 + 1] + fusedMesh.vertices[vB * 3 + 1]) * 0.5;
+    const mz = (fusedMesh.vertices[vA * 3 + 2] + fusedMesh.vertices[vB * 3 + 2]) * 0.5;
+    const kf0 = alignedInputs[k0].kf, kf1 = alignedInputs[k1].kf;
+    const pr0 = projectWorldPoint(mx, my, mz, kf0.meta, true);
+    const pr1 = projectWorldPoint(mx, my, mz, kf1.meta, true);
+    if (!pr0 || !pr1) continue;
+    const rgb0 = sampleKeyframeRGB(kf0.meta, kf0.rgbGrid, pr0.fxGrid, pr0.fyGrid);
+    const rgb1 = sampleKeyframeRGB(kf1.meta, kf1.rgbGrid, pr1.fxGrid, pr1.fyGrid);
+    if (!rgb0 || !rgb1) continue;
+    const l0 = luma(rgb0[0], rgb0[1], rgb0[2]), l1 = luma(rgb1[0], rgb1[1], rgb1[2]);
+    if (l0 < 0.04 || l0 > 0.96 || l1 < 0.04 || l1 > 0.96) continue;
+    if (Math.min(...rgb0) < 0.03 || Math.min(...rgb1) < 0.03) continue;
+    seamPairs.push([k0, k1, rgb0, rgb1]);
+    if (seamPairs.length >= 10000) break;
+  }
+
+  let keyframeColorGains = Array.from({ length: kCount }, () => [1.0, 1.0, 1.0]);
+  if (seamPairs.length >= 8) {
+    const activeKfs = new Set();
+    for (const sp of seamPairs) { activeKfs.add(sp[0]); activeKfs.add(sp[1]); }
+    const reg = 0.25;
+    for (let it = 0; it < 32; it++) {
+      const num = Array.from({ length: kCount }, () => [reg, reg, reg]);
+      const den = Array.from({ length: kCount }, () => [reg, reg, reg]);
+      for (const [k0, k1, r0, r1] of seamPairs) {
+        const g0 = keyframeColorGains[k0], g1 = keyframeColorGains[k1];
+        for (let ch = 0; ch < 3; ch++) {
+          const cross = r0[ch] * r1[ch];
+          num[k0][ch] += cross * g1[ch]; den[k0][ch] += r0[ch] * r0[ch];
+          num[k1][ch] += cross * g0[ch]; den[k1][ch] += r1[ch] * r1[ch];
+        }
+      }
+      const nextGains = keyframeColorGains.map(g => [...g]);
+      const logSum = [0, 0, 0];
+      let activeCount = 0;
+      for (const k of activeKfs) {
+        for (let ch = 0; ch < 3; ch++) {
+          const target = num[k][ch] / Math.max(1e-4, den[k][ch]);
+          const damped = keyframeColorGains[k][ch] * 0.4 + target * 0.6;
+          nextGains[k][ch] = clamp(damped, 0.52, 1.95);
+          logSum[ch] += Math.log(nextGains[k][ch]);
+        }
+        activeCount++;
+      }
+      if (activeCount > 0) {
+        const meanInv = logSum.map(ls => Math.exp(-ls / activeCount));
+        for (const k of activeKfs) {
+          for (let ch = 0; ch < 3; ch++) {
+            nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.52, 1.95);
+          }
+        }
+      }
+      keyframeColorGains = nextGains;
+    }
+  }
+
+  // 5. Group triangles per keyframe + fallback chunk
+  const trisByKf = Array.from({ length: kCount }, () => []);
+  const fallbackTris = [];
+  for (let t = 0; t < triCount; t++) {
+    const k = assignedKf[t];
+    if (k >= 0 && k < kCount) trisByKf[k].push(t);
+    else fallbackTris.push(t);
+  }
+
+  const packedChunks = [];
+  for (let k = 0; k < kCount; k++) {
+    const triList = trisByKf[k];
+    if (!triList.length) continue;
+    const kf = alignedInputs[k].kf;
+    const meta = kf.meta;
+    const gain = keyframeColorGains[k];
+
+    let remap = new Int32Array(vCount).fill(-1);
+    let localToOrig = [];
+    let chunkVerts8 = [];
+    let chunkIndices = [];
+    let nextVert = 0;
+
+    function flushChunk() {
+      const triAligned = Math.floor(chunkIndices.length / 3) * 3;
+      if (triAligned >= 3 && nextVert >= 3) {
+        if (triAligned < chunkIndices.length) chunkIndices.length = triAligned;
+        packedChunks.push({
+          kfIdx: k,
+          textureFile: `kf_${k}.jpg`,
+          texWidth: meta.texWidth,
+          texHeight: meta.texHeight,
+          colorGain: gain,
+          verts8: chunkVerts8,
+          localToOrig,
+          indices: chunkIndices,
+          vertexCount: nextVert
+        });
+      }
+      remap = new Int32Array(vCount).fill(-1);
+      localToOrig = []; chunkVerts8 = []; chunkIndices = []; nextVert = 0;
+    }
+
+    for (const t of triList) {
+      if (nextVert + 3 >= 65500) flushChunk();
+      const base = t * 3;
+      const triVerts = [fusedMesh.indices[base], fusedMesh.indices[base + 1], fusedMesh.indices[base + 2]];
+      const localIdx = [];
+      let validTri = true;
+      for (const origV of triVerts) {
+        let mapped = remap[origV];
+        if (mapped < 0) {
+          const o = origV * 3;
+          const px = fusedMesh.vertices[o], py = fusedMesh.vertices[o + 1], pz = fusedMesh.vertices[o + 2];
+          const proj = projectWorldPoint(px, py, pz, meta, true);
+          if (!proj) { validTri = false; break; }
+          mapped = nextVert++;
+          remap[origV] = mapped;
+          localToOrig.push(origV);
+          chunkVerts8.push(
+            px - minX, Math.max(-0.05, py - floorY), pz - minZ,
+            clamp(proj.u, 0.002, 0.998), clamp(proj.v, 0.002, 0.998),
+            smoothedMask[origV], vertWallIdx[origV], vertLuma[origV]
+          );
+        }
+        localIdx.push(mapped);
+      }
+      if (validTri && localIdx.length === 3) {
+        chunkIndices.push(localIdx[0], localIdx[1], localIdx[2]);
+      } else {
+        fallbackTris.push(t);
+      }
+    }
+    flushChunk();
+  }
+
+  if (fallbackTris.length > 0) {
+    let chunkVerts8 = [], chunkIndices = [], nextVert = 0;
+    function flushFallbackChunk() {
+      const triAligned = Math.floor(chunkIndices.length / 3) * 3;
+      if (triAligned >= 3 && nextVert >= 3) {
+        if (triAligned < chunkIndices.length) chunkIndices.length = triAligned;
+        packedChunks.push({
+          kfIdx: -1,
+          textureFile: 'hole_fill.jpg',
+          texWidth: 256,
+          texHeight: 256,
+          colorGain: [1, 1, 1],
+          verts8: chunkVerts8,
+          localToOrig: null,
+          indices: chunkIndices,
+          vertexCount: nextVert
+        });
+      }
+      chunkVerts8 = []; chunkIndices = []; nextVert = 0;
+    }
+    for (const t of fallbackTris) {
+      if (nextVert + 3 >= 65500) flushFallbackChunk();
+      const base = t * 3;
+      const i0 = fusedMesh.indices[base], i1 = fusedMesh.indices[base + 1], i2 = fusedMesh.indices[base + 2];
+      const ar = (fusedMesh.colors[i0 * 3] + fusedMesh.colors[i1 * 3] + fusedMesh.colors[i2 * 3]) / 3;
+      const ag = (fusedMesh.colors[i0 * 3 + 1] + fusedMesh.colors[i1 * 3 + 1] + fusedMesh.colors[i2 * 3 + 1]) / 3;
+      const ab = (fusedMesh.colors[i0 * 3 + 2] + fusedMesh.colors[i1 * 3 + 2] + fusedMesh.colors[i2 * 3 + 2]) / 3;
+      const [uTile, vTile] = colorCubeUV(ar, ag, ab);
+      for (const origV of [i0, i1, i2]) {
+        const o = origV * 3;
+        const vIdx = nextVert++;
+        chunkVerts8.push(
+          fusedMesh.vertices[o] - minX,
+          Math.max(-0.05, fusedMesh.vertices[o + 1] - floorY),
+          fusedMesh.vertices[o + 2] - minZ,
+          uTile, vTile,
+          smoothedMask[origV], vertWallIdx[origV], vertLuma[origV]
+        );
+        chunkIndices.push(vIdx);
+      }
+    }
+    flushFallbackChunk();
+  }
+
+  // 6. Waechter Per-Vertex Seam Color Blending (SCM1 v2)
+  const origVertRefs = new Map();
+  for (let cIdx = 0; cIdx < packedChunks.length; cIdx++) {
+    const pc = packedChunks[cIdx];
+    pc.logGains = new Float32Array(pc.vertexCount * 3);
+    pc.isPinned = new Uint8Array(pc.vertexCount);
+    if (pc.kfIdx < 0 || !pc.localToOrig) continue;
+    for (let lv = 0; lv < pc.localToOrig.length; lv++) {
+      const ov = pc.localToOrig[lv];
+      let arr = origVertRefs.get(ov);
+      if (!arr) { arr = []; origVertRefs.set(ov, arr); }
+      arr.push([cIdx, lv]);
+    }
+  }
+
+  let seamVertsCount = 0;
+  let seamDeltaSum = 0;
+  let seamSamplesCount = 0;
+  const loLog = Math.log(0.62), hiLog = Math.log(1.62);
+
+  for (const [ov, refs] of origVertRefs.entries()) {
+    if (refs.length < 2) continue;
+    const o = ov * 3;
+    const px = fusedMesh.vertices[o], py = fusedMesh.vertices[o + 1], pz = fusedMesh.vertices[o + 2];
+    const samples = [];
+    for (const [cIdx, lv] of refs) {
+      const pc = packedChunks[cIdx];
+      const kf = alignedInputs[pc.kfIdx].kf;
+      const meta = kf.meta;
+      const proj = projectWorldPoint(px, py, pz, meta, true);
+      if (!proj) continue;
+      const rgb = sampleKeyframeRGB(meta, kf.rgbGrid, clamp(proj.fxGrid, 0, meta.gridCols - 1.001), clamp(proj.fyGrid, 0, meta.gridRows - 1.001));
+      if (!rgb) continue;
+      const c = [rgb[0] * pc.colorGain[0], rgb[1] * pc.colorGain[1], rgb[2] * pc.colorGain[2]];
+      const lum = luma(c[0], c[1], c[2]);
+      if (Math.min(c[0], c[1], c[2]) >= 0.03 && lum >= 0.03 && lum <= 0.97) {
+        samples.push([cIdx, lv, c]);
+      }
+    }
+    if (samples.length < 2) continue;
+    const cMean = [0, 0, 0];
+    for (const s of samples) {
+      cMean[0] += s[2][0]; cMean[1] += s[2][1]; cMean[2] += s[2][2];
+    }
+    cMean[0] /= samples.length; cMean[1] /= samples.length; cMean[2] /= samples.length;
+    seamVertsCount++;
+    for (const [cIdx, lv, c] of samples) {
+      seamDeltaSum += (Math.abs(c[0] - cMean[0]) + Math.abs(c[1] - cMean[1]) + Math.abs(c[2] - cMean[2])) / 3;
+      seamSamplesCount++;
+      const pc = packedChunks[cIdx];
+      pc.isPinned[lv] = 1;
+      for (let ch = 0; ch < 3; ch++) {
+        pc.logGains[lv * 3 + ch] = clamp(Math.log(Math.max(0.04, cMean[ch]) / Math.max(0.04, c[ch])), loLog, hiLog);
+      }
+    }
+  }
+
+  for (const pc of packedChunks) {
+    if (pc.kfIdx < 0) continue;
+    const adj = Array.from({ length: pc.vertexCount }, () => new Set());
+    for (let i = 0; i < pc.indices.length; i += 3) {
+      const a = pc.indices[i], b = pc.indices[i + 1], c = pc.indices[i + 2];
+      adj[a].add(b); adj[a].add(c);
+      adj[b].add(a); adj[b].add(c);
+      adj[c].add(a); adj[c].add(b);
+    }
+    for (let it = 0; it < 16; it++) {
+      const next = new Float32Array(pc.logGains);
+      for (let v = 0; v < pc.vertexCount; v++) {
+        if (pc.isPinned[v]) continue;
+        const nbs = adj[v];
+        if (nbs.size === 0) continue;
+        let sr = 0, sg = 0, sb = 0;
+        for (const nb of nbs) {
+          sr += pc.logGains[nb * 3]; sg += pc.logGains[nb * 3 + 1]; sb += pc.logGains[nb * 3 + 2];
+        }
+        const den = nbs.size + 0.03;
+        next[v * 3] = sr / den; next[v * 3 + 1] = sg / den; next[v * 3 + 2] = sb / den;
+      }
+      pc.logGains.set(next);
+    }
+  }
+
+  // 7. Serialize SCM1 v2 binary (44 bytes/vert + 2 bytes/idx)
+  const totalVerts = packedChunks.reduce((s, p) => s + p.vertexCount, 0);
+  const totalIndices = packedChunks.reduce((s, p) => s + p.indices.length, 0);
+  const binBuf = Buffer.allocUnsafe(16 + totalVerts * 44 + totalIndices * 2);
+  binBuf.writeUInt32LE(0x53434d31, 0);
+  binBuf.writeUInt32LE(2, 4);
+  binBuf.writeUInt32LE(totalVerts, 8);
+  binBuf.writeUInt32LE(totalIndices, 12);
+
+  let fOff = 16;
+  let iOff = 16 + totalVerts * 44;
+  let vertOffset = 0, indexOffset = 0;
+  const kfManifests = [];
+
+  for (let outIdx = 0; outIdx < packedChunks.length; outIdx++) {
+    const pc = packedChunks[outIdx];
+    const g = pc.colorGain;
+    for (let v = 0; v < pc.vertexCount; v++) {
+      const b8 = v * 8;
+      for (let k = 0; k < 8; k++) {
+        binBuf.writeFloatLE(pc.verts8[b8 + k], fOff);
+        fOff += 4;
+      }
+      for (let ch = 0; ch < 3; ch++) {
+        const gainVal = pc.kfIdx >= 0
+          ? clamp(g[ch] * Math.exp(pc.logGains[v * 3 + ch]), 0.45, 2.25)
+          : 1.0;
+        binBuf.writeFloatLE(gainVal, fOff);
+        fOff += 4;
+      }
+    }
+    for (let idx = 0; idx < pc.indices.length; idx++) {
+      binBuf.writeUInt16LE(pc.indices[idx], iOff);
+      iOff += 2;
+    }
+    kfManifests.push({
+      id: `kf-${outIdx}`,
+      textureFile: pc.textureFile,
+      width: pc.texWidth,
+      height: pc.texHeight,
+      vertexOffset: vertOffset,
+      vertexCount: pc.vertexCount,
+      indexOffset: indexOffset,
+      indexCount: pc.indices.length,
+      colorGain: g.map(x => Math.round(x * 1000) / 1000)
+    });
+    vertOffset += pc.vertexCount;
+    indexOffset += pc.indices.length;
+  }
+
+  return {
+    binBuf,
+    manifest: {
+      version: 2,
+      triangleCount: Math.floor(totalIndices / 3),
+      vertexCount: totalVerts,
+      wallBaseColors: wallBaseHex,
+      keyframes: kfManifests
+    },
+    stats: {
+      totalTris: Math.floor(totalIndices / 3),
+      holeFillTris: fallbackTris.length,
+      chunks: packedChunks.length,
+      seamVerts: seamVertsCount,
+      avgPreSeamDeltaRGB: seamSamplesCount > 0 ? +(seamDeltaSum / seamSamplesCount).toFixed(4) : 0
+    }
+  };
+}
+
+async function resolveScanDir(requestedId) {
+  const debugRoot = path.resolve(process.cwd(), '.scan-debug');
+  if (requestedId) {
+    const dir = path.join(debugRoot, requestedId);
+    await fs.access(dir);
+    return { scanId: requestedId, dir };
+  }
+  const entries = await fs.readdir(debugRoot, { withFileTypes: true });
+  const dirs = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const full = path.join(debugRoot, ent.name);
+    const stat = await fs.stat(full);
+    dirs.push({ scanId: ent.name, dir: full, mtimeMs: stat.mtimeMs });
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (!dirs.length) throw new Error('No scans in .scan-debug/');
+  return dirs[0];
+}
+
+async function main() {
+  const t0 = Date.now();
+  const requestedId = process.argv.slice(2).find(a => !a.startsWith('-')) || '';
+  const { scanId, dir } = await resolveScanDir(requestedId);
+  const rawBytes = await fs.readFile(path.join(dir, 'raw_scan.scraw'));
+  const { header, keyframes } = parseSCR1Bundle(rawBytes);
+
+  // One-time backup of original iPhone-built outputs
+  const meshPath = path.join(dir, 'mesh.bin');
+  const meshBackup = path.join(dir, 'mesh.iphone.bin');
+  try { await fs.access(meshBackup); } catch {
+    try { await fs.copyFile(meshPath, meshBackup); } catch {}
+  }
+  const previewPath = path.join(dir, 'room-preview.json');
+  const previewBackup = path.join(dir, 'room-preview.iphone.json');
+  try { await fs.access(previewBackup); } catch {
+    try { await fs.copyFile(previewPath, previewBackup); } catch {}
+  }
+
+  const polygon = header.polygon || [];
+  const floorY = Number(header.floorY) || 0;
+  const ceilingHeight = Number(header.ceilingHeight) || 2.6;
+  const minX = Number(header.minX) || 0;
+  const minZ = Number(header.minZ) || 0;
+  const walls = buildWallSegments(polygon);
+  const maxWallY = floorY + ceilingHeight + 0.15;
+
+  const filtered = keyframes.map(filterKeyframeGrid);
+  const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);
+  const fusedMesh = reconstructTSDF(alignedInputs, polygon, floorY, ceilingHeight);
+  if (!fusedMesh) throw new Error('TSDF reconstruction returned null');
+
+  const out = buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ);
+  await fs.writeFile(meshPath, out.binBuf);
+
+  const previewJson = JSON.parse(await fs.readFile(previewPath, 'utf8'));
+  previewJson.metadata = previewJson.metadata || {};
+  previewJson.metadata.scanMesh = out.manifest;
+  await fs.writeFile(previewPath, JSON.stringify(previewJson, null, 2));
+
+  console.log(JSON.stringify({
+    scanId,
+    elapsedMs: Date.now() - t0,
+    meshBinBytes: out.binBuf.byteLength,
+    ...out.stats
+  }, null, 2));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack || err.message : err);
+    process.exit(1);
+  });
+}

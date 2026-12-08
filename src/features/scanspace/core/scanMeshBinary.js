@@ -4,7 +4,8 @@ export const SCAN_MESH_MAGIC = 0x53434d31;
  * Pure binary parser for ScanMeshBuilder's little-endian `SCM1` mesh.bin format.
  * Layout:
  *   Header (16 bytes): [magic: u32, version: u32, totalVerts: u32, totalIndices: u32]
- *   Vertex buffer (totalVerts * 8 * f32): [rx, ry, rz, u, v, paintMask, wallIdx, wallLuma]
+ *   Vertex buffer (v1: totalVerts * 8 * f32, v2: totalVerts * 11 * f32):
+ *     [rx, ry, rz, u, v, paintMask, wallIdx, wallLuma, (v2: gainR, gainG, gainB)]
  *   Index buffer (totalIndices * u16)
  */
 export function parseScanMeshBinary(bytes, manifest) {
@@ -30,13 +31,15 @@ export function parseScanMeshBinary(bytes, manifest) {
   }
 
   const version = view.getUint32(4, true);
-  if (version !== 1) {
+  if (version !== 1 && version !== 2) {
     throw new Error(`Unsupported scan mesh binary version: ${version}`);
   }
 
   const totalVerts = view.getUint32(8, true);
   const totalIndices = view.getUint32(12, true);
-  const vertSectionBytes = totalVerts * 8 * 4;
+  const floatsPerVert = version === 2 ? 11 : 8;
+  const strideBytes = floatsPerVert * 4;
+  const vertSectionBytes = totalVerts * strideBytes;
   const expectedBytes = 16 + vertSectionBytes + totalIndices * 2;
   if (u8.byteLength < expectedBytes) {
     throw new Error(`Scan mesh binary incomplete (${u8.byteLength} < ${expectedBytes}).`);
@@ -74,10 +77,16 @@ export function parseScanMeshBinary(bytes, manifest) {
     const paintMasks = new Float32Array(vCount);
     const wallIndices = new Float32Array(vCount);
     const wallLumas = new Float32Array(vCount);
+    const vertGains = new Float32Array(vCount * 3);
     const indices = new Uint16Array(iCount);
 
+    const rawGain = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : null;
+    const colorGain = rawGain && rawGain.every(g => typeof g === 'number' && Number.isFinite(g))
+      ? rawGain
+      : [1, 1, 1];
+
     for (let v = 0; v < vCount; v++) {
-      const fByte = vertBaseByte + (vOff + v) * 32;
+      const fByte = vertBaseByte + (vOff + v) * strideBytes;
       const pBase = v * 3;
       const uvBase = v * 2;
       const px = view.getFloat32(fByte, true);
@@ -91,6 +100,19 @@ export function parseScanMeshBinary(bytes, manifest) {
       paintMasks[v] = view.getFloat32(fByte + 20, true);
       wallIndices[v] = view.getFloat32(fByte + 24, true);
       wallLumas[v] = view.getFloat32(fByte + 28, true);
+
+      if (version === 2) {
+        const gr = view.getFloat32(fByte + 32, true);
+        const gg = view.getFloat32(fByte + 36, true);
+        const gb = view.getFloat32(fByte + 40, true);
+        vertGains[pBase] = Number.isFinite(gr) ? Math.max(0.4, Math.min(2.3, gr)) : 1.0;
+        vertGains[pBase + 1] = Number.isFinite(gg) ? Math.max(0.4, Math.min(2.3, gg)) : 1.0;
+        vertGains[pBase + 2] = Number.isFinite(gb) ? Math.max(0.4, Math.min(2.3, gb)) : 1.0;
+      } else {
+        vertGains[pBase] = colorGain[0];
+        vertGains[pBase + 1] = colorGain[1];
+        vertGains[pBase + 2] = colorGain[2];
+      }
 
       if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
         allX += px;
@@ -110,11 +132,6 @@ export function parseScanMeshBinary(bytes, manifest) {
       indices[k] = view.getUint16(idxBaseByte + (iOff + k) * 2, true);
     }
 
-    const rawGain = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : null;
-    const colorGain = rawGain && rawGain.every(g => typeof g === 'number' && Number.isFinite(g))
-      ? rawGain
-      : [1, 1, 1];
-
     chunks.push({
       id: kf.id,
       textureUri: kf.textureUri,
@@ -126,6 +143,7 @@ export function parseScanMeshBinary(bytes, manifest) {
       paintMasks,
       wallIndices,
       wallLumas,
+      vertGains,
       indices
     });
   }

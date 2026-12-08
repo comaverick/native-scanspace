@@ -31,7 +31,7 @@ function sanitizeLocalUri(value) {
 }
 
 function sanitizeScanMesh(raw) {
-  if (!raw || typeof raw !== 'object' || raw.version !== 1) return null;
+  if (!raw || typeof raw !== 'object' || (raw.version !== 1 && raw.version !== 2)) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
   if (!meshUri || !Array.isArray(raw.keyframes) || raw.keyframes.length === 0) return null;
   const keyframes = raw.keyframes.slice(0, 80).map((kf, idx) => {
@@ -80,7 +80,7 @@ function sanitizeScanMesh(raw) {
   const rawCaptureBytes = Math.max(0, Math.round(Number(raw.rawCaptureBytes) || 0));
   const rawKeyframeCount = Math.max(0, Math.round(Number(raw.rawKeyframeCount) || 0));
   return {
-    version: 1,
+    version: raw.version,
     meshUri,
     triangleCount,
     vertexCount,

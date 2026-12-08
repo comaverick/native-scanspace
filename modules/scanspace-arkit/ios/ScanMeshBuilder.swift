@@ -931,7 +931,7 @@ final class ScanMeshBuilder {
         for j in 0..<kCount where j != k {
           let camDist = simd_distance(keyframes[k].cameraPos, keyframes[j].cameraPos)
           let fwdDot = simd_dot(keyframes[k].cameraFwd, keyframes[j].cameraFwd)
-          if camDist < 4.2 && fwdDot > 0.20 {
+          if camDist < 5.0 && fwdDot > 0.10 {
             let vd = viewPairDistance(
               posA: keyframes[k].cameraPos,
               fwdA: keyframes[k].cameraFwd,
@@ -942,10 +942,10 @@ final class ScanMeshBuilder {
           }
         }
         scoredNeighbors.sort { $0.dist < $1.dist }
-        neighborLists[k] = scoredNeighbors.prefix(8).map(\.idx)
+        neighborLists[k] = scoredNeighbors.prefix(12).map(\.idx)
       }
 
-      for _ in 0..<3 {
+      for _ in 0..<4 {
         for k in 0..<kCount {
           let neighbors = neighborLists[k]
           guard !neighbors.isEmpty else { continue }
@@ -954,7 +954,7 @@ final class ScanMeshBuilder {
           let dps = alignedDepths[k]
           let valid = filtered[k].validMask
           var pairs: [(obsInvZ: Float, tgtInvZ: Float)] = []
-          pairs.reserveCapacity(160)
+          pairs.reserveCapacity(180)
 
           for ak in neighbors {
             let refPts = alignedPoints[ak]
@@ -971,7 +971,7 @@ final class ScanMeshBuilder {
                   }
                 }
               }
-              idx += 16
+              idx += 12
             }
           }
 
@@ -1662,7 +1662,16 @@ final class ScanMeshBuilder {
           pr2.u >= -0.08 && pr2.u <= 1.08 && pr2.v >= -0.08 && pr2.v <= 1.08
         guard inBoundsAny else { continue }
 
-        let expW = kfExposureWeight[k]
+        var expW = kfExposureWeight[k]
+        if kf.gridCols >= 2 && kf.gridRows >= 2,
+           let cRGB = Self.sampleKeyframeRGB(
+             kf: kf,
+             fxGrid: max(Float(0.0), min(Float(kf.gridCols) - Float(1.001), prC.fxGrid)),
+             fyGrid: max(Float(0.0), min(Float(kf.gridRows) - Float(1.001), prC.fyGrid))
+           ),
+           Self.luma(cRGB) > 0.95 {
+          expW *= 0.25
+        }
         let centerDist = max(abs(prC.u - 0.5), abs(prC.v - 0.5)) * 2.0
         let centerFactor = max(Float(0.35), Float(1.0) - Float(0.45) * centerDist)
         let calPen = Float(1.0) + kf.medianRelError * Float(3.0)
@@ -1992,7 +2001,8 @@ final class ScanMeshBuilder {
       let texWidth: Int
       let texHeight: Int
       let colorGain: SIMD3<Float>
-      let floats: [Float]
+      let verts8: [Float]
+      let localToOrig: [Int]?
       let indices: [UInt16]
       let vertexCount: Int
     }
@@ -2007,6 +2017,7 @@ final class ScanMeshBuilder {
       let gain = keyframeColorGains[k]
 
       var remap = [Int](repeating: -1, count: vCount)
+      var localToOrig: [Int] = []
       var chunkFloats: [Float] = []
       var chunkIndices: [UInt16] = []
       var nextVert = 0
@@ -2023,12 +2034,14 @@ final class ScanMeshBuilder {
             texWidth: kf.texWidth,
             texHeight: kf.texHeight,
             colorGain: gain,
-            floats: chunkFloats,
+            verts8: chunkFloats,
+            localToOrig: localToOrig,
             indices: chunkIndices,
             vertexCount: nextVert
           ))
         }
         remap = [Int](repeating: -1, count: vCount)
+        localToOrig = []
         chunkFloats = []
         chunkIndices = []
         nextVert = 0
@@ -2062,6 +2075,7 @@ final class ScanMeshBuilder {
 
             mapped = nextVert
             remap[origV] = mapped
+            localToOrig.append(origV)
             nextVert += 1
 
             chunkFloats.append(p.x - minX)
@@ -2105,7 +2119,8 @@ final class ScanMeshBuilder {
             texWidth: 256,
             texHeight: 256,
             colorGain: SIMD3<Float>(1.0, 1.0, 1.0),
-            floats: chunkFloats,
+            verts8: chunkFloats,
+            localToOrig: nil,
             indices: chunkIndices,
             vertexCount: nextVert
           ))
@@ -2147,6 +2162,109 @@ final class ScanMeshBuilder {
 
     guard !packedChunks.isEmpty else { return nil }
 
+    // 6. Waechter Per-Vertex Seam Color Blending (SCM1 v2)
+    var chunkLogGains = [[Float]](repeating: [], count: packedChunks.count)
+    var chunkIsPinned = [[Bool]](repeating: [], count: packedChunks.count)
+    var origVertRefs: [Int: [(Int, Int)]] = [:]
+    origVertRefs.reserveCapacity(vCount / 4)
+
+    for cIdx in 0..<packedChunks.count {
+      let pc = packedChunks[cIdx]
+      chunkLogGains[cIdx] = [Float](repeating: 0.0, count: pc.vertexCount * 3)
+      chunkIsPinned[cIdx] = [Bool](repeating: false, count: pc.vertexCount)
+      if pc.kfIdx >= 0, let l2o = pc.localToOrig {
+        for (lv, ov) in l2o.enumerated() {
+          origVertRefs[ov, default: []].append((cIdx, lv))
+        }
+      }
+    }
+
+    let loLog = log(Float(0.62))
+    let hiLog = log(Float(1.62))
+    for (ov, refs) in origVertRefs where refs.count >= 2 {
+      let p = fusedMesh.vertices[ov]
+      var samples: [(cIdx: Int, lv: Int, col: SIMD3<Float>)] = []
+      samples.reserveCapacity(refs.count)
+
+      for (cIdx, lv) in refs {
+        let pc = packedChunks[cIdx]
+        let kf = alignedInputs[pc.kfIdx].kf
+        guard kf.gridCols >= 2, kf.gridRows >= 2,
+              let proj = Self.projectWorldPointAllowEdge(p, into: kf),
+              let rgb = Self.sampleKeyframeRGB(
+                kf: kf,
+                fxGrid: max(Float(0.0), min(Float(kf.gridCols) - Float(1.001), proj.fxGrid)),
+                fyGrid: max(Float(0.0), min(Float(kf.gridRows) - Float(1.001), proj.fyGrid))
+              ) else {
+          continue
+        }
+        let c = rgb * pc.colorGain
+        let lum = Self.luma(c)
+        if min(c.x, min(c.y, c.z)) >= 0.03 && lum >= 0.03 && lum <= 0.97 {
+          samples.append((cIdx: cIdx, lv: lv, col: c))
+        }
+      }
+
+      guard samples.count >= 2 else { continue }
+      var cMean = SIMD3<Float>(0, 0, 0)
+      for s in samples {
+        cMean += s.col
+      }
+      cMean /= Float(samples.count)
+
+      for s in samples {
+        chunkIsPinned[s.cIdx][s.lv] = true
+        let base = s.lv * 3
+        chunkLogGains[s.cIdx][base] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.x) / max(Float(0.04), s.col.x))))
+        chunkLogGains[s.cIdx][base + 1] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.y) / max(Float(0.04), s.col.y))))
+        chunkLogGains[s.cIdx][base + 2] = max(loLog, min(hiLog, log(max(Float(0.04), cMean.z) / max(Float(0.04), s.col.z))))
+      }
+    }
+
+    for cIdx in 0..<packedChunks.count where packedChunks[cIdx].kfIdx >= 0 {
+      let pc = packedChunks[cIdx]
+      let vCnt = pc.vertexCount
+      var adj = [Set<Int>](repeating: [], count: vCnt)
+      let iCnt = pc.indices.count
+      var i = 0
+      while i + 2 < iCnt {
+        let a = Int(pc.indices[i])
+        let b = Int(pc.indices[i + 1])
+        let c = Int(pc.indices[i + 2])
+        if a < vCnt && b < vCnt && c < vCnt {
+          adj[a].insert(b); adj[a].insert(c)
+          adj[b].insert(a); adj[b].insert(c)
+          adj[c].insert(a); adj[c].insert(b)
+        }
+        i += 3
+      }
+      let pinned = chunkIsPinned[cIdx]
+      var cur = chunkLogGains[cIdx]
+      for _ in 0..<16 {
+        var next = cur
+        for v in 0..<vCnt where !pinned[v] {
+          let nbs = adj[v]
+          guard !nbs.isEmpty else { continue }
+          var sr: Float = 0
+          var sg: Float = 0
+          var sb: Float = 0
+          for nb in nbs {
+            let off = nb * 3
+            sr += cur[off]
+            sg += cur[off + 1]
+            sb += cur[off + 2]
+          }
+          let den = Float(nbs.count) + Float(0.03)
+          let base = v * 3
+          next[base] = sr / den
+          next[base + 1] = sg / den
+          next[base + 2] = sb / den
+        }
+        cur = next
+      }
+      chunkLogGains[cIdx] = cur
+    }
+
     guard let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
       return nil
     }
@@ -2163,20 +2281,38 @@ final class ScanMeshBuilder {
     let totalVerts = packedChunks.reduce(0) { $0 + $1.vertexCount }
     let totalIndices = packedChunks.reduce(0) { $0 + $1.indices.count }
 
-    var binData = Data(capacity: 16 + totalVerts * 8 * 4 + totalIndices * 2)
+    var binData = Data(capacity: 16 + totalVerts * 11 * 4 + totalIndices * 2)
     func appendUInt32LE(_ val: UInt32) {
       var le = val.littleEndian
       withUnsafeBytes(of: &le) { binData.append(contentsOf: $0) }
     }
 
     appendUInt32LE(0x53434D31) // "SCM1"
-    appendUInt32LE(1)
+    appendUInt32LE(2)
     appendUInt32LE(UInt32(totalVerts))
     appendUInt32LE(UInt32(totalIndices))
 
-    for pc in packedChunks {
-      for f in pc.floats {
-        appendUInt32LE(f.bitPattern)
+    for (cIdx, pc) in packedChunks.enumerated() {
+      let g = pc.colorGain
+      let logs = chunkLogGains[cIdx]
+      for v in 0..<pc.vertexCount {
+        let b8 = v * 8
+        for k in 0..<8 {
+          appendUInt32LE(pc.verts8[b8 + k].bitPattern)
+        }
+        if pc.kfIdx >= 0 {
+          let b3 = v * 3
+          let gr = max(Float(0.45), min(Float(2.25), g.x * exp(logs[b3])))
+          let gg = max(Float(0.45), min(Float(2.25), g.y * exp(logs[b3 + 1])))
+          let gb = max(Float(0.45), min(Float(2.25), g.z * exp(logs[b3 + 2])))
+          appendUInt32LE(gr.bitPattern)
+          appendUInt32LE(gg.bitPattern)
+          appendUInt32LE(gb.bitPattern)
+        } else {
+          appendUInt32LE(Float(1.0).bitPattern)
+          appendUInt32LE(Float(1.0).bitPattern)
+          appendUInt32LE(Float(1.0).bitPattern)
+        }
       }
     }
 
@@ -2238,7 +2374,7 @@ final class ScanMeshBuilder {
     }
 
     var manifest: [String: Any] = [
-      "version": 1,
+      "version": 2,
       "meshUri": meshURL.absoluteString,
       "triangleCount": totalIndices / 3,
       "vertexCount": totalVerts,

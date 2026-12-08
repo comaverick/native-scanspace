@@ -15,17 +15,20 @@ precision highp float;
 attribute float aPaintMask;
 attribute float aWallIndex;
 attribute float aWallLuma;
+attribute vec3 aVertGain;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
+varying vec3 vVertGain;
 void main() {
   vUv = uv;
   vPaintMask = aPaintMask;
   vWallIndex = aWallIndex;
   vWallLuma = aWallLuma;
   vWorldY = position.y;
+  vVertGain = aVertGain;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
@@ -36,13 +39,13 @@ uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
 uniform float uReplaceFloor;
-uniform vec3 uColorGain;
 uniform float uMaxY;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
+varying vec3 vVertGain;
 void main() {
   if (vWorldY > uMaxY) {
     discard;
@@ -50,7 +53,7 @@ void main() {
   if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
     discard;
   }
-  vec3 tex = clamp(texture2D(uMap, vUv).rgb * uColorGain, 0.0, 1.0);
+  vec3 tex = clamp(texture2D(uMap, vUv).rgb * vVertGain, 0.0, 1.0);
   vec3 outCol = tex;
   if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
     float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);
@@ -316,13 +319,13 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   const group = new THREE.Group();
   const materials = [];
   for (const chunk of assets.chunks) {
-    const g = Array.isArray(chunk.colorGain) && chunk.colorGain.length === 3 ? chunk.colorGain : [1, 1, 1];
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
     geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
     geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
     geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
+    geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
     const mat = new THREE.ShaderMaterial({
       uniforms: {
@@ -337,9 +340,6 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
         },
         uReplaceFloor: {
           value: replaceFloor ? 1.0 : 0.0
-        },
-        uColorGain: {
-          value: new THREE.Vector3(g[0], g[1], g[2])
         },
         uMaxY: {
           value: maxY

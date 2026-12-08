@@ -87,11 +87,14 @@ function renderHtml(scanId) {
       attribute float aPaintMask;
       attribute float aWallIndex;
       attribute float aWallLuma;
+      attribute vec3 aVertGain;
       varying vec2 vUv;
       varying float vWorldY;
+      varying vec3 vVertGain;
       void main() {
         vUv = uv;
         vWorldY = position.y;
+        vVertGain = aVertGain;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     \`;
@@ -99,13 +102,13 @@ function renderHtml(scanId) {
     const SCAN_FRAGMENT_SHADER = \`
       precision highp float;
       uniform sampler2D uMap;
-      uniform vec3 uColorGain;
       uniform float uMaxY;
       varying vec2 vUv;
       varying float vWorldY;
+      varying vec3 vVertGain;
       void main() {
         if (vWorldY > uMaxY) discard;
-        vec3 tex = clamp(texture2D(uMap, vUv).rgb * uColorGain, 0.0, 1.0);
+        vec3 tex = clamp(texture2D(uMap, vUv).rgb * vVertGain, 0.0, 1.0);
         gl_FragColor = vec4(tex, 1.0);
       }
     \`;
@@ -136,10 +139,13 @@ function renderHtml(scanId) {
     function parseSCM1(bytes, manifest) {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       if (view.getUint32(0, true) !== 0x53434d31) throw new Error('Invalid SCM1 magic');
+      const version = view.getUint32(4, true);
+      if (version !== 1 && version !== 2) throw new Error('Unsupported SCM1 version: ' + version);
       const totalVerts = view.getUint32(8, true);
       const totalIndices = view.getUint32(12, true);
+      const strideBytes = version === 2 ? 44 : 32;
       const vertBaseByte = 16;
-      const idxBaseByte = 16 + totalVerts * 32;
+      const idxBaseByte = 16 + totalVerts * strideBytes;
       const chunks = [];
       let sx = 0, sy = 0, sz = 0, cnt = 0;
 
@@ -149,14 +155,16 @@ function renderHtml(scanId) {
         const iOff = Number(kf.indexOffset) || 0;
         const iCount = Number(kf.indexCount) || 0;
         if (vCount < 3 || iCount < 3) continue;
+        const g = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : [1, 1, 1];
         const positions = new Float32Array(vCount * 3);
         const uvs = new Float32Array(vCount * 2);
         const paintMasks = new Float32Array(vCount);
         const wallIndices = new Float32Array(vCount);
         const wallLumas = new Float32Array(vCount);
+        const vertGains = new Float32Array(vCount * 3);
         const indices = new Uint16Array(iCount);
         for (let v = 0; v < vCount; v++) {
-          const fByte = vertBaseByte + (vOff + v) * 32;
+          const fByte = vertBaseByte + (vOff + v) * strideBytes;
           const px = view.getFloat32(fByte, true);
           const py = view.getFloat32(fByte + 4, true);
           const pz = view.getFloat32(fByte + 8, true);
@@ -168,6 +176,15 @@ function renderHtml(scanId) {
           paintMasks[v] = view.getFloat32(fByte + 20, true);
           wallIndices[v] = view.getFloat32(fByte + 24, true);
           wallLumas[v] = view.getFloat32(fByte + 28, true);
+          if (version === 2) {
+            vertGains[v * 3] = view.getFloat32(fByte + 32, true);
+            vertGains[v * 3 + 1] = view.getFloat32(fByte + 36, true);
+            vertGains[v * 3 + 2] = view.getFloat32(fByte + 40, true);
+          } else {
+            vertGains[v * 3] = g[0];
+            vertGains[v * 3 + 1] = g[1];
+            vertGains[v * 3 + 2] = g[2];
+          }
           if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
             sx += px; sy += py; sz += pz; cnt += 1;
           }
@@ -175,9 +192,10 @@ function renderHtml(scanId) {
         for (let k = 0; k < iCount; k++) {
           indices[k] = view.getUint16(idxBaseByte + (iOff + k) * 2, true);
         }
-        chunks.push({ ...kf, positions, uvs, paintMasks, wallIndices, wallLumas, indices });
+        chunks.push({ ...kf, positions, uvs, paintMasks, wallIndices, wallLumas, vertGains, indices });
       }
       return {
+        version,
         chunks,
         totalVerts,
         totalIndices,
@@ -270,13 +288,12 @@ function renderHtml(scanId) {
         geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
         geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
         geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
+        geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
         geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
 
-        const g = chunk.colorGain || [1, 1, 1];
         const mat = new THREE.ShaderMaterial({
           uniforms: {
             uMap: { value: tex },
-            uColorGain: { value: new THREE.Vector3(g[0], g[1], g[2]) },
             uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) }
           },
           vertexShader: SCAN_VERTEX_SHADER,

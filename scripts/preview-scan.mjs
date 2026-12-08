@@ -71,6 +71,7 @@ function renderHtml(scanId) {
     </div>
     <div class="pill">
       <button id="btn-wire">Wireframe</button>
+      <button id="btn-backing" class="active">Backing</button>
       <button id="btn-reset">Reset</button>
       <button id="btn-reload">Reload Mesh</button>
       <span id="info">Loading ${scanId}...</span>
@@ -211,24 +212,122 @@ function renderHtml(scanId) {
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#16181d');
+    scene.add(new THREE.AmbientLight(0xffffff, 0.92));
+    scene.add(new THREE.HemisphereLight(0xf6f3ee, 0xb99d7a, 0.35));
     const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.05, 80);
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
 
     let meshGroup = new THREE.Group();
     scene.add(meshGroup);
+    let backingGroup = new THREE.Group();
+    let backingCeilMesh = null;
+    scene.add(backingGroup);
     let materials = [];
     let centroid = { x: 2, y: 1.2, z: 2 };
     let ceilingHeight = 2.6;
     let mode = 'orbit';
     let wireframe = false;
+    let showBacking = true;
     const keys = new Set();
+
+    function signedArea2D(poly) {
+      let sum = 0;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        sum += a.x * b.z - b.x * a.z;
+      }
+      return sum * 0.5;
+    }
+
+    function rebuildBackingShell(header, wallBaseColors, roomCeilH) {
+      scene.remove(backingGroup);
+      backingGroup = new THREE.Group();
+      backingCeilMesh = null;
+      const polyRaw = header?.polygon;
+      if (!Array.isArray(polyRaw) || polyRaw.length < 3) {
+        scene.add(backingGroup);
+        return;
+      }
+      const minX = Number(header.minX) || 0;
+      const minZ = Number(header.minZ) || 0;
+      const poly = polyRaw.map(p => ({ x: Number(p[0]) - minX, z: Number(p[1]) - minZ }));
+      const shape = new THREE.Shape();
+      poly.forEach((pt, idx) => {
+        if (idx === 0) shape.moveTo(pt.x, -pt.z);
+        else shape.lineTo(pt.x, -pt.z);
+      });
+      shape.closePath();
+
+      const floorGeo = new THREE.ShapeGeometry(shape);
+      const backFloorMat = new THREE.MeshStandardMaterial({
+        color: '#c2b19a',
+        roughness: 0.96,
+        metalness: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      const backFloor = new THREE.Mesh(floorGeo, backFloorMat);
+      backFloor.rotation.x = -Math.PI / 2;
+      backFloor.position.y = 0.0;
+      backFloor.renderOrder = -10;
+      backingGroup.add(backFloor);
+
+      const polySign = signedArea2D(poly) >= 0 ? 1 : -1;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.08) continue;
+        let wallHex = '#ddd8cf';
+        const candHex = Array.isArray(wallBaseColors) ? wallBaseColors[i] : null;
+        if (typeof candHex === 'string' && /^#[0-9a-f]{6}$/i.test(candHex)) {
+          const r = parseInt(candHex.slice(1, 3), 16) / 255;
+          const g = parseInt(candHex.slice(3, 5), 16) / 255;
+          const bl = parseInt(candHex.slice(5, 7), 16) / 255;
+          const luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+          if (luma >= 0.45) wallHex = candHex;
+        }
+        const wallMat = new THREE.MeshStandardMaterial({
+          color: wallHex,
+          roughness: 0.96,
+          metalness: 0,
+          side: THREE.FrontSide,
+          depthWrite: false
+        });
+        const wallMesh = new THREE.Mesh(new THREE.PlaneGeometry(len, roomCeilH), wallMat);
+        wallMesh.position.set((a.x + b.x) * 0.5, roomCeilH * 0.5, (a.z + b.z) * 0.5);
+        wallMesh.rotation.y = -Math.atan2(dz, dx) + (polySign < 0 ? Math.PI : 0);
+        wallMesh.renderOrder = -10;
+        backingGroup.add(wallMesh);
+      }
+
+      const backCeilMat = new THREE.MeshStandardMaterial({
+        color: '#e6e1d8',
+        roughness: 0.96,
+        metalness: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      backingCeilMesh = new THREE.Mesh(floorGeo.clone(), backCeilMat);
+      backingCeilMesh.rotation.x = -Math.PI / 2;
+      backingCeilMesh.position.y = roomCeilH;
+      backingCeilMesh.renderOrder = -10;
+      backingCeilMesh.visible = mode === 'first';
+      backingGroup.add(backingCeilMesh);
+
+      backingGroup.visible = showBacking;
+      scene.add(backingGroup);
+    }
 
     function applyModeCamera() {
       const maxY = mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18);
       for (const m of materials) {
         m.uniforms.uMaxY.value = maxY;
         m.side = mode === 'first' ? THREE.DoubleSide : THREE.FrontSide;
+      }
+      if (backingCeilMesh) {
+        backingCeilMesh.visible = mode === 'first';
       }
       controls.target.set(centroid.x, mode === 'first' ? 1.45 : centroid.y * 0.7, centroid.z);
       if (mode === 'orbit') {
@@ -246,14 +345,19 @@ function renderHtml(scanId) {
     }
 
     async function loadScan() {
-      const metaResp = await fetch('/scan/room-preview.json?t=' + Date.now());
+      const [metaResp, headerResp] = await Promise.all([
+        fetch('/scan/room-preview.json?t=' + Date.now()),
+        fetch('/scan/header.json?t=' + Date.now())
+      ]);
       const preview = await metaResp.json();
-      ceilingHeight = Number(preview.ceiling_height_m) || 2.6;
+      const header = headerResp.ok ? await headerResp.json() : null;
+      ceilingHeight = Number(preview.ceiling_height_m || header?.ceilingHeight) || 2.6;
       const manifest = preview.metadata?.scanMesh;
       if (!manifest) {
         document.getElementById('info').textContent = 'No scanMesh manifest in room-preview.json';
         return;
       }
+      rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight);
 
       const binResp = await fetch('/scan/mesh.bin?t=' + Date.now());
       if (!binResp.ok) {
@@ -323,6 +427,11 @@ function renderHtml(scanId) {
       wireframe = !wireframe;
       document.getElementById('btn-wire').classList.toggle('active', wireframe);
       for (const m of materials) m.wireframe = wireframe;
+    });
+    document.getElementById('btn-backing').addEventListener('click', () => {
+      showBacking = !showBacking;
+      document.getElementById('btn-backing').classList.toggle('active', showBacking);
+      backingGroup.visible = showBacking;
     });
     document.getElementById('btn-reset').addEventListener('click', applyModeCamera);
     document.getElementById('btn-reload').addEventListener('click', loadScan);

@@ -1727,9 +1727,16 @@ final class ScanMeshBuilder {
         }
         let centerDist = max(abs(prC.u - 0.5), abs(prC.v - 0.5)) * 2.0
         let centerFactor = max(Float(0.35), Float(1.0) - Float(0.45) * centerDist)
-        let calPen = Float(1.0) + kf.medianRelError * Float(3.0)
+        let calPen = Float(1.0) + kf.medianRelError * Float(1.5)
+        var pitchFactor: Float = 1.0
+        if abs(faceNormal.y) < 0.50 {
+          let absFwdY = abs(kf.cameraFwd.y)
+          if absFwdY > 0.38 {
+            pitchFactor = max(Float(0.20), Float(1.0) - (absFwdY - Float(0.38)) * Float(1.65))
+          }
+        }
 
-        let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW) / max(Float(0.5), prC.zCam)
+        let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor) / max(Float(0.5), prC.zCam)
         if anyScore > anyBestScore {
           anyBestScore = anyScore
           anyBestKf = k
@@ -1755,7 +1762,7 @@ final class ScanMeshBuilder {
           if let zKf = zKfOpt {
             let occTol = max(Float(0.24), Float(0.15) * prC.zCam)
             if abs(prC.zCam - zKf) <= occTol {
-              let score = (pow(cosView, Float(1.8)) * centerFactor * expW) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
+              let score = (pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
               strictCands.append(CandScore(kfIdx: k, score: score))
               continue
             }
@@ -1764,7 +1771,7 @@ final class ScanMeshBuilder {
             let nr = max(0, min(kf.gridRows - 1, Int(round(prC.fyGrid))))
             let rawZ = input.depths[nr * kf.gridCols + nc]
             if rawZ >= 0.40 && rawZ <= 5.2 && abs(prC.zCam - rawZ) <= max(Float(0.32), Float(0.20) * prC.zCam) {
-              let score = (Float(0.65) * pow(cosView, Float(1.8)) * centerFactor * expW) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
+              let score = (Float(0.65) * pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
               strictCands.append(CandScore(kfIdx: k, score: score))
               continue
             }
@@ -1786,7 +1793,7 @@ final class ScanMeshBuilder {
           }
           if occOk {
             let adjCos = max(Float(0.05), cosView + Float(0.10))
-            let score = (pow(adjCos, Float(1.4)) * centerFactor * expW) / (max(Float(0.5), prC.zCam) * calPen)
+            let score = (pow(adjCos, Float(1.4)) * centerFactor * expW * pitchFactor) / (max(Float(0.5), prC.zCam) * calPen)
             relaxedCands.append(CandScore(kfIdx: k, score: score))
           }
         }
@@ -1840,36 +1847,118 @@ final class ScanMeshBuilder {
       }
     }
 
-    for _ in 0..<12 {
-      var nextAssigned = assignedKf
-      for t in 0..<triCount {
-        let cur = assignedKf[t]
-        let cands = topCandidates[t]
-        guard cur >= 0, !cands.isEmpty else { continue }
-        let bestScore = cands[0].score
-        let fnT = faceNormals[t]
-        var votes: [Int: Int] = [:]
-        for nb in triNeighbors[t] {
-          let nbKf = assignedKf[nb]
-          if nbKf >= 0 {
-            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.90 ? 3 : 1
-            votes[nbKf, default: 0] += flatW
+    func runMRFPasses(_ passes: Int) {
+      for _ in 0..<passes {
+        var nextAssigned = assignedKf
+        for t in 0..<triCount {
+          let cur = assignedKf[t]
+          let cands = topCandidates[t]
+          guard cur >= 0, !cands.isEmpty else { continue }
+          let bestScore = cands[0].score
+          let fnT = faceNormals[t]
+          var votes: [Int: Int] = [:]
+          for nb in triNeighbors[t] {
+            let nbKf = assignedKf[nb]
+            if nbKf >= 0 {
+              let dot = simd_dot(fnT, faceNormals[nb])
+              let flatW = dot > 0.72 ? 4 : (dot > 0.35 ? 2 : 1)
+              votes[nbKf, default: 0] += flatW
+            }
           }
-        }
-        let curVotes = votes[cur] ?? 0
-        var chosen = cur
-        var chosenVotes = curVotes
-        for cand in cands where cand.score >= bestScore * 0.35 {
-          let v = votes[cand.kfIdx] ?? 0
-          if v > chosenVotes && (v >= 3 || (curVotes == 0 && v >= 1)) {
-            chosen = cand.kfIdx
-            chosenVotes = v
+          let curVotes = votes[cur] ?? 0
+          var chosen = cur
+          var chosenVotes = curVotes
+          for cand in cands where cand.score >= bestScore * 0.22 {
+            let v = votes[cand.kfIdx] ?? 0
+            if v > chosenVotes && (v >= 2 || (curVotes == 0 && v >= 1)) {
+              chosen = cand.kfIdx
+              chosenVotes = v
+            }
           }
+          nextAssigned[t] = chosen
         }
-        nextAssigned[t] = chosen
+        assignedKf = nextAssigned
       }
-      assignedKf = nextAssigned
     }
+
+    func absorbSmallTexturePatches(_ maxPatchTris: Int) {
+      var visited = [Bool](repeating: false, count: triCount)
+      for startT in 0..<triCount {
+        let patchKf = assignedKf[startT]
+        if patchKf < 0 || visited[startT] { continue }
+        visited[startT] = true
+        var comp = [startT]
+        var head = 0
+        var borderVotes: [Int: Int] = [:]
+
+        while head < comp.count {
+          let t = comp[head]
+          head += 1
+          for nb in triNeighbors[t] {
+            let nbKf = assignedKf[nb]
+            if nbKf == patchKf {
+              if !visited[nb] {
+                visited[nb] = true
+                comp.append(nb)
+              }
+            } else if nbKf >= 0 {
+              borderVotes[nbKf, default: 0] += 1
+            }
+          }
+        }
+
+        guard comp.count < maxPatchTris, !borderVotes.isEmpty else { continue }
+        let sortedNbs = borderVotes.sorted { $0.value > $1.value }
+
+        for t in comp {
+          let base = t * 3
+          let p0 = fusedMesh.vertices[fusedMesh.indices[base]]
+          let p1 = fusedMesh.vertices[fusedMesh.indices[base + 1]]
+          let p2 = fusedMesh.vertices[fusedMesh.indices[base + 2]]
+          let c = (p0 + p1 + p2) * (1.0 / 3.0)
+          let fnT = faceNormals[t]
+
+          for (candKf, _) in sortedNbs {
+            let input = alignedInputs[candKf]
+            let kf = input.kf
+            let toCamRaw = kf.cameraPos - c
+            let toCamLen = simd_length(toCamRaw)
+            guard toCamLen > 1e-4 else { continue }
+            let cosView = simd_dot(fnT, toCamRaw / toCamLen)
+            guard cosView >= 0.02 else { continue }
+
+            guard let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
+                  let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
+                  let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
+                  let prC = Self.projectWorldPointAllowEdge(c, into: kf),
+                  pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02,
+                  pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02,
+                  pr2.u >= -0.02 && pr2.u <= 1.02 && pr2.v >= -0.02 && pr2.v <= 1.02,
+                  pr0.zCam >= 0.25 && pr0.zCam <= 6.2,
+                  pr1.zCam >= 0.25 && pr1.zCam <= 6.2,
+                  pr2.zCam >= 0.25 && pr2.zCam <= 6.2 else {
+              continue
+            }
+
+            if let zKf = Self.sampleAlignedDepth(
+              kf: kf,
+              depths: input.depths,
+              validMask: input.validMask,
+              fxGrid: prC.fxGrid,
+              fyGrid: prC.fyGrid
+            ), abs(prC.zCam - zKf) > max(Float(0.65), Float(0.38) * prC.zCam) {
+              continue
+            }
+
+            assignedKf[t] = candKf
+            break
+          }
+        }
+      }
+    }
+
+    runMRFPasses(16)
+    absorbSmallTexturePatches(36)
 
     // Connected neighbor keyframe propagation across up to 24 passes (stopping early)
     for _ in 0..<24 {
@@ -1907,37 +1996,9 @@ final class ScanMeshBuilder {
       }
     }
 
-    // Quick 4-pass MRF cleanup after propagation so borders stay cohesive
-    for _ in 0..<4 {
-      var nextAssigned = assignedKf
-      for t in 0..<triCount {
-        let cur = assignedKf[t]
-        let cands = topCandidates[t]
-        guard cur >= 0, !cands.isEmpty else { continue }
-        let bestScore = cands[0].score
-        let fnT = faceNormals[t]
-        var votes: [Int: Int] = [:]
-        for nb in triNeighbors[t] {
-          let nbKf = assignedKf[nb]
-          if nbKf >= 0 {
-            let flatW = simd_dot(fnT, faceNormals[nb]) > 0.90 ? 3 : 1
-            votes[nbKf, default: 0] += flatW
-          }
-        }
-        let curVotes = votes[cur] ?? 0
-        var chosen = cur
-        var chosenVotes = curVotes
-        for cand in cands where cand.score >= bestScore * 0.35 {
-          let v = votes[cand.kfIdx] ?? 0
-          if v > chosenVotes && (v >= 3 || (curVotes == 0 && v >= 1)) {
-            chosen = cand.kfIdx
-            chosenVotes = v
-          }
-        }
-        nextAssigned[t] = chosen
-      }
-      assignedKf = nextAssigned
-    }
+    // Quick 6-pass MRF cleanup + small-patch absorption after propagation so borders stay cohesive
+    runMRFPasses(6)
+    absorbSmallTexturePatches(24)
 
     // Global per-keyframe RGB exposure & white-balance equalization across shared texture seams
     struct SeamColorPair {
@@ -2056,6 +2117,7 @@ final class ScanMeshBuilder {
       let colorGain: SIMD3<Float>
       let verts8: [Float]
       let localToOrig: [Int]?
+      let fallbackVertGains: [Float]?
       let indices: [UInt16]
       let vertexCount: Int
     }
@@ -2089,6 +2151,7 @@ final class ScanMeshBuilder {
             colorGain: gain,
             verts8: chunkFloats,
             localToOrig: localToOrig,
+            fallbackVertGains: nil,
             indices: chunkIndices,
             vertexCount: nextVert
           ))
@@ -2158,6 +2221,7 @@ final class ScanMeshBuilder {
     if !fallbackTris.isEmpty, let colorCubeJPEG = Self.makeColorCubeAtlasJPEG() {
       var chunkFloats: [Float] = []
       var chunkIndices: [UInt16] = []
+      var fallbackGains: [Float] = []
       var nextVert = 0
 
       func flushFallbackChunk() {
@@ -2174,12 +2238,14 @@ final class ScanMeshBuilder {
             colorGain: SIMD3<Float>(1.0, 1.0, 1.0),
             verts8: chunkFloats,
             localToOrig: nil,
+            fallbackVertGains: fallbackGains,
             indices: chunkIndices,
             vertexCount: nextVert
           ))
         }
         chunkFloats = []
         chunkIndices = []
+        fallbackGains = []
         nextVert = 0
       }
 
@@ -2192,10 +2258,20 @@ final class ScanMeshBuilder {
         let i1 = fusedMesh.indices[base + 1]
         let i2 = fusedMesh.indices[base + 2]
         let avgCol = (fusedMesh.colors[i0] + fusedMesh.colors[i1] + fusedMesh.colors[i2]) * (1.0 / 3.0)
-        let (uTile, vTile) = Self.colorCubeUV(for: avgCol)
+        let r4 = max(avgCol.x > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.x)) * Float(15.0)))))
+        let g4 = max(avgCol.y > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.y)) * Float(15.0)))))
+        let b4 = max(avgCol.z > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.z)) * Float(15.0)))))
+        let tileX = (b4 & 3) * 16 + r4
+        let tileY = (b4 >> 2) * 16 + g4
+        let uTile = (Float(tileX) * Float(4.0) + Float(2.0)) / Float(256.0)
+        let vTile = (Float(tileY) * Float(4.0) + Float(2.0)) / Float(256.0)
+        let tR = max(Float(1.0 / 15.0), Float(r4) / Float(15.0))
+        let tG = max(Float(1.0 / 15.0), Float(g4) / Float(15.0))
+        let tB = max(Float(1.0 / 15.0), Float(b4) / Float(15.0))
 
         for origV in [i0, i1, i2] {
           let p = fusedMesh.vertices[origV]
+          let vc = fusedMesh.colors[origV]
           let vIdx = nextVert
           nextVert += 1
           chunkFloats.append(p.x - minX)
@@ -2206,6 +2282,9 @@ final class ScanMeshBuilder {
           chunkFloats.append(smoothedMask[origV])
           chunkFloats.append(Float(vertWallIdx[origV]))
           chunkFloats.append(vertLuma[origV])
+          fallbackGains.append(max(Float(0.42), min(Float(2.25), vc.x / tR)))
+          fallbackGains.append(max(Float(0.42), min(Float(2.25), vc.y / tG)))
+          fallbackGains.append(max(Float(0.42), min(Float(2.25), vc.z / tB)))
           chunkIndices.append(UInt16(vIdx))
         }
       }
@@ -2232,8 +2311,8 @@ final class ScanMeshBuilder {
       }
     }
 
-    let loLog = log(Float(0.62))
-    let hiLog = log(Float(1.62))
+    let loLog = log(Float(0.55))
+    let hiLog = log(Float(1.82))
     for (ov, refs) in origVertRefs where refs.count >= 2 {
       let p = fusedMesh.vertices[ov]
       var samples: [(cIdx: Int, lv: Int, col: SIMD3<Float>)] = []
@@ -2293,7 +2372,7 @@ final class ScanMeshBuilder {
       }
       let pinned = chunkIsPinned[cIdx]
       var cur = chunkLogGains[cIdx]
-      for _ in 0..<16 {
+      for _ in 0..<24 {
         var next = cur
         for v in 0..<vCnt where !pinned[v] {
           let nbs = adj[v]
@@ -2307,7 +2386,7 @@ final class ScanMeshBuilder {
             sg += cur[off + 1]
             sb += cur[off + 2]
           }
-          let den = Float(nbs.count) + Float(0.03)
+          let den = Float(nbs.count) + Float(0.015)
           let base = v * 3
           next[base] = sr / den
           next[base + 1] = sg / den
@@ -2361,6 +2440,11 @@ final class ScanMeshBuilder {
           appendUInt32LE(gr.bitPattern)
           appendUInt32LE(gg.bitPattern)
           appendUInt32LE(gb.bitPattern)
+        } else if let fGains = pc.fallbackVertGains, v * 3 + 2 < fGains.count {
+          let b3 = v * 3
+          appendUInt32LE(fGains[b3].bitPattern)
+          appendUInt32LE(fGains[b3 + 1].bitPattern)
+          appendUInt32LE(fGains[b3 + 2].bitPattern)
         } else {
           appendUInt32LE(Float(1.0).bitPattern)
           appendUInt32LE(Float(1.0).bitPattern)

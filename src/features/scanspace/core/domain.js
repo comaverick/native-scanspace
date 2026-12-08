@@ -56,7 +56,7 @@ function sanitizeScanMesh(raw) {
     }
     const rawGain = Array.isArray(kf.colorGain) && kf.colorGain.length === 3 ? kf.colorGain : null;
     const colorGain = rawGain && rawGain.every(g => typeof g === 'number' && Number.isFinite(g))
-      ? rawGain.map(g => Math.max(0.65, Math.min(1.45, Math.round(g * 1000) / 1000)))
+      ? rawGain.map(g => Math.max(0.45, Math.min(2.10, Math.round(g * 1000) / 1000)))
       : [1, 1, 1];
     return {
       id: sanitizeText(kf.id || `kf-${idx}`, 40),
@@ -76,13 +76,21 @@ function sanitizeScanMesh(raw) {
     : [];
   const triangleCount = Math.max(0, Math.round(Number(raw.triangleCount) || 0));
   const vertexCount = Math.max(0, Math.round(Number(raw.vertexCount) || 0));
+  const rawCaptureUri = sanitizeLocalUri(raw.rawCaptureUri);
+  const rawCaptureBytes = Math.max(0, Math.round(Number(raw.rawCaptureBytes) || 0));
+  const rawKeyframeCount = Math.max(0, Math.round(Number(raw.rawKeyframeCount) || 0));
   return {
     version: 1,
     meshUri,
     triangleCount,
     vertexCount,
     wallBaseColors,
-    keyframes
+    keyframes,
+    ...(rawCaptureUri ? {
+      rawCaptureUri,
+      rawCaptureBytes,
+      rawKeyframeCount
+    } : {})
   };
 }
 

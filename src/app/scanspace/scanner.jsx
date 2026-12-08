@@ -13,6 +13,7 @@ import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { area, distance, material, normalizeRoom, placementValid } from '@/features/scanspace/core/domain';
 import { buildRoomFromScannedCorners, computeCeilingHeightFromPitch, computeFloorDistanceFromPitch, detectIPhoneScanCapabilities, normalizeAngleDelta, projectCornerXZ } from '@/features/scanspace/core/iphoneMath';
+import { uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 
@@ -218,6 +219,7 @@ export default function IPhoneScannerScreen() {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
       setReviewDraft(built);
+      void uploadRawScanCapture(built);
       router.replace('/scanspace/review');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Scanned geometry could not form a valid closed room. Try scanning wider corners.');
@@ -311,6 +313,7 @@ export default function IPhoneScannerScreen() {
         deviceModel: capabilities?.deviceModel
       });
       setReviewDraft(built);
+      void uploadRawScanCapture(built);
       router.replace('/scanspace/review');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not build room outline.');

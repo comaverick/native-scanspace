@@ -45,3 +45,6 @@ example
 # CoreML depth model artifacts (downloaded/compiled in CI)
 *.mlmodelc
 *.mlpackage
+
+# Local pulled scan captures & debug previews
+.scan-debug/

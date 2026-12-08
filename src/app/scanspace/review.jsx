@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { clone, distance, lShapedRoom, normalizeRoom, rectangle, surfaceAreas } from '@/features/scanspace/core/domain';
+import { getScanCloudSyncState, subscribeScanCloudSync, uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 
@@ -21,6 +22,8 @@ export default function RoomReviewScreen() {
   const [cornersExpanded, setCornersExpanded] = useState(Boolean(reviewDraft));
   const [openingsExpanded, setOpeningsExpanded] = useState(false);
   const [error, setError] = useState('');
+  const [cloudSync, setCloudSync] = useState(() => getScanCloudSyncState());
+  useEffect(() => subscribeScanCloudSync(setCloudSync), []);
   const isSimpleRect = draft.floorPolygon.length === 4 && draft.floorPolygon[0].x === 0 && draft.floorPolygon[0].z === 0 && draft.floorPolygon[1].z === 0 && draft.floorPolygon[3].x === 0;
   function mutate(fn) {
     setError('');
@@ -445,6 +448,26 @@ export default function RoomReviewScreen() {
           tape measure before buying.
         </Text>
 
+        {Boolean(draft.scanMesh?.rawCaptureUri) && cloudSync.status !== 'idle' && <Pressable disabled={cloudSync.status !== 'error'} onPress={() => {
+        if (cloudSync.status === 'error') {
+          void uploadRawScanCapture(draft);
+        }
+      }} style={[styles.cloudSyncChip, {
+        backgroundColor: cloudSync.status === 'error' ? colors.dangerSoft : colors.surface,
+        borderColor: cloudSync.status === 'error' ? colors.danger : colors.line
+      }]}>
+            <Ionicons name={cloudSync.status === 'synced' ? 'cloud-done-outline' : cloudSync.status === 'error' ? 'cloud-offline-outline' : 'cloud-upload-outline'} size={16} color={cloudSync.status === 'error' ? colors.danger : colors.accent} />
+            <Text style={[styles.cloudSyncText, {
+          color: cloudSync.status === 'error' ? colors.danger : colors.ink
+        }]}>
+              {cloudSync.status === 'uploading'
+                ? `Uploading raw scan${cloudSync.bundleBytes ? ` (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)` : ''}…`
+                : cloudSync.status === 'synced'
+                  ? `Synced raw scan to cloud (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)`
+                  : `Cloud sync failed · Tap to retry`}
+            </Text>
+          </Pressable>}
+
         {Boolean(error) && <View style={[styles.errorBox, {
         backgroundColor: colors.dangerSoft
       }]}>
@@ -698,6 +721,20 @@ const styles = StyleSheet.create({
   disclaimer: {
     fontSize: 12,
     lineHeight: 18
+  },
+  cloudSyncChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: Radii.field,
+    borderWidth: 1
+  },
+  cloudSyncText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    flex: 1
   },
   errorBox: {
     padding: 12,

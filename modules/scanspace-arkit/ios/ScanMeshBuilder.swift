@@ -1234,6 +1234,7 @@ final class ScanMeshBuilder {
       fusedMesh: fusedMesh,
       alignedInputs: alignedInputs,
       walls: walls,
+      polygon: polygon,
       floorY: floorY,
       ceilingHeight: ceilingHeight,
       minX: minX,
@@ -1254,10 +1255,185 @@ final class ScanMeshBuilder {
     )
   }
 
+  private func writeRawScanBundle(
+    to scanDir: URL,
+    polygon: [SIMD2<Float>],
+    floorY: Float,
+    ceilingHeight: Double,
+    minX: Float,
+    minZ: Float
+  ) -> (url: URL, bytes: Int)? {
+    guard !keyframes.isEmpty else { return nil }
+    let estTotal = keyframes.reduce(0) { $0 + $1.jpegData.count + $1.depths.count * 26 }
+    let selectedKfs: [CapturedDepthKeyframe]
+    if estTotal > 47_000_000 && keyframes.count > 1 {
+      let targetCount = max(1, min(keyframes.count, Int(Double(keyframes.count) * 45_000_000.0 / Double(estTotal))))
+      selectedKfs = (0..<targetCount).map { i in
+        keyframes[min(keyframes.count - 1, (i * keyframes.count) / targetCount)]
+      }
+    } else {
+      selectedKfs = keyframes
+    }
+
+    var payload = Data()
+    var kfHeaders: [[String: Any]] = []
+    kfHeaders.reserveCapacity(selectedKfs.count)
+
+    @inline(__always)
+    func appendFloat32LE(_ dst: inout Data, _ val: Float) {
+      var le = val.bitPattern.littleEndian
+      withUnsafeBytes(of: &le) { dst.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    func appendUInt16LE(_ dst: inout Data, _ val: UInt16) {
+      var le = val.littleEndian
+      withUnsafeBytes(of: &le) { dst.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    func packNormByte(_ val: Float) -> UInt8 {
+      let clamped = max(-127, min(127, Int(round(val * 127.0))))
+      return UInt8(bitPattern: Int8(clamped))
+    }
+
+    @inline(__always)
+    func packColorByte(_ val: Float) -> UInt8 {
+      return UInt8(max(0, min(255, Int(round(val * 255.0)))))
+    }
+
+    @inline(__always)
+    func packUV16(_ val: Float) -> UInt16 {
+      return UInt16(max(0, min(65535, Int(round(val * 65535.0)))))
+    }
+
+    for kf in selectedKfs {
+      let count = kf.depths.count
+      guard kf.worldPoints.count == count,
+            kf.worldNormals.count == count,
+            kf.rgbGrid.count == count,
+            kf.uvGrid.count == count else {
+        continue
+      }
+
+      let jpegOffset = payload.count
+      let jpegLength = kf.jpegData.count
+      payload.append(kf.jpegData)
+
+      let gridOffset = payload.count
+      let gridLength = count * 26
+      var gridBuf = Data(capacity: gridLength)
+
+      for i in 0..<count {
+        appendFloat32LE(&gridBuf, kf.depths[i])
+      }
+      for i in 0..<count {
+        let p = kf.worldPoints[i]
+        appendFloat32LE(&gridBuf, p.x)
+        appendFloat32LE(&gridBuf, p.y)
+        appendFloat32LE(&gridBuf, p.z)
+      }
+      for i in 0..<count {
+        let n = kf.worldNormals[i]
+        gridBuf.append(packNormByte(n.x))
+        gridBuf.append(packNormByte(n.y))
+        gridBuf.append(packNormByte(n.z))
+      }
+      for i in 0..<count {
+        let c = kf.rgbGrid[i]
+        gridBuf.append(packColorByte(c.x))
+        gridBuf.append(packColorByte(c.y))
+        gridBuf.append(packColorByte(c.z))
+      }
+      for i in 0..<count {
+        let uv = kf.uvGrid[i]
+        appendUInt16LE(&gridBuf, packUV16(uv.x))
+        appendUInt16LE(&gridBuf, packUV16(uv.y))
+      }
+      payload.append(gridBuf)
+
+      let ct = kf.cameraTransform
+      let it = kf.invCameraTransform
+      let intr = kf.intrinsics
+
+      kfHeaders.append([
+        "texWidth": kf.texWidth,
+        "texHeight": kf.texHeight,
+        "uvIsUnpadded": kf.uvIsUnpadded,
+        "cropX0": kf.cropX0,
+        "gridCols": kf.gridCols,
+        "gridRows": kf.gridRows,
+        "cameraPos": [kf.cameraPos.x, kf.cameraPos.y, kf.cameraPos.z],
+        "cameraFwd": [kf.cameraFwd.x, kf.cameraFwd.y, kf.cameraFwd.z],
+        "cameraTransform": [
+          ct.columns.0.x, ct.columns.0.y, ct.columns.0.z, ct.columns.0.w,
+          ct.columns.1.x, ct.columns.1.y, ct.columns.1.z, ct.columns.1.w,
+          ct.columns.2.x, ct.columns.2.y, ct.columns.2.z, ct.columns.2.w,
+          ct.columns.3.x, ct.columns.3.y, ct.columns.3.z, ct.columns.3.w
+        ],
+        "invCameraTransform": [
+          it.columns.0.x, it.columns.0.y, it.columns.0.z, it.columns.0.w,
+          it.columns.1.x, it.columns.1.y, it.columns.1.z, it.columns.1.w,
+          it.columns.2.x, it.columns.2.y, it.columns.2.z, it.columns.2.w,
+          it.columns.3.x, it.columns.3.y, it.columns.3.z, it.columns.3.w
+        ],
+        "intrinsics": [
+          intr.columns.0.x, intr.columns.0.y, intr.columns.0.z,
+          intr.columns.1.x, intr.columns.1.y, intr.columns.1.z,
+          intr.columns.2.x, intr.columns.2.y, intr.columns.2.z
+        ],
+        "imageWidth": kf.imageWidth,
+        "imageHeight": kf.imageHeight,
+        "orientation": Int(kf.orientation.rawValue),
+        "fitWidth": kf.fitWidth,
+        "padX": kf.padX,
+        "medianRelError": kf.medianRelError,
+        "jpegOffset": jpegOffset,
+        "jpegLength": jpegLength,
+        "gridOffset": gridOffset,
+        "gridLength": gridLength
+      ])
+    }
+
+    guard !kfHeaders.isEmpty else { return nil }
+    let headerObj: [String: Any] = [
+      "version": 1,
+      "polygon": polygon.map { [$0.x, $0.y] },
+      "floorY": floorY,
+      "ceilingHeight": ceilingHeight,
+      "minX": minX,
+      "minZ": minZ,
+      "keyframes": kfHeaders
+    ]
+    guard let headerJsonData = try? JSONSerialization.data(withJSONObject: headerObj, options: []) else {
+      return nil
+    }
+
+    var fileData = Data(capacity: 12 + headerJsonData.count + payload.count)
+    func appendU32(_ v: UInt32) {
+      var le = v.littleEndian
+      withUnsafeBytes(of: &le) { fileData.append(contentsOf: $0) }
+    }
+    appendU32(0x53435231) // "SCR1"
+    appendU32(1)
+    appendU32(UInt32(headerJsonData.count))
+    fileData.append(headerJsonData)
+    fileData.append(payload)
+
+    let rawURL = scanDir.appendingPathComponent("raw_scan.scraw")
+    do {
+      try fileData.write(to: rawURL, options: .atomic)
+      return (url: rawURL, bytes: fileData.count)
+    } catch {
+      return nil
+    }
+  }
+
   private func buildFusedTexturedMesh(
     fusedMesh: FusedSurfaceMesh,
     alignedInputs: [AlignedKeyframeInput],
     walls: [WallSegment2D],
+    polygon: [SIMD2<Float>],
     floorY: Float,
     ceilingHeight: Double,
     minX: Float,
@@ -2061,7 +2237,7 @@ final class ScanMeshBuilder {
       indexOffset += pc.indices.count
     }
 
-    return [
+    var manifest: [String: Any] = [
       "version": 1,
       "meshUri": meshURL.absoluteString,
       "triangleCount": totalIndices / 3,
@@ -2069,6 +2245,19 @@ final class ScanMeshBuilder {
       "wallBaseColors": wallBaseHex,
       "keyframes": kfManifests
     ]
+    if let rawInfo = writeRawScanBundle(
+      to: scanDir,
+      polygon: polygon,
+      floorY: floorY,
+      ceilingHeight: ceilingHeight,
+      minX: minX,
+      minZ: minZ
+    ) {
+      manifest["rawCaptureUri"] = rawInfo.url.absoluteString
+      manifest["rawCaptureBytes"] = rawInfo.bytes
+      manifest["rawKeyframeCount"] = keyframes.count
+    }
+    return manifest
   }
 
   /// Cleaned legacy per-keyframe fallback when TSDF has too few triangles (e.g. very brief scan).
@@ -2698,7 +2887,7 @@ final class ScanMeshBuilder {
       indexOffset += pm.indices.count
     }
 
-    return [
+    var manifest: [String: Any] = [
       "version": 1,
       "meshUri": meshURL.absoluteString,
       "triangleCount": totalIndices / 3,
@@ -2706,5 +2895,18 @@ final class ScanMeshBuilder {
       "wallBaseColors": wallBaseHex,
       "keyframes": kfManifests
     ]
+    if let rawInfo = writeRawScanBundle(
+      to: scanDir,
+      polygon: polygon,
+      floorY: floorY,
+      ceilingHeight: ceilingHeight,
+      minX: minX,
+      minZ: minZ
+    ) {
+      manifest["rawCaptureUri"] = rawInfo.url.absoluteString
+      manifest["rawCaptureBytes"] = rawInfo.bytes
+      manifest["rawKeyframeCount"] = keyframes.count
+    }
+    return manifest
   }
 }

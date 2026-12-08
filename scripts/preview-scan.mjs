@@ -1,0 +1,406 @@
+#!/usr/bin/env node
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.bin': 'application/octet-stream'
+};
+
+async function findScanDir(requestedId) {
+  const debugRoot = path.resolve(process.cwd(), '.scan-debug');
+  if (requestedId) {
+    const dir = path.join(debugRoot, requestedId);
+    await fs.access(dir);
+    return { scanId: requestedId, dir };
+  }
+  const entries = await fs.readdir(debugRoot, { withFileTypes: true });
+  const dirs = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const full = path.join(debugRoot, ent.name);
+    const stat = await fs.stat(full);
+    dirs.push({ scanId: ent.name, dir: full, mtimeMs: stat.mtimeMs });
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  if (!dirs.length) {
+    throw new Error('No scans found under .scan-debug/. Run `node scripts/pull-scan.mjs` first.');
+  }
+  return dirs[0];
+}
+
+function renderHtml(scanId) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ScanSpace Local Debug Viewer — ${scanId}</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #16181d; color: #f3f4f6; font-family: system-ui, -apple-system, sans-serif; }
+    #canvas { width: 100%; height: 100%; display: block; }
+    .hud { position: fixed; top: 14px; left: 14px; right: 14px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 10px; }
+    .pill { pointer-events: auto; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(24, 26, 32, 0.85); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(12px); }
+    button { background: transparent; color: #e5e7eb; border: none; padding: 6px 11px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 13px; }
+    button.active { background: #e8772e; color: #fff; }
+    button:hover:not(.active) { background: rgba(255,255,255,0.08); }
+    #info { font-size: 12px; color: #cbd5e1; padding: 0 8px; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill">
+      <button id="btn-orbit" class="active">Dollhouse</button>
+      <button id="btn-top">Top down</button>
+      <button id="btn-first">Walk (WASD)</button>
+    </div>
+    <div class="pill">
+      <button id="btn-wire">Wireframe</button>
+      <button id="btn-reset">Reset</button>
+      <button id="btn-reload">Reload Mesh</button>
+      <span id="info">Loading ${scanId}...</span>
+    </div>
+  </div>
+  <div id="canvas"></div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const SCAN_VERTEX_SHADER = \`
+      precision highp float;
+      attribute float aPaintMask;
+      attribute float aWallIndex;
+      attribute float aWallLuma;
+      varying vec2 vUv;
+      varying float vWorldY;
+      void main() {
+        vUv = uv;
+        vWorldY = position.y;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    \`;
+
+    const SCAN_FRAGMENT_SHADER = \`
+      precision highp float;
+      uniform sampler2D uMap;
+      uniform vec3 uColorGain;
+      uniform float uMaxY;
+      varying vec2 vUv;
+      varying float vWorldY;
+      void main() {
+        if (vWorldY > uMaxY) discard;
+        vec3 tex = clamp(texture2D(uMap, vUv).rgb * uColorGain, 0.0, 1.0);
+        gl_FragColor = vec4(tex, 1.0);
+      }
+    \`;
+
+    function makeColorCubeTexture() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      for (let b4 = 0; b4 < 16; b4++) {
+        for (let g4 = 0; g4 < 16; g4++) {
+          for (let r4 = 0; r4 < 16; r4++) {
+            const tileX = (b4 & 3) * 16 + r4;
+            const tileY = (b4 >> 2) * 16 + g4;
+            ctx.fillStyle = \`rgb(\${r4 * 17}, \${g4 * 17}, \${b4 * 17})\`;
+            ctx.fillRect(tileX * 4, tileY * 4, 4, 4);
+          }
+        }
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.flipY = false;
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      return tex;
+    }
+
+    function parseSCM1(bytes, manifest) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (view.getUint32(0, true) !== 0x53434d31) throw new Error('Invalid SCM1 magic');
+      const totalVerts = view.getUint32(8, true);
+      const totalIndices = view.getUint32(12, true);
+      const vertBaseByte = 16;
+      const idxBaseByte = 16 + totalVerts * 32;
+      const chunks = [];
+      let sx = 0, sy = 0, sz = 0, cnt = 0;
+
+      for (const kf of manifest.keyframes || []) {
+        const vOff = Number(kf.vertexOffset) || 0;
+        const vCount = Number(kf.vertexCount) || 0;
+        const iOff = Number(kf.indexOffset) || 0;
+        const iCount = Number(kf.indexCount) || 0;
+        if (vCount < 3 || iCount < 3) continue;
+        const positions = new Float32Array(vCount * 3);
+        const uvs = new Float32Array(vCount * 2);
+        const paintMasks = new Float32Array(vCount);
+        const wallIndices = new Float32Array(vCount);
+        const wallLumas = new Float32Array(vCount);
+        const indices = new Uint16Array(iCount);
+        for (let v = 0; v < vCount; v++) {
+          const fByte = vertBaseByte + (vOff + v) * 32;
+          const px = view.getFloat32(fByte, true);
+          const py = view.getFloat32(fByte + 4, true);
+          const pz = view.getFloat32(fByte + 8, true);
+          positions[v * 3] = px;
+          positions[v * 3 + 1] = py;
+          positions[v * 3 + 2] = pz;
+          uvs[v * 2] = view.getFloat32(fByte + 12, true);
+          uvs[v * 2 + 1] = view.getFloat32(fByte + 16, true);
+          paintMasks[v] = view.getFloat32(fByte + 20, true);
+          wallIndices[v] = view.getFloat32(fByte + 24, true);
+          wallLumas[v] = view.getFloat32(fByte + 28, true);
+          if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+            sx += px; sy += py; sz += pz; cnt += 1;
+          }
+        }
+        for (let k = 0; k < iCount; k++) {
+          indices[k] = view.getUint16(idxBaseByte + (iOff + k) * 2, true);
+        }
+        chunks.push({ ...kf, positions, uvs, paintMasks, wallIndices, wallLumas, indices });
+      }
+      return {
+        chunks,
+        totalVerts,
+        totalIndices,
+        centroid: cnt > 0 ? { x: sx / cnt, y: sy / cnt, z: sz / cnt } : { x: 2, y: 1.2, z: 2 }
+      };
+    }
+
+    const container = document.getElementById('canvas');
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#16181d');
+    const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.05, 80);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    let meshGroup = new THREE.Group();
+    scene.add(meshGroup);
+    let materials = [];
+    let centroid = { x: 2, y: 1.2, z: 2 };
+    let ceilingHeight = 2.6;
+    let mode = 'orbit';
+    let wireframe = false;
+    const keys = new Set();
+
+    function applyModeCamera() {
+      const maxY = mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18);
+      for (const m of materials) {
+        m.uniforms.uMaxY.value = maxY;
+        m.side = mode === 'first' ? THREE.DoubleSide : THREE.FrontSide;
+      }
+      controls.target.set(centroid.x, mode === 'first' ? 1.45 : centroid.y * 0.7, centroid.z);
+      if (mode === 'orbit') {
+        controls.enabled = true;
+        camera.position.set(centroid.x + 3.6, 4.2, centroid.z + 3.6);
+      } else if (mode === 'top') {
+        controls.enabled = true;
+        camera.position.set(centroid.x, 7.2, centroid.z + 0.01);
+      } else {
+        controls.enabled = true;
+        camera.position.set(centroid.x, 1.5, centroid.z + 0.6);
+        controls.target.set(centroid.x, 1.45, centroid.z - 0.4);
+      }
+      controls.update();
+    }
+
+    async function loadScan() {
+      const metaResp = await fetch('/scan/room-preview.json?t=' + Date.now());
+      const preview = await metaResp.json();
+      ceilingHeight = Number(preview.ceiling_height_m) || 2.6;
+      const manifest = preview.metadata?.scanMesh;
+      if (!manifest) {
+        document.getElementById('info').textContent = 'No scanMesh manifest in room-preview.json';
+        return;
+      }
+
+      const binResp = await fetch('/scan/mesh.bin?t=' + Date.now());
+      if (!binResp.ok) {
+        document.getElementById('info').textContent = \`No mesh.bin (\${preview.keyframe_count} raw keyframes ready)\`;
+        return;
+      }
+      const bytes = new Uint8Array(await binResp.arrayBuffer());
+      const parsed = parseSCM1(bytes, manifest);
+      centroid = parsed.centroid;
+
+      scene.remove(meshGroup);
+      meshGroup = new THREE.Group();
+      materials = [];
+      const texLoader = new THREE.TextureLoader();
+      const holeFillTex = makeColorCubeTexture();
+
+      for (const chunk of parsed.chunks) {
+        const file = chunk.textureFile || 'kf_0.jpg';
+        let tex;
+        if (file === 'hole_fill.jpg') {
+          tex = holeFillTex;
+        } else {
+          tex = texLoader.load('/scan/' + file + '?t=' + Date.now());
+          tex.flipY = false;
+          tex.generateMipmaps = false;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
+        geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
+        geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
+        geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
+        geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
+
+        const g = chunk.colorGain || [1, 1, 1];
+        const mat = new THREE.ShaderMaterial({
+          uniforms: {
+            uMap: { value: tex },
+            uColorGain: { value: new THREE.Vector3(g[0], g[1], g[2]) },
+            uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) }
+          },
+          vertexShader: SCAN_VERTEX_SHADER,
+          fragmentShader: SCAN_FRAGMENT_SHADER,
+          wireframe,
+          side: mode === 'first' ? THREE.DoubleSide : THREE.FrontSide
+        });
+        materials.push(mat);
+        meshGroup.add(new THREE.Mesh(geo, mat));
+      }
+      scene.add(meshGroup);
+      applyModeCamera();
+      document.getElementById('info').textContent =
+        \`\${preview.room_name} · \${parsed.chunks.length} chunks · \${Math.round(parsed.totalIndices / 3).toLocaleString()} tris\`;
+    }
+
+    for (const m of ['orbit', 'top', 'first']) {
+      document.getElementById('btn-' + m).addEventListener('click', () => {
+        mode = m;
+        for (const k of ['orbit', 'top', 'first']) {
+          document.getElementById('btn-' + k).classList.toggle('active', k === m);
+        }
+        applyModeCamera();
+      });
+    }
+    document.getElementById('btn-wire').addEventListener('click', () => {
+      wireframe = !wireframe;
+      document.getElementById('btn-wire').classList.toggle('active', wireframe);
+      for (const m of materials) m.wireframe = wireframe;
+    });
+    document.getElementById('btn-reset').addEventListener('click', applyModeCamera);
+    document.getElementById('btn-reload').addEventListener('click', loadScan);
+    window.addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
+    window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    const fwd = new THREE.Vector3();
+    const right = new THREE.Vector3();
+    function animate() {
+      requestAnimationFrame(animate);
+      if (mode === 'first' && keys.size > 0) {
+        camera.getWorldDirection(fwd);
+        fwd.y = 0;
+        if (fwd.lengthSq() > 1e-4) fwd.normalize();
+        right.crossVectors(fwd, camera.up).normalize();
+        const spd = 0.045;
+        const delta = new THREE.Vector3();
+        if (keys.has('w') || keys.has('arrowup')) delta.addScaledVector(fwd, spd);
+        if (keys.has('s') || keys.has('arrowdown')) delta.addScaledVector(fwd, -spd);
+        if (keys.has('d') || keys.has('arrowright')) delta.addScaledVector(right, spd);
+        if (keys.has('a') || keys.has('arrowleft')) delta.addScaledVector(right, -spd);
+        if (keys.has('e')) delta.y += spd;
+        if (keys.has('q')) delta.y -= spd;
+        camera.position.add(delta);
+        controls.target.add(delta);
+      }
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    loadScan();
+    animate();
+  </script>
+</body>
+</html>`;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const requestedId = args.find(a => !a.startsWith('-')) || '';
+  const port = Number(process.env.SCAN_PREVIEW_PORT || 4173);
+  const { scanId, dir: scanDir } = await findScanDir(requestedId);
+  const threeDir = path.resolve(process.cwd(), 'node_modules', 'three');
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+      const pathname = decodeURIComponent(reqUrl.pathname);
+
+      if (pathname === '/' || pathname === '/index.html') {
+        res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'] });
+        res.end(renderHtml(scanId));
+        return;
+      }
+
+      let baseDir = null;
+      let relPath = '';
+      if (pathname.startsWith('/scan/')) {
+        baseDir = scanDir;
+        relPath = pathname.slice('/scan/'.length);
+      } else if (pathname.startsWith('/three/')) {
+        baseDir = threeDir;
+        relPath = pathname.slice('/three/'.length);
+      } else {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+
+      const resolved = path.resolve(baseDir, relPath);
+      if (!resolved.startsWith(baseDir + path.sep) && resolved !== baseDir) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      const data = await fs.readFile(resolved);
+      const ext = path.extname(resolved).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      res.end(data);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+    }
+  });
+
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`ScanSpace preview server running for ${scanId} at http://127.0.0.1:${port}`);
+  });
+}
+
+main().catch(err => {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+});

@@ -1778,11 +1778,7 @@ final class ScanMeshBuilder {
           fyGrid: prC.fyGrid
         )
 
-        var allowAny = cosView >= 0.04
-        if allowAny, let zKf = zKfOpt, (prC.zCam - zKf) > max(Float(0.24), Float(0.11) * prC.zCam) {
-          allowAny = false
-        }
-        if allowAny {
+        if cosView >= 0.04 {
           let obliquePenalty: Float = cosView >= 0.12 ? 1.0 : 0.20
           let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor * obliquePenalty) / max(Float(0.5), prC.zCam)
           if anyScore > anyBestScore {
@@ -1802,7 +1798,7 @@ final class ScanMeshBuilder {
         if inBoundsStrict && cosView >= 0.15 {
           if let zKf = zKfOpt {
             let occTol = max(Float(0.24), Float(0.15) * prC.zCam)
-            if abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= max(Float(0.18), Float(0.08) * prC.zCam) {
+            if abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= max(Float(0.24), Float(0.12) * prC.zCam) {
               let score = (pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
               strictCands.append(CandScore(kfIdx: k, score: score))
               continue
@@ -1811,7 +1807,7 @@ final class ScanMeshBuilder {
             let nc = max(0, min(kf.gridCols - 1, Int(round(prC.fxGrid))))
             let nr = max(0, min(kf.gridRows - 1, Int(round(prC.fyGrid))))
             let rawZ = input.depths[nr * kf.gridCols + nc]
-            if rawZ >= 0.40 && rawZ <= 5.2 && abs(prC.zCam - rawZ) <= max(Float(0.32), Float(0.20) * prC.zCam) && (prC.zCam - rawZ) <= max(Float(0.20), Float(0.09) * prC.zCam) {
+            if rawZ >= 0.40 && rawZ <= 5.2 && abs(prC.zCam - rawZ) <= max(Float(0.32), Float(0.20) * prC.zCam) && (prC.zCam - rawZ) <= max(Float(0.26), Float(0.13) * prC.zCam) {
               let score = (Float(0.65) * pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
               strictCands.append(CandScore(kfIdx: k, score: score))
               continue
@@ -1830,7 +1826,7 @@ final class ScanMeshBuilder {
         if cosView >= 0.12 && inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
-            occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam) && (prC.zCam - zKf) <= max(Float(0.22), Float(0.10) * prC.zCam)
+            occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam) && (prC.zCam - zKf) <= max(Float(0.35), Float(0.18) * prC.zCam)
           }
           if occOk {
             let score = (pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (max(Float(0.5), prC.zCam) * calPen)
@@ -1986,7 +1982,7 @@ final class ScanMeshBuilder {
               validMask: input.validMask,
               fxGrid: prC.fxGrid,
               fyGrid: prC.fyGrid
-            ), (abs(prC.zCam - zKf) > max(Float(0.55), Float(0.32) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.20), Float(0.09) * prC.zCam)) {
+            ), (abs(prC.zCam - zKf) > max(Float(0.55), Float(0.32) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.35), Float(0.18) * prC.zCam)) {
               continue
             }
 
@@ -2035,7 +2031,7 @@ final class ScanMeshBuilder {
               validMask: inputNb.validMask,
               fxGrid: prC.fxGrid,
               fyGrid: prC.fyGrid
-            ), (abs(prC.zCam - zKf) > max(Float(0.75), Float(0.42) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.22), Float(0.10) * prC.zCam)) {
+            ), (abs(prC.zCam - zKf) > max(Float(0.75), Float(0.42) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.35), Float(0.18) * prC.zCam)) {
               continue
             }
             filled[t] = nbKf
@@ -2059,8 +2055,8 @@ final class ScanMeshBuilder {
     runMRFPasses(8)
     absorbSmallTexturePatches(64)
 
-    // Compute highlight-safe maximum gain cap per keyframe from 90th-percentile luminance
-    var kfMaxSafeGain = [Float](repeating: 1.28, count: kCount)
+    // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
+    var kfMaxSafeGain = [Float](repeating: 1.22, count: kCount)
     for k in 0..<kCount {
       let rgb = alignedInputs[k].kf.rgbGrid
       var lumas: [Float] = []
@@ -2072,8 +2068,8 @@ final class ScanMeshBuilder {
       }
       if lumas.count >= 20 {
         lumas.sort()
-        let p90 = lumas[(lumas.count * 9) / 10]
-        kfMaxSafeGain[k] = max(Float(1.0), min(Float(1.28), Float(0.90) / max(Float(0.15), p90)))
+        let p95 = lumas[(lumas.count * 95) / 100]
+        kfMaxSafeGain[k] = max(Float(1.0), min(Float(1.22), Float(0.88) / max(Float(0.15), p95)))
       }
     }
 
@@ -2156,9 +2152,9 @@ final class ScanMeshBuilder {
           )
           let damped = keyframeColorGains[k] * 0.4 + target * 0.6
           let clamped = SIMD3<Float>(
-            max(0.78, min(maxG, damped.x)),
-            max(0.78, min(maxG, damped.y)),
-            max(0.78, min(maxG, damped.z))
+            max(0.58, min(maxG, damped.x)),
+            max(0.58, min(maxG, damped.y)),
+            max(0.58, min(maxG, damped.z))
           )
           nextGains[k] = clamped
           logSum += SIMD3<Float>(log(clamped.x), log(clamped.y), log(clamped.z))
@@ -2174,12 +2170,12 @@ final class ScanMeshBuilder {
             let maxG = kfMaxSafeGain[k]
             let normG = nextGains[k] * meanInv
             let clampedNorm = SIMD3<Float>(
-              max(0.78, min(maxG, normG.x)),
-              max(0.78, min(maxG, normG.y)),
-              max(0.78, min(maxG, normG.z))
+              max(0.58, min(maxG, normG.x)),
+              max(0.58, min(maxG, normG.y)),
+              max(0.58, min(maxG, normG.z))
             )
             let gLum = Self.luma(clampedNorm)
-            let minCh = max(Float(0.78), gLum * Float(0.94))
+            let minCh = max(Float(0.58), gLum * Float(0.94))
             let maxCh = min(maxG, gLum * Float(1.06))
             nextGains[k] = SIMD3<Float>(
               max(minCh, min(maxCh, clampedNorm.x)),
@@ -2314,6 +2310,47 @@ final class ScanMeshBuilder {
     }
 
     if !fallbackTris.isEmpty, let colorCubeJPEG = Self.makeColorCubeAtlasJPEG() {
+      // 6-pass boundary-anchored Laplacian RGB smoothing on untextured hole_fill vertices
+      var smoothFbColors = fusedMesh.colors
+      var isTexturedVert = [Bool](repeating: false, count: vCount)
+      for t in 0..<triCount {
+        let k = assignedKf[t]
+        if k >= 0 && k < kCount {
+          let base = t * 3
+          isTexturedVert[fusedMesh.indices[base]] = true
+          isTexturedVert[fusedMesh.indices[base + 1]] = true
+          isTexturedVert[fusedMesh.indices[base + 2]] = true
+        }
+      }
+      var untexturedSet = Set<Int>()
+      for t in fallbackTris {
+        let base = t * 3
+        for m in 0..<3 {
+          let vi = fusedMesh.indices[base + m]
+          if !isTexturedVert[vi] {
+            untexturedSet.insert(vi)
+          }
+        }
+      }
+      let untexturedVerts = Array(untexturedSet)
+      for _ in 0..<6 {
+        var nextCols = smoothFbColors
+        for v in untexturedVerts {
+          var sr = smoothFbColors[v].x
+          var sg = smoothFbColors[v].y
+          var sb = smoothFbColors[v].z
+          var wSum: Float = 1.0
+          for nb in vertNeighbors[v] {
+            sr += smoothFbColors[nb].x
+            sg += smoothFbColors[nb].y
+            sb += smoothFbColors[nb].z
+            wSum += 1.0
+          }
+          nextCols[v] = SIMD3<Float>(sr / wSum, sg / wSum, sb / wSum)
+        }
+        smoothFbColors = nextCols
+      }
+
       var chunkFloats: [Float] = []
       var chunkIndices: [UInt16] = []
       var fallbackGains: [Float] = []
@@ -2352,7 +2389,7 @@ final class ScanMeshBuilder {
         let i0 = fusedMesh.indices[base]
         let i1 = fusedMesh.indices[base + 1]
         let i2 = fusedMesh.indices[base + 2]
-        let avgCol = (fusedMesh.colors[i0] + fusedMesh.colors[i1] + fusedMesh.colors[i2]) * (1.0 / 3.0)
+        let avgCol = (smoothFbColors[i0] + smoothFbColors[i1] + smoothFbColors[i2]) * (1.0 / 3.0)
         let r4 = max(avgCol.x > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.x)) * Float(15.0)))))
         let g4 = max(avgCol.y > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.y)) * Float(15.0)))))
         let b4 = max(avgCol.z > 0.02 ? 1 : 0, min(15, Int(round(max(Float(0.0), min(Float(1.0), avgCol.z)) * Float(15.0)))))
@@ -2366,7 +2403,7 @@ final class ScanMeshBuilder {
 
         for origV in [i0, i1, i2] {
           let p = fusedMesh.vertices[origV]
-          let vc = fusedMesh.colors[origV]
+          let vc = smoothFbColors[origV]
           let vIdx = nextVert
           nextVert += 1
           chunkFloats.append(p.x - minX)
@@ -2406,8 +2443,8 @@ final class ScanMeshBuilder {
       }
     }
 
-    let loLog = log(Float(0.72))
-    let hiLog = log(Float(1.36))
+    let loLog = log(Float(0.58))
+    let hiLog = log(Float(1.30))
     for (ov, refs) in origVertRefs where refs.count >= 2 {
       let p = fusedMesh.vertices[ov]
       var samples: [(cIdx: Int, lv: Int, col: SIMD3<Float>, lum: Float)] = []
@@ -2539,9 +2576,9 @@ final class ScanMeshBuilder {
         }
         if pc.kfIdx >= 0 {
           let b3 = v * 3
-          let gr = max(Float(0.68), min(Float(1.42), g.x * exp(logs[b3])))
-          let gg = max(Float(0.68), min(Float(1.42), g.y * exp(logs[b3 + 1])))
-          let gb = max(Float(0.68), min(Float(1.42), g.z * exp(logs[b3 + 2])))
+          let gr = max(Float(0.55), min(Float(1.38), g.x * exp(logs[b3])))
+          let gg = max(Float(0.55), min(Float(1.38), g.y * exp(logs[b3 + 1])))
+          let gb = max(Float(0.55), min(Float(1.38), g.z * exp(logs[b3 + 2])))
           appendUInt32LE(gr.bitPattern)
           appendUInt32LE(gg.bitPattern)
           appendUInt32LE(gb.bitPattern)

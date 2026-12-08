@@ -2359,7 +2359,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
 
       const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
-      if (cosView >= 0.04 && (zKf === null || (prC.zCam - zKf) <= Math.max(0.24, 0.11 * prC.zCam))) {
+      if (cosView >= 0.04) {
         const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
         const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
         if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
@@ -2376,7 +2376,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (inBoundsStrict && cosView >= 0.15) {
         if (zKf !== null) {
           const occTol = Math.max(0.24, 0.15 * prC.zCam);
-          if (Math.abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= Math.max(0.18, 0.08 * prC.zCam)) {
+          if (Math.abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= Math.max(0.24, 0.12 * prC.zCam)) {
             const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
@@ -2385,7 +2385,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const nc = clamp(Math.round(prC.fxGrid), 0, meta.gridCols - 1);
           const nr = clamp(Math.round(prC.fyGrid), 0, meta.gridRows - 1);
           const rawZ = input.depths[nr * meta.gridCols + nc];
-          if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam) && (prC.zCam - rawZ) <= Math.max(0.20, 0.09 * prC.zCam)) {
+          if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam) && (prC.zCam - rawZ) <= Math.max(0.26, 0.13 * prC.zCam)) {
             const score = (0.65 * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
@@ -2402,7 +2402,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         pr2.zCam >= 0.25 && pr2.zCam <= 6.2;
       if (cosView >= 0.12 && inBoundsRelaxed) {
         let occOk = true;
-        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam) && (prC.zCam - zKf) <= Math.max(0.22, 0.10 * prC.zCam);
+        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam) && (prC.zCam - zKf) <= Math.max(0.35, 0.18 * prC.zCam);
         if (occOk) {
           const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
           relaxedCands.push({ kfIdx: k, score });
@@ -2538,7 +2538,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           if (pr0.zCam < 0.25 || pr0.zCam > 6.2 || pr1.zCam < 0.25 || pr1.zCam > 6.2 || pr2.zCam < 0.25 || pr2.zCam > 6.2) continue;
 
           const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.55, 0.32 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.20, 0.09 * prC.zCam))) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.55, 0.32 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.35, 0.18 * prC.zCam))) continue;
 
           assignedKf[t] = candKf;
           break;
@@ -2582,7 +2582,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
             pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04 &&
             pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04) {
           const zKf = sampleAlignedDepth(meta, inputNb.depths, inputNb.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.75, 0.42 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.22, 0.10 * prC.zCam))) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.75, 0.42 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.35, 0.18 * prC.zCam))) continue;
           filled[t] = nbKf; changed = true; break;
         }
       }
@@ -2599,8 +2599,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   runMRFPasses(8);
   absorbSmallTexturePatches(64);
 
-  // Compute highlight-safe maximum gain cap per keyframe from 90th-percentile luminance
-  const kfMaxSafeGain = new Float64Array(kCount).fill(1.28);
+  // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
+  const kfMaxSafeGain = new Float64Array(kCount).fill(1.22);
   for (let k = 0; k < kCount; k++) {
     const rgb = alignedInputs[k].kf.rgbGrid;
     const lumas = [];
@@ -2609,8 +2609,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
     if (lumas.length >= 20) {
       lumas.sort((a, b) => a - b);
-      const p90 = lumas[Math.floor(lumas.length * 0.9)];
-      kfMaxSafeGain[k] = clamp(0.90 / Math.max(0.15, p90), 1.0, 1.28);
+      const p95 = lumas[Math.floor(lumas.length * 0.95)];
+      kfMaxSafeGain[k] = clamp(0.88 / Math.max(0.15, p95), 1.0, 1.22);
     }
   }
 
@@ -2665,7 +2665,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         for (let ch = 0; ch < 3; ch++) {
           const target = num[k][ch] / Math.max(1e-4, den[k][ch]);
           const damped = keyframeColorGains[k][ch] * 0.4 + target * 0.6;
-          nextGains[k][ch] = clamp(damped, 0.78, maxG);
+          nextGains[k][ch] = clamp(damped, 0.58, maxG);
           logSum[ch] += Math.log(nextGains[k][ch]);
         }
         activeCount++;
@@ -2675,11 +2675,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         for (const k of activeKfs) {
           const maxG = kfMaxSafeGain[k];
           for (let ch = 0; ch < 3; ch++) {
-            nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.78, maxG);
+            nextGains[k][ch] = clamp(nextGains[k][ch] * meanInv[ch], 0.58, maxG);
           }
           const gLum = 0.2126 * nextGains[k][0] + 0.7152 * nextGains[k][1] + 0.0722 * nextGains[k][2];
           for (let ch = 0; ch < 3; ch++) {
-            nextGains[k][ch] = clamp(nextGains[k][ch], Math.max(0.78, gLum * 0.94), Math.min(maxG, gLum * 1.06));
+            nextGains[k][ch] = clamp(nextGains[k][ch], Math.max(0.58, gLum * 0.94), Math.min(maxG, gLum * 1.06));
           }
         }
       }
@@ -2764,6 +2764,46 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   }
 
   if (fallbackTris.length > 0) {
+    // 6-pass boundary-anchored Laplacian RGB smoothing on untextured hole_fill vertices
+    let smoothFbColors = new Float32Array(fusedMesh.colors);
+    const isTexturedVert = new Uint8Array(vCount);
+    for (let t = 0; t < triCount; t++) {
+      const k = assignedKf[t];
+      if (k >= 0 && k < kCount) {
+        const base = t * 3;
+        isTexturedVert[fusedMesh.indices[base]] = 1;
+        isTexturedVert[fusedMesh.indices[base + 1]] = 1;
+        isTexturedVert[fusedMesh.indices[base + 2]] = 1;
+      }
+    }
+    const untexturedSet = new Set();
+    for (const t of fallbackTris) {
+      const base = t * 3;
+      for (let m = 0; m < 3; m++) {
+        const vi = fusedMesh.indices[base + m];
+        if (!isTexturedVert[vi]) untexturedSet.add(vi);
+      }
+    }
+    const untexturedVerts = Array.from(untexturedSet);
+    for (let pass = 0; pass < 6; pass++) {
+      const nextCols = new Float32Array(smoothFbColors);
+      for (let i = 0; i < untexturedVerts.length; i++) {
+        const v = untexturedVerts[i];
+        const vo = v * 3;
+        let sr = smoothFbColors[vo], sg = smoothFbColors[vo + 1], sb = smoothFbColors[vo + 2];
+        let wSum = 1.0;
+        for (const nb of vertNeighbors[v]) {
+          const no = nb * 3;
+          sr += smoothFbColors[no]; sg += smoothFbColors[no + 1]; sb += smoothFbColors[no + 2];
+          wSum += 1.0;
+        }
+        nextCols[vo] = sr / wSum;
+        nextCols[vo + 1] = sg / wSum;
+        nextCols[vo + 2] = sb / wSum;
+      }
+      smoothFbColors = nextCols;
+    }
+
     let chunkVerts8 = [], chunkIndices = [], fallbackVertGains = [], nextVert = 0;
     function flushFallbackChunk() {
       const triAligned = Math.floor(chunkIndices.length / 3) * 3;
@@ -2788,9 +2828,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (nextVert + 3 >= 65500) flushFallbackChunk();
       const base = t * 3;
       const i0 = fusedMesh.indices[base], i1 = fusedMesh.indices[base + 1], i2 = fusedMesh.indices[base + 2];
-      const ar = (fusedMesh.colors[i0 * 3] + fusedMesh.colors[i1 * 3] + fusedMesh.colors[i2 * 3]) / 3;
-      const ag = (fusedMesh.colors[i0 * 3 + 1] + fusedMesh.colors[i1 * 3 + 1] + fusedMesh.colors[i2 * 3 + 1]) / 3;
-      const ab = (fusedMesh.colors[i0 * 3 + 2] + fusedMesh.colors[i1 * 3 + 2] + fusedMesh.colors[i2 * 3 + 2]) / 3;
+      const ar = (smoothFbColors[i0 * 3] + smoothFbColors[i1 * 3] + smoothFbColors[i2 * 3]) / 3;
+      const ag = (smoothFbColors[i0 * 3 + 1] + smoothFbColors[i1 * 3 + 1] + smoothFbColors[i2 * 3 + 1]) / 3;
+      const ab = (smoothFbColors[i0 * 3 + 2] + smoothFbColors[i1 * 3 + 2] + smoothFbColors[i2 * 3 + 2]) / 3;
       const r4 = clamp(Math.round(clamp(ar, 0, 1) * 15), ar > 0.02 ? 1 : 0, 15);
       const g4 = clamp(Math.round(clamp(ag, 0, 1) * 15), ag > 0.02 ? 1 : 0, 15);
       const b4 = clamp(Math.round(clamp(ab, 0, 1) * 15), ab > 0.02 ? 1 : 0, 15);
@@ -2812,9 +2852,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           smoothedMask[origV], vertWallIdx[origV], vertLuma[origV]
         );
         fallbackVertGains.push(
-          clamp(fusedMesh.colors[o] / tR, 0.42, 2.25),
-          clamp(fusedMesh.colors[o + 1] / tG, 0.42, 2.25),
-          clamp(fusedMesh.colors[o + 2] / tB, 0.42, 2.25)
+          clamp(smoothFbColors[o] / tR, 0.42, 2.25),
+          clamp(smoothFbColors[o + 1] / tG, 0.42, 2.25),
+          clamp(smoothFbColors[o + 2] / tB, 0.42, 2.25)
         );
         chunkIndices.push(vIdx);
       }
@@ -2840,7 +2880,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   let seamVertsCount = 0;
   let seamDeltaSum = 0;
   let seamSamplesCount = 0;
-  const loLog = Math.log(0.72), hiLog = Math.log(1.36);
+  const loLog = Math.log(0.58), hiLog = Math.log(1.30);
 
   for (const [ov, refs] of origVertRefs.entries()) {
     if (refs.length < 2) continue;
@@ -2938,7 +2978,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
       for (let ch = 0; ch < 3; ch++) {
         const gainVal = pc.kfIdx >= 0
-          ? clamp(g[ch] * Math.exp(pc.logGains[v * 3 + ch]), 0.68, 1.42)
+          ? clamp(g[ch] * Math.exp(pc.logGains[v * 3 + ch]), 0.55, 1.38)
           : (pc.fallbackVertGains ? pc.fallbackVertGains[v * 3 + ch] : 1.0);
         binBuf.writeFloatLE(gainVal, fOff);
         fOff += 4;

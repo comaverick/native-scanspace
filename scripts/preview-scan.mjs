@@ -289,7 +289,7 @@ function renderHtml(scanId) {
           const g = parseInt(candHex.slice(3, 5), 16) / 255;
           const bl = parseInt(candHex.slice(5, 7), 16) / 255;
           const luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-          if (luma >= 0.45) wallHex = candHex;
+          if (luma >= 0.15) wallHex = candHex;
         }
         const wallMat = new THREE.MeshStandardMaterial({
           color: wallHex,

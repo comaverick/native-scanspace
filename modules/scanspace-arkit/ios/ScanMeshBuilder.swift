@@ -70,12 +70,48 @@ final class ScanMeshBuilder {
   private var keyframes: [CapturedDepthKeyframe] = []
   private let maxKeyframes = 64
 
+  private var depthOnlyFrames: [CapturedDepthKeyframe] = []
+  private let maxDepthOnlyFrames = 140
+  private var cachedMinDepthPairScore: Float = Float.greatestFiniteMagnitude
+  private var cachedMinDepthPairI: Int = -1
+  private var cachedMinDepthPairJ: Int = -1
+
   var keyframeCount: Int {
     keyframes.count
   }
 
+  var depthOnlyFrameCount: Int {
+    depthOnlyFrames.count
+  }
+
   func reset() {
     keyframes.removeAll()
+    depthOnlyFrames.removeAll()
+    cachedMinDepthPairScore = Float.greatestFiniteMagnitude
+    cachedMinDepthPairI = -1
+    cachedMinDepthPairJ = -1
+  }
+
+  private func recomputeMinDepthPair() {
+    cachedMinDepthPairScore = Float.greatestFiniteMagnitude
+    cachedMinDepthPairI = -1
+    cachedMinDepthPairJ = -1
+    guard depthOnlyFrames.count >= 2 else { return }
+    for i in 0..<depthOnlyFrames.count {
+      for j in (i + 1)..<depthOnlyFrames.count {
+        let score = Self.viewPairDistance(
+          posA: depthOnlyFrames[i].cameraPos,
+          fwdA: depthOnlyFrames[i].cameraFwd,
+          posB: depthOnlyFrames[j].cameraPos,
+          fwdB: depthOnlyFrames[j].cameraFwd
+        )
+        if score < cachedMinDepthPairScore {
+          cachedMinDepthPairScore = score
+          cachedMinDepthPairI = i
+          cachedMinDepthPairJ = j
+        }
+      }
+    }
   }
 
   private static func viewPairDistance(
@@ -187,6 +223,96 @@ final class ScanMeshBuilder {
     guard bestI >= 0 && bestJ >= 0 && minNewScore > minExistingPair * 1.20 else { return }
     let replaceIdx = keyframes[bestI].medianRelError >= keyframes[bestJ].medianRelError ? bestI : bestJ
     keyframes[replaceIdx] = kf
+  }
+
+  func shouldCaptureDepthFrame(cameraTransform: simd_float4x4) -> Bool {
+    if depthOnlyFrames.isEmpty && keyframes.isEmpty {
+      return true
+    }
+    let camPos = SIMD3<Float>(
+      cameraTransform.columns.3.x,
+      cameraTransform.columns.3.y,
+      cameraTransform.columns.3.z
+    )
+    let rawFwd = SIMD3<Float>(
+      -cameraTransform.columns.2.x,
+      -cameraTransform.columns.2.y,
+      -cameraTransform.columns.2.z
+    )
+    let fLen = simd_length(rawFwd)
+    let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
+    let cos3_5 = cos(Float(3.5 * .pi / 180.0))
+    let cos6_5 = cos(Float(6.5 * .pi / 180.0))
+
+    for kf in keyframes {
+      let dist = simd_distance(camPos, kf.cameraPos)
+      let dot = simd_dot(camFwd, kf.cameraFwd)
+      if dist < 0.08 && dot > cos3_5 {
+        return false
+      }
+    }
+
+    var minNewScore = Float.greatestFiniteMagnitude
+    for df in depthOnlyFrames {
+      let dist = simd_distance(camPos, df.cameraPos)
+      let dot = simd_dot(camFwd, df.cameraFwd)
+      if dist < 0.15 && dot > cos6_5 {
+        return df.medianRelError > 0.075
+      }
+      let pairScore = Self.viewPairDistance(posA: camPos, fwdA: camFwd, posB: df.cameraPos, fwdB: df.cameraFwd)
+      if pairScore < minNewScore {
+        minNewScore = pairScore
+      }
+    }
+
+    if depthOnlyFrames.count < maxDepthOnlyFrames {
+      return true
+    }
+    return minNewScore > cachedMinDepthPairScore * 1.25
+  }
+
+  func addDepthFrame(_ df: CapturedDepthKeyframe) {
+    let cos6_5 = cos(Float(6.5 * .pi / 180.0))
+    var minNewScore = Float.greatestFiniteMagnitude
+    for i in 0..<depthOnlyFrames.count {
+      let ex = depthOnlyFrames[i]
+      let dist = simd_distance(df.cameraPos, ex.cameraPos)
+      let dot = simd_dot(df.cameraFwd, ex.cameraFwd)
+      if dist < 0.15 && dot > cos6_5 {
+        if df.medianRelError < ex.medianRelError * 0.85 {
+          depthOnlyFrames[i] = df
+          if depthOnlyFrames.count >= maxDepthOnlyFrames {
+            recomputeMinDepthPair()
+          }
+        }
+        return
+      }
+      let pairScore = Self.viewPairDistance(posA: df.cameraPos, fwdA: df.cameraFwd, posB: ex.cameraPos, fwdB: ex.cameraFwd)
+      if pairScore < minNewScore {
+        minNewScore = pairScore
+      }
+    }
+
+    if depthOnlyFrames.count < maxDepthOnlyFrames {
+      depthOnlyFrames.append(df)
+      if depthOnlyFrames.count >= maxDepthOnlyFrames {
+        recomputeMinDepthPair()
+      }
+      return
+    }
+
+    guard cachedMinDepthPairI >= 0,
+          cachedMinDepthPairJ >= 0,
+          cachedMinDepthPairI < depthOnlyFrames.count,
+          cachedMinDepthPairJ < depthOnlyFrames.count,
+          minNewScore > cachedMinDepthPairScore * 1.15 else {
+      return
+    }
+    let replaceIdx = depthOnlyFrames[cachedMinDepthPairI].medianRelError >= depthOnlyFrames[cachedMinDepthPairJ].medianRelError
+      ? cachedMinDepthPairI
+      : cachedMinDepthPairJ
+    depthOnlyFrames[replaceIdx] = df
+    recomputeMinDepthPair()
   }
 
   /// Edge-preserving bilateral filter + 1-pixel silhouette erosion around depth jumps.
@@ -1127,6 +1253,303 @@ final class ScanMeshBuilder {
     }
   }
 
+  /// Fast O(N * 6) 4-DOF Huber-Ridge alignment of lightweight depth-only frames against
+  /// already bundle-adjusted textured keyframe anchors, with strict post-fit residual gating.
+  private static func alignDepthOnlyFrames(
+    depthFrames: [CapturedDepthKeyframe],
+    anchorInputs: [AlignedKeyframeInput],
+    floorY: Float
+  ) -> [AlignedKeyframeInput] {
+    guard !depthFrames.isEmpty && !anchorInputs.isEmpty else { return [] }
+    typealias Obs4 = (x0: Double, x1: Double, x2: Double, x3: Double, y: Double, w: Double)
+
+    let anchorQualW = anchorInputs.map {
+      1.0 / (0.03 + Double(max(0.0, $0.kf.medianRelError)))
+    }
+    var accepted: [AlignedKeyframeInput] = []
+    accepted.reserveCapacity(depthFrames.count)
+
+    for df in depthFrames {
+      let cols = df.gridCols
+      let rows = df.gridRows
+      guard cols > 0, rows > 0,
+            df.worldNormals.count == cols * rows,
+            df.rgbGrid.count == cols * rows else {
+        continue
+      }
+
+      let filteredDf = filterKeyframeGrid(df)
+      let rawPts = filteredDf.points
+      let rawDps = filteredDf.depths
+      let valid = filteredDf.validMask
+
+      // Up to 6 nearest already-aligned textured anchor keyframes
+      var scoredAnchors: [(idx: Int, score: Float)] = []
+      for j in 0..<anchorInputs.count {
+        let ak = anchorInputs[j].kf
+        let camDist = simd_distance(df.cameraPos, ak.cameraPos)
+        let fwdDot = simd_dot(df.cameraFwd, ak.cameraFwd)
+        if camDist < 2.8 && fwdDot > -0.55 {
+          let clampedDot = max(Float(-1.0), min(Float(1.0), fwdDot))
+          let score = camDist + acos(clampedDot) * Float(0.6)
+          scoredAnchors.append((idx: j, score: score))
+        }
+      }
+      guard !scoredAnchors.isEmpty else { continue }
+      scoredAnchors.sort { $0.score < $1.score }
+      let nearbyAnchors = scoredAnchors.prefix(6).map(\.idx)
+
+      // Optional flat floor observations (stride 1 on 48x64 ~= stride 2 on 96x128)
+      let denomC = Double(max(1, cols - 1))
+      let denomR = Double(max(1, rows - 1))
+      let cy = df.cameraPos.y
+      let count = min(rawDps.count, min(rawPts.count, min(valid.count, df.worldNormals.count)))
+      var lms: [Double] = []
+      var floorObs: [Obs4] = []
+      for r in 0..<rows {
+        let vn = Double(r) / denomR - 0.5
+        for c in 0..<cols {
+          let i = r * cols + c
+          guard i < count && valid[i] else { continue }
+          let z = rawDps[i]
+          guard z >= 0.40 && z <= 5.2 else { continue }
+          let py = rawPts[i].y
+          guard df.worldNormals[i].y > 0.75 && abs(py - floorY) <= 0.45 else { continue }
+          let dy = cy - py
+          let tdy = cy - floorY
+          guard dy > 0.30 && tdy > 0.30 else { continue }
+          let mult = tdy / dy
+          if mult >= 0.65 && mult <= 1.55 {
+            lms.append(log(Double(mult)))
+            let un = Double(c) / denomC - 0.5
+            let iz = 1.0 / Double(z)
+            floorObs.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(z * mult), 1.0))
+          }
+        }
+      }
+      var validFloorObs: [Obs4] = []
+      if lms.count >= 400 {
+        lms.sort()
+        let iqr = lms[(lms.count * 3) / 4] - lms[lms.count / 4]
+        if iqr < 0.15 {
+          validFloorObs = floorObs
+        }
+      }
+
+      // Pass 1: Median Log-Scale initialization against anchor views
+      var initLogs: [Double] = []
+      for aIdx in nearbyAnchors {
+        let anchor = anchorInputs[aIdx]
+        let kfA = anchor.kf
+        let ptsA = anchor.points
+        let dpsA = anchor.depths
+        let validA = anchor.validMask
+        let limitA = min(ptsA.count, min(dpsA.count, min(validA.count, min(kfA.worldNormals.count, kfA.rgbGrid.count))))
+        var idx = 0
+        while idx < limitA {
+          if validA[idx] && dpsA[idx] >= 0.40 && dpsA[idx] <= 5.2 {
+            if let proj = projectWorldPoint(ptsA[idx], into: df) {
+              let nc = max(0, min(cols - 1, Int(round(proj.fxGrid))))
+              let nr = max(0, min(rows - 1, Int(round(proj.fyGrid))))
+              let idxD = nr * cols + nc
+              let dn = simd_dot(df.worldNormals[idxD], kfA.worldNormals[idx])
+              let lumDiff = abs(Self.luma(df.rgbGrid[idxD]) - Self.luma(kfA.rgbGrid[idx]))
+              if dn >= 0.60 && lumDiff <= 0.35,
+                 let zRaw = sampleAlignedDepth(kf: df, depths: rawDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                let ratio = zRaw / proj.zCam
+                if ratio >= 0.40 && ratio <= 2.50 {
+                  initLogs.append(log(Double(ratio)))
+                }
+              }
+            }
+          }
+          idx += 10
+        }
+      }
+      guard initLogs.count >= 20 else { continue }
+      initLogs.sort()
+      let medLog = initLogs[initLogs.count / 2]
+      let s0 = Float(max(0.55, min(1.80, exp(medLog))))
+
+      var curScale = s0
+      var curT: Float = 0.0
+      var curGu: Float = 0.0
+      var curGv: Float = 0.0
+      var initRes = applySpatialAffineDepthTransform(
+        df,
+        points: rawPts,
+        depths: rawDps,
+        s: curScale,
+        t: 0.0,
+        gu: 0.0,
+        gv: 0.0
+      )
+      var curPts = initRes.points
+      var curDps = initRes.depths
+
+      // Pass 2: 2 outer passes x 3 IRLS iterations of 4-DOF Huber-Ridge Fit
+      var fitOk = true
+      for _ in 0..<2 {
+        var obs: [Obs4] = []
+        obs.reserveCapacity(260)
+        var nbWSum: Double = 0.0
+
+        for aIdx in nearbyAnchors {
+          let anchor = anchorInputs[aIdx]
+          let kfA = anchor.kf
+          let camDist = simd_distance(df.cameraPos, kfA.cameraPos)
+          let baseProx = 1.0 / (0.35 + Double(camDist * camDist))
+          let qW = anchorQualW[aIdx] * baseProx
+          let ptsA = anchor.points
+          let dpsA = anchor.depths
+          let validA = anchor.validMask
+          let limitA = min(ptsA.count, min(dpsA.count, min(validA.count, min(kfA.worldNormals.count, kfA.rgbGrid.count))))
+          var idx = 0
+          while idx < limitA {
+            if validA[idx] && dpsA[idx] >= 0.40 && dpsA[idx] <= 5.2 {
+              if let proj = projectWorldPoint(ptsA[idx], into: df) {
+                let nc = max(0, min(cols - 1, Int(round(proj.fxGrid))))
+                let nr = max(0, min(rows - 1, Int(round(proj.fyGrid))))
+                let idxD = nr * cols + nc
+                let dn = simd_dot(df.worldNormals[idxD], kfA.worldNormals[idx])
+                let lumDiff = abs(Self.luma(df.rgbGrid[idxD]) - Self.luma(kfA.rgbGrid[idx]))
+                if dn >= 0.60 && lumDiff <= 0.35,
+                   let zCur = sampleAlignedDepth(kf: df, depths: curDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                  let rCur = zCur / proj.zCam
+                  if rCur >= 0.55 && rCur <= 1.80,
+                     let zRaw = sampleAlignedDepth(kf: df, depths: rawDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                    let un = Double(max(Float(0.0), min(Float(denomC), proj.fxGrid))) / denomC - 0.5
+                    let vn = Double(max(Float(0.0), min(Float(denomR), proj.fyGrid))) / denomR - 0.5
+                    let iz = 1.0 / Double(zRaw)
+                    obs.append((iz, 1.0, un * iz, vn * iz, 1.0 / Double(proj.zCam), qW))
+                    nbWSum += qW
+                  }
+                }
+              }
+            }
+            idx += 8
+          }
+        }
+
+        if !validFloorObs.isEmpty {
+          let fw = (0.45 * max(200.0, nbWSum)) / Double(validFloorObs.count)
+          for fo in validFloorObs {
+            obs.append((fo.x0, fo.x1, fo.x2, fo.x3, fo.y, fw))
+          }
+        }
+
+        guard obs.count >= 35 else {
+          fitOk = false
+          break
+        }
+
+        var pS = Double(curScale)
+        var pT = Double(curT)
+        var pU = Double(curGu)
+        var pV = Double(curGv)
+        let sPrior = Double(s0)
+        var w = obs.map(\.w)
+
+        for _ in 0..<3 {
+          var A = [[Double]](repeating: [Double](repeating: 0.0, count: 4), count: 4)
+          var b = [Double](repeating: 0.0, count: 4)
+          var sw: Double = 0.0
+          for i in 0..<obs.count {
+            let wi = w[i]
+            let o = obs[i]
+            sw += wi
+            let ox = [o.x0, o.x1, o.x2, o.x3]
+            for r in 0..<4 {
+              b[r] += wi * ox[r] * o.y
+              for c in 0..<4 {
+                A[r][c] += wi * ox[r] * ox[c]
+              }
+            }
+          }
+          guard sw > 1e-6 else { break }
+          let lS = sw * 0.004
+          let lT = sw * 0.04
+          let lG = sw * 0.008
+          A[0][0] += lS
+          b[0] += lS * sPrior
+          A[1][1] += lT
+          A[2][2] += lG
+          A[3][3] += lG
+          guard let sol = solve4x4(A, b) else { break }
+          pS = max(0.55, min(1.80, sol[0]))
+          pT = max(-0.15, min(0.15, sol[1]))
+          pU = max(-0.40, min(0.40, sol[2]))
+          pV = max(-0.40, min(0.40, sol[3]))
+          for i in 0..<obs.count {
+            let o = obs[i]
+            let resid = abs(o.y - (pS * o.x0 + pT * o.x1 + pU * o.x2 + pV * o.x3))
+            w[i] = o.w * (resid <= 0.035 ? 1.0 : (0.035 / resid))
+          }
+        }
+
+        curScale = Float(pS)
+        curT = Float(pT)
+        curGu = Float(pU)
+        curGv = Float(pV)
+        initRes = applySpatialAffineDepthTransform(
+          df,
+          points: rawPts,
+          depths: rawDps,
+          s: curScale,
+          t: curT,
+          gu: curGu,
+          gv: curGv
+        )
+        curPts = initRes.points
+        curDps = initRes.depths
+      }
+
+      guard fitOk else { continue }
+
+      // Post-Alignment Quality Gate against textured anchor keyframes
+      var resids: [Float] = []
+      resids.reserveCapacity(120)
+      for aIdx in nearbyAnchors {
+        let anchor = anchorInputs[aIdx]
+        let kfA = anchor.kf
+        let ptsA = anchor.points
+        let dpsA = anchor.depths
+        let validA = anchor.validMask
+        let limitA = min(ptsA.count, min(dpsA.count, min(validA.count, min(kfA.worldNormals.count, kfA.rgbGrid.count))))
+        var idx = 0
+        while idx < limitA {
+          if validA[idx] && dpsA[idx] >= 0.40 && dpsA[idx] <= 5.2 {
+            if let proj = projectWorldPoint(ptsA[idx], into: df) {
+              let nc = max(0, min(cols - 1, Int(round(proj.fxGrid))))
+              let nr = max(0, min(rows - 1, Int(round(proj.fyGrid))))
+              let idxD = nr * cols + nc
+              let dn = simd_dot(df.worldNormals[idxD], kfA.worldNormals[idx])
+              let lumDiff = abs(Self.luma(df.rgbGrid[idxD]) - Self.luma(kfA.rgbGrid[idx]))
+              if dn >= 0.60 && lumDiff <= 0.35,
+                 let zAligned = sampleAlignedDepth(kf: df, depths: curDps, validMask: valid, fxGrid: proj.fxGrid, fyGrid: proj.fyGrid) {
+                resids.append(abs(zAligned - proj.zCam) / proj.zCam)
+              }
+            }
+          }
+          idx += 12
+        }
+      }
+      guard resids.count >= 35 else { continue }
+      resids.sort()
+      guard resids[resids.count / 2] <= 0.09 else { continue }
+
+      accepted.append(AlignedKeyframeInput(
+        kf: df,
+        depths: curDps,
+        points: curPts,
+        validMask: valid,
+        weightScale: 0.65
+      ))
+    }
+
+    return accepted
+  }
+
   /// Drops tiny isolated floating triangle scraps while keeping real furniture/walls intact.
   private static func removeSmallIslands(
     rawIndices: [Int],
@@ -1300,10 +1723,16 @@ final class ScanMeshBuilder {
       floorY: floorY,
       maxWallY: maxWallY
     )
+    let alignedDepthOnly = Self.alignDepthOnlyFrames(
+      depthFrames: depthOnlyFrames,
+      anchorInputs: alignedInputs,
+      floorY: floorY
+    )
+    let tsdfInputs = alignedInputs + alignedDepthOnly
 
     // Step 1: Primary — Unified Volumetric TSDF Fusion + Surface Nets (true 3D geometry)
     if let fusedMesh = TSDFSurfaceReconstructor.reconstruct(
-      inputs: alignedInputs,
+      inputs: tsdfInputs,
       polygon: polygon,
       floorY: floorY,
       ceilingHeight: ceilingHeight
@@ -1312,6 +1741,8 @@ final class ScanMeshBuilder {
     let result = buildFusedTexturedMesh(
       fusedMesh: fusedMesh,
       alignedInputs: alignedInputs,
+      tsdfFrameCount: tsdfInputs.count,
+      depthOnlyFrameCount: alignedDepthOnly.count,
       walls: walls,
       polygon: polygon,
       floorY: floorY,
@@ -1475,7 +1906,103 @@ final class ScanMeshBuilder {
     }
 
     guard !kfHeaders.isEmpty else { return nil }
-    let headerObj: [String: Any] = [
+
+    var depthOnlyHeaders: [[String: Any]] = []
+    let remainingBytes = 47_000_000 - payload.count - 500_000
+    if !depthOnlyFrames.isEmpty && remainingBytes > 100_000 {
+      let estDepthTotal = depthOnlyFrames.reduce(0) { $0 + $1.depths.count * 22 }
+      let selectedDepth: [CapturedDepthKeyframe]
+      if estDepthTotal > remainingBytes && depthOnlyFrames.count > 1 {
+        let targetCount = max(1, min(depthOnlyFrames.count, Int(Double(depthOnlyFrames.count) * Double(remainingBytes) / Double(max(1, estDepthTotal)))))
+        selectedDepth = (0..<targetCount).map { i in
+          depthOnlyFrames[min(depthOnlyFrames.count - 1, (i * depthOnlyFrames.count) / targetCount)]
+        }
+      } else {
+        selectedDepth = depthOnlyFrames
+      }
+      depthOnlyHeaders.reserveCapacity(selectedDepth.count)
+
+      for df in selectedDepth {
+        let count = df.depths.count
+        guard count > 0,
+              df.worldPoints.count == count,
+              df.worldNormals.count == count,
+              df.rgbGrid.count == count else {
+          continue
+        }
+        let gridOffset = payload.count
+        let gridLength = count * 22
+        guard gridOffset + gridLength <= 46_800_000 else { break }
+        var gridBuf = Data(capacity: gridLength)
+
+        for i in 0..<count {
+          appendFloat32LE(&gridBuf, df.depths[i])
+        }
+        for i in 0..<count {
+          let p = df.worldPoints[i]
+          appendFloat32LE(&gridBuf, p.x)
+          appendFloat32LE(&gridBuf, p.y)
+          appendFloat32LE(&gridBuf, p.z)
+        }
+        for i in 0..<count {
+          let n = df.worldNormals[i]
+          gridBuf.append(packNormByte(n.x))
+          gridBuf.append(packNormByte(n.y))
+          gridBuf.append(packNormByte(n.z))
+        }
+        for i in 0..<count {
+          let c = df.rgbGrid[i]
+          gridBuf.append(packColorByte(c.x))
+          gridBuf.append(packColorByte(c.y))
+          gridBuf.append(packColorByte(c.z))
+        }
+        payload.append(gridBuf)
+
+        let ct = df.cameraTransform
+        let it = df.invCameraTransform
+        let intr = df.intrinsics
+        depthOnlyHeaders.append([
+          "texWidth": 0,
+          "texHeight": 0,
+          "uvIsUnpadded": true,
+          "cropX0": 0,
+          "gridCols": df.gridCols,
+          "gridRows": df.gridRows,
+          "gridStride": 22,
+          "cameraPos": [df.cameraPos.x, df.cameraPos.y, df.cameraPos.z],
+          "cameraFwd": [df.cameraFwd.x, df.cameraFwd.y, df.cameraFwd.z],
+          "cameraTransform": [
+            ct.columns.0.x, ct.columns.0.y, ct.columns.0.z, ct.columns.0.w,
+            ct.columns.1.x, ct.columns.1.y, ct.columns.1.z, ct.columns.1.w,
+            ct.columns.2.x, ct.columns.2.y, ct.columns.2.z, ct.columns.2.w,
+            ct.columns.3.x, ct.columns.3.y, ct.columns.3.z, ct.columns.3.w
+          ],
+          "invCameraTransform": [
+            it.columns.0.x, it.columns.0.y, it.columns.0.z, it.columns.0.w,
+            it.columns.1.x, it.columns.1.y, it.columns.1.z, it.columns.1.w,
+            it.columns.2.x, it.columns.2.y, it.columns.2.z, it.columns.2.w,
+            it.columns.3.x, it.columns.3.y, it.columns.3.z, it.columns.3.w
+          ],
+          "intrinsics": [
+            intr.columns.0.x, intr.columns.0.y, intr.columns.0.z,
+            intr.columns.1.x, intr.columns.1.y, intr.columns.1.z,
+            intr.columns.2.x, intr.columns.2.y, intr.columns.2.z
+          ],
+          "imageWidth": df.imageWidth,
+          "imageHeight": df.imageHeight,
+          "orientation": Int(df.orientation.rawValue),
+          "fitWidth": df.fitWidth,
+          "padX": df.padX,
+          "medianRelError": df.medianRelError,
+          "jpegOffset": 0,
+          "jpegLength": 0,
+          "gridOffset": gridOffset,
+          "gridLength": gridLength
+        ])
+      }
+    }
+
+    var headerObj: [String: Any] = [
       "version": 1,
       "polygon": polygon.map { [$0.x, $0.y] },
       "floorY": floorY,
@@ -1484,6 +2011,9 @@ final class ScanMeshBuilder {
       "minZ": minZ,
       "keyframes": kfHeaders
     ]
+    if !depthOnlyHeaders.isEmpty {
+      headerObj["depthOnlyFrames"] = depthOnlyHeaders
+    }
     guard let headerJsonData = try? JSONSerialization.data(withJSONObject: headerObj, options: []) else {
       return nil
     }
@@ -1511,6 +2041,8 @@ final class ScanMeshBuilder {
   private func buildFusedTexturedMesh(
     fusedMesh: FusedSurfaceMesh,
     alignedInputs: [AlignedKeyframeInput],
+    tsdfFrameCount: Int,
+    depthOnlyFrameCount: Int,
     walls: [WallSegment2D],
     polygon: [SIMD2<Float>],
     floorY: Float,
@@ -2672,6 +3204,8 @@ final class ScanMeshBuilder {
       "meshUri": meshURL.absoluteString,
       "triangleCount": totalIndices / 3,
       "vertexCount": totalVerts,
+      "tsdfFrameCount": tsdfFrameCount,
+      "depthOnlyFrameCount": depthOnlyFrameCount,
       "wallBaseColors": wallBaseHex,
       "keyframes": kfManifests
     ]

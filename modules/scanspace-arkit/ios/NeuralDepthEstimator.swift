@@ -19,6 +19,7 @@ struct DepthFramePacket {
   let anchorPoints: [SIMD3<Float>]
   let planeSnapshots: [PlaneAnchorSnapshot]
   let captureKeyframe: Bool
+  let captureDepthOnly: Bool
   let hasHighResKeyframe: Bool
   let highResIsPortrait: Bool
 }
@@ -162,7 +163,8 @@ final class NeuralDepthEstimator {
     from frame: ARFrame,
     planeSnapshots: [PlaneAnchorSnapshot],
     anchorPoints: [SIMD3<Float>],
-    captureKeyframe: Bool = false
+    captureKeyframe: Bool = false,
+    captureDepthOnly: Bool = false
   ) -> DepthFramePacket? {
     lock.lock()
     guard _isReady, !_isBusy, let inputBuf = inputBuffer else {
@@ -290,6 +292,7 @@ final class NeuralDepthEstimator {
       anchorPoints: anchorPoints,
       planeSnapshots: planeSnapshots,
       captureKeyframe: captureKeyframe,
+      captureDepthOnly: captureDepthOnly,
       hasHighResKeyframe: hasHighRes,
       highResIsPortrait: isPortrait
     )
@@ -607,6 +610,7 @@ final class NeuralDepthEstimator {
     guard !samples.isEmpty else { return nil }
 
     var capturedKeyframe: CapturedDepthKeyframe? = nil
+    var capturedDepthOnly: CapturedDepthKeyframe? = nil
     if packet.captureKeyframe && cal.medianRelError < 0.18 {
       var encodedJPEG: (data: Data, width: Int, height: Int, uvIsUnpadded: Bool, cropX0: Int)? = nil
       if packet.hasHighResKeyframe,
@@ -719,6 +723,86 @@ final class NeuralDepthEstimator {
           medianRelError: cal.medianRelError
         )
       }
+    } else if packet.captureDepthOnly && cal.medianRelError < 0.14 {
+      let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
+      let gridCols = isPortrait ? 48 : 64
+      let gridRows = isPortrait ? 64 : 48
+      let totalGrid = gridCols * gridRows
+      let kfStep: Float = 3.0
+
+      var worldPoints = [SIMD3<Float>](repeating: .zero, count: totalGrid)
+      var worldNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: totalGrid)
+      var depths = [Float](repeating: 0, count: totalGrid)
+      var rgbGrid = [SIMD3<Float>](repeating: .zero, count: totalGrid)
+
+      for gy in 0..<gridRows {
+        let my = yMin + (Float(gy) + 0.5) * (yMax - yMin) / Float(gridRows)
+        for gx in 0..<gridCols {
+          let mx = xMin + (Float(gx) + 0.5) * (xMax - xMin) / Float(gridCols)
+          let idx = gy * gridCols + gx
+          rgbGrid[idx] = sampleRGB(mx: mx, my: my)
+
+          guard let cRes = unprojectModelPoint(mx: mx, my: my) else {
+            continue
+          }
+
+          var normal = simd_normalize(camPos - cRes.world)
+          if let lRes = unprojectModelPoint(mx: mx - kfStep, my: my),
+             let rRes = unprojectModelPoint(mx: mx + kfStep, my: my),
+             let uRes = unprojectModelPoint(mx: mx, my: my - kfStep),
+             let dRes = unprojectModelPoint(mx: mx, my: my + kfStep) {
+            let tangentX = rRes.world - lRes.world
+            let tangentY = dRes.world - uRes.world
+            let crossN = simd_cross(tangentX, tangentY)
+            let crossLen = simd_length(crossN)
+            if crossLen > 1e-6 {
+              var n = crossN / crossLen
+              if simd_dot(n, camPos - cRes.world) < 0 {
+                n = -n
+              }
+              normal = n
+            }
+          }
+
+          worldPoints[idx] = cRes.world
+          worldNormals[idx] = normal
+          depths[idx] = cRes.depth
+        }
+      }
+
+      let rawFwd = SIMD3<Float>(
+        -packet.cameraTransform.columns.2.x,
+        -packet.cameraTransform.columns.2.y,
+        -packet.cameraTransform.columns.2.z
+      )
+      let fLen = simd_length(rawFwd)
+      let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
+
+      capturedDepthOnly = CapturedDepthKeyframe(
+        jpegData: Data(),
+        texWidth: 0,
+        texHeight: 0,
+        uvIsUnpadded: true,
+        cropX0: 0,
+        gridCols: gridCols,
+        gridRows: gridRows,
+        worldPoints: worldPoints,
+        worldNormals: worldNormals,
+        depths: depths,
+        rgbGrid: rgbGrid,
+        uvGrid: [],
+        cameraPos: camPos,
+        cameraFwd: camFwd,
+        cameraTransform: packet.cameraTransform,
+        invCameraTransform: invCamTransform,
+        intrinsics: packet.intrinsics,
+        imageWidth: packet.imageWidth,
+        imageHeight: packet.imageHeight,
+        orientation: packet.orientation,
+        fitWidth: packet.fitWidth,
+        padX: packet.padX,
+        medianRelError: cal.medianRelError
+      )
     }
 
     lock.lock()
@@ -739,6 +823,7 @@ final class NeuralDepthEstimator {
       calibrationError: cal.medianRelError,
       inlierCount: cal.inlierCount,
       keyframe: capturedKeyframe,
+      depthOnlyFrame: capturedDepthOnly,
       previewGrid: previewGrid
     )
   }

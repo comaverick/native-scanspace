@@ -35,6 +35,7 @@ struct CalibratedDepthBatch {
   let calibrationError: Float
   let inlierCount: Int
   let keyframe: CapturedDepthKeyframe?
+  let depthOnlyFrame: CapturedDepthKeyframe?
   let previewGrid: LiveDepthPreviewGrid?
 
   init(
@@ -42,12 +43,14 @@ struct CalibratedDepthBatch {
     calibrationError: Float,
     inlierCount: Int,
     keyframe: CapturedDepthKeyframe? = nil,
+    depthOnlyFrame: CapturedDepthKeyframe? = nil,
     previewGrid: LiveDepthPreviewGrid? = nil
   ) {
     self.samples = samples
     self.calibrationError = calibrationError
     self.inlierCount = inlierCount
     self.keyframe = keyframe
+    self.depthOnlyFrame = depthOnlyFrame
     self.previewGrid = previewGrid
   }
 }
@@ -251,6 +254,9 @@ final class RoomReconstructor {
     if let kf = batch.keyframe {
       scanMeshBuilder.addKeyframe(kf)
     }
+    if let df = batch.depthOnlyFrame {
+      scanMeshBuilder.addDepthFrame(df)
+    }
     if let grid = batch.previewGrid {
       appendLivePreviewGrid(grid)
     }
@@ -429,6 +435,10 @@ final class RoomReconstructor {
 
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
     return scanMeshBuilder.shouldCaptureKeyframe(cameraTransform: cameraTransform)
+  }
+
+  func shouldCaptureDepthFrame(cameraTransform: simd_float4x4) -> Bool {
+    return scanMeshBuilder.shouldCaptureDepthFrame(cameraTransform: cameraTransform)
   }
 
   func exportTexturedScanMesh(

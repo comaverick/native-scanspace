@@ -54,7 +54,7 @@ function signedArea2D(poly) {
   return sum * 0.5;
 }
 
-function buildWallSegments(polygon) {
+export function buildWallSegments(polygon) {
   if (!polygon || polygon.length < 3) return [];
   const areaSign = signedArea2D(polygon) >= 0 ? 1.0 : -1.0;
   const walls = [];
@@ -247,7 +247,7 @@ function sampleKeyframeRGB(meta, rgbGrid, fxGrid, fyGrid) {
   ];
 }
 
-function filterKeyframeGrid(kf) {
+export function filterKeyframeGrid(kf) {
   const cols = kf.meta.gridCols;
   const rows = kf.meta.gridRows;
   const count = cols * rows;
@@ -476,7 +476,7 @@ function measureAlignmentStats(keyframes, pointsArr, depthsArr, validMasks, floo
   };
 }
 
-function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
+export function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
   void walls;
   void maxWallY;
   const kCount = keyframes.length;
@@ -837,8 +837,303 @@ function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) {
     kf,
     depths: alignedDepths[k],
     points: alignedPoints[k],
-    validMask: filtered[k].validMask
+    validMask: filtered[k].validMask,
+    weightScale: 1.0
   }));
+}
+
+export function alignDepthOnlyFrames(depthOnlyFrames, anchorInputs, floorY) {
+  if (!depthOnlyFrames || !depthOnlyFrames.length || !anchorInputs || !anchorInputs.length) {
+    return [];
+  }
+
+  const anchorQualW = anchorInputs.map(a => 1.0 / (0.03 + Math.max(0, a.kf.meta.medianRelError ?? 0.05)));
+  const accepted = [];
+
+  for (const df of depthOnlyFrames) {
+    const meta = df.meta;
+    const cols = meta.gridCols;
+    const rows = meta.gridRows;
+    const count = cols * rows;
+    if (cols <= 0 || rows <= 0 || df.worldNormals.length !== count * 3 || df.rgbGrid.length !== count * 3) {
+      continue;
+    }
+
+    const filteredDf = filterKeyframeGrid(df);
+    const rawPts = filteredDf.points;
+    const rawDps = filteredDf.depths;
+    const valid = filteredDf.validMask;
+    const normsD = df.worldNormals;
+    const rgbD = df.rgbGrid;
+
+    // Up to 6 nearest already-aligned textured anchor keyframes
+    const scoredAnchors = [];
+    for (let j = 0; j < anchorInputs.length; j++) {
+      const ak = anchorInputs[j].kf.meta;
+      const camDist = Math.hypot(
+        meta.cameraPos[0] - ak.cameraPos[0],
+        meta.cameraPos[1] - ak.cameraPos[1],
+        meta.cameraPos[2] - ak.cameraPos[2]
+      );
+      const fwdDot =
+        meta.cameraFwd[0] * ak.cameraFwd[0] +
+        meta.cameraFwd[1] * ak.cameraFwd[1] +
+        meta.cameraFwd[2] * ak.cameraFwd[2];
+      if (camDist < 2.8 && fwdDot > -0.55) {
+        const score = camDist + Math.acos(clamp(fwdDot, -1, 1)) * 0.6;
+        scoredAnchors.push({ idx: j, score });
+      }
+    }
+    if (!scoredAnchors.length) continue;
+    scoredAnchors.sort((a, b) => a.score - b.score);
+    const nearbyAnchors = scoredAnchors.slice(0, 6).map(s => s.idx);
+
+    // Optional flat floor observations (stride 1 on 48x64 ~= stride 2 on 96x128)
+    const denomC = Math.max(1, cols - 1);
+    const denomR = Math.max(1, rows - 1);
+    const cy = meta.cameraPos[1];
+    const lms = [];
+    const floorObs = [];
+    for (let r = 0; r < rows; r++) {
+      const vn = r / denomR - 0.5;
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        if (i >= rawDps.length || !valid[i]) continue;
+        const z = rawDps[i];
+        if (z < 0.40 || z > 5.2) continue;
+        const py = rawPts[i * 3 + 1];
+        if (normsD[i * 3 + 1] <= 0.75 || Math.abs(py - floorY) > 0.45) continue;
+        const dy = cy - py;
+        const tdy = cy - floorY;
+        if (dy <= 0.30 || tdy <= 0.30) continue;
+        const mult = tdy / dy;
+        if (mult >= 0.65 && mult <= 1.55) {
+          lms.push(Math.log(mult));
+          const un = c / denomC - 0.5;
+          const iz = 1.0 / z;
+          floorObs.push([iz, 1.0, un * iz, vn * iz, 1.0 / (z * mult)]);
+        }
+      }
+    }
+    let validFloorObs = [];
+    if (lms.length >= 400) {
+      lms.sort((a, b) => a - b);
+      const iqr = lms[Math.floor(lms.length * 0.75)] - lms[Math.floor(lms.length * 0.25)];
+      if (iqr < 0.15) validFloorObs = floorObs;
+    }
+
+    // Pass 1: Median Log-Scale initialization
+    const initLogs = [];
+    for (const aIdx of nearbyAnchors) {
+      const anchor = anchorInputs[aIdx];
+      const kfA = anchor.kf;
+      const ptsA = anchor.points;
+      const dpsA = anchor.depths;
+      const validA = anchor.validMask;
+      const normsA = kfA.worldNormals;
+      const rgbA = kfA.rgbGrid;
+      const limitA = Math.min(dpsA.length, validA.length);
+      for (let idx = 0; idx < limitA; idx += 10) {
+        if (!validA[idx] || dpsA[idx] < 0.40 || dpsA[idx] > 5.2) continue;
+        const pOff = idx * 3;
+        const proj = projectWorldPoint(ptsA[pOff], ptsA[pOff + 1], ptsA[pOff + 2], meta, false);
+        if (!proj) continue;
+        const nc = clamp(Math.round(proj.fxGrid), 0, cols - 1);
+        const nr = clamp(Math.round(proj.fyGrid), 0, rows - 1);
+        const offD = (nr * cols + nc) * 3;
+        const dn = normsD[offD] * normsA[pOff] + normsD[offD + 1] * normsA[pOff + 1] + normsD[offD + 2] * normsA[pOff + 2];
+        if (dn < 0.60) continue;
+        const lD = 0.2126 * rgbD[offD] + 0.7152 * rgbD[offD + 1] + 0.0722 * rgbD[offD + 2];
+        const lA = 0.2126 * rgbA[pOff] + 0.7152 * rgbA[pOff + 1] + 0.0722 * rgbA[pOff + 2];
+        if (Math.abs(lD - lA) > 0.35) continue;
+        const zRaw = sampleAlignedDepth(meta, rawDps, valid, proj.fxGrid, proj.fyGrid);
+        if (zRaw !== null) {
+          const ratio = zRaw / proj.zCam;
+          if (ratio >= 0.40 && ratio <= 2.50) {
+            initLogs.push(Math.log(ratio));
+          }
+        }
+      }
+    }
+    if (initLogs.length < 20) continue;
+    initLogs.sort((a, b) => a - b);
+    const s0 = clamp(Math.exp(initLogs[Math.floor(initLogs.length * 0.5)]), 0.55, 1.80);
+
+    let curScale = s0;
+    let curT = 0.0;
+    let curGu = 0.0;
+    let curGv = 0.0;
+    let initRes = applySpatialAffineDepthTransform(meta, rawPts, rawDps, curScale, 0.0, 0.0, 0.0);
+    let curPts = initRes.points;
+    let curDps = initRes.depths;
+
+    // Pass 2: 2 outer passes x 3 IRLS iterations of 4-DOF Huber-Ridge Fit
+    let fitOk = true;
+    for (let pass = 0; pass < 2; pass++) {
+      const obs = [];
+      let nbWSum = 0.0;
+      for (const aIdx of nearbyAnchors) {
+        const anchor = anchorInputs[aIdx];
+        const kfA = anchor.kf;
+        const metaA = kfA.meta;
+        const camDist = Math.hypot(
+          meta.cameraPos[0] - metaA.cameraPos[0],
+          meta.cameraPos[1] - metaA.cameraPos[1],
+          meta.cameraPos[2] - metaA.cameraPos[2]
+        );
+        const baseProx = 1.0 / (0.35 + camDist * camDist);
+        const qW = anchorQualW[aIdx] * baseProx;
+        const ptsA = anchor.points;
+        const dpsA = anchor.depths;
+        const validA = anchor.validMask;
+        const normsA = kfA.worldNormals;
+        const rgbA = kfA.rgbGrid;
+        const limitA = Math.min(dpsA.length, validA.length);
+        for (let idx = 0; idx < limitA; idx += 8) {
+          if (!validA[idx] || dpsA[idx] < 0.40 || dpsA[idx] > 5.2) continue;
+          const pOff = idx * 3;
+          const proj = projectWorldPoint(ptsA[pOff], ptsA[pOff + 1], ptsA[pOff + 2], meta, false);
+          if (!proj) continue;
+          const nc = clamp(Math.round(proj.fxGrid), 0, cols - 1);
+          const nr = clamp(Math.round(proj.fyGrid), 0, rows - 1);
+          const offD = (nr * cols + nc) * 3;
+          const dn = normsD[offD] * normsA[pOff] + normsD[offD + 1] * normsA[pOff + 1] + normsD[offD + 2] * normsA[pOff + 2];
+          if (dn < 0.60) continue;
+          const lD = 0.2126 * rgbD[offD] + 0.7152 * rgbD[offD + 1] + 0.0722 * rgbD[offD + 2];
+          const lA = 0.2126 * rgbA[pOff] + 0.7152 * rgbA[pOff + 1] + 0.0722 * rgbA[pOff + 2];
+          if (Math.abs(lD - lA) > 0.35) continue;
+          const zCur = sampleAlignedDepth(meta, curDps, valid, proj.fxGrid, proj.fyGrid);
+          if (zCur === null) continue;
+          const rCur = zCur / proj.zCam;
+          if (rCur < 0.55 || rCur > 1.80) continue;
+          const zRaw = sampleAlignedDepth(meta, rawDps, valid, proj.fxGrid, proj.fyGrid);
+          if (zRaw !== null) {
+            const un = clamp(proj.fxGrid, 0, denomC) / denomC - 0.5;
+            const vn = clamp(proj.fyGrid, 0, denomR) / denomR - 0.5;
+            const iz = 1.0 / zRaw;
+            obs.push([iz, 1.0, un * iz, vn * iz, 1.0 / proj.zCam, qW]);
+            nbWSum += qW;
+          }
+        }
+      }
+
+      if (validFloorObs.length > 0) {
+        const fw = (0.45 * Math.max(200.0, nbWSum)) / validFloorObs.length;
+        for (let fi = 0; fi < validFloorObs.length; fi++) {
+          const fo = validFloorObs[fi];
+          obs.push([fo[0], fo[1], fo[2], fo[3], fo[4], fw]);
+        }
+      }
+
+      if (obs.length < 35) {
+        fitOk = false;
+        break;
+      }
+
+      let pS = curScale;
+      let pT = curT;
+      let pU = curGu;
+      let pV = curGv;
+      const w = new Float64Array(obs.length);
+      for (let i = 0; i < obs.length; i++) w[i] = obs[i][5];
+
+      for (let hIt = 0; hIt < 3; hIt++) {
+        const A = [
+          [0, 0, 0, 0],
+          [0, 0, 0, 0],
+          [0, 0, 0, 0],
+          [0, 0, 0, 0]
+        ];
+        const b = [0, 0, 0, 0];
+        let sw = 0.0;
+        for (let i = 0; i < obs.length; i++) {
+          const wi = w[i];
+          const o = obs[i];
+          sw += wi;
+          for (let r = 0; r < 4; r++) {
+            b[r] += wi * o[r] * o[4];
+            for (let c = 0; c < 4; c++) {
+              A[r][c] += wi * o[r] * o[c];
+            }
+          }
+        }
+        if (sw <= 1e-6) break;
+        const lS = sw * 0.004;
+        const lT = sw * 0.04;
+        const lG = sw * 0.008;
+        A[0][0] += lS;
+        b[0] += lS * s0;
+        A[1][1] += lT;
+        A[2][2] += lG;
+        A[3][3] += lG;
+        const sol = solve4x4(A, b);
+        if (!sol) break;
+        pS = clamp(sol[0], 0.55, 1.80);
+        pT = clamp(sol[1], -0.15, 0.15);
+        pU = clamp(sol[2], -0.40, 0.40);
+        pV = clamp(sol[3], -0.40, 0.40);
+        for (let i = 0; i < obs.length; i++) {
+          const o = obs[i];
+          const res = Math.abs(o[4] - (pS * o[0] + pT * o[1] + pU * o[2] + pV * o[3]));
+          w[i] = o[5] * (res <= 0.035 ? 1.0 : (0.035 / res));
+        }
+      }
+
+      curScale = pS;
+      curT = pT;
+      curGu = pU;
+      curGv = pV;
+      initRes = applySpatialAffineDepthTransform(meta, rawPts, rawDps, curScale, curT, curGu, curGv);
+      curPts = initRes.points;
+      curDps = initRes.depths;
+    }
+
+    if (!fitOk) continue;
+
+    // Post-Alignment Quality Gate
+    const resids = [];
+    for (const aIdx of nearbyAnchors) {
+      const anchor = anchorInputs[aIdx];
+      const kfA = anchor.kf;
+      const ptsA = anchor.points;
+      const dpsA = anchor.depths;
+      const validA = anchor.validMask;
+      const normsA = kfA.worldNormals;
+      const rgbA = kfA.rgbGrid;
+      const limitA = Math.min(dpsA.length, validA.length);
+      for (let idx = 0; idx < limitA; idx += 12) {
+        if (!validA[idx] || dpsA[idx] < 0.40 || dpsA[idx] > 5.2) continue;
+        const pOff = idx * 3;
+        const proj = projectWorldPoint(ptsA[pOff], ptsA[pOff + 1], ptsA[pOff + 2], meta, false);
+        if (!proj) continue;
+        const nc = clamp(Math.round(proj.fxGrid), 0, cols - 1);
+        const nr = clamp(Math.round(proj.fyGrid), 0, rows - 1);
+        const offD = (nr * cols + nc) * 3;
+        const dn = normsD[offD] * normsA[pOff] + normsD[offD + 1] * normsA[pOff + 1] + normsD[offD + 2] * normsA[pOff + 2];
+        if (dn < 0.60) continue;
+        const lD = 0.2126 * rgbD[offD] + 0.7152 * rgbD[offD + 1] + 0.0722 * rgbD[offD + 2];
+        const lA = 0.2126 * rgbA[pOff] + 0.7152 * rgbA[pOff + 1] + 0.0722 * rgbA[pOff + 2];
+        if (Math.abs(lD - lA) > 0.35) continue;
+        const zAligned = sampleAlignedDepth(meta, curDps, valid, proj.fxGrid, proj.fyGrid);
+        if (zAligned !== null) {
+          resids.push(Math.abs(zAligned - proj.zCam) / proj.zCam);
+        }
+      }
+    }
+    if (resids.length < 35) continue;
+    resids.sort((a, b) => a - b);
+    if (resids[Math.floor(resids.length * 0.5)] > 0.09) continue;
+
+    accepted.push({
+      kf: df,
+      depths: curDps,
+      points: curPts,
+      validMask: valid,
+      weightScale: 0.65
+    });
+  }
+
+  return accepted;
 }
 
 function makeTSDFBlock() {
@@ -935,7 +1230,7 @@ function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTrian
   return out;
 }
 
-function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
+export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   if (!inputs.length || polygon.length < 3) return null;
   let minPolyX = Number.MAX_VALUE, maxPolyX = -Number.MAX_VALUE;
   let minPolyZ = Number.MAX_VALUE, maxPolyZ = -Number.MAX_VALUE;
@@ -1138,7 +1433,9 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
             const myDist = Math.abs((my - centerMY) / halfMY);
             const centerBoost = Math.max(0.55, 1.0 - 0.35 * Math.max(mxDist, myDist));
             const viewBoost = 0.35 + 0.65 * cosView * cosView;
-            const baseW = clamp((viewBoost * centerBoost) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
+            const rawBaseW = clamp((viewBoost * centerBoost) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
+            const weightScale = input.weightScale ?? 1.0;
+            const baseW = Math.max(0.25, rawBaseW * weightScale);
 
             const vIdx = (lz << 6) | (ly << 3) | lx;
             const tsdfVal = sdf >= 0.0 ? Math.min(1.0, sdf / TRUNC_POS) : Math.max(-1.0, sdf / TRUNC_NEG);
@@ -1153,7 +1450,7 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
             }
             const newW = oldW + effW;
             block.tsdf[vIdx] = (oldT * oldW + tsdfVal * effW) / newW;
-            block.weight[vIdx] = Math.min(40.0, newW);
+            block.weight[vIdx] = Math.min(120.0, newW);
 
             if (Math.abs(sdf) <= TRUNC_POS * 0.65) {
               block.colorR[vIdx] += rObs * effW;
@@ -2027,50 +2324,6 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   taubinPass(0.25);
   taubinPass(-0.26);
 
-  // Straighten wall-ceiling corner crease Y to suppress sawtooth staircase jitter on angled walls
-  {
-    const isCrease = new Uint8Array(vCount);
-    for (let v = 0; v < vCount; v++) {
-      if (isBoundary[v]) continue;
-      const vy = vertices[v * 3 + 1];
-      if (vy < ceilingY - 0.24 || vy > ceilingY + 0.10) continue;
-      const inc = vertToTris[v];
-      let hasWall = false, hasCeil = false;
-      for (let j = 0; j < inc.length; j++) {
-        const base = inc[j] * 3;
-        const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
-        const ux = vertices[i1] - vertices[i0], uy = vertices[i1 + 1] - vertices[i0 + 1], uz = vertices[i1 + 2] - vertices[i0 + 2];
-        const vx = vertices[i2] - vertices[i0], vyT = vertices[i2 + 1] - vertices[i0 + 1], vz = vertices[i2 + 2] - vertices[i0 + 2];
-        const fnx = uy * vz - uz * vyT, fny = uz * vx - ux * vz, fnz = ux * vyT - uy * vx;
-        const fLen = Math.hypot(fnx, fny, fnz);
-        if (fLen <= 1e-6) continue;
-        const ny = fny / fLen;
-        if (Math.abs(ny) < 0.40) hasWall = true;
-        else if (ny < -0.50) hasCeil = true;
-        if (hasWall && hasCeil) break;
-      }
-      if (hasWall && hasCeil) isCrease[v] = 1;
-    }
-    for (let cPass = 0; cPass < 2; cPass++) {
-      const nextVerts = new Float32Array(vertices);
-      for (let v = 0; v < vCount; v++) {
-        if (!isCrease[v]) continue;
-        let sumY = vertices[v * 3 + 1], cntY = 1;
-        for (const nb of neighbors[v]) {
-          if (isCrease[nb]) {
-            sumY += vertices[nb * 3 + 1];
-            cntY++;
-          }
-        }
-        if (cntY > 1) {
-          const dy = clamp(sumY / cntY - vertices[v * 3 + 1], -0.025, 0.025);
-          nextVerts[v * 3 + 1] = vertices[v * 3 + 1] + dy;
-        }
-      }
-      vertices = nextVerts;
-    }
-  }
-
   function computeUnitNormals() {
     const vc = Math.floor(vertices.length / 3);
     const tc = Math.floor(indices.length / 3);
@@ -2095,6 +2348,263 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
       }
     }
     return nOut;
+  }
+
+  // Step E2b: Post-extraction deterministic planar regularization (floor, multi-level ceiling, scanned walls, corner creases)
+  {
+    const snapNormals = computeUnitNormals();
+    const hasWallFace = new Uint8Array(vCount);
+    const hasCeilFace = new Uint8Array(vCount);
+    const hasFloorFace = new Uint8Array(vCount);
+    for (let t = 0; t < triCount; t++) {
+      const base = t * 3;
+      const va = indices[base], vb = indices[base + 1], vc = indices[base + 2];
+      const i0 = va * 3, i1 = vb * 3, i2 = vc * 3;
+      const ux = vertices[i1] - vertices[i0], uy = vertices[i1 + 1] - vertices[i0 + 1], uz = vertices[i1 + 2] - vertices[i0 + 2];
+      const vx = vertices[i2] - vertices[i0], vy = vertices[i2 + 1] - vertices[i0 + 1], vz = vertices[i2 + 2] - vertices[i0 + 2];
+      const fnx = uy * vz - uz * vy, fny = uz * vx - ux * vz, fnz = ux * vy - uy * vx;
+      const fLen = Math.hypot(fnx, fny, fnz);
+      if (fLen <= 1e-6) continue;
+      const ny = fny / fLen;
+      if (Math.abs(ny) < 0.40) { hasWallFace[va] = 1; hasWallFace[vb] = 1; hasWallFace[vc] = 1; }
+      else if (ny < -0.55) { hasCeilFace[va] = 1; hasCeilFace[vb] = 1; hasCeilFace[vc] = 1; }
+      else if (ny > 0.55) { hasFloorFace[va] = 1; hasFloorFace[vb] = 1; hasFloorFace[vc] = 1; }
+    }
+
+    // Fit Floor Plane
+    const floorYSamples = [];
+    for (let v = 0; v < vCount; v++) {
+      const py = vertices[v * 3 + 1];
+      if (Math.abs(py - floorY) <= 0.14 && snapNormals[v * 3 + 1] > 0.80) floorYSamples.push(py);
+    }
+    floorYSamples.sort((a, b) => a - b);
+    const yFloorFit = floorYSamples.length >= 40
+      ? floorYSamples[Math.floor(floorYSamples.length / 2)]
+      : floorY;
+
+    // Fit up to 2 Horizontal Ceiling Planes (preserves coffered / multi-height ceilings)
+    const ceilYSamples = [];
+    const ceilBuckets = new Map();
+    for (let v = 0; v < vCount; v++) {
+      const py = vertices[v * 3 + 1];
+      if (py >= ceilingY - 0.55 && py <= ceilingY + 0.55 && snapNormals[v * 3 + 1] < -0.80) {
+        ceilYSamples.push(py);
+        const bk = Math.round(py / 0.05);
+        ceilBuckets.set(bk, (ceilBuckets.get(bk) || 0) + 1);
+      }
+    }
+    const sortedCeilBuckets = Array.from(ceilBuckets.entries()).sort((a, b) => b[1] - a[1]);
+    const ceilPeaks = [];
+    for (const [bk, cnt] of sortedCeilBuckets) {
+      if (cnt < 60 || ceilPeaks.length >= 2) continue;
+      const y0 = bk * 0.05;
+      if (ceilPeaks.some(yp => Math.abs(yp - y0) < 0.16)) continue;
+      const localY = ceilYSamples.filter(y => Math.abs(y - y0) <= 0.08).sort((a, b) => a - b);
+      if (localY.length >= 40) ceilPeaks.push(localY[Math.floor(localY.length / 2)]);
+    }
+
+    // Discover & Refine Vertical Wall Planes directly from scanned vertices
+    const wallCands = [];
+    const azHist = new Int32Array(72);
+    for (let v = 0; v < vCount; v++) {
+      const vo = v * 3;
+      const px = vertices[vo], py = vertices[vo + 1], pz = vertices[vo + 2];
+      if (py < floorY + 0.28 || py > ceilingY - 0.16) continue;
+      const nx = snapNormals[vo], ny = snapNormals[vo + 1], nz = snapNormals[vo + 2];
+      if (Math.abs(ny) >= 0.35) continue;
+      const n2Len = Math.hypot(nx, nz);
+      if (n2Len < 0.90) continue;
+      const nx2 = nx / n2Len, nz2 = nz / n2Len;
+      wallCands.push({ px, pz, nx2, nz2 });
+      let ang = Math.atan2(nz2, nx2) * (180.0 / Math.PI);
+      if (ang < 0) ang += 360.0;
+      const bin = Math.min(71, Math.floor(ang / 5.0));
+      azHist[bin]++;
+    }
+
+    const candDirs = [];
+    function addCandDir(nx, nz) {
+      const len = Math.hypot(nx, nz);
+      if (len < 1e-6) return;
+      const ux = nx / len, uz = nz / len;
+      if (candDirs.some(d => d[0] * ux + d[1] * uz > 0.992)) return;
+      candDirs.push([ux, uz]);
+    }
+    for (const w of walls) {
+      addCandDir(w.inX, w.inZ);
+      addCandDir(-w.inX, -w.inZ);
+    }
+    const azBins = Array.from({ length: 72 }, (_, i) => [i, azHist[i]]).sort((a, b) => b[1] - a[1]);
+    let azPicked = 0;
+    for (const [bin, cnt] of azBins) {
+      if (cnt < 50 || azPicked >= 8) break;
+      const rad = (bin + 0.5) * (5.0 * Math.PI / 180.0);
+      const ux = Math.cos(rad), uz = Math.sin(rad);
+      if (candDirs.some(d => d[0] * ux + d[1] * uz > 0.966)) continue;
+      addCandDir(ux, uz);
+      azPicked++;
+    }
+
+    const refinedWalls = [];
+    const fitStride = Math.max(1, Math.floor(wallCands.length / 12000));
+    const fitWallCands = fitStride > 1 ? wallCands.filter((_, i) => i % fitStride === 0) : wallCands;
+    const minBinCnt = Math.max(25, Math.floor(80 / fitStride));
+    const minInlierCnt = Math.max(20, Math.floor(70 / fitStride));
+    for (const [nx0, nz0] of candDirs) {
+      const dBins = new Map();
+      for (const wc of fitWallCands) {
+        if (wc.nx2 * nx0 + wc.nz2 * nz0 < 0.88) continue;
+        const bk = Math.round((wc.px * nx0 + wc.pz * nz0) / 0.06);
+        dBins.set(bk, (dBins.get(bk) || 0) + 1);
+      }
+      const sortedDBins = Array.from(dBins.entries()).sort((a, b) => b[1] - a[1]);
+      const pickedOffsets = [];
+      for (const [bk, cnt] of sortedDBins) {
+        if (cnt < minBinCnt) break;
+        const dInit = bk * 0.06;
+        if (pickedOffsets.some(dp => Math.abs(dp - dInit) < 0.35)) continue;
+        pickedOffsets.push(dInit);
+
+        let nxCur = nx0, nzCur = nz0, dCur = dInit;
+        let inlierCount = 0;
+        for (let iter = 0; iter < 2; iter++) {
+          let wSum = 0, mx = 0, mz = 0;
+          const act = [];
+          for (const wc of fitWallCands) {
+            const dotN = wc.nx2 * nxCur + wc.nz2 * nzCur;
+            if (dotN < 0.88) continue;
+            const sd = wc.px * nxCur + wc.pz * nzCur - dCur;
+            const absSd = Math.abs(sd);
+            if (absSd > 0.08) continue;
+            const huber = absSd <= 0.03 ? 1.0 : 0.03 / absSd;
+            const w = dotN * huber;
+            mx += wc.px * w; mz += wc.pz * w; wSum += w;
+            act.push([wc.px, wc.pz, w]);
+          }
+          inlierCount = act.length;
+          if (inlierCount < minInlierCnt || wSum <= 1e-6) break;
+          mx /= wSum; mz /= wSum;
+
+          let sxx = 0, sxz = 0, szz = 0;
+          for (const [px, pz, w] of act) {
+            const dx = px - mx, dz = pz - mz;
+            sxx += w * dx * dx; sxz += w * dx * dz; szz += w * dz * dz;
+          }
+          const trace = sxx + szz;
+          const disc = Math.hypot(sxx - szz, 2.0 * sxz);
+          const lMin = 0.5 * (trace - disc);
+          let enx = szz - lMin, enz = -sxz;
+          if (Math.hypot(enx, enz) < Math.hypot(-sxz, sxx - lMin)) {
+            enx = -sxz; enz = sxx - lMin;
+          }
+          const eLen = Math.hypot(enx, enz);
+          if (eLen > 1e-8) {
+            enx /= eLen; enz /= eLen;
+            if (enx * nx0 + enz * nz0 < 0) { enx = -enx; enz = -enz; }
+            nxCur = enx; nzCur = enz;
+          }
+          let dSum = 0;
+          for (const [px, pz, w] of act) dSum += (px * nxCur + pz * nzCur) * w;
+          dCur = dSum / wSum;
+        }
+        if (inlierCount >= minInlierCnt) {
+          let merged = false;
+          for (let ri = 0; ri < refinedWalls.length; ri++) {
+            const rw = refinedWalls[ri];
+            if (rw.nx * nxCur + rw.nz * nzCur > 0.985 && Math.abs(rw.d - dCur) < 0.18) {
+              if (inlierCount > rw.inliers) refinedWalls[ri] = { nx: nxCur, nz: nzCur, d: dCur, inliers: inlierCount };
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) refinedWalls.push({ nx: nxCur, nz: nzCur, d: dCur, inliers: inlierCount });
+        }
+      }
+    }
+
+    // Smooth, falloff-gated vertex projection onto fitted floor, ceilings, walls & corner intersections
+    const snappedToCeil = new Uint8Array(vCount);
+    const nextVerts = new Float32Array(vertices);
+    for (let v = 0; v < vCount; v++) {
+      if (isBoundary[v]) continue;
+      const vo = v * 3;
+      const px = vertices[vo], py = vertices[vo + 1], pz = vertices[vo + 2];
+      const nx = snapNormals[vo], ny = snapNormals[vo + 1], nz = snapNormals[vo + 2];
+      const isWallCeil = hasWallFace[v] && hasCeilFace[v];
+      const isWallFloor = hasWallFace[v] && hasFloorFace[v];
+      const isCreaseCorner = isWallCeil || isWallFloor;
+
+      // Floor snap
+      if ((ny > 0.80 || isWallFloor) && Math.abs(py - yFloorFit) <= 0.075) {
+        const dFloor = Math.abs(py - yFloorFit);
+        const wDist = smoothFalloff(dFloor, 0.04, 0.075);
+        const wNorm = isWallFloor ? 0.85 : clamp((ny - 0.80) / 0.12, 0.0, 1.0) * 0.85;
+        const dy = clamp((yFloorFit - py) * wDist * wNorm, -0.045, 0.045);
+        nextVerts[vo + 1] += dy;
+      }
+
+      // Ceiling snap
+      if ((ny < -0.80 || isWallCeil) && ceilPeaks.length > 0) {
+        let bestCeil = ceilPeaks[0], bestCd = Math.abs(py - ceilPeaks[0]);
+        for (let ci = 1; ci < ceilPeaks.length; ci++) {
+          const cd = Math.abs(py - ceilPeaks[ci]);
+          if (cd < bestCd) { bestCd = cd; bestCeil = ceilPeaks[ci]; }
+        }
+        if (bestCd <= 0.085) {
+          const wDist = smoothFalloff(bestCd, 0.045, 0.085);
+          const wNorm = isWallCeil ? 0.85 : clamp((-ny - 0.80) / 0.12, 0.0, 1.0) * 0.85;
+          const dy = clamp((bestCeil - py) * wDist * wNorm, -0.045, 0.045);
+          nextVerts[vo + 1] += dy;
+          snappedToCeil[v] = 1;
+        }
+      }
+
+      // Wall snap
+      const nXZ = Math.hypot(nx, nz);
+      if (nXZ > 0.35 && refinedWalls.length > 0) {
+        const hx = nx / nXZ, hz = nz / nXZ;
+        const minDot = isCreaseCorner ? 0.65 : 0.82;
+        const maxSd = isCreaseCorner ? 0.085 : 0.075;
+        let bestWall = null, bestAbsSd = maxSd, bestSd = 0, bestDot = 0;
+        for (const rw of refinedWalls) {
+          const dotH = hx * rw.nx + hz * rw.nz;
+          if (dotH < minDot) continue;
+          const sd = px * rw.nx + pz * rw.nz - rw.d;
+          const absSd = Math.abs(sd);
+          if (absSd <= bestAbsSd) {
+            bestAbsSd = absSd; bestSd = sd; bestWall = rw; bestDot = dotH;
+          }
+        }
+        if (bestWall) {
+          const wDist = smoothFalloff(bestAbsSd, 0.04, maxSd);
+          const wNorm = isCreaseCorner ? 0.85 : clamp((bestDot - 0.82) / 0.12, 0.0, 1.0) * 0.85;
+          const shift = clamp(-bestSd * wDist * wNorm, -0.045, 0.045);
+          nextVerts[vo] += bestWall.nx * shift;
+          nextVerts[vo + 2] += bestWall.nz * shift;
+        }
+      }
+    }
+    vertices = nextVerts;
+
+    // Gentle residual tangential Y smoothing only on corner creases outside fitted ceiling peaks
+    const nextCrease = new Float32Array(vertices);
+    for (let v = 0; v < vCount; v++) {
+      if (isBoundary[v] || snappedToCeil[v] || !hasWallFace[v] || !hasCeilFace[v]) continue;
+      const py = vertices[v * 3 + 1];
+      if (py < ceilingY - 0.24 || py > ceilingY + 0.10) continue;
+      let sumY = py, cntY = 1;
+      for (const nb of neighbors[v]) {
+        if (hasWallFace[nb] && hasCeilFace[nb]) {
+          sumY += vertices[nb * 3 + 1];
+          cntY++;
+        }
+      }
+      if (cntY > 1) {
+        const dy = clamp(sumY / cntY - py, -0.015, 0.015);
+        nextCrease[v * 3 + 1] = py + dy;
+      }
+    }
+    vertices = nextCrease;
   }
 
   const preNormals = computeUnitNormals();
@@ -3336,7 +3846,7 @@ async function main() {
   const requestedId = process.argv.slice(2).find(a => !a.startsWith('-')) || '';
   const { scanId, dir } = await resolveScanDir(requestedId);
   const rawBytes = await fs.readFile(path.join(dir, 'raw_scan.scraw'));
-  const { header, keyframes } = parseSCR1Bundle(rawBytes);
+  const { header, keyframes, depthOnlyFrames = [] } = parseSCR1Bundle(rawBytes);
 
   // One-time backup of original iPhone-built outputs
   const meshPath = path.join(dir, 'mesh.bin');
@@ -3360,7 +3870,9 @@ async function main() {
 
   const filtered = keyframes.map(filterKeyframeGrid);
   const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);
-  const fusedMesh = reconstructTSDF(alignedInputs, polygon, floorY, ceilingHeight);
+  const alignedDepthOnly = alignDepthOnlyFrames(depthOnlyFrames, alignedInputs, floorY);
+  const tsdfInputs = alignedDepthOnly.length ? alignedInputs.concat(alignedDepthOnly) : alignedInputs;
+  const fusedMesh = reconstructTSDF(tsdfInputs, polygon, floorY, ceilingHeight);
   if (!fusedMesh) throw new Error('TSDF reconstruction returned null');
 
   const out = buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ);
@@ -3375,6 +3887,8 @@ async function main() {
     scanId,
     elapsedMs: Date.now() - t0,
     meshBinBytes: out.binBuf.byteLength,
+    depthOnlyInputCount: depthOnlyFrames.length,
+    depthOnlyAcceptedCount: alignedDepthOnly.length,
     ...out.stats
   }, null, 2));
 }

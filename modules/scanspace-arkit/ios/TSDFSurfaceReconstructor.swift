@@ -15,6 +15,21 @@ struct AlignedKeyframeInput {
   let depths: [Float]
   let points: [SIMD3<Float>]
   let validMask: [Bool]
+  let weightScale: Float
+
+  init(
+    kf: CapturedDepthKeyframe,
+    depths: [Float],
+    points: [SIMD3<Float>],
+    validMask: [Bool],
+    weightScale: Float = 1.0
+  ) {
+    self.kf = kf
+    self.depths = depths
+    self.points = points
+    self.validMask = validMask
+    self.weightScale = weightScale
+  }
 }
 
 private struct TSDFWallSegment2D {
@@ -526,7 +541,8 @@ final class TSDFSurfaceReconstructor {
               let ny = abs((my - centerMY) / halfMY)
               let centerBoost = max(0.55, 1.0 - 0.35 * max(nx, ny))
               let viewBoost = 0.35 + 0.65 * cosView * cosView
-              let baseW = max(Float(0.35), min(Float(1.6), viewBoost * centerBoost / (0.65 + 0.22 * zCam) / calFactor))
+              let rawBaseW = max(Float(0.35), min(Float(1.6), viewBoost * centerBoost / (0.65 + 0.22 * zCam) / calFactor))
+              let baseW = max(Float(0.25), rawBaseW * input.weightScale)
 
               let vIdx = (lz << 6) | (ly << 3) | lx
               let tsdfVal = sdf >= 0.0 ? min(1.0, sdf / truncPos) : max(-1.0, sdf / truncNeg)
@@ -541,7 +557,7 @@ final class TSDFSurfaceReconstructor {
               }
               let newW = oldW + effW
               block.tsdf[vIdx] = (oldT * oldW + tsdfVal * effW) / newW
-              block.weight[vIdx] = min(40.0, newW)
+              block.weight[vIdx] = min(120.0, newW)
 
               if abs(sdf) <= truncPos * 0.65 {
                 let cw = effW
@@ -1490,49 +1506,6 @@ final class TSDFSurfaceReconstructor {
     taubinPass(factor: 0.25)
     taubinPass(factor: -0.26)
 
-    // Straighten wall-ceiling corner crease Y to suppress sawtooth staircase jitter on angled walls
-    do {
-      var isCrease = [Bool](repeating: false, count: vCount)
-      for v in 0..<vCount where !isBoundary[v] {
-        let vy = vertices[v].y
-        guard vy >= ceilingY - 0.24 && vy <= ceilingY + 0.10 else { continue }
-        var hasWall = false
-        var hasCeil = false
-        for t in vertToTris[v] {
-          let base = t * 3
-          let fn = simd_cross(
-            vertices[indices[base + 1]] - vertices[indices[base]],
-            vertices[indices[base + 2]] - vertices[indices[base]]
-          )
-          let fLen = simd_length(fn)
-          guard fLen > 1e-6 else { continue }
-          let ny = fn.y / fLen
-          if abs(ny) < 0.40 { hasWall = true }
-          else if ny < -0.50 { hasCeil = true }
-          if hasWall && hasCeil { break }
-        }
-        if hasWall && hasCeil {
-          isCrease[v] = true
-        }
-      }
-      for _ in 0..<2 {
-        var nextVerts = vertices
-        for v in 0..<vCount where isCrease[v] {
-          var sumY = vertices[v].y
-          var cntY = 1
-          for nb in neighbors[v] where isCrease[nb] {
-            sumY += vertices[nb].y
-            cntY += 1
-          }
-          if cntY > 1 {
-            let dy = max(Float(-0.025), min(Float(0.025), sumY / Float(cntY) - vertices[v].y))
-            nextVerts[v].y = vertices[v].y + dy
-          }
-        }
-        vertices = nextVerts
-      }
-    }
-
     func computeUnitNormals() -> [SIMD3<Float>] {
       let vc = vertices.count
       let tc = indices.count / 3
@@ -1552,6 +1525,311 @@ final class TSDFSurfaceReconstructor {
         nOut[v] = len > 1e-6 ? (nOut[v] / len) : SIMD3<Float>(0, 1, 0)
       }
       return nOut
+    }
+
+    // Step E2b: Post-extraction deterministic planar regularization (floor, multi-level ceiling, scanned walls, corner creases)
+    do {
+      @inline(__always)
+      func smoothFalloff(_ x: Float, _ fullBelow: Float, _ zeroAbove: Float) -> Float {
+        if x <= fullBelow { return 1.0 }
+        if x >= zeroAbove { return 0.0 }
+        let t = (x - fullBelow) / max(Float(1e-5), zeroAbove - fullBelow)
+        return 1.0 - t * t * (3.0 - 2.0 * t)
+      }
+
+      let snapNormals = computeUnitNormals()
+      var hasWallFace = [Bool](repeating: false, count: vCount)
+      var hasCeilFace = [Bool](repeating: false, count: vCount)
+      var hasFloorFace = [Bool](repeating: false, count: vCount)
+      for t in 0..<triCount {
+        let base = t * 3
+        let va = indices[base], vb = indices[base + 1], vc = indices[base + 2]
+        let fn = simd_cross(vertices[vb] - vertices[va], vertices[vc] - vertices[va])
+        let fLen = simd_length(fn)
+        guard fLen > 1e-6 else { continue }
+        let ny = fn.y / fLen
+        if abs(ny) < 0.40 {
+          hasWallFace[va] = true; hasWallFace[vb] = true; hasWallFace[vc] = true
+        } else if ny < -0.55 {
+          hasCeilFace[va] = true; hasCeilFace[vb] = true; hasCeilFace[vc] = true
+        } else if ny > 0.55 {
+          hasFloorFace[va] = true; hasFloorFace[vb] = true; hasFloorFace[vc] = true
+        }
+      }
+
+      // Fit Floor Plane
+      var floorYSamples: [Float] = []
+      floorYSamples.reserveCapacity(vCount / 6)
+      for v in 0..<vCount {
+        let py = vertices[v].y
+        if abs(py - floorY) <= 0.14 && snapNormals[v].y > 0.80 {
+          floorYSamples.append(py)
+        }
+      }
+      floorYSamples.sort()
+      let yFloorFit: Float = floorYSamples.count >= 40
+        ? floorYSamples[floorYSamples.count / 2]
+        : floorY
+
+      // Fit up to 2 Horizontal Ceiling Planes (preserves coffered / multi-height ceilings)
+      var ceilYSamples: [Float] = []
+      ceilYSamples.reserveCapacity(vCount / 6)
+      var ceilBuckets: [Int: Int] = [:]
+      for v in 0..<vCount {
+        let py = vertices[v].y
+        if py >= ceilingY - 0.55 && py <= ceilingY + 0.55 && snapNormals[v].y < -0.80 {
+          ceilYSamples.append(py)
+          let bk = Int(round(py / Float(0.05)))
+          ceilBuckets[bk, default: 0] += 1
+        }
+      }
+      let sortedCeilBuckets = ceilBuckets.sorted { $0.value > $1.value }
+      var ceilPeaks: [Float] = []
+      for (bk, cnt) in sortedCeilBuckets {
+        guard cnt >= 60 && ceilPeaks.count < 2 else { continue }
+        let y0 = Float(bk) * Float(0.05)
+        if ceilPeaks.contains(where: { abs($0 - y0) < 0.16 }) { continue }
+        var localY = ceilYSamples.filter { abs($0 - y0) <= 0.08 }
+        if localY.count >= 40 {
+          localY.sort()
+          ceilPeaks.append(localY[localY.count / 2])
+        }
+      }
+
+      // Discover & Refine Vertical Wall Planes directly from scanned vertices
+      struct WallCand2D {
+        let px: Float
+        let pz: Float
+        let nx2: Float
+        let nz2: Float
+      }
+      var wallCands: [WallCand2D] = []
+      wallCands.reserveCapacity(vCount / 3)
+      var azHist = [Int](repeating: 0, count: 72)
+      let radToDeg = Float(180.0 / Double.pi)
+      for v in 0..<vCount {
+        let p = vertices[v]
+        guard p.y >= floorY + 0.28 && p.y <= ceilingY - 0.16 else { continue }
+        let n = snapNormals[v]
+        guard abs(n.y) < 0.35 else { continue }
+        let n2Len = hypot(n.x, n.z)
+        guard n2Len >= 0.90 else { continue }
+        let nx2 = n.x / n2Len
+        let nz2 = n.z / n2Len
+        wallCands.append(WallCand2D(px: p.x, pz: p.z, nx2: nx2, nz2: nz2))
+        var ang = atan2(nz2, nx2) * radToDeg
+        if ang < 0 { ang += 360.0 }
+        let bin = min(71, max(0, Int(floor(ang / 5.0))))
+        azHist[bin] += 1
+      }
+
+      var candDirs: [(Float, Float)] = []
+      func addCandDir(_ nx: Float, _ nz: Float) {
+        let len = hypot(nx, nz)
+        guard len > 1e-6 else { return }
+        let ux = nx / len, uz = nz / len
+        if candDirs.contains(where: { $0.0 * ux + $0.1 * uz > 0.992 }) { return }
+        candDirs.append((ux, uz))
+      }
+      for w in walls {
+        addCandDir(w.inwardNormal.x, w.inwardNormal.y)
+        addCandDir(-w.inwardNormal.x, -w.inwardNormal.y)
+      }
+      let azBins = (0..<72).map { ($0, azHist[$0]) }.sorted { $0.1 > $1.1 }
+      var azPicked = 0
+      let stepRad = Float(5.0 * Double.pi / 180.0)
+      for (bin, cnt) in azBins {
+        if cnt < 50 || azPicked >= 8 { break }
+        let rad = (Float(bin) + 0.5) * stepRad
+        let ux = cos(rad), uz = sin(rad)
+        if candDirs.contains(where: { $0.0 * ux + $0.1 * uz > 0.966 }) { continue }
+        addCandDir(ux, uz)
+        azPicked += 1
+      }
+
+      struct RefinedWallPlane {
+        let nx: Float
+        let nz: Float
+        let d: Float
+        let inliers: Int
+      }
+      let fitStride = max(1, wallCands.count / 12000)
+      var fitWallCands: [WallCand2D] = []
+      if fitStride > 1 {
+        fitWallCands.reserveCapacity((wallCands.count + fitStride - 1) / fitStride)
+        var wi = 0
+        while wi < wallCands.count {
+          fitWallCands.append(wallCands[wi])
+          wi += fitStride
+        }
+      } else {
+        fitWallCands = wallCands
+      }
+      let minBinCnt = max(25, 80 / fitStride)
+      let minInlierCnt = max(20, 70 / fitStride)
+
+      var refinedWalls: [RefinedWallPlane] = []
+      for (nx0, nz0) in candDirs {
+        var dBins: [Int: Int] = [:]
+        for wc in fitWallCands {
+          if wc.nx2 * nx0 + wc.nz2 * nz0 < 0.88 { continue }
+          let bk = Int(round((wc.px * nx0 + wc.pz * nz0) / Float(0.06)))
+          dBins[bk, default: 0] += 1
+        }
+        let sortedDBins = dBins.sorted { $0.value > $1.value }
+        var pickedOffsets: [Float] = []
+        for (bk, cnt) in sortedDBins {
+          if cnt < minBinCnt { break }
+          let dInit = Float(bk) * Float(0.06)
+          if pickedOffsets.contains(where: { abs($0 - dInit) < 0.35 }) { continue }
+          pickedOffsets.append(dInit)
+
+          var nxCur = nx0, nzCur = nz0, dCur = dInit
+          var inlierCount = 0
+          for _ in 0..<2 {
+            var wSum: Float = 0, mx: Float = 0, mz: Float = 0
+            var act: [(px: Float, pz: Float, w: Float)] = []
+            for wc in fitWallCands {
+              let dotN = wc.nx2 * nxCur + wc.nz2 * nzCur
+              guard dotN >= 0.88 else { continue }
+              let sd = wc.px * nxCur + wc.pz * nzCur - dCur
+              let absSd = abs(sd)
+              guard absSd <= 0.08 else { continue }
+              let huber: Float = absSd <= 0.03 ? 1.0 : Float(0.03) / absSd
+              let w = dotN * huber
+              mx += wc.px * w; mz += wc.pz * w; wSum += w
+              act.append((px: wc.px, pz: wc.pz, w: w))
+            }
+            inlierCount = act.count
+            guard inlierCount >= minInlierCnt && wSum > 1e-6 else { break }
+            mx /= wSum; mz /= wSum
+
+            var sxx: Float = 0, sxz: Float = 0, szz: Float = 0
+            for item in act {
+              let dx = item.px - mx, dz = item.pz - mz
+              sxx += item.w * dx * dx
+              sxz += item.w * dx * dz
+              szz += item.w * dz * dz
+            }
+            let trace = sxx + szz
+            let disc = hypot(sxx - szz, 2.0 * sxz)
+            let lMin = 0.5 * (trace - disc)
+            var enx = szz - lMin, enz = -sxz
+            if hypot(enx, enz) < hypot(-sxz, sxx - lMin) {
+              enx = -sxz; enz = sxx - lMin
+            }
+            let eLen = hypot(enx, enz)
+            if eLen > 1e-8 {
+              enx /= eLen; enz /= eLen
+              if enx * nx0 + enz * nz0 < 0 { enx = -enx; enz = -enz }
+              nxCur = enx; nzCur = enz
+            }
+            var dSum: Float = 0
+            for item in act {
+              dSum += (item.px * nxCur + item.pz * nzCur) * item.w
+            }
+            dCur = dSum / wSum
+          }
+
+          if inlierCount >= minInlierCnt {
+            var merged = false
+            for ri in 0..<refinedWalls.count {
+              let rw = refinedWalls[ri]
+              if rw.nx * nxCur + rw.nz * nzCur > 0.985 && abs(rw.d - dCur) < 0.18 {
+                if inlierCount > rw.inliers {
+                  refinedWalls[ri] = RefinedWallPlane(nx: nxCur, nz: nzCur, d: dCur, inliers: inlierCount)
+                }
+                merged = true
+                break
+              }
+            }
+            if !merged {
+              refinedWalls.append(RefinedWallPlane(nx: nxCur, nz: nzCur, d: dCur, inliers: inlierCount))
+            }
+          }
+        }
+      }
+
+      // Smooth, falloff-gated vertex projection onto fitted floor, ceilings, walls & corner intersections
+      var snappedToCeil = [Bool](repeating: false, count: vCount)
+      var nextVerts = vertices
+      for v in 0..<vCount where !isBoundary[v] {
+        let p = vertices[v]
+        let n = snapNormals[v]
+        let isWallCeil = hasWallFace[v] && hasCeilFace[v]
+        let isWallFloor = hasWallFace[v] && hasFloorFace[v]
+        let isCreaseCorner = isWallCeil || isWallFloor
+
+        if (n.y > 0.80 || isWallFloor) && abs(p.y - yFloorFit) <= 0.075 {
+          let dFloor = abs(p.y - yFloorFit)
+          let wDist = smoothFalloff(dFloor, 0.04, 0.075)
+          let wNorm: Float = isWallFloor ? 0.85 : max(Float(0.0), min(Float(1.0), (n.y - Float(0.80)) / Float(0.12))) * 0.85
+          let dy = max(Float(-0.045), min(Float(0.045), (yFloorFit - p.y) * wDist * wNorm))
+          nextVerts[v].y += dy
+        }
+
+        if (n.y < -0.80 || isWallCeil), !ceilPeaks.isEmpty {
+          var bestCeil = ceilPeaks[0]
+          var bestCd = abs(p.y - ceilPeaks[0])
+          for ci in 1..<ceilPeaks.count {
+            let cd = abs(p.y - ceilPeaks[ci])
+            if cd < bestCd { bestCd = cd; bestCeil = ceilPeaks[ci] }
+          }
+          if bestCd <= 0.085 {
+            let wDist = smoothFalloff(bestCd, 0.045, 0.085)
+            let wNorm: Float = isWallCeil ? 0.85 : max(Float(0.0), min(Float(1.0), (-n.y - Float(0.80)) / Float(0.12))) * 0.85
+            let dy = max(Float(-0.045), min(Float(0.045), (bestCeil - p.y) * wDist * wNorm))
+            nextVerts[v].y += dy
+            snappedToCeil[v] = true
+          }
+        }
+
+        let nXZ = hypot(n.x, n.z)
+        if nXZ > 0.35 && !refinedWalls.isEmpty {
+          let hx = n.x / nXZ, hz = n.z / nXZ
+          let minDot: Float = isCreaseCorner ? 0.65 : 0.82
+          let maxSd: Float = isCreaseCorner ? 0.085 : 0.075
+          var bestWall: RefinedWallPlane? = nil
+          var bestAbsSd = maxSd
+          var bestSd: Float = 0
+          var bestDot: Float = 0
+          for rw in refinedWalls {
+            let dotH = hx * rw.nx + hz * rw.nz
+            guard dotH >= minDot else { continue }
+            let sd = p.x * rw.nx + p.z * rw.nz - rw.d
+            let absSd = abs(sd)
+            if absSd <= bestAbsSd {
+              bestAbsSd = absSd; bestSd = sd; bestWall = rw; bestDot = dotH
+            }
+          }
+          if let rw = bestWall {
+            let wDist = smoothFalloff(bestAbsSd, 0.04, maxSd)
+            let wNorm: Float = isCreaseCorner ? 0.85 : max(Float(0.0), min(Float(1.0), (bestDot - Float(0.82)) / Float(0.12))) * 0.85
+            let shift = max(Float(-0.045), min(Float(0.045), -bestSd * wDist * wNorm))
+            nextVerts[v].x += rw.nx * shift
+            nextVerts[v].z += rw.nz * shift
+          }
+        }
+      }
+      vertices = nextVerts
+
+      // Gentle residual tangential Y smoothing only on corner creases outside fitted ceiling peaks
+      var nextCrease = vertices
+      for v in 0..<vCount where !isBoundary[v] && !snappedToCeil[v] && hasWallFace[v] && hasCeilFace[v] {
+        let py = vertices[v].y
+        guard py >= ceilingY - 0.24 && py <= ceilingY + 0.10 else { continue }
+        var sumY = py
+        var cntY = 1
+        for nb in neighbors[v] where hasWallFace[nb] && hasCeilFace[nb] {
+          sumY += vertices[nb].y
+          cntY += 1
+        }
+        if cntY > 1 {
+          let dy = max(Float(-0.015), min(Float(0.015), sumY / Float(cntY) - py))
+          nextCrease[v].y = py + dy
+        }
+      }
+      vertices = nextCrease
     }
 
     let preNormals = computeUnitNormals()

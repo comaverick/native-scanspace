@@ -46,12 +46,37 @@ function renderHtml(scanId) {
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; overflow: hidden; background: #16181d; color: #f3f4f6; font-family: system-ui, -apple-system, sans-serif; }
     #canvas { width: 100%; height: 100%; display: block; }
-    .hud { position: fixed; top: 14px; left: 14px; right: 14px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 10px; }
-    .pill { pointer-events: auto; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(24, 26, 32, 0.85); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(12px); }
+    .hud { position: fixed; top: 14px; left: 14px; right: 14px; display: flex; align-items: center; justify-content: space-between; pointer-events: none; gap: 10px; z-index: 20; }
+    .pill { pointer-events: auto; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; background: rgba(24, 26, 32, 0.85); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(12px); transition: opacity 0.18s ease; }
     button { background: transparent; color: #e5e7eb; border: none; padding: 6px 11px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 13px; }
     button.active { background: #e8772e; color: #fff; }
     button:hover:not(.active) { background: rgba(255,255,255,0.08); }
     #info { font-size: 12px; color: #cbd5e1; padding: 0 8px; }
+    .walk-controls { position: fixed; inset: 0; pointer-events: none; display: none; z-index: 15; }
+    body.mode-first .walk-controls { display: block; }
+    .joy-wrap { position: fixed; left: 22px; bottom: 26px; width: 96px; height: 96px; pointer-events: auto; touch-action: none; user-select: none; transition: opacity 0.18s ease; }
+    .joy-circle { width: 96px; height: 96px; border-radius: 48px; background: rgba(24, 26, 32, 0.72); border: 1.5px solid rgba(255,255,255,0.16); backdrop-filter: blur(12px); position: relative; display: flex; align-items: center; justify-content: center; }
+    .joy-circle.active { border-color: #e8772e; }
+    .joy-inner-ring { position: absolute; width: 56px; height: 56px; border-radius: 28px; border: 1px solid rgba(255,255,255,0.18); pointer-events: none; }
+    .joy-arrow { position: absolute; font-size: 10px; line-height: 1; color: rgba(255,255,255,0.55); pointer-events: none; font-weight: 700; }
+    .joy-arrow.up { top: 6px; }
+    .joy-arrow.down { bottom: 6px; }
+    .joy-arrow.left { left: 7px; }
+    .joy-arrow.right { right: 7px; }
+    .joy-knob { width: 32px; height: 32px; border-radius: 16px; background: rgba(255,255,255,0.94); box-shadow: 0 2px 6px rgba(0,0,0,0.35); pointer-events: none; }
+    .joy-circle.active .joy-knob { background: #e8772e; }
+    .elev-wrap { position: fixed; right: 20px; bottom: 28px; display: flex; align-items: center; gap: 10px; pointer-events: none; transition: opacity 0.18s ease; }
+    .elev-badge { padding: 4px 9px; border-radius: 999px; background: rgba(24, 26, 32, 0.85); border: 1px solid rgba(255,255,255,0.14); font-size: 11px; font-weight: 700; color: #f8fafc; opacity: 0; transition: opacity 0.12s ease; }
+    .elev-badge.visible { opacity: 1; }
+    .elev-rail { width: 38px; height: 148px; border-radius: 19px; background: rgba(24, 26, 32, 0.72); border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(12px); display: flex; align-items: center; justify-content: center; pointer-events: auto; touch-action: none; cursor: ns-resize; user-select: none; }
+    .elev-track { width: 4px; height: 116px; border-radius: 2px; background: rgba(255,255,255,0.22); position: relative; pointer-events: none; }
+    .elev-fill { position: absolute; left: 0; bottom: 0; width: 4px; border-radius: 2px; background: #e8772e; pointer-events: none; }
+    .elev-tick { position: absolute; left: -4px; width: 12px; height: 1.5px; background: rgba(255,255,255,0.55); pointer-events: none; }
+    .elev-thumb { position: absolute; left: -7px; width: 18px; height: 18px; border-radius: 9px; background: #fff; border: 2px solid #e8772e; pointer-events: none; }
+    body.hud-minimal .mode-pill,
+    body.hud-minimal .hud-extra { display: none; }
+    body.hud-minimal .joy-wrap,
+    body.hud-minimal .elev-wrap { opacity: 0.45; }
   </style>
   <script type="importmap">
     {
@@ -64,17 +89,41 @@ function renderHtml(scanId) {
 </head>
 <body>
   <div class="hud">
-    <div class="pill">
+    <div class="pill mode-pill">
       <button id="btn-orbit" class="active">Dollhouse</button>
       <button id="btn-top">Top down</button>
-      <button id="btn-first">Walk (WASD)</button>
+      <button id="btn-first">Walk</button>
     </div>
     <div class="pill">
-      <button id="btn-wire">Wireframe</button>
-      <button id="btn-backing" class="active">Backing</button>
-      <button id="btn-reset">Reset</button>
-      <button id="btn-reload">Reload Mesh</button>
-      <span id="info">Loading ${scanId}...</span>
+      <button id="btn-wire" class="hud-extra">Wireframe</button>
+      <button id="btn-backing" class="active hud-extra">Backing</button>
+      <button id="btn-clamp" class="active hud-extra">Clamp</button>
+      <button id="btn-reset" class="hud-extra">Reset</button>
+      <button id="btn-reload" class="hud-extra">Reload Mesh</button>
+      <button id="btn-hud" title="Clean HUD (H)">HUD</button>
+      <span id="info" class="hud-extra">Loading ${scanId}...</span>
+    </div>
+  </div>
+  <div class="walk-controls" id="walk-controls">
+    <div class="joy-wrap" id="joy-wrap">
+      <div class="joy-circle" id="joy-circle">
+        <div class="joy-inner-ring"></div>
+        <span class="joy-arrow up">&#9650;</span>
+        <span class="joy-arrow down">&#9660;</span>
+        <span class="joy-arrow left">&#9664;</span>
+        <span class="joy-arrow right">&#9654;</span>
+        <div class="joy-knob" id="joy-knob"></div>
+      </div>
+    </div>
+    <div class="elev-wrap" id="elev-wrap">
+      <div class="elev-badge" id="elev-badge">1.5m</div>
+      <div class="elev-rail" id="elev-rail" title="Drag to adjust height, double-click to reset">
+        <div class="elev-track" id="elev-track">
+          <div class="elev-fill" id="elev-fill"></div>
+          <div class="elev-tick" id="elev-tick"></div>
+          <div class="elev-thumb" id="elev-thumb"></div>
+        </div>
+      </div>
     </div>
   </div>
   <div id="canvas"></div>
@@ -236,7 +285,116 @@ function renderHtml(scanId) {
     let mode = 'orbit';
     let wireframe = false;
     let showBacking = true;
+    let clampWalk = true;
+    let hudMinimal = false;
+    let walkPoly = [];
     const keys = new Set();
+
+    const fpState = {
+      targetX: 2,
+      targetY: 1.48,
+      targetZ: 2,
+      targetYaw: 0,
+      targetPitch: -0.06,
+      x: 2,
+      y: 1.48,
+      z: 2,
+      yaw: 0,
+      pitch: -0.06,
+      joyX: 0,
+      joyY: 0,
+      lastMs: performance.now()
+    };
+
+    function insidePoly2D(px, pz, poly) {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const ax = poly[i].x, az = poly[i].z;
+        const bx = poly[j].x, bz = poly[j].z;
+        if ((az > pz) !== (bz > pz) && px < ((bx - ax) * (pz - az)) / ((bz - az) || 1e-6) + ax) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    }
+
+    function segmentDist2D(px, pz, a, b) {
+      const dx = b.x - a.x, dz = b.z - a.z;
+      const lenSq = dx * dx + dz * dz;
+      if (lenSq < 1e-6) return Math.hypot(px - a.x, pz - a.z);
+      const t = Math.max(0, Math.min(1, ((px - a.x) * dx + (pz - a.z) * dz) / lenSq));
+      return Math.hypot(px - (a.x + t * dx), pz - (a.z + t * dz));
+    }
+
+    function isPointWalkableInPoly(px, pz, poly, radius = 0.28) {
+      if (!Array.isArray(poly) || poly.length < 3) return true;
+      if (!insidePoly2D(px, pz, poly)) return false;
+      for (let i = 0; i < poly.length; i++) {
+        if (segmentDist2D(px, pz, poly[i], poly[(i + 1) % poly.length]) < radius) return false;
+      }
+      return true;
+    }
+
+    function clampWalkStep(curX, curZ, nextX, nextZ, poly, radius = 0.28) {
+      if (!clampWalk || !Array.isArray(poly) || poly.length < 3) return { x: nextX, z: nextZ };
+      if (isPointWalkableInPoly(nextX, nextZ, poly, radius)) return { x: nextX, z: nextZ };
+      const dx = nextX - curX, dz = nextZ - curZ;
+      let bestIdx = -1, bestD = Infinity;
+      for (let i = 0; i < poly.length; i++) {
+        const d = segmentDist2D(curX, curZ, poly[i], poly[(i + 1) % poly.length]);
+        if (d < bestD) { bestD = d; bestIdx = i; }
+      }
+      if (bestIdx >= 0) {
+        const a = poly[bestIdx], b = poly[(bestIdx + 1) % poly.length];
+        const ex = b.x - a.x, ez = b.z - a.z, len = Math.hypot(ex, ez);
+        if (len > 1e-4) {
+          const tx = ex / len, tz = ez / len;
+          const slide = dx * tx + dz * tz;
+          const sx = curX + tx * slide, sz = curZ + tz * slide;
+          if (isPointWalkableInPoly(sx, sz, poly, radius)) return { x: sx, z: sz };
+        }
+      }
+      if (isPointWalkableInPoly(nextX, curZ, poly, radius)) return { x: nextX, z: curZ };
+      if (isPointWalkableInPoly(curX, nextZ, poly, radius)) return { x: curX, z: nextZ };
+      return { x: curX, z: curZ };
+    }
+
+    function findSafeInteriorPoint(poly, fallback) {
+      if (!Array.isArray(poly) || poly.length < 3) return fallback;
+      const c = {
+        x: poly.reduce((s, p) => s + p.x, 0) / poly.length,
+        z: poly.reduce((s, p) => s + p.z, 0) / poly.length
+      };
+      if (isPointWalkableInPoly(c.x, c.z, poly, 0.30)) return c;
+      const xs = poly.map(p => p.x), zs = poly.map(p => p.z);
+      const minX = Math.min(...xs), maxX = Math.max(...xs);
+      const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+      const step = Math.max(0.18, Math.max(maxX - minX, maxZ - minZ) / 48);
+      let best = fallback, bestDist = Infinity;
+      for (let x = minX + 0.15; x < maxX; x += step) {
+        for (let z = minZ + 0.15; z < maxZ; z += step) {
+          const d = Math.hypot(x - c.x, z - c.z);
+          if (d < bestDist && isPointWalkableInPoly(x, z, poly, 0.30)) {
+            best = { x, z };
+            bestDist = d;
+          }
+        }
+      }
+      return best;
+    }
+
+    function computeDefaultFpYaw(start, poly) {
+      if (!Array.isArray(poly) || poly.length < 3) return 0.4;
+      let bestYaw = 0.4, bestDist = -1;
+      for (let i = 0; i < poly.length; i++) {
+        const p = poly[i], next = poly[(i + 1) % poly.length];
+        for (const c of [p, { x: (p.x + next.x) * 0.5, z: (p.z + next.z) * 0.5 }]) {
+          const dx = c.x - start.x, dz = c.z - start.z, d = Math.hypot(dx, dz);
+          if (d > bestDist) { bestDist = d; bestYaw = Math.atan2(-dx, -dz); }
+        }
+      }
+      return bestYaw;
+    }
 
     function signedArea2D(poly) {
       let sum = 0;
@@ -336,6 +494,7 @@ function renderHtml(scanId) {
       const rows = Math.max(1, Math.ceil(roomCeilH / cellS));
       const wideCnt = new Int32Array(cols * rows);
       const behindCnt = new Int32Array(cols * rows);
+      let totalWide = 0;
 
       if (Array.isArray(chunks)) {
         for (const ch of chunks) {
@@ -350,18 +509,40 @@ function renderHtml(scanId) {
             const c = Math.min(cols - 1, Math.floor(proj / cellS));
             const r = Math.min(rows - 1, Math.floor(py / cellS));
             const ci = r * cols + c;
-            if (sd >= -0.24 && sd <= 0.85) wideCnt[ci]++;
+            if (sd >= -0.24 && sd <= 0.85) { wideCnt[ci]++; totalWide++; }
             else if (sd < -0.24 && sd > -4.0) behindCnt[ci]++;
           }
         }
       }
 
       const colBandWide = new Int32Array(cols);
-      const colHasBehind = new Uint8Array(cols);
+      const colTopBehindRow = new Int32Array(cols).fill(-1);
       for (let c = 0; c < cols; c++) {
         for (let r = 0; r < rows; r++) {
-          if (behindCnt[r * cols + c] >= 2) colHasBehind[c] = 1;
+          if (behindCnt[r * cols + c] >= 2 && r > colTopBehindRow[c]) colTopBehindRow[c] = r;
           if (r >= 1 && r < rows - 1) colBandWide[c] += wideCnt[r * cols + c];
+        }
+      }
+
+      const isPhantomWall = (totalWide / Math.max(0.5, len)) < 220;
+      const colEmptyCut = new Uint8Array(cols);
+      let cRun = 0;
+      while (cRun < cols) {
+        if (colBandWide[cRun] < 2) {
+          let cEnd = cRun;
+          while (cEnd < cols && colBandWide[cEnd] < 2) cEnd++;
+          if (cEnd - cRun >= 3) {
+            let adjBeh = false;
+            for (let k = Math.max(0, cRun - 2); k <= Math.min(cols - 1, cEnd + 1); k++) {
+              if (colTopBehindRow[k] >= 0) { adjBeh = true; break; }
+            }
+            if (adjBeh || isPhantomWall) {
+              for (let k = cRun; k < cEnd; k++) colEmptyCut[k] = 1;
+            }
+          }
+          cRun = cEnd;
+        } else {
+          cRun++;
         }
       }
 
@@ -376,21 +557,13 @@ function renderHtml(scanId) {
         for (let c = 0; c < cols; c++) {
           let isOpening = false;
           if (Array.isArray(chunks) && chunks.length) {
-            let bHit = false;
-            for (let dr = -1; dr <= 1 && !bHit; dr++) {
-              for (let dc = -1; dc <= 1 && !bHit; dc++) {
-                const nr = r + dr, nc = c + dc;
-                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && behindCnt[nr * cols + nc] >= 2) {
-                  bHit = true;
-                }
-              }
-            }
-            if (bHit) {
+            const maxAdjBehindRow = Math.max(
+              colTopBehindRow[c],
+              c > 0 ? colTopBehindRow[c - 1] : -1,
+              c + 1 < cols ? colTopBehindRow[c + 1] : -1
+            );
+            if ((maxAdjBehindRow >= 0 && r <= Math.min(rows - 1, maxAdjBehindRow + 1)) || colEmptyCut[c] === 1) {
               isOpening = true;
-            } else if (colBandWide[c] < 3 && cols >= 2) {
-              const emptyL = c - 1 >= 0 && colBandWide[c - 1] < 3;
-              const emptyR = c + 1 < cols && colBandWide[c + 1] < 3;
-              if ((emptyL || emptyR) && colHasBehind[c]) isOpening = true;
             }
           }
           if (isOpening) continue;
@@ -419,6 +592,7 @@ function renderHtml(scanId) {
       backingWallMeshes = [];
       const polyRaw = header?.polygon;
       if (!Array.isArray(polyRaw) || polyRaw.length < 3) {
+        walkPoly = [];
         scene.add(backingGroup);
         return;
       }
@@ -426,6 +600,7 @@ function renderHtml(scanId) {
       const minZ = Number(header.minZ) || 0;
       const rawPoly = polyRaw.map(p => ({ x: Number(p[0]) - minX, z: Number(p[1]) - minZ }));
       const poly = fitBackingPolygonToMesh(rawPoly, chunks, roomCeilH);
+      walkPoly = poly;
       const shape = new THREE.Shape();
       poly.forEach((pt, idx) => {
         if (idx === 0) shape.moveTo(pt.x, -pt.z);
@@ -495,7 +670,25 @@ function renderHtml(scanId) {
       scene.add(backingGroup);
     }
 
+    function eyeRange() {
+      const minH = 0.65;
+      const maxH = Math.max(1.35, ceilingHeight - 0.30);
+      return { minH, maxH, defH: Math.min(1.48, maxH) };
+    }
+
+    function syncElevUI() {
+      const { minH, maxH, defH } = eyeRange();
+      const span = Math.max(0.1, maxH - minH);
+      const norm = Math.max(0, Math.min(1, (fpState.targetY - minH) / span));
+      const defNorm = Math.max(0, Math.min(1, (defH - minH) / span));
+      document.getElementById('elev-fill').style.height = (norm * 100).toFixed(1) + '%';
+      document.getElementById('elev-thumb').style.top = ((1 - norm) * 116 - 9).toFixed(1) + 'px';
+      document.getElementById('elev-tick').style.top = ((1 - defNorm) * 116).toFixed(1) + 'px';
+      document.getElementById('elev-badge').textContent = fpState.targetY.toFixed(1) + 'm';
+    }
+
     function applyModeCamera() {
+      document.body.classList.toggle('mode-first', mode === 'first');
       const maxY = mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18);
       for (const m of materials) {
         m.uniforms.uMaxY.value = maxY;
@@ -510,19 +703,46 @@ function renderHtml(scanId) {
         wMesh.scale.y = wallScaleY;
         wMesh.position.y = 0;
       }
-      controls.target.set(centroid.x, mode === 'first' ? 1.45 : centroid.y * 0.7, centroid.z);
       if (mode === 'orbit') {
         controls.enabled = true;
+        camera.fov = 58;
+        camera.updateProjectionMatrix();
+        camera.rotation.order = 'XYZ';
+        controls.target.set(centroid.x, centroid.y * 0.7, centroid.z);
         camera.position.set(centroid.x + 3.6, 4.2, centroid.z + 3.6);
+        controls.update();
       } else if (mode === 'top') {
         controls.enabled = true;
+        camera.fov = 58;
+        camera.updateProjectionMatrix();
+        camera.rotation.order = 'XYZ';
+        controls.target.set(centroid.x, centroid.y * 0.7, centroid.z);
         camera.position.set(centroid.x, 7.2, centroid.z + 0.01);
+        controls.update();
       } else {
-        controls.enabled = true;
-        camera.position.set(centroid.x, 1.5, centroid.z + 0.6);
-        controls.target.set(centroid.x, 1.45, centroid.z - 0.4);
+        controls.enabled = false;
+        const { defH } = eyeRange();
+        const safeStart = findSafeInteriorPoint(walkPoly, { x: centroid.x, z: centroid.z });
+        let aimYaw = computeDefaultFpYaw(safeStart, walkPoly);
+        const dx = centroid.x - safeStart.x, dz = centroid.z - safeStart.z;
+        if (Math.hypot(dx, dz) > 0.25 && walkPoly.length < 3) aimYaw = Math.atan2(-dx, -dz);
+        fpState.targetX = safeStart.x;
+        fpState.targetZ = safeStart.z;
+        fpState.targetY = defH;
+        fpState.targetYaw = aimYaw;
+        fpState.targetPitch = -0.06;
+        fpState.x = safeStart.x;
+        fpState.z = safeStart.z;
+        fpState.y = defH;
+        fpState.yaw = aimYaw;
+        fpState.pitch = -0.06;
+        camera.fov = 66;
+        camera.updateProjectionMatrix();
+        camera.position.set(fpState.x, fpState.y, fpState.z);
+        camera.rotation.order = 'YXZ';
+        camera.rotation.set(fpState.pitch, fpState.yaw, 0);
+        syncElevUI();
       }
-      controls.update();
     }
 
     async function loadScan() {
@@ -616,9 +836,25 @@ function renderHtml(scanId) {
       document.getElementById('btn-backing').classList.toggle('active', showBacking);
       backingGroup.visible = showBacking;
     });
+    document.getElementById('btn-clamp').addEventListener('click', () => {
+      clampWalk = !clampWalk;
+      document.getElementById('btn-clamp').classList.toggle('active', clampWalk);
+    });
+    document.getElementById('btn-hud').addEventListener('click', () => {
+      hudMinimal = !hudMinimal;
+      document.body.classList.toggle('hud-minimal', hudMinimal);
+      document.getElementById('btn-hud').classList.toggle('active', hudMinimal);
+    });
     document.getElementById('btn-reset').addEventListener('click', applyModeCamera);
     document.getElementById('btn-reload').addEventListener('click', loadScan);
-    window.addEventListener('keydown', e => keys.add(e.key.toLowerCase()));
+    window.addEventListener('keydown', e => {
+      const k = e.key.toLowerCase();
+      if (k === 'h') {
+        document.getElementById('btn-hud').click();
+        return;
+      }
+      keys.add(k);
+    });
     window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
     window.addEventListener('resize', () => {
       camera.aspect = window.innerWidth / window.innerHeight;
@@ -626,27 +862,169 @@ function renderHtml(scanId) {
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    const fwd = new THREE.Vector3();
-    const right = new THREE.Vector3();
+    // Direct canvas drag look in Walk mode
+    let lookPointerId = null;
+    let lookStartX = 0, lookStartY = 0, lookStartYaw = 0, lookStartPitch = 0;
+    renderer.domElement.addEventListener('pointerdown', e => {
+      if (mode !== 'first' || lookPointerId !== null) return;
+      lookPointerId = e.pointerId;
+      lookStartX = e.clientX;
+      lookStartY = e.clientY;
+      lookStartYaw = fpState.targetYaw;
+      lookStartPitch = fpState.targetPitch;
+      renderer.domElement.setPointerCapture(e.pointerId);
+    });
+    renderer.domElement.addEventListener('pointermove', e => {
+      if (mode !== 'first' || e.pointerId !== lookPointerId) return;
+      const dx = e.clientX - lookStartX;
+      const dy = e.clientY - lookStartY;
+      fpState.targetYaw = lookStartYaw - dx * 0.0055;
+      fpState.targetPitch = Math.max(-0.92, Math.min(0.92, lookStartPitch - dy * 0.0045));
+    });
+    function endLookDrag(e) {
+      if (e.pointerId !== lookPointerId) return;
+      lookPointerId = null;
+      if (renderer.domElement.hasPointerCapture(e.pointerId)) {
+        renderer.domElement.releasePointerCapture(e.pointerId);
+      }
+    }
+    renderer.domElement.addEventListener('pointerup', endLookDrag);
+    renderer.domElement.addEventListener('pointercancel', endLookDrag);
+
+    // Virtual thumbstick
+    const joyWrap = document.getElementById('joy-wrap');
+    const joyCircle = document.getElementById('joy-circle');
+    const joyKnobEl = document.getElementById('joy-knob');
+    let joyPointerId = null, joyOriginX = 0, joyOriginY = 0;
+    function updateJoy(cx, cy) {
+      const maxR = 32;
+      let dx = cx - joyOriginX, dy = cy - joyOriginY;
+      const mag = Math.hypot(dx, dy);
+      if (mag > maxR) { dx = (dx / mag) * maxR; dy = (dy / mag) * maxR; }
+      fpState.joyX = dx / maxR;
+      fpState.joyY = -dy / maxR;
+      joyKnobEl.style.transform = \`translate(\${dx.toFixed(1)}px, \${dy.toFixed(1)}px)\`;
+    }
+    joyWrap.addEventListener('pointerdown', e => {
+      if (joyPointerId !== null) return;
+      e.stopPropagation();
+      joyPointerId = e.pointerId;
+      joyOriginX = e.clientX;
+      joyOriginY = e.clientY;
+      joyCircle.classList.add('active');
+      joyWrap.setPointerCapture(e.pointerId);
+      updateJoy(e.clientX, e.clientY);
+    });
+    joyWrap.addEventListener('pointermove', e => {
+      if (e.pointerId !== joyPointerId) return;
+      updateJoy(e.clientX, e.clientY);
+    });
+    function endJoy(e) {
+      if (e.pointerId !== joyPointerId) return;
+      joyPointerId = null;
+      fpState.joyX = 0;
+      fpState.joyY = 0;
+      joyCircle.classList.remove('active');
+      joyKnobEl.style.transform = 'translate(0px, 0px)';
+      if (joyWrap.hasPointerCapture(e.pointerId)) joyWrap.releasePointerCapture(e.pointerId);
+    }
+    joyWrap.addEventListener('pointerup', endJoy);
+    joyWrap.addEventListener('pointercancel', endJoy);
+
+    // Vertical height scrubber rail
+    const elevRail = document.getElementById('elev-rail');
+    const elevBadge = document.getElementById('elev-badge');
+    let elevPointerId = null, elevOriginY = 0, elevStartH = 1.48;
+    function setElevFromClientY(cy) {
+      const rect = elevRail.getBoundingClientRect();
+      const { minH, maxH } = eyeRange();
+      const localY = Math.max(0, Math.min(116, cy - rect.top - 16));
+      const norm = 1 - localY / 116;
+      fpState.targetY = Math.max(minH, Math.min(maxH, minH + norm * (maxH - minH)));
+      syncElevUI();
+    }
+    elevRail.addEventListener('dblclick', e => {
+      e.stopPropagation();
+      const { defH } = eyeRange();
+      fpState.targetY = defH;
+      syncElevUI();
+    });
+    elevRail.addEventListener('pointerdown', e => {
+      if (elevPointerId !== null) return;
+      e.stopPropagation();
+      elevPointerId = e.pointerId;
+      setElevFromClientY(e.clientY);
+      elevOriginY = e.clientY;
+      elevStartH = fpState.targetY;
+      elevBadge.classList.add('visible');
+      elevRail.setPointerCapture(e.pointerId);
+    });
+    elevRail.addEventListener('pointermove', e => {
+      if (e.pointerId !== elevPointerId) return;
+      const { minH, maxH } = eyeRange();
+      const dy = e.clientY - elevOriginY;
+      fpState.targetY = Math.max(minH, Math.min(maxH, elevStartH - (dy / 116) * (maxH - minH)));
+      syncElevUI();
+    });
+    function endElev(e) {
+      if (e.pointerId !== elevPointerId) return;
+      elevPointerId = null;
+      elevBadge.classList.remove('visible');
+      if (elevRail.hasPointerCapture(e.pointerId)) elevRail.releasePointerCapture(e.pointerId);
+    }
+    elevRail.addEventListener('pointerup', endElev);
+    elevRail.addEventListener('pointercancel', endElev);
+
     function animate() {
       requestAnimationFrame(animate);
-      if (mode === 'first' && keys.size > 0) {
-        camera.getWorldDirection(fwd);
-        fwd.y = 0;
-        if (fwd.lengthSq() > 1e-4) fwd.normalize();
-        right.crossVectors(fwd, camera.up).normalize();
-        const spd = 0.045;
-        const delta = new THREE.Vector3();
-        if (keys.has('w') || keys.has('arrowup')) delta.addScaledVector(fwd, spd);
-        if (keys.has('s') || keys.has('arrowdown')) delta.addScaledVector(fwd, -spd);
-        if (keys.has('d') || keys.has('arrowright')) delta.addScaledVector(right, spd);
-        if (keys.has('a') || keys.has('arrowleft')) delta.addScaledVector(right, -spd);
-        if (keys.has('e')) delta.y += spd;
-        if (keys.has('q')) delta.y -= spd;
-        camera.position.add(delta);
-        controls.target.add(delta);
+      const nowMs = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (nowMs - fpState.lastMs) / 1000));
+      fpState.lastMs = nowMs;
+
+      if (mode === 'first') {
+        let inX = fpState.joyX;
+        let inZ = fpState.joyY;
+        if (keys.has('d') || keys.has('arrowright')) inX += 1;
+        if (keys.has('a') || keys.has('arrowleft')) inX -= 1;
+        if (keys.has('w') || keys.has('arrowup')) inZ += 1;
+        if (keys.has('s') || keys.has('arrowdown')) inZ -= 1;
+        const mag = Math.hypot(inX, inZ);
+        if (mag > 0.06) {
+          const clampedMag = Math.min(1, mag);
+          const norm = Math.min(1, (clampedMag - 0.06) / 0.94);
+          const curve = norm * norm;
+          const ux = inX / mag;
+          const uz = inZ / mag;
+          const speed = 2.15 * curve * dt;
+          const dx = (Math.cos(fpState.targetYaw) * ux - Math.sin(fpState.targetYaw) * uz) * speed;
+          const dz = (-Math.sin(fpState.targetYaw) * ux - Math.cos(fpState.targetYaw) * uz) * speed;
+          const stepped = clampWalkStep(fpState.targetX, fpState.targetZ, fpState.targetX + dx, fpState.targetZ + dz, walkPoly, 0.28);
+          fpState.targetX = stepped.x;
+          fpState.targetZ = stepped.z;
+        }
+        const { minH, maxH } = eyeRange();
+        if (keys.has('e')) {
+          fpState.targetY = Math.min(maxH, fpState.targetY + 1.1 * dt);
+          syncElevUI();
+        }
+        if (keys.has('q')) {
+          fpState.targetY = Math.max(minH, fpState.targetY - 1.1 * dt);
+          syncElevUI();
+        }
+        fpState.targetY = Math.max(minH, Math.min(maxH, fpState.targetY));
+        const posAlpha = 1 - Math.exp(-12 * dt);
+        const lookAlpha = 1 - Math.exp(-16 * dt);
+        fpState.x += (fpState.targetX - fpState.x) * posAlpha;
+        fpState.y += (fpState.targetY - fpState.y) * posAlpha;
+        fpState.z += (fpState.targetZ - fpState.z) * posAlpha;
+        fpState.yaw += (fpState.targetYaw - fpState.yaw) * lookAlpha;
+        fpState.pitch += (fpState.targetPitch - fpState.pitch) * lookAlpha;
+        camera.position.set(fpState.x, Math.min(fpState.y, ceilingHeight - 0.25), fpState.z);
+        camera.rotation.order = 'YXZ';
+        camera.rotation.set(fpState.pitch, fpState.yaw, 0);
+      } else {
+        controls.update();
       }
-      controls.update();
       renderer.render(scene, camera);
     }
     loadScan();

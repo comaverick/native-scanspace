@@ -45,26 +45,32 @@ export function parseSCR1Bundle(bytes) {
 
   const headerJson = Buffer.from(u8.buffer, u8.byteOffset + 12, headerLen).toString('utf8');
   const header = JSON.parse(headerJson);
-  const keyframes = (header.keyframes || []).map((kf, idx) => {
-    const jStart = payloadBase + kf.jpegOffset;
-    const jEnd = jStart + kf.jpegLength;
-    if (jStart < payloadBase || jEnd > u8.byteLength) {
-      throw new Error(`Keyframe ${idx} JPEG bounds out of range.`);
+
+  function parseFrameEntry(kf, idx, label) {
+    let jpegBytes = new Uint8Array(0);
+    if (kf.jpegLength > 0) {
+      const jStart = payloadBase + kf.jpegOffset;
+      const jEnd = jStart + kf.jpegLength;
+      if (jStart < payloadBase || jEnd > u8.byteLength) {
+        throw new Error(`${label} ${idx} JPEG bounds out of range.`);
+      }
+      jpegBytes = u8.slice(jStart, jEnd);
     }
-    const jpegBytes = u8.slice(jStart, jEnd);
 
     const gStart = payloadBase + kf.gridOffset;
     const gEnd = gStart + kf.gridLength;
     const count = kf.gridCols * kf.gridRows;
-    if (kf.gridLength !== count * 26 || gStart < payloadBase || gEnd > u8.byteLength) {
-      throw new Error(`Keyframe ${idx} grid bounds invalid.`);
+    const isDepthOnly22 = kf.gridLength === count * 22;
+    const isFull26 = kf.gridLength === count * 26;
+    if ((!isDepthOnly22 && !isFull26) || gStart < payloadBase || gEnd > u8.byteLength) {
+      throw new Error(`${label} ${idx} grid bounds invalid.`);
     }
 
     const depths = new Float32Array(count);
     const worldPoints = new Float32Array(count * 3);
     const worldNormals = new Float32Array(count * 3);
     const rgbGrid = new Float32Array(count * 3);
-    const uvGrid = new Float32Array(count * 2);
+    const uvGrid = isFull26 ? new Float32Array(count * 2) : new Float32Array(0);
 
     let off = gStart;
     for (let i = 0; i < count; i++) {
@@ -83,9 +89,11 @@ export function parseSCR1Bundle(bytes) {
       rgbGrid[i] = u8[off] / 255.0;
       off += 1;
     }
-    for (let i = 0; i < count * 2; i++) {
-      uvGrid[i] = view.getUint16(off, true) / 65535.0;
-      off += 2;
+    if (isFull26) {
+      for (let i = 0; i < count * 2; i++) {
+        uvGrid[i] = view.getUint16(off, true) / 65535.0;
+        off += 2;
+      }
     }
 
     return {
@@ -98,11 +106,15 @@ export function parseSCR1Bundle(bytes) {
       rgbGrid,
       uvGrid
     };
-  });
+  }
+
+  const keyframes = (header.keyframes || []).map((kf, idx) => parseFrameEntry(kf, idx, 'Keyframe'));
+  const depthOnlyFrames = (header.depthOnlyFrames || []).map((df, idx) => parseFrameEntry(df, idx, 'DepthOnlyFrame'));
 
   return {
     header,
-    keyframes
+    keyframes,
+    depthOnlyFrames
   };
 }
 

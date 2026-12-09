@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
-import { distance, placementValid, roomCenter, signedArea, walkable } from '../core/domain';
+import { distance, footprint, inside, placementValid, roomCenter, segmentDistance, signedArea } from '../core/domain';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -142,6 +142,7 @@ function buildBackingWallGeometry(wall, polySign, chunks) {
   const rows = Math.max(1, Math.ceil(wallH / cellS));
   const wideCnt = new Int32Array(cols * rows);
   const behindCnt = new Int32Array(cols * rows);
+  let totalWide = 0;
 
   if (Array.isArray(chunks)) {
     for (const ch of chunks) {
@@ -157,18 +158,47 @@ function buildBackingWallGeometry(wall, polySign, chunks) {
         const c = Math.min(cols - 1, Math.floor(proj / cellS));
         const r = Math.min(rows - 1, Math.floor(py / cellS));
         const ci = r * cols + c;
-        if (sd >= -0.24 && sd <= 0.85) wideCnt[ci]++;
-        else if (sd < -0.24 && sd > -4.0) behindCnt[ci]++;
+        if (sd >= -0.24 && sd <= 0.85) {
+          wideCnt[ci]++;
+          totalWide++;
+        } else if (sd < -0.24 && sd > -4.0) {
+          behindCnt[ci]++;
+        }
       }
     }
   }
 
   const colBandWide = new Int32Array(cols);
-  const colHasBehind = new Uint8Array(cols);
+  const colTopBehindRow = new Int32Array(cols).fill(-1);
   for (let c = 0; c < cols; c++) {
     for (let r = 0; r < rows; r++) {
-      if (behindCnt[r * cols + c] >= 2) colHasBehind[c] = 1;
+      if (behindCnt[r * cols + c] >= 2 && r > colTopBehindRow[c]) colTopBehindRow[c] = r;
       if (r >= 1 && r < rows - 1) colBandWide[c] += wideCnt[r * cols + c];
+    }
+  }
+
+  const isPhantomWall = Boolean(wall.inferred) || (totalWide / Math.max(0.5, len)) < 220;
+  const colEmptyCut = new Uint8Array(cols);
+  let cRun = 0;
+  while (cRun < cols) {
+    if (colBandWide[cRun] < 2) {
+      let cEnd = cRun;
+      while (cEnd < cols && colBandWide[cEnd] < 2) cEnd++;
+      if (cEnd - cRun >= 3) {
+        let adjBeh = false;
+        for (let k = Math.max(0, cRun - 2); k <= Math.min(cols - 1, cEnd + 1); k++) {
+          if (colTopBehindRow[k] >= 0) {
+            adjBeh = true;
+            break;
+          }
+        }
+        if (adjBeh || isPhantomWall) {
+          for (let k = cRun; k < cEnd; k++) colEmptyCut[k] = 1;
+        }
+      }
+      cRun = cEnd;
+    } else {
+      cRun++;
     }
   }
 
@@ -192,22 +222,13 @@ function buildBackingWallGeometry(wall, polySign, chunks) {
         cu >= o.offset && cu <= o.offset + o.width && cy >= o.bottom && cy <= o.bottom + o.height
       );
       if (!isOpening && Array.isArray(chunks) && chunks.length) {
-        let bHit = false;
-        for (let dr = -1; dr <= 1 && !bHit; dr++) {
-          for (let dc = -1; dc <= 1 && !bHit; dc++) {
-            const nr = r + dr;
-            const nc = c + dc;
-            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && behindCnt[nr * cols + nc] >= 2) {
-              bHit = true;
-            }
-          }
-        }
-        if (bHit) {
+        const maxAdjBehindRow = Math.max(
+          colTopBehindRow[c],
+          c > 0 ? colTopBehindRow[c - 1] : -1,
+          c + 1 < cols ? colTopBehindRow[c + 1] : -1
+        );
+        if ((maxAdjBehindRow >= 0 && r <= Math.min(rows - 1, maxAdjBehindRow + 1)) || colEmptyCut[c] === 1) {
           isOpening = true;
-        } else if (colBandWide[c] < 3 && cols >= 2) {
-          const emptyL = c - 1 >= 0 && colBandWide[c - 1] < 3;
-          const emptyR = c + 1 < cols && colBandWide[c + 1] < 3;
-          if ((emptyL || emptyR) && colHasBehind[c]) isOpening = true;
         }
       }
       if (isOpening) continue;
@@ -471,6 +492,186 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   };
 }
 
+function computeFittedBackingPolygon(floorPolygon, chunks, ceilingHeight) {
+  if (!Array.isArray(chunks) || !chunks.length || !Array.isArray(floorPolygon) || floorPolygon.length < 3) {
+    return floorPolygon;
+  }
+  const n = floorPolygon.length;
+  const origArea = signedArea(floorPolygon);
+  if (Math.abs(origArea) < 0.25) return floorPolygon;
+  const polySign = origArea >= 0 ? 1 : -1;
+  const edgeDirs = [];
+  const edgeNorms = [];
+  const insets = new Array(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const a = floorPolygon[i];
+    const b = floorPolygon[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.2) {
+      edgeDirs.push({ x: 1, z: 0 });
+      edgeNorms.push({ x: 0, z: 1 });
+      continue;
+    }
+    const tx = dx / len;
+    const tz = dz / len;
+    const inX = polySign >= 0 ? -tz : tz;
+    const inZ = polySign >= 0 ? tx : -tx;
+    edgeDirs.push({ x: tx, z: tz });
+    edgeNorms.push({ x: inX, z: inZ });
+    const dists = [];
+    for (const ch of chunks) {
+      const pos = ch.positions;
+      for (let k = 0; k < pos.length; k += 6) {
+        const py = pos[k + 1];
+        if (py < 0.65 || py > ceilingHeight - 0.45) continue;
+        const px = pos[k];
+        const pz = pos[k + 2];
+        const proj = (px - a.x) * tx + (pz - a.z) * tz;
+        if (proj < 0.2 || proj > len - 0.2) continue;
+        const sd = (px - a.x) * inX + (pz - a.z) * inZ;
+        if (sd > -0.25 && sd < 1.1) dists.push(sd);
+      }
+    }
+    if (dists.length >= 40) {
+      dists.sort((u, v) => u - v);
+      const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
+      if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
+    }
+  }
+  if (!insets.some(v => v > 0)) return floorPolygon;
+  const fitted = [];
+  for (let i = 0; i < n; i++) {
+    const iPrev = (i - 1 + n) % n;
+    const p1 = {
+      x: floorPolygon[iPrev].x + edgeNorms[iPrev].x * insets[iPrev],
+      z: floorPolygon[iPrev].z + edgeNorms[iPrev].z * insets[iPrev]
+    };
+    const p2 = {
+      x: floorPolygon[i].x + edgeNorms[i].x * insets[i],
+      z: floorPolygon[i].z + edgeNorms[i].z * insets[i]
+    };
+    const d1 = edgeDirs[iPrev];
+    const d2 = edgeDirs[i];
+    const det = -d1.x * d2.z + d1.z * d2.x;
+    if (Math.abs(det) > 0.15) {
+      const rhsX = p2.x - p1.x;
+      const rhsZ = p2.z - p1.z;
+      const t = (-rhsX * d2.z + rhsZ * d2.x) / det;
+      const ix = p1.x + d1.x * t;
+      const iz = p1.z + d1.z * t;
+      if (Math.hypot(ix - floorPolygon[i].x, iz - floorPolygon[i].z) <= 1.25) {
+        fitted.push({ x: ix, z: iz });
+        continue;
+      }
+    }
+    fitted.push({
+      x: floorPolygon[i].x + 0.5 * (edgeNorms[iPrev].x * insets[iPrev] + edgeNorms[i].x * insets[i]),
+      z: floorPolygon[i].z + 0.5 * (edgeNorms[iPrev].z * insets[iPrev] + edgeNorms[i].z * insets[i])
+    });
+  }
+  return signedArea(fitted) * polySign > 0.25 * Math.abs(origArea) ? fitted : floorPolygon;
+}
+
+function isPointWalkableInPoly(pt, poly, room, hideAutoSurfs, radius = 0.28) {
+  const polygon = Array.isArray(poly) && poly.length >= 3 ? poly : room?.floorPolygon;
+  if (!Array.isArray(polygon) || polygon.length < 3) return true;
+  if (!inside(pt, polygon)) return false;
+  for (let i = 0; i < polygon.length; i++) {
+    if (segmentDistance(pt, polygon[i], polygon[(i + 1) % polygon.length]) < radius) {
+      return false;
+    }
+  }
+  if (!room || !Array.isArray(room.placedProducts)) return true;
+  return !room.placedProducts.some(item => {
+    if (hideAutoSurfs && !item.productId && String(item.id || '').startsWith('ar-surf-')) {
+      return false;
+    }
+    const f = footprint(item);
+    return (
+      item.position.y < 1.7 &&
+      item.position.y + item.dimensions.height > 0.15 &&
+      (inside(pt, f) || f.some((a, i) => segmentDistance(pt, a, f[(i + 1) % 4]) < radius))
+    );
+  });
+}
+
+function clampWalkStep(curX, curZ, nextX, nextZ, poly, room, hideAutoSurfs, radius = 0.28) {
+  if (isPointWalkableInPoly({ x: nextX, z: nextZ }, poly, room, hideAutoSurfs, radius)) {
+    return { x: nextX, z: nextZ };
+  }
+  const polygon = Array.isArray(poly) && poly.length >= 3 ? poly : room?.floorPolygon;
+  const dx = nextX - curX;
+  const dz = nextZ - curZ;
+  if (Array.isArray(polygon) && polygon.length >= 3 && (Math.abs(dx) > 1e-5 || Math.abs(dz) > 1e-5)) {
+    let bestIdx = -1;
+    let bestD = Infinity;
+    const curPt = { x: curX, z: curZ };
+    for (let i = 0; i < polygon.length; i++) {
+      const d = segmentDistance(curPt, polygon[i], polygon[(i + 1) % polygon.length]);
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      const a = polygon[bestIdx];
+      const b = polygon[(bestIdx + 1) % polygon.length];
+      const ex = b.x - a.x;
+      const ez = b.z - a.z;
+      const len = Math.hypot(ex, ez);
+      if (len > 1e-4) {
+        const tx = ex / len;
+        const tz = ez / len;
+        const slide = dx * tx + dz * tz;
+        const sx = curX + tx * slide;
+        const sz = curZ + tz * slide;
+        if (isPointWalkableInPoly({ x: sx, z: sz }, poly, room, hideAutoSurfs, radius)) {
+          return { x: sx, z: sz };
+        }
+      }
+    }
+  }
+  if (isPointWalkableInPoly({ x: nextX, z: curZ }, poly, room, hideAutoSurfs, radius)) {
+    return { x: nextX, z: curZ };
+  }
+  if (isPointWalkableInPoly({ x: curX, z: nextZ }, poly, room, hideAutoSurfs, radius)) {
+    return { x: curX, z: nextZ };
+  }
+  return { x: curX, z: curZ };
+}
+
+function findSafeInteriorPoint(poly, room, hideAutoSurfs, fallback) {
+  const polygon = Array.isArray(poly) && poly.length >= 3 ? poly : room?.floorPolygon;
+  if (!Array.isArray(polygon) || polygon.length < 3) return fallback;
+  const centroid = {
+    x: polygon.reduce((s, p) => s + p.x, 0) / polygon.length,
+    z: polygon.reduce((s, p) => s + p.z, 0) / polygon.length
+  };
+  if (isPointWalkableInPoly(centroid, polygon, room, hideAutoSurfs, 0.30)) return centroid;
+  const xs = polygon.map(p => p.x);
+  const zs = polygon.map(p => p.z);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minZ = Math.min(...zs);
+  const maxZ = Math.max(...zs);
+  const step = Math.max(0.18, Math.max(maxX - minX, maxZ - minZ) / 48);
+  let best = fallback;
+  let bestDist = Infinity;
+  for (let x = minX + 0.15; x < maxX; x += step) {
+    for (let z = minZ + 0.15; z < maxZ; z += step) {
+      const cand = { x, z };
+      const d = Math.hypot(x - centroid.x, z - centroid.z);
+      if (d < bestDist && isPointWalkableInPoly(cand, polygon, room, hideAutoSurfs, 0.30)) {
+        best = cand;
+        bestDist = d;
+      }
+    }
+  }
+  return best;
+}
+
 function disposeObject3D(root) {
   root.traverse(node => {
     const mesh = node;
@@ -538,6 +739,13 @@ export function RoomViewport3D({
     x: 0,
     y: 0
   });
+  const [joyActive, setJoyActive] = useState(false);
+  const minEyeY = 0.65;
+  const maxEyeY = Math.max(1.35, room.ceilingHeight - 0.30);
+  const defaultEyeY = Math.min(1.48, maxEyeY);
+  const [elevHeight, setElevHeight] = useState(defaultEyeY);
+  const [elevDragging, setElevDragging] = useState(false);
+  const [hudMinimal, setHudMinimal] = useState(false);
   const center = useMemo(() => {
     const poly = room.floorPolygon;
     return {
@@ -589,6 +797,7 @@ export function RoomViewport3D({
   const paletteTexRef = useRef(null);
   const scanShaderMatsRef = useRef([]);
   const roomRef = useRef(room);
+  const walkPolyRef = useRef(room.floorPolygon);
   const lastRoomKeyRef = useRef('');
   const lastAimedScanUriRef = useRef('');
   const joyOriginRef = useRef({
@@ -597,20 +806,30 @@ export function RoomViewport3D({
   });
   const joyTouchIdRef = useRef(null);
   const lookTouchIdRef = useRef(null);
+  const elevTouchIdRef = useRef(null);
+  const elevOriginRef = useRef({
+    pageY: 0,
+    startHeight: defaultEyeY
+  });
+  const elevLastTapRef = useRef(0);
 
   // Camera state refs for 60fps loop without triggering React rerenders on every drag pixel
   const cameraStateRef = useRef({
     orbitYaw: 0.72,
     orbitPitch: 0.56,
     orbitDist: 1.0,
+    fpTargetX: defaultFpStart.x,
+    fpTargetY: defaultEyeY,
+    fpTargetZ: defaultFpStart.z,
+    fpTargetYaw: defaultFpYaw,
+    fpTargetPitch: -0.06,
     fpX: defaultFpStart.x,
-    fpY: 1.45,
+    fpY: defaultEyeY,
     fpZ: defaultFpStart.z,
     fpYaw: defaultFpYaw,
-    fpPitch: -0.08,
+    fpPitch: -0.06,
     joyX: 0,
     joyY: 0,
-    elevVel: 0,
     lastFrameMs: 0,
     orthoZoom: 1.0,
     mode: mode,
@@ -619,7 +838,8 @@ export function RoomViewport3D({
     extent: roomExtent,
     ceilingHeight: room.ceilingHeight,
     isDark,
-    ghostForSurfels: false
+    ghostForSurfels: false,
+    showingTexturedScan: false
   });
 
   // Gesture tracking ref
@@ -648,40 +868,58 @@ export function RoomViewport3D({
     cam.ceilingHeight = room.ceilingHeight;
     cam.isDark = isDark;
     cam.ghostForSurfels = showScanMesh && !hasTexturedScan && hasCapturedMesh;
+    const hideAutoSurfs = Boolean(showScanMesh && hasTexturedScan);
+    cam.showingTexturedScan = hideAutoSurfs;
     const roomKey = `${room.name}|${room.floorPolygon.map(p => `${p.x},${p.z}`).join(';')}`;
     if (lastRoomKeyRef.current !== roomKey) {
       lastRoomKeyRef.current = roomKey;
       lastAimedScanUriRef.current = '';
-      cam.fpX = defaultFpStart.x;
-      cam.fpZ = defaultFpStart.z;
+      walkPolyRef.current = computeFittedBackingPolygon(room.floorPolygon, scanMeshAssetsRef.current?.chunks, room.ceilingHeight);
+      const safeStart = findSafeInteriorPoint(walkPolyRef.current, room, hideAutoSurfs, defaultFpStart);
+      cam.fpTargetX = safeStart.x;
+      cam.fpTargetZ = safeStart.z;
+      cam.fpX = safeStart.x;
+      cam.fpZ = safeStart.z;
+      cam.fpTargetY = defaultEyeY;
+      cam.fpY = defaultEyeY;
       const loadedCentroid = scanMeshAssetsRef.current?.centroid;
       if (loadedCentroid && room.scanMesh?.meshUri) {
         const dx = loadedCentroid.x - cam.fpX;
         const dz = loadedCentroid.z - cam.fpZ;
         if (Math.hypot(dx, dz) > 0.15) {
           lastAimedScanUriRef.current = room.scanMesh.meshUri;
-          cam.fpYaw = Math.atan2(-dx, -dz);
+          const aimYaw = Math.atan2(-dx, -dz);
+          cam.fpTargetYaw = aimYaw;
+          cam.fpTargetPitch = -0.04;
+          cam.fpYaw = aimYaw;
           cam.fpPitch = -0.04;
         } else {
+          cam.fpTargetYaw = defaultFpYaw;
+          cam.fpTargetPitch = -0.06;
           cam.fpYaw = defaultFpYaw;
-          cam.fpPitch = -0.08;
+          cam.fpPitch = -0.06;
         }
       } else {
+        cam.fpTargetYaw = defaultFpYaw;
+        cam.fpTargetPitch = -0.06;
         cam.fpYaw = defaultFpYaw;
-        cam.fpPitch = -0.08;
+        cam.fpPitch = -0.06;
       }
-    } else if (!walkable({
-      x: cam.fpX,
-      z: cam.fpZ
-    }, room)) {
-      cam.fpX = defaultFpStart.x;
-      cam.fpZ = defaultFpStart.z;
+    } else if (!isPointWalkableInPoly({
+      x: cam.fpTargetX,
+      z: cam.fpTargetZ
+    }, walkPolyRef.current, room, hideAutoSurfs, 0.28)) {
+      const safeStart = findSafeInteriorPoint(walkPolyRef.current, room, hideAutoSurfs, defaultFpStart);
+      cam.fpTargetX = safeStart.x;
+      cam.fpTargetZ = safeStart.z;
+      cam.fpX = safeStart.x;
+      cam.fpZ = safeStart.z;
     }
     if (sceneRef.current) {
       const bg = showScanMesh && hasTexturedScan ? '#1d2226' : isDark ? '#1a2022' : '#edf0ef';
       sceneRef.current.background = new THREE.Color(bg);
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
+  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, defaultEyeY, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
 
   // Load binary textured scan mesh + JPEG textures asynchronously
   useEffect(() => {
@@ -701,13 +939,25 @@ export function RoomViewport3D({
         return;
       }
       scanMeshAssetsRef.current = assets;
+      const cam = cameraStateRef.current;
+      const fitted = computeFittedBackingPolygon(roomRef.current.floorPolygon, assets?.chunks, roomRef.current.ceilingHeight);
+      walkPolyRef.current = fitted;
+      if (!isPointWalkableInPoly({ x: cam.fpTargetX, z: cam.fpTargetZ }, fitted, roomRef.current, true, 0.28)) {
+        const safeStart = findSafeInteriorPoint(fitted, roomRef.current, true, roomCenter(roomRef.current));
+        cam.fpTargetX = safeStart.x;
+        cam.fpTargetZ = safeStart.z;
+        cam.fpX = safeStart.x;
+        cam.fpZ = safeStart.z;
+      }
       if (assets?.centroid && lastAimedScanUriRef.current !== manifest.meshUri) {
         lastAimedScanUriRef.current = manifest.meshUri;
-        const cam = cameraStateRef.current;
         const dx = assets.centroid.x - cam.fpX;
         const dz = assets.centroid.z - cam.fpZ;
         if (Math.hypot(dx, dz) > 0.15) {
-          cam.fpYaw = Math.atan2(-dx, -dz);
+          const aimYaw = Math.atan2(-dx, -dz);
+          cam.fpTargetYaw = aimYaw;
+          cam.fpTargetPitch = -0.04;
+          cam.fpYaw = aimYaw;
           cam.fpPitch = -0.04;
         }
       }
@@ -905,89 +1155,8 @@ export function RoomViewport3D({
       const floorDim = mode === 'first' ? 0.86 : 0.74;
       const wallDim = mode === 'first' ? 0.92 : 0.78;
       const chunks = scanMeshAssetsRef.current?.chunks;
-      let backingPoly = room.floorPolygon;
-      if (Array.isArray(chunks) && chunks.length && backingPoly.length >= 3) {
-        const n = backingPoly.length;
-        const origArea = signedArea(backingPoly);
-        if (Math.abs(origArea) >= 0.25) {
-          const polySign = origArea >= 0 ? 1 : -1;
-          const edgeDirs = [];
-          const edgeNorms = [];
-          const insets = new Array(n).fill(0);
-          for (let i = 0; i < n; i++) {
-            const a = backingPoly[i];
-            const b = backingPoly[(i + 1) % n];
-            const dx = b.x - a.x;
-            const dz = b.z - a.z;
-            const len = Math.hypot(dx, dz);
-            if (len < 0.2) {
-              edgeDirs.push({ x: 1, z: 0 });
-              edgeNorms.push({ x: 0, z: 1 });
-              continue;
-            }
-            const tx = dx / len;
-            const tz = dz / len;
-            const inX = polySign >= 0 ? -tz : tz;
-            const inZ = polySign >= 0 ? tx : -tx;
-            edgeDirs.push({ x: tx, z: tz });
-            edgeNorms.push({ x: inX, z: inZ });
-            const dists = [];
-            for (const ch of chunks) {
-              const pos = ch.positions;
-              for (let k = 0; k < pos.length; k += 6) {
-                const py = pos[k + 1];
-                if (py < 0.65 || py > room.ceilingHeight - 0.45) continue;
-                const px = pos[k];
-                const pz = pos[k + 2];
-                const proj = (px - a.x) * tx + (pz - a.z) * tz;
-                if (proj < 0.2 || proj > len - 0.2) continue;
-                const sd = (px - a.x) * inX + (pz - a.z) * inZ;
-                if (sd > -0.25 && sd < 1.1) dists.push(sd);
-              }
-            }
-            if (dists.length >= 40) {
-              dists.sort((u, v) => u - v);
-              const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
-              if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
-            }
-          }
-          if (insets.some(v => v > 0)) {
-            const fitted = [];
-            for (let i = 0; i < n; i++) {
-              const iPrev = (i - 1 + n) % n;
-              const p1 = {
-                x: backingPoly[iPrev].x + edgeNorms[iPrev].x * insets[iPrev],
-                z: backingPoly[iPrev].z + edgeNorms[iPrev].z * insets[iPrev]
-              };
-              const p2 = {
-                x: backingPoly[i].x + edgeNorms[i].x * insets[i],
-                z: backingPoly[i].z + edgeNorms[i].z * insets[i]
-              };
-              const d1 = edgeDirs[iPrev];
-              const d2 = edgeDirs[i];
-              const det = -d1.x * d2.z + d1.z * d2.x;
-              if (Math.abs(det) > 0.15) {
-                const rhsX = p2.x - p1.x;
-                const rhsZ = p2.z - p1.z;
-                const t = (-rhsX * d2.z + rhsZ * d2.x) / det;
-                const ix = p1.x + d1.x * t;
-                const iz = p1.z + d1.z * t;
-                if (Math.hypot(ix - backingPoly[i].x, iz - backingPoly[i].z) <= 1.25) {
-                  fitted.push({ x: ix, z: iz });
-                  continue;
-                }
-              }
-              fitted.push({
-                x: backingPoly[i].x + 0.5 * (edgeNorms[iPrev].x * insets[iPrev] + edgeNorms[i].x * insets[i]),
-                z: backingPoly[i].z + 0.5 * (edgeNorms[iPrev].z * insets[iPrev] + edgeNorms[i].z * insets[i])
-              });
-            }
-            if (signedArea(fitted) * polySign > 0.25 * Math.abs(origArea)) {
-              backingPoly = fitted;
-            }
-          }
-        }
-      }
+      const backingPoly = computeFittedBackingPolygon(room.floorPolygon, chunks, room.ceilingHeight);
+      walkPolyRef.current = backingPoly;
       const backingShape = new THREE.Shape();
       backingPoly.forEach((p, idx) => idx === 0 ? backingShape.moveTo(p.x, -p.z) : backingShape.lineTo(p.x, -p.z));
       backingShape.closePath();
@@ -1072,6 +1241,7 @@ export function RoomViewport3D({
         roomGroup.add(backCeil);
       }
     } else {
+      walkPolyRef.current = room.floorPolygon;
       const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
       const flip = polySign < 0;
 
@@ -1254,30 +1424,40 @@ export function RoomViewport3D({
             entry.material.depthWrite = !state.ghostForSurfels;
           });
         } else if (state.mode === 'first') {
-          if (Math.abs(state.joyX) > 0.04 || Math.abs(state.joyY) > 0.04) {
-            const speed = 1.85 * dt;
-            const dx = (Math.cos(state.fpYaw) * state.joyX - Math.sin(state.fpYaw) * state.joyY) * speed;
-            const dz = (-Math.sin(state.fpYaw) * state.joyX - Math.cos(state.fpYaw) * state.joyY) * speed;
-            if (walkable({
-              x: state.fpX + dx,
-              z: state.fpZ
-            }, roomRef.current)) {
-              state.fpX += dx;
-            }
-            if (walkable({
-              x: state.fpX,
-              z: state.fpZ + dz
-            }, roomRef.current)) {
-              state.fpZ += dz;
-            }
+          const jMag = Math.hypot(state.joyX, state.joyY);
+          if (jMag > 0.06) {
+            const norm = Math.min(1, (jMag - 0.06) / 0.94);
+            const curve = norm * norm;
+            const ux = state.joyX / jMag;
+            const uz = state.joyY / jMag;
+            const speed = 2.15 * curve * dt;
+            const dx = (Math.cos(state.fpTargetYaw) * ux - Math.sin(state.fpTargetYaw) * uz) * speed;
+            const dz = (-Math.sin(state.fpTargetYaw) * ux - Math.cos(state.fpTargetYaw) * uz) * speed;
+            const stepped = clampWalkStep(
+              state.fpTargetX,
+              state.fpTargetZ,
+              state.fpTargetX + dx,
+              state.fpTargetZ + dz,
+              walkPolyRef.current,
+              roomRef.current,
+              state.showingTexturedScan,
+              0.28
+            );
+            state.fpTargetX = stepped.x;
+            state.fpTargetZ = stepped.z;
           }
-          if (state.elevVel !== 0) {
-            const maxH = Math.max(1.2, state.ceilingHeight - 0.25);
-            state.fpY = Math.max(0.75, Math.min(maxH, state.fpY + state.elevVel * dt));
-          }
+          const maxH = Math.max(1.35, state.ceilingHeight - 0.30);
+          state.fpTargetY = Math.max(0.65, Math.min(maxH, state.fpTargetY));
+          const posAlpha = 1 - Math.exp(-12 * dt);
+          const lookAlpha = 1 - Math.exp(-16 * dt);
+          state.fpX += (state.fpTargetX - state.fpX) * posAlpha;
+          state.fpY += (state.fpTargetY - state.fpY) * posAlpha;
+          state.fpZ += (state.fpTargetZ - state.fpZ) * posAlpha;
+          state.fpYaw += (state.fpTargetYaw - state.fpYaw) * lookAlpha;
+          state.fpPitch += (state.fpTargetPitch - state.fpPitch) * lookAlpha;
           pCam.fov = 66;
           pCam.aspect = currentAspect;
-          pCam.position.set(state.fpX, Math.min(state.fpY, state.ceilingHeight - 0.15), state.fpZ);
+          pCam.position.set(state.fpX, Math.min(state.fpY, state.ceilingHeight - 0.25), state.fpZ);
           pCam.rotation.order = 'YXZ';
           pCam.rotation.set(state.fpPitch, state.fpYaw, 0);
           pCam.updateProjectionMatrix();
@@ -1372,8 +1552,8 @@ export function RoomViewport3D({
       g.startYaw = cameraStateRef.current.orbitYaw;
       g.startPitch = cameraStateRef.current.orbitPitch;
     } else if (mode === 'first') {
-      g.startYaw = cameraStateRef.current.fpYaw;
-      g.startPitch = cameraStateRef.current.fpPitch;
+      g.startYaw = cameraStateRef.current.fpTargetYaw;
+      g.startPitch = cameraStateRef.current.fpTargetPitch;
     } else if (mode === 'top' && !before) {
       const hitId = raycastSelectId(locationX, locationY);
       const hitObj = room.placedProducts.find(o => o.id === hitId);
@@ -1396,8 +1576,8 @@ export function RoomViewport3D({
       cameraStateRef.current.orbitYaw = g.startYaw - dx * 0.008;
       cameraStateRef.current.orbitPitch = Math.max(0.16, Math.min(1.38, g.startPitch + dy * 0.006));
     } else if (mode === 'first') {
-      cameraStateRef.current.fpYaw = g.startYaw - dx * 0.006;
-      cameraStateRef.current.fpPitch = Math.max(-0.85, Math.min(0.85, g.startPitch - dy * 0.005));
+      cameraStateRef.current.fpTargetYaw = g.startYaw - dx * 0.0055;
+      cameraStateRef.current.fpTargetPitch = Math.max(-0.92, Math.min(0.92, g.startPitch - dy * 0.0045));
     } else if (mode === 'top' && g.dragObjectId) {
       const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
       const floorHit = screenToFloorPoint(locationX, locationY);
@@ -1464,7 +1644,7 @@ export function RoomViewport3D({
   function handleCanvasTouchStart(event) {
     if (lookTouchIdRef.current !== null) return;
     const changed = event.nativeEvent.changedTouches || [];
-    const touch = changed.find(t => t.identifier !== joyTouchIdRef.current);
+    const touch = changed.find(t => t.identifier !== joyTouchIdRef.current && t.identifier !== elevTouchIdRef.current);
     if (!touch) return;
     lookTouchIdRef.current = touch.identifier;
     beginCanvasDrag(touch.pageX, touch.pageY, touch.locationX, touch.locationY);
@@ -1497,20 +1677,30 @@ export function RoomViewport3D({
     endCanvasDrag(n.locationX, n.locationY);
   }
   function resetCamera() {
-    cameraStateRef.current.orbitYaw = 0.72;
-    cameraStateRef.current.orbitPitch = 0.56;
-    cameraStateRef.current.orbitDist = 1.0;
-    cameraStateRef.current.orthoZoom = 1.0;
-    cameraStateRef.current.fpX = defaultFpStart.x;
-    cameraStateRef.current.fpY = 1.45;
-    cameraStateRef.current.fpZ = defaultFpStart.z;
-    cameraStateRef.current.fpYaw = defaultFpYaw;
-    cameraStateRef.current.fpPitch = -0.08;
-    cameraStateRef.current.joyX = 0;
-    cameraStateRef.current.joyY = 0;
-    cameraStateRef.current.elevVel = 0;
+    const cam = cameraStateRef.current;
+    const safeStart = findSafeInteriorPoint(walkPolyRef.current, roomRef.current, cam.showingTexturedScan, defaultFpStart);
+    cam.orbitYaw = 0.72;
+    cam.orbitPitch = 0.56;
+    cam.orbitDist = 1.0;
+    cam.orthoZoom = 1.0;
+    cam.fpTargetX = safeStart.x;
+    cam.fpTargetY = defaultEyeY;
+    cam.fpTargetZ = safeStart.z;
+    cam.fpTargetYaw = defaultFpYaw;
+    cam.fpTargetPitch = -0.06;
+    cam.fpX = safeStart.x;
+    cam.fpY = defaultEyeY;
+    cam.fpZ = safeStart.z;
+    cam.fpYaw = defaultFpYaw;
+    cam.fpPitch = -0.06;
+    cam.joyX = 0;
+    cam.joyY = 0;
     joyTouchIdRef.current = null;
     lookTouchIdRef.current = null;
+    elevTouchIdRef.current = null;
+    setElevHeight(defaultEyeY);
+    setElevDragging(false);
+    setJoyActive(false);
     setJoyKnob({
       x: 0,
       y: 0
@@ -1528,9 +1718,10 @@ export function RoomViewport3D({
       x: pageX,
       y: pageY
     };
+    setJoyActive(true);
   }
   function updateJoystick(pageX, pageY) {
-    const maxR = 22;
+    const maxR = 32;
     let dx = pageX - joyOriginRef.current.x;
     let dy = pageY - joyOriginRef.current.y;
     const mag = Math.hypot(dx, dy);
@@ -1548,6 +1739,7 @@ export function RoomViewport3D({
   function endJoystick() {
     cameraStateRef.current.joyX = 0;
     cameraStateRef.current.joyY = 0;
+    setJoyActive(false);
     setJoyKnob({
       x: 0,
       y: 0
@@ -1579,6 +1771,72 @@ export function RoomViewport3D({
   }
   function handleJoystickMove(event) {
     updateJoystick(event.nativeEvent.pageX, event.nativeEvent.pageY);
+  }
+  function applyEyeHeight(nextH) {
+    const clamped = Math.max(minEyeY, Math.min(maxEyeY, nextH));
+    cameraStateRef.current.fpTargetY = clamped;
+    setElevHeight(clamped);
+    return clamped;
+  }
+  function beginElevation(pageY, locationY) {
+    const now = Date.now();
+    if (now - elevLastTapRef.current < 280) {
+      elevLastTapRef.current = 0;
+      const snapped = applyEyeHeight(defaultEyeY);
+      elevOriginRef.current = {
+        pageY,
+        startHeight: snapped
+      };
+      setElevDragging(true);
+      return;
+    }
+    elevLastTapRef.current = now;
+    let startH = elevHeight;
+    if (typeof locationY === 'number') {
+      const localY = Math.max(0, Math.min(116, locationY - 16));
+      const norm = 1 - localY / 116;
+      startH = applyEyeHeight(minEyeY + norm * (maxEyeY - minEyeY));
+    }
+    elevOriginRef.current = {
+      pageY,
+      startHeight: startH
+    };
+    setElevDragging(true);
+  }
+  function updateElevation(pageY) {
+    const dy = pageY - elevOriginRef.current.pageY;
+    const nextH = elevOriginRef.current.startHeight - (dy / 116) * (maxEyeY - minEyeY);
+    applyEyeHeight(nextH);
+  }
+  function endElevation() {
+    setElevDragging(false);
+  }
+  function handleElevTouchStart(event) {
+    if (elevTouchIdRef.current !== null) return;
+    const touch = event.nativeEvent.changedTouches?.[0];
+    if (!touch) return;
+    elevTouchIdRef.current = touch.identifier;
+    beginElevation(touch.pageY, touch.locationY);
+  }
+  function handleElevTouchMove(event) {
+    if (elevTouchIdRef.current === null) return;
+    const touches = event.nativeEvent.touches || event.nativeEvent.changedTouches || [];
+    const touch = touches.find(t => t.identifier === elevTouchIdRef.current);
+    if (!touch) return;
+    updateElevation(touch.pageY);
+  }
+  function handleElevTouchEnd(event) {
+    if (elevTouchIdRef.current === null) return;
+    const changed = event.nativeEvent.changedTouches || [];
+    if (!changed.some(t => t.identifier === elevTouchIdRef.current)) return;
+    elevTouchIdRef.current = null;
+    endElevation();
+  }
+  function handleElevGrant(event) {
+    beginElevation(event.nativeEvent.pageY, event.nativeEvent.locationY);
+  }
+  function handleElevMove(event) {
+    updateElevation(event.nativeEvent.pageY);
   }
   function handleLayout(event) {
     const {
@@ -1616,6 +1874,24 @@ export function RoomViewport3D({
     onTouchEnd: handleJoyTouchEnd,
     onTouchCancel: handleJoyTouchEnd
   };
+  const elevTouchHandlers = Platform.OS === 'web' ? {
+    onStartShouldSetResponder: () => true,
+    onMoveShouldSetResponder: () => true,
+    onResponderGrant: handleElevGrant,
+    onResponderMove: handleElevMove,
+    onResponderRelease: endElevation,
+    onResponderTerminate: endElevation
+  } : {
+    onTouchStart: handleElevTouchStart,
+    onTouchMove: handleElevTouchMove,
+    onTouchEnd: handleElevTouchEnd,
+    onTouchCancel: handleElevTouchEnd
+  };
+  const elevSpan = Math.max(0.1, maxEyeY - minEyeY);
+  const elevNorm = Math.max(0, Math.min(1, (elevHeight - minEyeY) / elevSpan));
+  const elevDefaultNorm = Math.max(0, Math.min(1, (defaultEyeY - minEyeY) / elevSpan));
+  const elevThumbTop = (1 - elevNorm) * 116;
+  const elevEyeTickTop = (1 - elevDefaultNorm) * 116;
   return <View style={[styles.container, fullScreen ? styles.containerFullScreen : {
     height: hasTexturedScan ? 330 : 290,
     borderBottomColor: colors.line
@@ -1636,23 +1912,24 @@ export function RoomViewport3D({
       <View style={[styles.topOverlay, {
       top: topOffset
     }]}>
-        <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
-          {[['orbit', 'Dollhouse'], ['top', 'Top down'], ['first', 'Walk']].map(([id, label]) => {
-          const active = mode === id;
-          return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
-            backgroundColor: colors.accent
-          }]}>
-                <Text style={[styles.modeBtnText, {
-              color: active ? colors.onAccent : colors.ink
+        {!hudMinimal ? <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
+            {[['orbit', 'Dollhouse', 'cube-outline'], ['top', 'Top down', 'map-outline'], ['first', 'Walk', 'walk-outline']].map(([id, label, icon]) => {
+            const active = mode === id;
+            return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
+              backgroundColor: colors.accent
             }]}>
-                  {label}
-                </Text>
-              </Pressable>;
-        })}
-        </GlassSurface>
+                  <Ionicons name={icon} size={13} color={active ? colors.onAccent : colors.ink} />
+                  <Text style={[styles.modeBtnText, {
+                color: active ? colors.onAccent : colors.ink
+              }]}>
+                    {label}
+                  </Text>
+                </Pressable>;
+          })}
+          </GlassSurface> : <View />}
 
         <GlassSurface tintColor={hudGlassTint} style={styles.topRightPill}>
-          {mode !== 'first' && <>
+          {!hudMinimal && mode !== 'first' && <>
               <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
                 <Ionicons name="add" size={17} color={colors.ink} />
               </Pressable>
@@ -1660,20 +1937,43 @@ export function RoomViewport3D({
                 <Ionicons name="remove" size={17} color={colors.ink} />
               </Pressable>
             </>}
-          <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
-            <Ionicons name="refresh" size={15} color={colors.ink} />
+          {!hudMinimal && <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
+              <Ionicons name="refresh" size={15} color={colors.ink} />
+            </Pressable>}
+          <Pressable onPress={() => setHudMinimal(v => !v)} accessibilityLabel={hudMinimal ? 'Show HUD controls' : 'Hide HUD controls'} style={[styles.topIconBtn, hudMinimal && {
+          backgroundColor: colors.accent
+        }]}>
+            <Ionicons name={hudMinimal ? 'eye-outline' : 'eye-off-outline'} size={15} color={hudMinimal ? colors.onAccent : colors.ink} />
           </Pressable>
         </GlassSurface>
       </View>
 
-      {/* Walk-Inside Virtual Move Joystick + Up / Down Elevation */}
+      {/* Polycam-Style Walk Thumbstick + Vertical Eye-Height Scrubber */}
       {mode === 'first' && !controlsHidden && <>
           <View style={[styles.joyWrap, {
-        bottom: bottomOffset + 50
+        bottom: hudMinimal ? bottomOffset + 12 : bottomOffset + 54,
+        opacity: hudMinimal ? 0.45 : 1
       }]}>
             <View style={styles.joyHitBox} hitSlop={10} {...joyTouchHandlers}>
-              <GlassSurface tintColor={hudGlassTint} style={styles.joyCircle}>
-                <View style={[styles.joyKnob, {
+              <GlassSurface tintColor={hudGlassTint} style={[styles.joyCircle, joyActive && {
+            borderColor: colors.accent,
+            borderWidth: 1.5
+          }]}>
+                <View pointerEvents="none" style={styles.joyInnerRing} />
+                <Ionicons name="chevron-up" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowUp]} />
+                <Ionicons name="chevron-down" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowDown]} />
+                <Ionicons name="chevron-back" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowLeft]} />
+                <Ionicons name="chevron-forward" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowRight]} />
+                <View pointerEvents="none" style={[styles.joyKnob, joyActive && {
+              backgroundColor: colors.accent,
+              transform: [{
+                translateX: joyKnob.x
+              }, {
+                translateY: joyKnob.y
+              }, {
+                scale: 1.08
+              }]
+            }, !joyActive && {
               transform: [{
                 translateX: joyKnob.x
               }, {
@@ -1682,40 +1982,41 @@ export function RoomViewport3D({
             }]} />
               </GlassSurface>
             </View>
-            <Text style={styles.joyLabel}>Move</Text>
           </View>
 
-          <GlassSurface tintColor={hudGlassTint} style={[styles.elevPill, {
-        bottom: bottomOffset + 52
+          <View style={[styles.elevRailWrap, {
+        bottom: hudMinimal ? bottomOffset + 14 : bottomOffset + 56,
+        opacity: hudMinimal ? 0.45 : 1
       }]}>
-            <Pressable onPressIn={() => {
-          cameraStateRef.current.elevVel = 0.9;
-        }} onPressOut={() => {
-          cameraStateRef.current.elevVel = 0;
-        }} style={styles.elevBtn} accessibilityLabel="Move camera up">
-              <Ionicons name="arrow-up" size={14} color={colors.ink} />
-              <Text style={[styles.elevText, {
-            color: colors.ink
-          }]}>Up</Text>
-            </Pressable>
-            <View style={[styles.elevDivider, {
-          backgroundColor: colors.line
-        }]} />
-            <Pressable onPressIn={() => {
-          cameraStateRef.current.elevVel = -0.9;
-        }} onPressOut={() => {
-          cameraStateRef.current.elevVel = 0;
-        }} style={styles.elevBtn} accessibilityLabel="Move camera down">
-              <Ionicons name="arrow-down" size={14} color={colors.ink} />
-              <Text style={[styles.elevText, {
-            color: colors.ink
-          }]}>Down</Text>
-            </Pressable>
-          </GlassSurface>
+            {elevDragging && <GlassSurface tintColor={hudGlassTint} style={styles.elevBadge}>
+                <Text style={[styles.elevBadgeText, {
+              color: colors.ink
+            }]}>
+                  {elevHeight.toFixed(1)}m
+                </Text>
+              </GlassSurface>}
+            <View style={styles.elevHitBox} hitSlop={8} {...elevTouchHandlers}>
+              <GlassSurface tintColor={hudGlassTint} style={styles.elevRailGlass}>
+                <View pointerEvents="none" style={styles.elevTrack}>
+                  <View pointerEvents="none" style={[styles.elevTrackFill, {
+                height: `${Math.round(elevNorm * 100)}%`,
+                backgroundColor: colors.accent
+              }]} />
+                  <View pointerEvents="none" style={[styles.elevEyeTick, {
+                top: elevEyeTickTop
+              }]} />
+                  <View pointerEvents="none" style={[styles.elevThumb, {
+                top: elevThumbTop - 9,
+                borderColor: colors.accent
+              }]} />
+                </View>
+              </GlassSurface>
+            </View>
+          </View>
         </>}
 
       {/* Floating Bottom Action Capsule & Hint */}
-      {!controlsHidden && <View style={[styles.bottomOverlay, {
+      {!controlsHidden && !hudMinimal && <View style={[styles.bottomOverlay, {
       bottom: bottomOffset
     }]}>
           <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
@@ -1799,6 +2100,9 @@ const styles = StyleSheet.create({
     gap: 2
   },
   modeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     paddingHorizontal: 11,
     paddingVertical: 6,
     borderRadius: Radii.pill
@@ -1823,53 +2127,114 @@ const styles = StyleSheet.create({
   },
   joyWrap: {
     position: 'absolute',
-    left: 18,
-    bottom: 50,
-    alignItems: 'center',
-    gap: 3
+    left: 16,
+    bottom: 54,
+    alignItems: 'center'
   },
   joyHitBox: {
-    width: 76,
-    height: 76,
-    borderRadius: 38
+    width: 96,
+    height: 96,
+    borderRadius: 48
   },
   joyCircle: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
+    width: 96,
+    height: 96,
+    borderRadius: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative'
+  },
+  joyInnerRing: {
+    position: 'absolute',
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)'
+  },
+  joyArrow: {
+    position: 'absolute'
+  },
+  joyArrowUp: {
+    top: 6
+  },
+  joyArrowDown: {
+    bottom: 6
+  },
+  joyArrowLeft: {
+    left: 6
+  },
+  joyArrowRight: {
+    right: 6
+  },
+  joyKnob: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.94)',
+    shadowColor: '#000',
+    shadowOpacity: 0.25,
+    shadowRadius: 4,
+    shadowOffset: {
+      width: 0,
+      height: 2
+    }
+  },
+  elevRailWrap: {
+    position: 'absolute',
+    right: 14,
+    bottom: 56,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  elevBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: Radii.pill
+  },
+  elevBadgeText: {
+    fontSize: 11,
+    fontWeight: '700'
+  },
+  elevHitBox: {
+    width: 38,
+    height: 148
+  },
+  elevRailGlass: {
+    width: 38,
+    height: 148,
+    borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center'
   },
-  joyKnob: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: '#ffffff'
+  elevTrack: {
+    width: 4,
+    height: 116,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    position: 'relative',
+    justifyContent: 'flex-end'
   },
-  joyLabel: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: 'rgba(255, 255, 255, 0.90)'
+  elevTrackFill: {
+    width: 4,
+    borderRadius: 2
   },
-  elevPill: {
+  elevEyeTick: {
     position: 'absolute',
-    right: 14,
-    bottom: 52,
-    borderRadius: 16
+    left: -4,
+    width: 12,
+    height: 1.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.5)'
   },
-  elevBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 11,
-    paddingVertical: 8
-  },
-  elevDivider: {
-    height: 1
-  },
-  elevText: {
-    fontSize: 11,
-    fontWeight: '600'
+  elevThumb: {
+    position: 'absolute',
+    left: -7,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#ffffff',
+    borderWidth: 2
   },
   bottomOverlay: {
     position: 'absolute',

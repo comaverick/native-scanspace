@@ -33,6 +33,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var cachedPlanesForDepth: [PlaneAnchorSnapshot] = []
   private var cachedAnchorsForDepth: [SIMD3<Float>] = []
   private var wantKeyframeForDepth: Bool = true
+  private var wantDepthFrameForDepth: Bool = true
   private var scannedMaskNode: SCNNode?
   private var unscannedVeilNode: SCNNode?
   private var scannedWireNode: SCNNode?
@@ -217,6 +218,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
+    wantDepthFrameForDepth = true
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -387,6 +389,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
+    wantDepthFrameForDepth = true
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -773,12 +776,14 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
 
       var isSteadyForKeyframe = false
+      var isSteadyForDepth = false
       if let prevPos = prevFrameCamPos, let prevFwd = prevFrameCamFwd {
         let dt = now - prevFrameTimestamp
         if dt > 0.004 && dt < 0.5 {
           let linearSpeed = simd_distance(camPos, prevPos) / Float(dt)
           let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
           isSteadyForKeyframe = (linearSpeed < 0.52 && angularSpeed < 0.72)
+          isSteadyForDepth = (linearSpeed < 0.78 && angularSpeed < 1.10)
         }
       }
       prevFrameCamPos = camPos
@@ -798,13 +803,18 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         if captureKf {
           wantKeyframeForDepth = false
         }
+        let captureDepthOnly = !captureKf && wantDepthFrameForDepth && isSteadyForDepth
+        if captureDepthOnly {
+          wantDepthFrameForDepth = false
+        }
         anchorLock.unlock()
 
         if let packet = depthEstimator.tryPreparePacket(
           from: frame,
           planeSnapshots: planesSnapshot,
           anchorPoints: anchorsSnapshot,
-          captureKeyframe: captureKf
+          captureKeyframe: captureKf,
+          captureDepthOnly: captureDepthOnly
         ) {
           lastDepthAt = now
           depthQueue.async { [weak self] in
@@ -814,19 +824,23 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                 guard let self = self, self.currentSessionGeneration() == currentGen else { return }
                 self.reconstructor.ingestDepthBatch(batch)
                 let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
+                let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
                 self.anchorLock.lock()
                 self.wantKeyframeForDepth = nextNeedKf
+                self.wantDepthFrameForDepth = nextNeedDepth
                 self.anchorLock.unlock()
               }
-            } else if captureKf {
+            } else if captureKf || captureDepthOnly {
               self.anchorLock.lock()
-              self.wantKeyframeForDepth = true
+              if captureKf { self.wantKeyframeForDepth = true }
+              if captureDepthOnly { self.wantDepthFrameForDepth = true }
               self.anchorLock.unlock()
             }
           }
-        } else if captureKf {
+        } else if captureKf || captureDepthOnly {
           anchorLock.lock()
-          wantKeyframeForDepth = true
+          if captureKf { wantKeyframeForDepth = true }
+          if captureDepthOnly { wantDepthFrameForDepth = true }
           anchorLock.unlock()
         }
       }
@@ -862,11 +876,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let anchors = self.reconstructor.getVisibleAnchorPoints(cameraTransform: camTransform, maxCount: 200)
           let allPlanes = self.reconstructor.getPlaneSnapshots()
           let needKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: camTransform)
+          let needDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: camTransform)
 
           self.anchorLock.lock()
           self.cachedAnchorsForDepth = anchors
           self.cachedPlanesForDepth = allPlanes
           self.wantKeyframeForDepth = needKf
+          self.wantDepthFrameForDepth = needDepth
           self.anchorLock.unlock()
 
           DispatchQueue.main.async { [weak self] in
@@ -1266,6 +1282,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
+    wantDepthFrameForDepth = true
     anchorLock.unlock()
     prevFrameCamPos = nil
     prevFrameCamFwd = nil

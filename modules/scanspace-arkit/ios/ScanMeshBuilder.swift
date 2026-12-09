@@ -1725,7 +1725,7 @@ final class ScanMeshBuilder {
         let toCamLen = simd_length(toCamRaw)
         guard toCamLen > 1e-4 else { continue }
         let cosView = simd_dot(faceNormal, toCamRaw / toCamLen)
-        guard cosView >= 0.0 else { continue }
+        guard cosView >= -0.06 else { continue }
 
         guard let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
               let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
@@ -1781,6 +1781,13 @@ final class ScanMeshBuilder {
         if cosView >= 0.04 {
           let obliquePenalty: Float = cosView >= 0.12 ? 1.0 : 0.20
           let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor * obliquePenalty) / max(Float(0.5), prC.zCam)
+          if anyScore > anyBestScore {
+            anyBestScore = anyScore
+            anyBestKf = k
+          }
+        } else if cosView >= -0.06, let zKf = zKfOpt,
+                  abs(prC.zCam - zKf) <= max(Float(0.18), Float(0.10) * prC.zCam) {
+          let anyScore = (Float(0.05) * centerFactor * expW * pitchFactor * Float(0.08)) / max(Float(0.5), prC.zCam)
           if anyScore > anyBestScore {
             anyBestScore = anyScore
             anyBestKf = k
@@ -2487,8 +2494,8 @@ final class ScanMeshBuilder {
         if rawLogG > 0 { rawLogG *= hiDamp }
         if rawLogB > 0 { rawLogB *= hiDamp }
         let mLog = (rawLogR + rawLogG + rawLogB) / Float(3.0)
-        let logMinCh = mLog - Float(0.08)
-        let logMaxCh = mLog + Float(0.08)
+        let logMinCh = mLog - Float(0.11)
+        let logMaxCh = mLog + Float(0.11)
         chunkLogGains[s.cIdx][base] = max(loLog, min(hiLog, max(logMinCh, min(logMaxCh, rawLogR))))
         chunkLogGains[s.cIdx][base + 1] = max(loLog, min(hiLog, max(logMinCh, min(logMaxCh, rawLogG))))
         chunkLogGains[s.cIdx][base + 2] = max(loLog, min(hiLog, max(logMinCh, min(logMaxCh, rawLogB))))
@@ -2514,7 +2521,7 @@ final class ScanMeshBuilder {
       }
       let pinned = chunkIsPinned[cIdx]
       var cur = chunkLogGains[cIdx]
-      for _ in 0..<24 {
+      for _ in 0..<40 {
         var next = cur
         for v in 0..<vCnt where !pinned[v] {
           let nbs = adj[v]
@@ -2528,7 +2535,7 @@ final class ScanMeshBuilder {
             sg += cur[off + 1]
             sb += cur[off + 2]
           }
-          let den = Float(nbs.count) + Float(0.015)
+          let den = Float(nbs.count) + Float(0.008)
           let base = v * 3
           next[base] = sr / den
           next[base + 1] = sg / den

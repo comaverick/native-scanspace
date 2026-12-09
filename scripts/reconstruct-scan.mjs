@@ -893,7 +893,7 @@ function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTrian
     }
 
     let shouldKeep = queue.length >= minTriangles;
-    if (shouldKeep && queue.length < 240) {
+    if (shouldKeep && queue.length < 90) {
       let minY = Number.MAX_VALUE;
       let maxY = -Number.MAX_VALUE;
       let minWD = Number.MAX_VALUE;
@@ -1416,14 +1416,19 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
   }
 
-  // Step C2c: 3 passes of local 4-voxel planar floor / ceiling / wall gap fill
+  // Step C2c: Local planar floor (5 passes, 6-voxel) and ceiling/wall (3 passes, 4-voxel) gap fill
   const floorOffsets4 = [
     [1, 0], [-1, 0], [0, 1], [0, -1],
     [2, 0], [-2, 0], [0, 2], [0, -2],
     [3, 0], [-3, 0], [0, 3], [0, -3],
     [4, 0], [-4, 0], [0, 4], [0, -4]
   ];
-  for (let pass = 0; pass < 3; pass++) {
+  const floorOffsets6 = [
+    ...floorOffsets4,
+    [5, 0], [-5, 0], [0, 5], [0, -5],
+    [6, 0], [-6, 0], [0, 6], [0, -6]
+  ];
+  for (let pass = 0; pass < 5; pass++) {
     const patches = [];
     for (const [, block, bx, by, bz] of activeEntries) {
       const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
@@ -1434,8 +1439,8 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
           const gy = baseGY + ly;
           const vyPos = (gy + 0.5) * vs;
           const onFloor = Math.abs(vyPos - floorY) <= 0.055;
-          const onCeiling = Math.abs(vyPos - ceilingY) <= 0.075;
-          const onWallBand = vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08;
+          const onCeiling = pass < 3 && Math.abs(vyPos - ceilingY) <= 0.075;
+          const onWallBand = pass < 3 && vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08;
           if (!onFloor && !onCeiling && !onWallBand) continue;
           for (let lx = 0; lx < 8; lx++) {
             const gx = baseGX + lx;
@@ -1443,9 +1448,10 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
             if (block.weight[vIdx] !== 0) continue;
             const vxPos = (gx + 0.5) * vs;
             if ((onFloor || onCeiling) && pointInsidePolygon2D(vxPos, vzPos, polygon)) {
+              const offsets = onFloor ? floorOffsets6 : floorOffsets4;
               let hasPosX = false, hasNegX = false, hasPosZ = false, hasNegZ = false;
               let sumR = 0, sumG = 0, sumB = 0, sumW = 0, hitCount = 0;
-              for (const [ox, oz] of floorOffsets4) {
+              for (const [ox, oz] of offsets) {
                 const s = sampleVoxel(gx + ox, gy, gz + oz);
                 if (s && s.weight >= 0.25) {
                   if (ox > 0) hasPosX = true; if (ox < 0) hasNegX = true;
@@ -1744,7 +1750,7 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   }
 
   let filteredNormals = new Float32Array(triNormals);
-  const sigmaN = 0.14;
+  const sigmaN = 0.10;
   const invTwoSigmaSq = -0.5 / (sigmaN * sigmaN);
   for (let pass = 0; pass < 3; pass++) {
     const nextNormals = new Float32Array(filteredNormals);
@@ -1927,7 +1933,7 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
         let cur = firstB;
         let prev = startA;
         let loop = null;
-        const maxWalk = 260;
+        const maxWalk = 360;
 
         while (walkPath.length < maxWalk) {
           if (posInWalk.has(cur)) {
@@ -1940,10 +1946,39 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
           const nextCandidates = boundaryNext.get(cur);
           if (!nextCandidates || nextCandidates.length === 0) break;
           let picked = -1;
+          const unusedCands = [];
           for (const cand of nextCandidates) {
             if (!usedEdges.has(edgeKey(cur, cand)) && cand !== prev) {
-              picked = cand;
-              break;
+              unusedCands.push(cand);
+            }
+          }
+          if (unusedCands.length === 1) {
+            picked = unusedCands[0];
+          } else if (unusedCands.length > 1) {
+            // At a pinch vertex, prefer closing an active walk cycle, otherwise continue straightest
+            const closingCand = unusedCands.find(c => posInWalk.has(c));
+            if (closingCand !== undefined) {
+              picked = closingCand;
+            } else {
+              const pPrev = prev * 3, pCur = cur * 3;
+              let inX = vertices[pCur] - vertices[pPrev];
+              let inY = vertices[pCur + 1] - vertices[pPrev + 1];
+              let inZ = vertices[pCur + 2] - vertices[pPrev + 2];
+              const inLen = Math.hypot(inX, inY, inZ) || 1;
+              inX /= inLen; inY /= inLen; inZ /= inLen;
+              let bestDot = -2;
+              for (const cand of unusedCands) {
+                const pCand = cand * 3;
+                const ox = vertices[pCand] - vertices[pCur];
+                const oy = vertices[pCand + 1] - vertices[pCur + 1];
+                const oz = vertices[pCand + 2] - vertices[pCur + 2];
+                const oLen = Math.hypot(ox, oy, oz) || 1;
+                const dot = (ox * inX + oy * inY + oz * inZ) / oLen;
+                if (dot > bestDot) {
+                  bestDot = dot;
+                  picked = cand;
+                }
+              }
             }
           }
           if (picked < 0) break;
@@ -1958,7 +1993,7 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
         }
 
         const m = loop.length;
-        if (m < 3 || m > 180) continue;
+        if (m < 3 || m > 260) continue;
 
         let perim = 0;
         let minX = Number.MAX_VALUE, maxX = -Number.MAX_VALUE;
@@ -1985,7 +2020,8 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
         const bboxSpan = Math.max(maxX - minX, maxY - minY, maxZ - minZ);
         const isGeneralHole = perim <= 4.5 && bboxSpan <= 1.6;
         const isElevatedBlindSpot = minY > floorY + 0.15 && perim <= 7.0 && bboxSpan <= 2.0;
-        if (!isGeneralHole && !isElevatedBlindSpot) continue;
+        const isFloorHole = maxY <= floorY + 0.65 && perim <= 6.0 && bboxSpan <= 1.8;
+        if (!isGeneralHole && !isElevatedBlindSpot && !isFloorHole) continue;
         const avgNLen = Math.hypot(avgNx, avgNy, avgNz);
         if (avgNLen < 1e-4) continue;
         avgNx /= avgNLen; avgNy /= avgNLen; avgNz /= avgNLen;
@@ -2318,7 +2354,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       const tcLen = Math.hypot(tcx, tcy, tcz);
       if (tcLen <= 1e-4) continue;
       const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
-      if (cosView < 0.0) continue;
+      if (cosView < -0.06) continue;
 
       const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
       const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
@@ -2362,6 +2398,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       if (cosView >= 0.04) {
         const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
         const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
+        if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
+      } else if (cosView >= -0.06 && zKf !== null && Math.abs(prC.zCam - zKf) <= Math.max(0.18, 0.10 * prC.zCam)) {
+        const anyScore = (0.05 * centerFactor * expW * pitchFactor * 0.08) / Math.max(0.5, prC.zCam);
         if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
       }
 
@@ -2922,7 +2961,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
       const mLog = (rawLogs[0] + rawLogs[1] + rawLogs[2]) / 3.0;
       for (let ch = 0; ch < 3; ch++) {
-        pc.logGains[lv * 3 + ch] = clamp(clamp(rawLogs[ch], mLog - 0.08, mLog + 0.08), loLog, hiLog);
+        pc.logGains[lv * 3 + ch] = clamp(clamp(rawLogs[ch], mLog - 0.11, mLog + 0.11), loLog, hiLog);
       }
     }
   }
@@ -2936,7 +2975,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       adj[b].add(a); adj[b].add(c);
       adj[c].add(a); adj[c].add(b);
     }
-    for (let it = 0; it < 24; it++) {
+    for (let it = 0; it < 40; it++) {
       const next = new Float32Array(pc.logGains);
       for (let v = 0; v < pc.vertexCount; v++) {
         if (pc.isPinned[v]) continue;
@@ -2946,7 +2985,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         for (const nb of nbs) {
           sr += pc.logGains[nb * 3]; sg += pc.logGains[nb * 3 + 1]; sb += pc.logGains[nb * 3 + 2];
         }
-        const den = nbs.size + 0.015;
+        const den = nbs.size + 0.008;
         next[v * 3] = sr / den; next[v * 3 + 1] = sg / den; next[v * 3 + 2] = sb / den;
       }
       pc.logGains.set(next);

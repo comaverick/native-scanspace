@@ -21,6 +21,7 @@ varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
+varying float vNormalY;
 varying vec3 vVertGain;
 void main() {
   vUv = uv;
@@ -28,6 +29,7 @@ void main() {
   vWallIndex = aWallIndex;
   vWallLuma = aWallLuma;
   vWorldY = position.y;
+  vNormalY = normal.y;
   vVertGain = aVertGain;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
@@ -45,9 +47,10 @@ varying float vPaintMask;
 varying float vWallIndex;
 varying float vWallLuma;
 varying float vWorldY;
+varying float vNormalY;
 varying vec3 vVertGain;
 void main() {
-  if (vWorldY > uMaxY) {
+  if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) {
     discard;
   }
   if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
@@ -330,6 +333,7 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
+    geo.computeVertexNormals();
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uMap: {
@@ -800,6 +804,95 @@ export function RoomViewport3D({
     if (showingTexturedScan) {
       const floorDim = mode === 'first' ? 0.86 : 0.74;
       const wallDim = mode === 'first' ? 0.92 : 0.78;
+      const chunks = scanMeshAssetsRef.current?.chunks;
+      let backingPoly = room.floorPolygon;
+      if (Array.isArray(chunks) && chunks.length && backingPoly.length >= 3) {
+        const n = backingPoly.length;
+        const origArea = signedArea(backingPoly);
+        if (Math.abs(origArea) >= 0.25) {
+          const polySign = origArea >= 0 ? 1 : -1;
+          const edgeDirs = [];
+          const edgeNorms = [];
+          const insets = new Array(n).fill(0);
+          for (let i = 0; i < n; i++) {
+            const a = backingPoly[i];
+            const b = backingPoly[(i + 1) % n];
+            const dx = b.x - a.x;
+            const dz = b.z - a.z;
+            const len = Math.hypot(dx, dz);
+            if (len < 0.2) {
+              edgeDirs.push({ x: 1, z: 0 });
+              edgeNorms.push({ x: 0, z: 1 });
+              continue;
+            }
+            const tx = dx / len;
+            const tz = dz / len;
+            const inX = polySign >= 0 ? -tz : tz;
+            const inZ = polySign >= 0 ? tx : -tx;
+            edgeDirs.push({ x: tx, z: tz });
+            edgeNorms.push({ x: inX, z: inZ });
+            const dists = [];
+            for (const ch of chunks) {
+              const pos = ch.positions;
+              for (let k = 0; k < pos.length; k += 6) {
+                const py = pos[k + 1];
+                if (py < 0.65 || py > room.ceilingHeight - 0.45) continue;
+                const px = pos[k];
+                const pz = pos[k + 2];
+                const proj = (px - a.x) * tx + (pz - a.z) * tz;
+                if (proj < 0.2 || proj > len - 0.2) continue;
+                const sd = (px - a.x) * inX + (pz - a.z) * inZ;
+                if (sd > -0.25 && sd < 1.1) dists.push(sd);
+              }
+            }
+            if (dists.length >= 40) {
+              dists.sort((u, v) => u - v);
+              const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
+              if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
+            }
+          }
+          if (insets.some(v => v > 0)) {
+            const fitted = [];
+            for (let i = 0; i < n; i++) {
+              const iPrev = (i - 1 + n) % n;
+              const p1 = {
+                x: backingPoly[iPrev].x + edgeNorms[iPrev].x * insets[iPrev],
+                z: backingPoly[iPrev].z + edgeNorms[iPrev].z * insets[iPrev]
+              };
+              const p2 = {
+                x: backingPoly[i].x + edgeNorms[i].x * insets[i],
+                z: backingPoly[i].z + edgeNorms[i].z * insets[i]
+              };
+              const d1 = edgeDirs[iPrev];
+              const d2 = edgeDirs[i];
+              const det = -d1.x * d2.z + d1.z * d2.x;
+              if (Math.abs(det) > 0.15) {
+                const rhsX = p2.x - p1.x;
+                const rhsZ = p2.z - p1.z;
+                const t = (-rhsX * d2.z + rhsZ * d2.x) / det;
+                const ix = p1.x + d1.x * t;
+                const iz = p1.z + d1.z * t;
+                if (Math.hypot(ix - backingPoly[i].x, iz - backingPoly[i].z) <= 1.25) {
+                  fitted.push({ x: ix, z: iz });
+                  continue;
+                }
+              }
+              fitted.push({
+                x: backingPoly[i].x + 0.5 * (edgeNorms[iPrev].x * insets[iPrev] + edgeNorms[i].x * insets[i]),
+                z: backingPoly[i].z + 0.5 * (edgeNorms[iPrev].z * insets[iPrev] + edgeNorms[i].z * insets[i])
+              });
+            }
+            if (signedArea(fitted) * polySign > 0.25 * Math.abs(origArea)) {
+              backingPoly = fitted;
+            }
+          }
+        }
+      }
+      const backingShape = new THREE.Shape();
+      backingPoly.forEach((p, idx) => idx === 0 ? backingShape.moveTo(p.x, -p.z) : backingShape.lineTo(p.x, -p.z));
+      backingShape.closePath();
+      const backingFloorGeo = backingPoly === room.floorPolygon ? floorGeo : new THREE.ShapeGeometry(backingShape);
+
       if (!floorCustomized) {
         const backFloorMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(floorDim),
@@ -807,7 +900,7 @@ export function RoomViewport3D({
           metalness: 0,
           depthWrite: false
         });
-        const backFloor = new THREE.Mesh(floorGeo, backFloorMat);
+        const backFloor = new THREE.Mesh(backingFloorGeo, backFloorMat);
         backFloor.rotation.x = -Math.PI / 2;
         backFloor.position.y = 0;
         backFloor.renderOrder = -10;
@@ -818,14 +911,24 @@ export function RoomViewport3D({
         roomGroup.add(backFloor);
       }
 
-      const polySign = signedArea(room.floorPolygon) >= 0 ? 1 : -1;
+      const polySign = signedArea(backingPoly) >= 0 ? 1 : -1;
       const flip = polySign < 0;
-      room.walls.forEach(wall => {
-        const dx = wall.end.x - wall.start.x;
-        const dz = wall.end.z - wall.start.z;
+      const useInsetWalls = backingPoly.length === room.walls.length;
+      const backWallCutH = mode === 'first' ? null : Math.max(1.5, room.ceilingHeight - 0.18);
+      room.walls.forEach((wall, idx) => {
+        const wStart = useInsetWalls ? backingPoly[idx] : wall.start;
+        const wEnd = useInsetWalls ? backingPoly[(idx + 1) % backingPoly.length] : wall.end;
+        const wHeight = backWallCutH !== null ? Math.min(wall.height, backWallCutH) : wall.height;
+        const dx = wEnd.x - wStart.x;
+        const dz = wEnd.z - wStart.z;
         const angle = -Math.atan2(dz, dx);
 
-        const backWallGeo = buildWallGeometry(wall, flip);
+        const backWallGeo = buildWallGeometry({
+          ...wall,
+          start: wStart,
+          end: wEnd,
+          height: wHeight
+        }, flip);
         const backWallMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(wallDim),
           roughness: 0.96,
@@ -834,7 +937,7 @@ export function RoomViewport3D({
           depthWrite: false
         });
         const backWall = new THREE.Mesh(backWallGeo, backWallMat);
-        backWall.position.set(wall.start.x, 0, wall.start.z);
+        backWall.position.set(wStart.x, 0, wStart.z);
         backWall.rotation.set(0, angle, 0);
         backWall.renderOrder = -10;
         backWall.userData = {
@@ -845,7 +948,7 @@ export function RoomViewport3D({
       });
 
       if (mode === 'first') {
-        const backCeilGeo = floorGeo.clone();
+        const backCeilGeo = backingFloorGeo.clone();
         if (backCeilGeo.index) {
           const idx = backCeilGeo.index;
           for (let i = 0; i < idx.count; i += 3) {

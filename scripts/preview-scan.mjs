@@ -91,10 +91,12 @@ function renderHtml(scanId) {
       attribute vec3 aVertGain;
       varying vec2 vUv;
       varying float vWorldY;
+      varying float vNormalY;
       varying vec3 vVertGain;
       void main() {
         vUv = uv;
         vWorldY = position.y;
+        vNormalY = normal.y;
         vVertGain = aVertGain;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
@@ -106,9 +108,10 @@ function renderHtml(scanId) {
       uniform float uMaxY;
       varying vec2 vUv;
       varying float vWorldY;
+      varying float vNormalY;
       varying vec3 vVertGain;
       void main() {
-        if (vWorldY > uMaxY) discard;
+        if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) discard;
         vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
         vec3 over = max(vec3(0.0), lit - 0.85);
         vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
@@ -225,6 +228,7 @@ function renderHtml(scanId) {
     scene.add(meshGroup);
     let backingGroup = new THREE.Group();
     let backingCeilMesh = null;
+    let backingWallMeshes = [];
     scene.add(backingGroup);
     let materials = [];
     let centroid = { x: 2, y: 1.2, z: 2 };
@@ -243,10 +247,89 @@ function renderHtml(scanId) {
       return sum * 0.5;
     }
 
-    function rebuildBackingShell(header, wallBaseColors, roomCeilH) {
+    function fitBackingPolygonToMesh(poly, chunks, roomCeilH) {
+      const n = poly.length;
+      if (n < 3 || !Array.isArray(chunks) || !chunks.length) return poly;
+      const origArea = signedArea2D(poly);
+      if (Math.abs(origArea) < 0.25) return poly;
+      const polySign = origArea >= 0 ? 1 : -1;
+      const edgeDirs = [];
+      const edgeNorms = [];
+      const insets = new Array(n).fill(0);
+
+      for (let i = 0; i < n; i++) {
+        const a = poly[i], b = poly[(i + 1) % n];
+        const dx = b.x - a.x, dz = b.z - a.z;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.20) {
+          edgeDirs.push({ x: 1, z: 0 });
+          edgeNorms.push({ x: 0, z: 1 });
+          continue;
+        }
+        const tx = dx / len, tz = dz / len;
+        const inX = polySign >= 0 ? -tz : tz;
+        const inZ = polySign >= 0 ? tx : -tx;
+        edgeDirs.push({ x: tx, z: tz });
+        edgeNorms.push({ x: inX, z: inZ });
+
+        const dists = [];
+        for (const ch of chunks) {
+          const pos = ch.positions;
+          for (let k = 0; k < pos.length; k += 6) {
+            const py = pos[k + 1];
+            if (py < 0.65 || py > roomCeilH - 0.45) continue;
+            const px = pos[k], pz = pos[k + 2];
+            const proj = (px - a.x) * tx + (pz - a.z) * tz;
+            if (proj < 0.20 || proj > len - 0.20) continue;
+            const sd = (px - a.x) * inX + (pz - a.z) * inZ;
+            if (sd > -0.25 && sd < 1.10) dists.push(sd);
+          }
+        }
+        if (dists.length >= 40) {
+          dists.sort((u, v) => u - v);
+          const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
+          if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
+        }
+      }
+
+      if (insets.every(v => v <= 0)) return poly;
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const iPrev = (i - 1 + n) % n;
+        const p1 = {
+          x: poly[iPrev].x + edgeNorms[iPrev].x * insets[iPrev],
+          z: poly[iPrev].z + edgeNorms[iPrev].z * insets[iPrev]
+        };
+        const p2 = {
+          x: poly[i].x + edgeNorms[i].x * insets[i],
+          z: poly[i].z + edgeNorms[i].z * insets[i]
+        };
+        const d1 = edgeDirs[iPrev], d2 = edgeDirs[i];
+        const det = -d1.x * d2.z + d1.z * d2.x;
+        if (Math.abs(det) > 0.15) {
+          const rhsX = p2.x - p1.x, rhsZ = p2.z - p1.z;
+          const t = (-rhsX * d2.z + rhsZ * d2.x) / det;
+          const ix = p1.x + d1.x * t, iz = p1.z + d1.z * t;
+          if (Math.hypot(ix - poly[i].x, iz - poly[i].z) <= 1.25) {
+            out.push({ x: ix, z: iz });
+            continue;
+          }
+        }
+        out.push({
+          x: poly[i].x + 0.5 * (edgeNorms[iPrev].x * insets[iPrev] + edgeNorms[i].x * insets[i]),
+          z: poly[i].z + 0.5 * (edgeNorms[iPrev].z * insets[iPrev] + edgeNorms[i].z * insets[i])
+        });
+      }
+      const newArea = signedArea2D(out);
+      if (newArea * polySign <= 0.25 * Math.abs(origArea)) return poly;
+      return out;
+    }
+
+    function rebuildBackingShell(header, wallBaseColors, roomCeilH, chunks) {
       scene.remove(backingGroup);
       backingGroup = new THREE.Group();
       backingCeilMesh = null;
+      backingWallMeshes = [];
       const polyRaw = header?.polygon;
       if (!Array.isArray(polyRaw) || polyRaw.length < 3) {
         scene.add(backingGroup);
@@ -254,7 +337,8 @@ function renderHtml(scanId) {
       }
       const minX = Number(header.minX) || 0;
       const minZ = Number(header.minZ) || 0;
-      const poly = polyRaw.map(p => ({ x: Number(p[0]) - minX, z: Number(p[1]) - minZ }));
+      const rawPoly = polyRaw.map(p => ({ x: Number(p[0]) - minX, z: Number(p[1]) - minZ }));
+      const poly = fitBackingPolygonToMesh(rawPoly, chunks, roomCeilH);
       const shape = new THREE.Shape();
       poly.forEach((pt, idx) => {
         if (idx === 0) shape.moveTo(pt.x, -pt.z);
@@ -302,6 +386,7 @@ function renderHtml(scanId) {
         wallMesh.position.set((a.x + b.x) * 0.5, roomCeilH * 0.5, (a.z + b.z) * 0.5);
         wallMesh.rotation.y = -Math.atan2(dz, dx) + (polySign < 0 ? Math.PI : 0);
         wallMesh.renderOrder = -10;
+        backingWallMeshes.push(wallMesh);
         backingGroup.add(wallMesh);
       }
 
@@ -332,6 +417,12 @@ function renderHtml(scanId) {
       if (backingCeilMesh) {
         backingCeilMesh.visible = mode === 'first';
       }
+      const wallCutH = mode === 'first' ? ceilingHeight : Math.max(1.5, ceilingHeight - 0.18);
+      const wallScaleY = wallCutH / Math.max(0.1, ceilingHeight);
+      for (const wMesh of backingWallMeshes) {
+        wMesh.scale.y = wallScaleY;
+        wMesh.position.y = wallCutH * 0.5;
+      }
       controls.target.set(centroid.x, mode === 'first' ? 1.45 : centroid.y * 0.7, centroid.z);
       if (mode === 'orbit') {
         controls.enabled = true;
@@ -360,16 +451,17 @@ function renderHtml(scanId) {
         document.getElementById('info').textContent = 'No scanMesh manifest in room-preview.json';
         return;
       }
-      rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight);
 
       const binResp = await fetch('/scan/mesh.bin?t=' + Date.now());
       if (!binResp.ok) {
+        rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, []);
         document.getElementById('info').textContent = \`No mesh.bin (\${preview.keyframe_count} raw keyframes ready)\`;
         return;
       }
       const bytes = new Uint8Array(await binResp.arrayBuffer());
       const parsed = parseSCM1(bytes, manifest);
       centroid = parsed.centroid;
+      rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, parsed.chunks);
 
       scene.remove(meshGroup);
       meshGroup = new THREE.Group();
@@ -397,6 +489,7 @@ function renderHtml(scanId) {
         geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
         geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
         geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
+        geo.computeVertexNormals();
 
         const mat = new THREE.ShaderMaterial({
           uniforms: {

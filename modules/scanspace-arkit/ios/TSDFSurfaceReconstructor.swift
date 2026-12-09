@@ -214,7 +214,7 @@ final class TSDFSurfaceReconstructor {
       }
 
       var shouldKeep = component.count >= minTriangles
-      if shouldKeep && component.count < 240 {
+      if shouldKeep && component.count < 90 {
         var minY = Float.greatestFiniteMagnitude
         var maxY = -Float.greatestFiniteMagnitude
         var minWallDist = Float.greatestFiniteMagnitude
@@ -871,15 +871,19 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step C2c: 3 passes of local adjacent planar wall/floor gap fill (within 4-voxel in-plane reach)
+    // Step C2c: Local planar floor (5 passes, 6-voxel) and ceiling/wall (3 passes, 4-voxel) gap fill
     let floorOffsets4: [(Int32, Int32)] = [
       (1, 0), (-1, 0), (0, 1), (0, -1),
       (2, 0), (-2, 0), (0, 2), (0, -2),
       (3, 0), (-3, 0), (0, 3), (0, -3),
       (4, 0), (-4, 0), (0, 4), (0, -4)
     ]
+    let floorOffsets6: [(Int32, Int32)] = floorOffsets4 + [
+      (5, 0), (-5, 0), (0, 5), (0, -5),
+      (6, 0), (-6, 0), (0, 6), (0, -6)
+    ]
 
-    for _ in 0..<3 {
+    for c2cPass in 0..<5 {
       var planarPatches: [BridgePatch] = []
       planarPatches.reserveCapacity(2048)
 
@@ -896,8 +900,8 @@ final class TSDFSurfaceReconstructor {
             let gy = baseGY + Int32(ly)
             let vyPos = (Float(gy) + 0.5) * vs
             let onFloor = abs(vyPos - floorY) <= 0.055
-            let onCeiling = abs(vyPos - ceilingY) <= 0.075
-            let onWallBand = vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08
+            let onCeiling = c2cPass < 3 && abs(vyPos - ceilingY) <= 0.075
+            let onWallBand = c2cPass < 3 && vyPos >= floorY + 0.08 && vyPos <= ceilingY - 0.08
             guard onFloor || onCeiling || onWallBand else { continue }
 
             for lx in 0..<8 {
@@ -909,6 +913,7 @@ final class TSDFSurfaceReconstructor {
               let p2 = SIMD2<Float>(vxPos, vzPos)
 
               if (onFloor || onCeiling) && pointInsidePolygon2D(p2, polygon: polygon) {
+                let offsets = onFloor ? floorOffsets6 : floorOffsets4
                 var hasPosX = false
                 var hasNegX = false
                 var hasPosZ = false
@@ -916,7 +921,7 @@ final class TSDFSurfaceReconstructor {
                 var sumRGB = SIMD3<Float>(0, 0, 0)
                 var sumW: Float = 0
                 var hitCount = 0
-                for off in floorOffsets4 {
+                for off in offsets {
                   if let s = sampleVoxel(gx + off.0, gy, gz + off.1, in: blocks), s.weight >= 0.25 {
                     if off.0 > 0 { hasPosX = true }
                     if off.0 < 0 { hasNegX = true }
@@ -1304,7 +1309,7 @@ final class TSDFSurfaceReconstructor {
     }
 
     var filteredNormals = triNormals
-    let sigmaN: Float = 0.14
+    let sigmaN: Float = 0.10
     let invTwoSigmaSq: Float = -0.5 / (sigmaN * sigmaN)
     for _ in 0..<3 {
       var nextNormals = filteredNormals
@@ -1469,7 +1474,7 @@ final class TSDFSurfaceReconstructor {
           var cur = firstB
           var prev = startA
           var loop: [Int]? = nil
-          let maxWalk = 260
+          let maxWalk = 360
 
           while walkPath.count < maxWalk {
             if let cycStart = posInWalk[cur] {
@@ -1480,10 +1485,32 @@ final class TSDFSurfaceReconstructor {
             walkPath.append(cur)
             guard let nextCandidates = boundaryNext[cur], !nextCandidates.isEmpty else { break }
             var picked = -1
+            var unusedCands: [Int] = []
             for cand in nextCandidates {
               if !usedEdges.contains(dirEdgeKey(cur, cand)) && cand != prev {
-                picked = cand
-                break
+                unusedCands.append(cand)
+              }
+            }
+            if unusedCands.count == 1 {
+              picked = unusedCands[0]
+            } else if unusedCands.count > 1 {
+              if let closingCand = unusedCands.first(where: { posInWalk[$0] != nil }) {
+                picked = closingCand
+              } else {
+                let inVec = vertices[cur] - vertices[prev]
+                let inLen = simd_length(inVec)
+                let inDir = inLen > 1e-6 ? (inVec / inLen) : SIMD3<Float>(1, 0, 0)
+                var bestDot: Float = -2.0
+                for cand in unusedCands {
+                  let outVec = vertices[cand] - vertices[cur]
+                  let outLen = simd_length(outVec)
+                  let outDir = outLen > 1e-6 ? (outVec / outLen) : SIMD3<Float>(1, 0, 0)
+                  let d = simd_dot(outDir, inDir)
+                  if d > bestDot {
+                    bestDot = d
+                    picked = cand
+                  }
+                }
               }
             }
             if picked < 0 { break }
@@ -1497,7 +1524,7 @@ final class TSDFSurfaceReconstructor {
           for i in 0..<m {
             usedEdges.insert(dirEdgeKey(cycle[i], cycle[(i + 1) % m]))
           }
-          guard m >= 3 && m <= 180 else { continue }
+          guard m >= 3 && m <= 260 else { continue }
 
           var perim: Float = 0.0
           var minP = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
@@ -1523,7 +1550,8 @@ final class TSDFSurfaceReconstructor {
           let bboxSpan = max(spanVec.x, max(spanVec.y, spanVec.z))
           let isGeneralHole = perim <= 4.5 && bboxSpan <= 1.6
           let isElevatedBlindSpot = minP.y > floorY + 0.15 && perim <= 7.0 && bboxSpan <= 2.0
-          guard isGeneralHole || isElevatedBlindSpot else { continue }
+          let isFloorHole = maxP.y <= floorY + 0.65 && perim <= 6.0 && bboxSpan <= 1.8
+          guard isGeneralHole || isElevatedBlindSpot || isFloorHole else { continue }
 
           let normLen = simd_length(avgNorm)
           guard normLen >= 1e-4 else { continue }

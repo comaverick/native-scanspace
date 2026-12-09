@@ -742,7 +742,7 @@ final class TSDFSurfaceReconstructor {
         }
       }
     }
-    let activeBlockKeys = Array(blocks.keys)
+    var activeBlockKeys = Array(blocks.keys)
 
     // Step C2b: 7-pass 18-neighborhood isotropic 3D morphological closing + local planar gap fill
     struct BridgePatch {
@@ -1030,6 +1030,116 @@ final class TSDFSurfaceReconstructor {
         patch.block.colorG[patch.idx] = patch.rgb.y * patch.weight
         patch.block.colorB[patch.idx] = patch.rgb.z * patch.weight
         patch.block.colorWeight[patch.idx] = patch.weight
+      }
+    }
+
+    // Step C2d: Block-allocated interior observed-floor X+Z span fill for large missed floor gaps
+    do {
+      struct SpanEntry {
+        var minC: Int32
+        var maxC: Int32
+        var minRGB: SIMD3<Float>
+        var maxRGB: SIMD3<Float>
+      }
+      struct GridColKey: Hashable {
+        let gx: Int32
+        let gz: Int32
+      }
+      var rowSpan: [Int32: SpanEntry] = [:]
+      var colSpan: [Int32: SpanEntry] = [:]
+      var obsFloorCols: [GridColKey: Int] = [:]
+      let gyMinFloor = Int32(floor((floorY - 0.065) * invVs))
+      let gyMaxFloor = Int32(floor((floorY + 0.065) * invVs))
+
+      for bKey in activeBlockKeys {
+        guard let block = blocks[bKey] else { continue }
+        let baseGX = bKey.bx * blockDim
+        let baseGY = bKey.by * blockDim
+        let baseGZ = bKey.bz * blockDim
+        for lz in 0..<8 {
+          let gz = baseGZ + Int32(lz)
+          for ly in 0..<8 {
+            let gy = baseGY + Int32(ly)
+            let vyPos = (Float(gy) + 0.5) * vs
+            guard abs(vyPos - floorY) <= 0.08 else { continue }
+            for lx in 0..<8 {
+              let gx = baseGX + Int32(lx)
+              let vIdx = (lz << 6) | (ly << 3) | lx
+              guard block.weight[vIdx] >= 0.25 else { continue }
+              let cw = block.colorWeight[vIdx]
+              let rgb = cw > 1e-4
+                ? SIMD3<Float>(block.colorR[vIdx] / cw, block.colorG[vIdx] / cw, block.colorB[vIdx] / cw)
+                : SIMD3<Float>(0.76, 0.72, 0.64)
+              let colKey = GridColKey(gx: gx, gz: gz)
+              obsFloorCols[colKey] = (obsFloorCols[colKey] ?? 0) | (vyPos < floorY ? 1 : 2)
+
+              if var rs = rowSpan[gz] {
+                if gx < rs.minC { rs.minC = gx; rs.minRGB = rgb }
+                if gx > rs.maxC { rs.maxC = gx; rs.maxRGB = rgb }
+                rowSpan[gz] = rs
+              } else {
+                rowSpan[gz] = SpanEntry(minC: gx, maxC: gx, minRGB: rgb, maxRGB: rgb)
+              }
+              if var cs = colSpan[gx] {
+                if gz < cs.minC { cs.minC = gz; cs.minRGB = rgb }
+                if gz > cs.maxC { cs.maxC = gz; cs.maxRGB = rgb }
+                colSpan[gx] = cs
+              } else {
+                colSpan[gx] = SpanEntry(minC: gz, maxC: gz, minRGB: rgb, maxRGB: rgb)
+              }
+            }
+          }
+        }
+      }
+
+      var spanAdded = false
+      for (gz, rs) in rowSpan {
+        if blocks.count >= maxBlocks { break }
+        guard rs.maxC - rs.minC >= 2 else { continue }
+        let vzPos = (Float(gz) + 0.5) * vs
+        for gx in (rs.minC + 1)..<rs.maxC {
+          if blocks.count >= maxBlocks { break }
+          guard let cs = colSpan[gx], gz > cs.minC && gz < cs.maxC else { continue }
+          if obsFloorCols[GridColKey(gx: gx, gz: gz)] == 3 { continue }
+          let vxPos = (Float(gx) + 0.5) * vs
+          guard pointInsidePolygon2D(SIMD2<Float>(vxPos, vzPos), polygon: polygon) else { continue }
+
+          let wL = Float(1.0) / Float(max(1, Int(gx - rs.minC)))
+          let wR = Float(1.0) / Float(max(1, Int(rs.maxC - gx)))
+          let wD = Float(1.0) / Float(max(1, Int(gz - cs.minC)))
+          let wU = Float(1.0) / Float(max(1, Int(cs.maxC - gz)))
+          let wSum = wL + wR + wD + wU
+          let interpRGB = (rs.minRGB * wL + rs.maxRGB * wR + cs.minRGB * wD + cs.maxRGB * wU) / wSum
+
+          for gy in gyMinFloor...gyMaxFloor {
+            if blocks.count >= maxBlocks { break }
+            let bx = gx >> 3, by = gy >> 3, bz = gz >> 3
+            let bKey = BlockKey(bx: bx, by: by, bz: bz)
+            allocateBlockIfRoom(bKey, in: &blocks)
+            let lx = Int(gx & 7), ly = Int(gy & 7), lz = Int(gz & 7)
+            if lx == 0 { allocateBlockIfRoom(BlockKey(bx: bx - 1, by: by, bz: bz), in: &blocks) }
+            else if lx == 7 { allocateBlockIfRoom(BlockKey(bx: bx + 1, by: by, bz: bz), in: &blocks) }
+            if ly == 0 { allocateBlockIfRoom(BlockKey(bx: bx, by: by - 1, bz: bz), in: &blocks) }
+            else if ly == 7 { allocateBlockIfRoom(BlockKey(bx: bx, by: by + 1, bz: bz), in: &blocks) }
+            if lz == 0 { allocateBlockIfRoom(BlockKey(bx: bx, by: by, bz: bz - 1), in: &blocks) }
+            else if lz == 7 { allocateBlockIfRoom(BlockKey(bx: bx, by: by, bz: bz + 1), in: &blocks) }
+            guard let blk = blocks[bKey] else { continue }
+            let vIdx = (lz << 6) | (ly << 3) | lx
+            guard blk.weight[vIdx] < 0.22 else { continue }
+            let vyPos = (Float(gy) + 0.5) * vs
+            let ts = max(Float(-1.0), min(Float(1.0), (vyPos - floorY) / truncPos))
+            blk.tsdf[vIdx] = ts
+            blk.weight[vIdx] = 0.30
+            blk.colorR[vIdx] = interpRGB.x * 0.30
+            blk.colorG[vIdx] = interpRGB.y * 0.30
+            blk.colorB[vIdx] = interpRGB.z * 0.30
+            blk.colorWeight[vIdx] = 0.30
+            spanAdded = true
+          }
+        }
+      }
+      if spanAdded {
+        activeBlockKeys = Array(blocks.keys)
       }
     }
 
@@ -1379,6 +1489,49 @@ final class TSDFSurfaceReconstructor {
 
     taubinPass(factor: 0.25)
     taubinPass(factor: -0.26)
+
+    // Straighten wall-ceiling corner crease Y to suppress sawtooth staircase jitter on angled walls
+    do {
+      var isCrease = [Bool](repeating: false, count: vCount)
+      for v in 0..<vCount where !isBoundary[v] {
+        let vy = vertices[v].y
+        guard vy >= ceilingY - 0.24 && vy <= ceilingY + 0.10 else { continue }
+        var hasWall = false
+        var hasCeil = false
+        for t in vertToTris[v] {
+          let base = t * 3
+          let fn = simd_cross(
+            vertices[indices[base + 1]] - vertices[indices[base]],
+            vertices[indices[base + 2]] - vertices[indices[base]]
+          )
+          let fLen = simd_length(fn)
+          guard fLen > 1e-6 else { continue }
+          let ny = fn.y / fLen
+          if abs(ny) < 0.40 { hasWall = true }
+          else if ny < -0.50 { hasCeil = true }
+          if hasWall && hasCeil { break }
+        }
+        if hasWall && hasCeil {
+          isCrease[v] = true
+        }
+      }
+      for _ in 0..<2 {
+        var nextVerts = vertices
+        for v in 0..<vCount where isCrease[v] {
+          var sumY = vertices[v].y
+          var cntY = 1
+          for nb in neighbors[v] where isCrease[nb] {
+            sumY += vertices[nb].y
+            cntY += 1
+          }
+          if cntY > 1 {
+            let dy = max(Float(-0.025), min(Float(0.025), sumY / Float(cntY) - vertices[v].y))
+            nextVerts[v].y = vertices[v].y + dy
+          }
+        }
+        vertices = nextVerts
+      }
+    }
 
     func computeUnitNormals() -> [SIMD3<Float>] {
       let vc = vertices.count

@@ -1316,7 +1316,7 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
       }
     }
   }
-  const activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
+  let activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
 
   // Step C2b: 7-pass 18-neighborhood isotropic 3D morphological closing
   function sampleLocal18(nbBlocks, lx, ly, lz, ox, oy, oz) {
@@ -1413,6 +1413,103 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
       blk.colorG[vIdx] = gg * w;
       blk.colorB[vIdx] = bb * w;
       blk.colorWeight[vIdx] = w;
+    }
+  }
+
+  // Step C2d: Block-allocated interior observed-floor X+Z span fill for large missed floor gaps
+  {
+    const rowSpan = new Map();
+    const colSpan = new Map();
+    const obsFloorCols = new Map();
+    const gyMinFloor = Math.floor((floorY - 0.065) * invVs);
+    const gyMaxFloor = Math.floor((floorY + 0.065) * invVs);
+
+    for (const [, block, bx, by, bz] of activeEntries) {
+      const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+      for (let lz = 0; lz < 8; lz++) {
+        const gz = baseGZ + lz;
+        for (let ly = 0; ly < 8; ly++) {
+          const gy = baseGY + ly;
+          const vyPos = (gy + 0.5) * vs;
+          if (Math.abs(vyPos - floorY) > 0.08) continue;
+          for (let lx = 0; lx < 8; lx++) {
+            const gx = baseGX + lx;
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            if (block.weight[vIdx] < 0.25) continue;
+            const cw = block.colorWeight[vIdx];
+            const rgb = cw > 1e-4
+              ? [block.colorR[vIdx] / cw, block.colorG[vIdx] / cw, block.colorB[vIdx] / cw]
+              : [0.76, 0.72, 0.64];
+            const colKey = `${gx},${gz}`;
+            const curMask = obsFloorCols.get(colKey) || 0;
+            obsFloorCols.set(colKey, curMask | (vyPos < floorY ? 1 : 2));
+
+            let rs = rowSpan.get(gz);
+            if (!rs) {
+              rowSpan.set(gz, { minX: gx, maxX: gx, minRgb: rgb, maxRgb: rgb });
+            } else {
+              if (gx < rs.minX) { rs.minX = gx; rs.minRgb = rgb; }
+              if (gx > rs.maxX) { rs.maxX = gx; rs.maxRgb = rgb; }
+            }
+            let cs = colSpan.get(gx);
+            if (!cs) {
+              colSpan.set(gx, { minZ: gz, maxZ: gz, minRgb: rgb, maxRgb: rgb });
+            } else {
+              if (gz < cs.minZ) { cs.minZ = gz; cs.minRgb = rgb; }
+              if (gz > cs.maxZ) { cs.maxZ = gz; cs.maxRgb = rgb; }
+            }
+          }
+        }
+      }
+    }
+
+    let spanAdded = false;
+    for (const [gz, rs] of rowSpan.entries()) {
+      if (blocks.size >= MAX_BLOCKS) break;
+      const vzPos = (gz + 0.5) * vs;
+      for (let gx = rs.minX + 1; gx < rs.maxX; gx++) {
+        if (blocks.size >= MAX_BLOCKS) break;
+        const cs = colSpan.get(gx);
+        if (!cs || gz <= cs.minZ || gz >= cs.maxZ) continue;
+        if (obsFloorCols.get(`${gx},${gz}`) === 3) continue;
+        const vxPos = (gx + 0.5) * vs;
+        if (!pointInsidePolygon2D(vxPos, vzPos, polygon)) continue;
+
+        const wL = 1.0 / Math.max(1, gx - rs.minX);
+        const wR = 1.0 / Math.max(1, rs.maxX - gx);
+        const wD = 1.0 / Math.max(1, gz - cs.minZ);
+        const wU = 1.0 / Math.max(1, cs.maxZ - gz);
+        const wSum = wL + wR + wD + wU;
+        const rr = (rs.minRgb[0] * wL + rs.maxRgb[0] * wR + cs.minRgb[0] * wD + cs.maxRgb[0] * wU) / wSum;
+        const gg = (rs.minRgb[1] * wL + rs.maxRgb[1] * wR + cs.minRgb[1] * wD + cs.maxRgb[1] * wU) / wSum;
+        const bb = (rs.minRgb[2] * wL + rs.maxRgb[2] * wR + cs.minRgb[2] * wD + cs.maxRgb[2] * wU) / wSum;
+
+        for (let gy = gyMinFloor; gy <= gyMaxFloor; gy++) {
+          if (blocks.size >= MAX_BLOCKS) break;
+          const bx = gx >> 3, by = gy >> 3, bz = gz >> 3;
+          allocBlock(bx, by, bz);
+          const lx = gx & 7, ly = gy & 7, lz = gz & 7;
+          if (lx === 0) allocBlock(bx - 1, by, bz); else if (lx === 7) allocBlock(bx + 1, by, bz);
+          if (ly === 0) allocBlock(bx, by - 1, bz); else if (ly === 7) allocBlock(bx, by + 1, bz);
+          if (lz === 0) allocBlock(bx, by, bz - 1); else if (lz === 7) allocBlock(bx, by, bz + 1);
+          const blk = blocks.get(blockKeyInt(bx, by, bz));
+          if (!blk) continue;
+          const vIdx = (lz << 6) | (ly << 3) | lx;
+          if (blk.weight[vIdx] >= 0.22) continue;
+          const vyPos = (gy + 0.5) * vs;
+          const ts = clamp((vyPos - floorY) / TRUNC_POS, -1.0, 1.0);
+          blk.tsdf[vIdx] = ts;
+          blk.weight[vIdx] = 0.30;
+          blk.colorR[vIdx] = rr * 0.30;
+          blk.colorG[vIdx] = gg * 0.30;
+          blk.colorB[vIdx] = bb * 0.30;
+          blk.colorWeight[vIdx] = 0.30;
+          spanAdded = true;
+        }
+      }
+    }
+    if (spanAdded) {
+      activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
     }
   }
 
@@ -1520,6 +1617,103 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
       blk.colorG[vIdx] = gg * w;
       blk.colorB[vIdx] = bb * w;
       blk.colorWeight[vIdx] = w;
+    }
+  }
+
+  // Step C2d: Block-allocated interior observed-floor X+Z span fill for large missed floor gaps
+  {
+    const rowSpan = new Map();
+    const colSpan = new Map();
+    const obsFloorCols = new Map();
+    const gyMinFloor = Math.floor((floorY - 0.065) * invVs);
+    const gyMaxFloor = Math.floor((floorY + 0.065) * invVs);
+
+    for (const [, block, bx, by, bz] of activeEntries) {
+      const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
+      for (let lz = 0; lz < 8; lz++) {
+        const gz = baseGZ + lz;
+        for (let ly = 0; ly < 8; ly++) {
+          const gy = baseGY + ly;
+          const vyPos = (gy + 0.5) * vs;
+          if (Math.abs(vyPos - floorY) > 0.08) continue;
+          for (let lx = 0; lx < 8; lx++) {
+            const gx = baseGX + lx;
+            const vIdx = (lz << 6) | (ly << 3) | lx;
+            if (block.weight[vIdx] < 0.25) continue;
+            const cw = block.colorWeight[vIdx];
+            const rgb = cw > 1e-4
+              ? [block.colorR[vIdx] / cw, block.colorG[vIdx] / cw, block.colorB[vIdx] / cw]
+              : [0.76, 0.72, 0.64];
+            const colKey = `${gx},${gz}`;
+            const curMask = obsFloorCols.get(colKey) || 0;
+            obsFloorCols.set(colKey, curMask | (vyPos < floorY ? 1 : 2));
+
+            let rs = rowSpan.get(gz);
+            if (!rs) {
+              rowSpan.set(gz, { minX: gx, maxX: gx, minRgb: rgb, maxRgb: rgb });
+            } else {
+              if (gx < rs.minX) { rs.minX = gx; rs.minRgb = rgb; }
+              if (gx > rs.maxX) { rs.maxX = gx; rs.maxRgb = rgb; }
+            }
+            let cs = colSpan.get(gx);
+            if (!cs) {
+              colSpan.set(gx, { minZ: gz, maxZ: gz, minRgb: rgb, maxRgb: rgb });
+            } else {
+              if (gz < cs.minZ) { cs.minZ = gz; cs.minRgb = rgb; }
+              if (gz > cs.maxZ) { cs.maxZ = gz; cs.maxRgb = rgb; }
+            }
+          }
+        }
+      }
+    }
+
+    let spanAdded = false;
+    for (const [gz, rs] of rowSpan.entries()) {
+      if (blocks.size >= MAX_BLOCKS) break;
+      const vzPos = (gz + 0.5) * vs;
+      for (let gx = rs.minX + 1; gx < rs.maxX; gx++) {
+        if (blocks.size >= MAX_BLOCKS) break;
+        const cs = colSpan.get(gx);
+        if (!cs || gz <= cs.minZ || gz >= cs.maxZ) continue;
+        if (obsFloorCols.get(`${gx},${gz}`) === 3) continue;
+        const vxPos = (gx + 0.5) * vs;
+        if (!pointInsidePolygon2D(vxPos, vzPos, polygon)) continue;
+
+        const wL = 1.0 / Math.max(1, gx - rs.minX);
+        const wR = 1.0 / Math.max(1, rs.maxX - gx);
+        const wD = 1.0 / Math.max(1, gz - cs.minZ);
+        const wU = 1.0 / Math.max(1, cs.maxZ - gz);
+        const wSum = wL + wR + wD + wU;
+        const rr = (rs.minRgb[0] * wL + rs.maxRgb[0] * wR + cs.minRgb[0] * wD + cs.maxRgb[0] * wU) / wSum;
+        const gg = (rs.minRgb[1] * wL + rs.maxRgb[1] * wR + cs.minRgb[1] * wD + cs.maxRgb[1] * wU) / wSum;
+        const bb = (rs.minRgb[2] * wL + rs.maxRgb[2] * wR + cs.minRgb[2] * wD + cs.maxRgb[2] * wU) / wSum;
+
+        for (let gy = gyMinFloor; gy <= gyMaxFloor; gy++) {
+          if (blocks.size >= MAX_BLOCKS) break;
+          const bx = gx >> 3, by = gy >> 3, bz = gz >> 3;
+          allocBlock(bx, by, bz);
+          const lx = gx & 7, ly = gy & 7, lz = gz & 7;
+          if (lx === 0) allocBlock(bx - 1, by, bz); else if (lx === 7) allocBlock(bx + 1, by, bz);
+          if (ly === 0) allocBlock(bx, by - 1, bz); else if (ly === 7) allocBlock(bx, by + 1, bz);
+          if (lz === 0) allocBlock(bx, by, bz - 1); else if (lz === 7) allocBlock(bx, by, bz + 1);
+          const blk = blocks.get(blockKeyInt(bx, by, bz));
+          if (!blk) continue;
+          const vIdx = (lz << 6) | (ly << 3) | lx;
+          if (blk.weight[vIdx] >= 0.22) continue;
+          const vyPos = (gy + 0.5) * vs;
+          const ts = clamp((vyPos - floorY) / TRUNC_POS, -1.0, 1.0);
+          blk.tsdf[vIdx] = ts;
+          blk.weight[vIdx] = 0.30;
+          blk.colorR[vIdx] = rr * 0.30;
+          blk.colorG[vIdx] = gg * 0.30;
+          blk.colorB[vIdx] = bb * 0.30;
+          blk.colorWeight[vIdx] = 0.30;
+          spanAdded = true;
+        }
+      }
+    }
+    if (spanAdded) {
+      activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
     }
   }
 
@@ -1832,6 +2026,50 @@ function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   }
   taubinPass(0.25);
   taubinPass(-0.26);
+
+  // Straighten wall-ceiling corner crease Y to suppress sawtooth staircase jitter on angled walls
+  {
+    const isCrease = new Uint8Array(vCount);
+    for (let v = 0; v < vCount; v++) {
+      if (isBoundary[v]) continue;
+      const vy = vertices[v * 3 + 1];
+      if (vy < ceilingY - 0.24 || vy > ceilingY + 0.10) continue;
+      const inc = vertToTris[v];
+      let hasWall = false, hasCeil = false;
+      for (let j = 0; j < inc.length; j++) {
+        const base = inc[j] * 3;
+        const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
+        const ux = vertices[i1] - vertices[i0], uy = vertices[i1 + 1] - vertices[i0 + 1], uz = vertices[i1 + 2] - vertices[i0 + 2];
+        const vx = vertices[i2] - vertices[i0], vyT = vertices[i2 + 1] - vertices[i0 + 1], vz = vertices[i2 + 2] - vertices[i0 + 2];
+        const fnx = uy * vz - uz * vyT, fny = uz * vx - ux * vz, fnz = ux * vyT - uy * vx;
+        const fLen = Math.hypot(fnx, fny, fnz);
+        if (fLen <= 1e-6) continue;
+        const ny = fny / fLen;
+        if (Math.abs(ny) < 0.40) hasWall = true;
+        else if (ny < -0.50) hasCeil = true;
+        if (hasWall && hasCeil) break;
+      }
+      if (hasWall && hasCeil) isCrease[v] = 1;
+    }
+    for (let cPass = 0; cPass < 2; cPass++) {
+      const nextVerts = new Float32Array(vertices);
+      for (let v = 0; v < vCount; v++) {
+        if (!isCrease[v]) continue;
+        let sumY = vertices[v * 3 + 1], cntY = 1;
+        for (const nb of neighbors[v]) {
+          if (isCrease[nb]) {
+            sumY += vertices[nb * 3 + 1];
+            cntY++;
+          }
+        }
+        if (cntY > 1) {
+          const dy = clamp(sumY / cntY - vertices[v * 3 + 1], -0.025, 0.025);
+          nextVerts[v * 3 + 1] = vertices[v * 3 + 1] + dy;
+        }
+      }
+      vertices = nextVerts;
+    }
+  }
 
   function computeUnitNormals() {
     const vc = Math.floor(vertices.length / 3);
@@ -2824,7 +3062,19 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
     }
     const untexturedVerts = Array.from(untexturedSet);
-    for (let pass = 0; pass < 6; pass++) {
+    for (let i = 0; i < untexturedVerts.length; i++) {
+      const vo = untexturedVerts[i] * 3;
+      const lum = luma(smoothFbColors[vo], smoothFbColors[vo + 1], smoothFbColors[vo + 2]);
+      if (lum > 0.80) {
+        const over = lum - 0.80;
+        const targetLum = 0.80 + 0.08 * (over / (0.08 + over));
+        const sc = targetLum / Math.max(1e-4, lum);
+        smoothFbColors[vo] *= sc;
+        smoothFbColors[vo + 1] *= sc;
+        smoothFbColors[vo + 2] *= sc;
+      }
+    }
+    for (let pass = 0; pass < 10; pass++) {
       const nextCols = new Float32Array(smoothFbColors);
       for (let i = 0; i < untexturedVerts.length; i++) {
         const v = untexturedVerts[i];

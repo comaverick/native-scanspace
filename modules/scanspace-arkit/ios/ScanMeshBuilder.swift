@@ -2340,7 +2340,15 @@ final class ScanMeshBuilder {
         }
       }
       let untexturedVerts = Array(untexturedSet)
-      for _ in 0..<6 {
+      for v in untexturedVerts {
+        let lum = Self.luma(smoothFbColors[v])
+        if lum > 0.80 {
+          let over = lum - 0.80
+          let targetLum = 0.80 + 0.08 * (over / (0.08 + over))
+          smoothFbColors[v] *= (targetLum / max(Float(1e-4), lum))
+        }
+      }
+      for _ in 0..<10 {
         var nextCols = smoothFbColors
         for v in untexturedVerts {
           var sr = smoothFbColors[v].x

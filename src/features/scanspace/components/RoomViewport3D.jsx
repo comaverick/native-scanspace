@@ -127,6 +127,106 @@ function createExpoRenderer(gl) {
   return renderer;
 }
 
+function buildBackingWallGeometry(wall, polySign, chunks) {
+  const dx = wall.end.x - wall.start.x;
+  const dz = wall.end.z - wall.start.z;
+  const len = Math.hypot(dx, dz);
+  if (len < 0.08) return buildWallGeometry(wall, polySign < 0);
+  const tx = dx / len;
+  const tz = dz / len;
+  const inX = polySign >= 0 ? -tz : tz;
+  const inZ = polySign >= 0 ? tx : -tx;
+  const cellS = 0.25;
+  const wallH = Math.max(0.2, wall.height);
+  const cols = Math.max(1, Math.ceil(len / cellS));
+  const rows = Math.max(1, Math.ceil(wallH / cellS));
+  const wideCnt = new Int32Array(cols * rows);
+  const behindCnt = new Int32Array(cols * rows);
+
+  if (Array.isArray(chunks)) {
+    for (const ch of chunks) {
+      const pos = ch.positions;
+      for (let k = 0; k < pos.length; k += 6) {
+        const py = pos[k + 1];
+        if (py < 0 || py > wallH) continue;
+        const px = pos[k];
+        const pz = pos[k + 2];
+        const proj = (px - wall.start.x) * tx + (pz - wall.start.z) * tz;
+        if (proj < 0 || proj > len) continue;
+        const sd = (px - wall.start.x) * inX + (pz - wall.start.z) * inZ;
+        const c = Math.min(cols - 1, Math.floor(proj / cellS));
+        const r = Math.min(rows - 1, Math.floor(py / cellS));
+        const ci = r * cols + c;
+        if (sd >= -0.24 && sd <= 0.85) wideCnt[ci]++;
+        else if (sd < -0.24 && sd > -4.0) behindCnt[ci]++;
+      }
+    }
+  }
+
+  const colBandWide = new Int32Array(cols);
+  const colHasBehind = new Uint8Array(cols);
+  for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < rows; r++) {
+      if (behindCnt[r * cols + c] >= 2) colHasBehind[c] = 1;
+      if (r >= 1 && r < rows - 1) colBandWide[c] += wideCnt[r * cols + c];
+    }
+  }
+
+  const openings = Array.isArray(wall.openings) ? wall.openings : [];
+  const posArr = [];
+  const idxArr = [];
+  const flip = polySign < 0;
+  const nz = flip ? -1 : 1;
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = r * cellS;
+    const y1 = Math.min(wallH, (r + 1) * cellS);
+    if (y1 - y0 < 1e-4) continue;
+    const cy = (y0 + y1) * 0.5;
+    for (let c = 0; c < cols; c++) {
+      const u0 = c * cellS;
+      const u1 = Math.min(len, (c + 1) * cellS);
+      if (u1 - u0 < 1e-4) continue;
+      const cu = (u0 + u1) * 0.5;
+      let isOpening = openings.some(o =>
+        cu >= o.offset && cu <= o.offset + o.width && cy >= o.bottom && cy <= o.bottom + o.height
+      );
+      if (!isOpening && Array.isArray(chunks) && chunks.length) {
+        let bHit = false;
+        for (let dr = -1; dr <= 1 && !bHit; dr++) {
+          for (let dc = -1; dc <= 1 && !bHit; dc++) {
+            const nr = r + dr;
+            const nc = c + dc;
+            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && behindCnt[nr * cols + nc] >= 2) {
+              bHit = true;
+            }
+          }
+        }
+        if (bHit) {
+          isOpening = true;
+        } else if (colBandWide[c] < 3 && cols >= 2) {
+          const emptyL = c - 1 >= 0 && colBandWide[c - 1] < 3;
+          const emptyR = c + 1 < cols && colBandWide[c + 1] < 3;
+          if ((emptyL || emptyR) && colHasBehind[c]) isOpening = true;
+        }
+      }
+      if (isOpening) continue;
+      const vBase = posArr.length / 3;
+      posArr.push(u0, y0, 0, u1, y0, 0, u1, y1, 0, u0, y1, 0);
+      if (flip) idxArr.push(vBase, vBase + 2, vBase + 1, vBase, vBase + 3, vBase + 2);
+      else idxArr.push(vBase, vBase + 1, vBase + 2, vBase, vBase + 2, vBase + 3);
+    }
+  }
+
+  const normArr = new Array(posArr.length).fill(0);
+  for (let i = 2; i < normArr.length; i += 3) normArr[i] = nz;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normArr, 3));
+  geo.setIndex(idxArr);
+  return geo;
+}
+
 function buildWallGeometry(wall, flip) {
   const length = distance(wall.start, wall.end);
   const shape = new THREE.Shape();
@@ -912,7 +1012,6 @@ export function RoomViewport3D({
       }
 
       const polySign = signedArea(backingPoly) >= 0 ? 1 : -1;
-      const flip = polySign < 0;
       const useInsetWalls = backingPoly.length === room.walls.length;
       const backWallCutH = mode === 'first' ? null : Math.max(1.5, room.ceilingHeight - 0.18);
       room.walls.forEach((wall, idx) => {
@@ -923,12 +1022,12 @@ export function RoomViewport3D({
         const dz = wEnd.z - wStart.z;
         const angle = -Math.atan2(dz, dx);
 
-        const backWallGeo = buildWallGeometry({
+        const backWallGeo = buildBackingWallGeometry({
           ...wall,
           start: wStart,
           end: wEnd,
           height: wHeight
-        }, flip);
+        }, polySign, chunks);
         const backWallMat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(wallDim),
           roughness: 0.96,

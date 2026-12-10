@@ -372,7 +372,11 @@ export function normalizeRoom(input) {
       partial: sm.partial === true,
       coverage: validateNumber(sm.coverage ?? 0, 0, 100, 'Scan coverage'),
       inferredWallCount: validateNumber(sm.inferredWallCount ?? 0, 0, 32, 'Inferred wall count'),
-      deviceInfo: sanitizeText(sm.deviceInfo, 250)
+      deviceInfo: sanitizeText(sm.deviceInfo, 250),
+      captureAudit:
+        sm.captureAudit && typeof sm.captureAudit === 'object' && !Array.isArray(sm.captureAudit)
+          ? sm.captureAudit
+          : null
     }
   };
 }

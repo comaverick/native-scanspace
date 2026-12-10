@@ -8,6 +8,407 @@ import simd
 import RoomPlan
 #endif
 
+private final class CaptureAuditTracker {
+  private let lock = NSLock()
+  private var sessionStartTimestamp: TimeInterval = 0
+  private var lastTrajectorySampleAt: TimeInterval = 0
+  private var startPosXZ: SIMD2<Float>? = nil
+  private var prevWalkPosXZ: SIMD2<Float>? = nil
+  private var walkDistanceM: Float = 0
+  private var walkRadiusM: Float = 0
+
+  private var totalARFrames: Int = 0
+  private var normalFrames: Int = 0
+  private var limitedFrames: Int = 0
+  private var unavailableFrames: Int = 0
+
+  private var speedSamples: Int = 0
+  private var sumLinSpeed: Float = 0
+  private var sumAngSpeedDeg: Float = 0
+  private var maxLinSpeed: Float = 0
+  private var maxAngSpeedDeg: Float = 0
+
+  private var depthGateSkippedNotReady: Int = 0
+  private var depthGateSkippedBusy: Int = 0
+  private var depthDispatchAttempts: Int = 0
+  private var kfWantedCount: Int = 0
+  private var kfBlockedBySpeed: Int = 0
+  private var kfDispatched: Int = 0
+  private var kfCalFailed: Int = 0
+  private var kfHighCalError: Int = 0
+  private var kfAdded: Int = 0
+  private var kfUpgraded: Int = 0
+  private var kfDuplicate: Int = 0
+  private var kfReplaced: Int = 0
+  private var kfRejectedDense: Int = 0
+
+  private var depthOnlyDispatched: Int = 0
+  private var depthOnlyCalFailed: Int = 0
+  private var depthOnlyHighCalError: Int = 0
+  private var depthOnlyAdded: Int = 0
+  private var depthOnlyDuplicate: Int = 0
+
+  private var calErrors: [Float] = []
+  private var yawPitchVisited = [Int](repeating: 0, count: 36)
+  private var yawPitchKeyframes = [Int](repeating: 0, count: 36)
+  private var trajectory: [[Double]] = []
+  private var pendingEventCode: Int = 0
+  private var latestKfCount: Int = 0
+
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    sessionStartTimestamp = 0
+    lastTrajectorySampleAt = 0
+    startPosXZ = nil
+    prevWalkPosXZ = nil
+    walkDistanceM = 0
+    walkRadiusM = 0
+    totalARFrames = 0
+    normalFrames = 0
+    limitedFrames = 0
+    unavailableFrames = 0
+    speedSamples = 0
+    sumLinSpeed = 0
+    sumAngSpeedDeg = 0
+    maxLinSpeed = 0
+    maxAngSpeedDeg = 0
+    depthGateSkippedNotReady = 0
+    depthGateSkippedBusy = 0
+    depthDispatchAttempts = 0
+    kfWantedCount = 0
+    kfBlockedBySpeed = 0
+    kfDispatched = 0
+    kfCalFailed = 0
+    kfHighCalError = 0
+    kfAdded = 0
+    kfUpgraded = 0
+    kfDuplicate = 0
+    kfReplaced = 0
+    kfRejectedDense = 0
+    depthOnlyDispatched = 0
+    depthOnlyCalFailed = 0
+    depthOnlyHighCalError = 0
+    depthOnlyAdded = 0
+    depthOnlyDuplicate = 0
+    calErrors.removeAll(keepingCapacity: true)
+    yawPitchVisited = [Int](repeating: 0, count: 36)
+    yawPitchKeyframes = [Int](repeating: 0, count: 36)
+    trajectory.removeAll(keepingCapacity: true)
+    pendingEventCode = 0
+    latestKfCount = 0
+  }
+
+  private static func sectorIndex(for camFwd: SIMD3<Float>) -> Int {
+    let yawRad = atan2(camFwd.x, -camFwd.z)
+    var yawNorm = yawRad / (2.0 * .pi)
+    if yawNorm < 0 { yawNorm += 1.0 }
+    let yawBin = max(0, min(11, Int(floor(yawNorm * 12.0))))
+    let pitchDeg = asin(max(-1.0, min(1.0, camFwd.y))) * 180.0 / .pi
+    let pitchBand: Int
+    if pitchDeg < -15.0 {
+      pitchBand = 0
+    } else if pitchDeg <= 15.0 {
+      pitchBand = 1
+    } else {
+      pitchBand = 2
+    }
+    return pitchBand * 12 + yawBin
+  }
+
+  private static func round2(_ v: Double) -> Double {
+    v.isFinite ? (Double((v * 100.0).rounded()) / 100.0) : 0.0
+  }
+
+  private static func round3(_ v: Double) -> Double {
+    v.isFinite ? (Double((v * 1000.0).rounded()) / 1000.0) : 0.0
+  }
+
+  func setKeyframeCount(_ count: Int) {
+    lock.lock()
+    latestKfCount = count
+    lock.unlock()
+  }
+
+  func currentKeyframeCount() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return latestKfCount
+  }
+
+  func currentWalkRadiusM() -> Float {
+    lock.lock()
+    defer { lock.unlock() }
+    return walkRadiusM
+  }
+
+  func recordFrame(
+    timestamp: TimeInterval,
+    camPos: SIMD3<Float>,
+    camFwd: SIMD3<Float>,
+    trackingStr: String,
+    linSpeed: Float?,
+    angSpeedRad: Float?
+  ) {
+    lock.lock()
+    defer { lock.unlock() }
+
+    if sessionStartTimestamp == 0 {
+      sessionStartTimestamp = timestamp
+    }
+    totalARFrames += 1
+    switch trackingStr {
+    case "normal":
+      normalFrames += 1
+    case "limited":
+      limitedFrames += 1
+    default:
+      unavailableFrames += 1
+    }
+
+    if trackingStr == "normal" {
+      let posXZ = SIMD2<Float>(camPos.x, camPos.z)
+      if let sPos = startPosXZ, let pPos = prevWalkPosXZ {
+        let rDist = simd_distance(posXZ, sPos)
+        if rDist > walkRadiusM && rDist < 30.0 {
+          walkRadiusM = rDist
+        }
+        let step = simd_distance(posXZ, pPos)
+        if step >= 0.02 && step < 1.5 {
+          walkDistanceM += step
+        }
+        prevWalkPosXZ = posXZ
+      } else {
+        startPosXZ = posXZ
+        prevWalkPosXZ = posXZ
+      }
+
+      if let ls = linSpeed, let ar = angSpeedRad, ls.isFinite, ar.isFinite {
+        let angDeg = ar * 180.0 / .pi
+        speedSamples += 1
+        sumLinSpeed += ls
+        sumAngSpeedDeg += angDeg
+        if ls > maxLinSpeed { maxLinSpeed = ls }
+        if angDeg > maxAngSpeedDeg { maxAngSpeedDeg = angDeg }
+      }
+
+      let sec = Self.sectorIndex(for: camFwd)
+      yawPitchVisited[sec] += 1
+    }
+
+    if timestamp - lastTrajectorySampleAt >= 0.5 && trajectory.count < 240 {
+      lastTrajectorySampleAt = timestamp
+      let tSec = Self.round2(max(0.0, timestamp - sessionStartTimestamp))
+      let yawDeg = Self.round2(Double(atan2(camFwd.x, -camFwd.z) * 180.0 / .pi))
+      let pitchDeg = Self.round2(Double(asin(max(-1.0, min(1.0, camFwd.y))) * 180.0 / .pi))
+      let lin = Self.round2(Double(linSpeed ?? 0))
+      let ang = Self.round2(Double((angSpeedRad ?? 0) * 180.0 / .pi))
+      let trackCode: Double = trackingStr == "normal" ? 1.0 : (trackingStr == "limited" ? 0.0 : -1.0)
+      trajectory.append([
+        tSec,
+        Self.round3(Double(camPos.x)),
+        Self.round3(Double(camPos.y)),
+        Self.round3(Double(camPos.z)),
+        yawDeg,
+        pitchDeg,
+        lin,
+        ang,
+        trackCode,
+        Double(latestKfCount),
+        Double(pendingEventCode)
+      ])
+      pendingEventCode = 0
+    }
+  }
+
+  func recordDepthGate(notReady: Bool, busy: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    if notReady { depthGateSkippedNotReady += 1 }
+    if busy { depthGateSkippedBusy += 1 }
+  }
+
+  func recordDepthDispatch(
+    kfWantedNow: Bool,
+    isSteadyForKf: Bool,
+    captureKf: Bool,
+    captureDepthOnly: Bool
+  ) {
+    lock.lock()
+    defer { lock.unlock() }
+    depthDispatchAttempts += 1
+    if kfWantedNow {
+      kfWantedCount += 1
+      if !isSteadyForKf {
+        kfBlockedBySpeed += 1
+        if pendingEventCode == 0 {
+          pendingEventCode = 2
+        }
+      }
+    }
+    if captureKf { kfDispatched += 1 }
+    if captureDepthOnly { depthOnlyDispatched += 1 }
+  }
+
+  func recordBatchFailed(captureKf: Bool, captureDepthOnly: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    if captureKf {
+      kfCalFailed += 1
+      if pendingEventCode == 0 { pendingEventCode = 4 }
+    }
+    if captureDepthOnly {
+      depthOnlyCalFailed += 1
+    }
+  }
+
+  func recordBatchResult(
+    calError: Float,
+    camFwd: SIMD3<Float>,
+    kfOutcome: String?,
+    depthOnlyOutcome: String?
+  ) {
+    lock.lock()
+    defer { lock.unlock() }
+
+    if calError.isFinite && calErrors.count < 400 {
+      calErrors.append(calError)
+    }
+
+    let sec = Self.sectorIndex(for: camFwd)
+    if let outcome = kfOutcome {
+      switch outcome {
+      case "added":
+        kfAdded += 1
+        yawPitchKeyframes[sec] += 1
+        pendingEventCode = 1
+      case "upgraded":
+        kfUpgraded += 1
+        yawPitchKeyframes[sec] += 1
+        pendingEventCode = 1
+      case "replaced":
+        kfReplaced += 1
+        yawPitchKeyframes[sec] += 1
+        pendingEventCode = 1
+      case "duplicate":
+        kfDuplicate += 1
+      case "rejected_dense":
+        kfRejectedDense += 1
+      case "high_cal_error", "jpeg_encode_failed":
+        kfHighCalError += 1
+        if pendingEventCode == 0 { pendingEventCode = 4 }
+      default:
+        break
+      }
+    }
+
+    if let dOutcome = depthOnlyOutcome {
+      switch dOutcome {
+      case "added", "upgraded", "replaced":
+        depthOnlyAdded += 1
+        if pendingEventCode == 0 { pendingEventCode = 3 }
+      case "duplicate", "rejected_dense":
+        depthOnlyDuplicate += 1
+      case "high_cal_error":
+        depthOnlyHighCalError += 1
+      default:
+        break
+      }
+    }
+  }
+
+  func exportDictionary(
+    finalKeyframes: Int,
+    finalDepthOnly: Int,
+    depthFramesProcessed: Int,
+    liveTriangles: Int
+  ) -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+
+    let durationSec = sessionStartTimestamp > 0 && lastTrajectorySampleAt >= sessionStartTimestamp
+      ? Self.round2(lastTrajectorySampleAt - sessionStartTimestamp)
+      : 0.0
+    let avgLin = speedSamples > 0 ? Self.round2(Double(sumLinSpeed / Float(speedSamples))) : 0.0
+    let avgAng = speedSamples > 0 ? Self.round2(Double(sumAngSpeedDeg / Float(speedSamples))) : 0.0
+
+    var p50Err = 0.0
+    var p90Err = 0.0
+    var maxErr = 0.0
+    if !calErrors.isEmpty {
+      let sorted = calErrors.sorted()
+      p50Err = Self.round3(Double(sorted[sorted.count / 2]))
+      p90Err = Self.round3(Double(sorted[min(sorted.count - 1, (sorted.count * 9) / 10)]))
+      maxErr = Self.round3(Double(sorted.last ?? 0))
+    }
+
+    var blindVisitedSectors = 0
+    for i in 0..<36 {
+      if yawPitchVisited[i] >= 15 && yawPitchKeyframes[i] == 0 {
+        blindVisitedSectors += 1
+      }
+    }
+
+    return [
+      "version": 1,
+      "durationSec": durationSec,
+      "walkDistanceM": Self.round2(Double(walkDistanceM)),
+      "walkRadiusM": Self.round2(Double(walkRadiusM)),
+      "frames": [
+        "total": totalARFrames,
+        "normal": normalFrames,
+        "limited": limitedFrames,
+        "unavailable": unavailableFrames
+      ],
+      "motion": [
+        "avgLinearMps": avgLin,
+        "maxLinearMps": Self.round2(Double(maxLinSpeed)),
+        "avgAngularDps": avgAng,
+        "maxAngularDps": Self.round2(Double(maxAngSpeedDeg)),
+        "kfBlockedBySpeed": kfBlockedBySpeed
+      ],
+      "pipeline": [
+        "depthGateNotReady": depthGateSkippedNotReady,
+        "depthGateBusy": depthGateSkippedBusy,
+        "depthDispatched": depthDispatchAttempts,
+        "depthFramesProcessed": depthFramesProcessed,
+        "kfWanted": kfWantedCount,
+        "kfDispatched": kfDispatched,
+        "kfCalFailed": kfCalFailed,
+        "kfHighCalError": kfHighCalError,
+        "kfAdded": kfAdded,
+        "kfUpgraded": kfUpgraded,
+        "kfDuplicate": kfDuplicate,
+        "kfReplaced": kfReplaced,
+        "kfRejectedDense": kfRejectedDense,
+        "depthOnlyDispatched": depthOnlyDispatched,
+        "depthOnlyCalFailed": depthOnlyCalFailed,
+        "depthOnlyHighCalError": depthOnlyHighCalError,
+        "depthOnlyAdded": depthOnlyAdded,
+        "depthOnlyDuplicate": depthOnlyDuplicate,
+        "finalKeyframes": finalKeyframes,
+        "finalDepthOnly": finalDepthOnly,
+        "liveTriangles": liveTriangles
+      ],
+      "calibrationError": [
+        "count": calErrors.count,
+        "p50": p50Err,
+        "p90": p90Err,
+        "max": maxErr
+      ],
+      "coverageGrid": [
+        "yawBins": 12,
+        "pitchBands": ["down", "level", "up"],
+        "visited": yawPitchVisited,
+        "keyframes": yawPitchKeyframes,
+        "blindVisitedSectors": blindVisitedSectors
+      ],
+      "trajectorySchema": ["tSec", "x", "y", "z", "yawDeg", "pitchDeg", "linMps", "angDps", "track", "kfs", "evt"],
+      "trajectory": trajectory
+    ]
+  }
+}
+
 public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   let onTelemetry = EventDispatcher()
   let onRoomCaptured = EventDispatcher()
@@ -27,6 +428,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
   private let depthEstimator = NeuralDepthEstimator.shared
   private let reconstructor = RoomReconstructor()
+  private let captureAudit = CaptureAuditTracker()
   private let depthQueue = DispatchQueue(label: "com.anchorhardware.scanspace.depth", qos: .userInitiated)
   private let reconQueue = DispatchQueue(label: "com.anchorhardware.scanspace.recon", qos: .userInitiated)
   private let anchorLock = NSLock()
@@ -34,6 +436,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var cachedAnchorsForDepth: [SIMD3<Float>] = []
   private var wantKeyframeForDepth: Bool = true
   private var wantDepthFrameForDepth: Bool = true
+  private var inFlightKeyframeCapture: Bool = false
+  private var inFlightDepthOnlyCapture: Bool = false
   private var scannedMaskNode: SCNNode?
   private var unscannedVeilNode: SCNNode?
   private var scannedWireNode: SCNNode?
@@ -44,6 +448,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var prevFrameCamPos: SIMD3<Float>? = nil
   private var prevFrameCamFwd: SIMD3<Float>? = nil
   private var prevFrameTimestamp: TimeInterval = 0
+  private var latestFrameTimestamp: TimeInterval = 0
+  private var recentTooFastUntil: TimeInterval = 0
   private var lastLiveResetToken: Int = -1
   private lazy var liveMaskMaterial: SCNMaterial = {
     let mat = SCNMaterial()
@@ -210,15 +616,19 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    latestFrameTimestamp = 0
+    recentTooFastUntil = 0
     lastLiveResetToken = -1
-    isFinishingScan = false
     depthEstimator.resetSessionFlag()
+    captureAudit.reset()
 
     anchorLock.lock()
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
     wantDepthFrameForDepth = true
+    inFlightKeyframeCapture = false
+    inFlightDepthOnlyCapture = false
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -380,16 +790,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    latestFrameTimestamp = 0
+    recentTooFastUntil = 0
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
     depthEstimator.loadModelAsync(on: depthQueue)
+    captureAudit.reset()
 
     anchorLock.lock()
     cachedPlanesForDepth.removeAll()
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
     wantDepthFrameForDepth = true
+    inFlightKeyframeCapture = false
+    inFlightDepthOnlyCapture = false
     anchorLock.unlock()
 
     reconQueue.async { [weak self] in
@@ -676,12 +1091,16 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     let guidance: String
     if trackingStr != "normal" {
       guidance = "Move your iPhone slowly to start scanning."
+    } else if latestFrameTimestamp > 0 && latestFrameTimestamp < recentTooFastUntil {
+      guidance = "Slow down slightly so 3D photos stay sharp."
     } else if !snapshot.floorLocked {
       guidance = "Tilt slightly down at the floor and wall edge to lock 3D scale."
     } else if snapshot.scannedWallCount < 2 {
       guidance = "Floor locked! Sweep across each wall to replace the blue tint with white 3D mesh."
     } else if snapshot.scannedWallCount >= 2 && snapshot.inferredWallCount > 0 && snapshot.keyframeCount < 4 {
       guidance = "Pause ~1s facing each wall for sharper 3D textures (\(snapshot.keyframeCount) views)."
+    } else if snapshot.scannedWallCount >= 2 && captureAudit.currentWalkRadiusM() < 0.45 && snapshot.keyframeCount >= 8 {
+      guidance = "Take 2-3 steps around the room to scan behind furniture (\(snapshot.keyframeCount) views)."
     } else if snapshot.inferredWallCount > 0 {
       guidance = "\(snapshot.scannedWallCount) walls scanned (\(String(format: "%.1f", snapshot.areaSqm)) m²). Sweep remaining blue walls or tap Finish."
     } else {
@@ -777,71 +1196,138 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
       var isSteadyForKeyframe = false
       var isSteadyForDepth = false
+      var linSpeedSample: Float? = nil
+      var angSpeedRadSample: Float? = nil
       if let prevPos = prevFrameCamPos, let prevFwd = prevFrameCamFwd {
         let dt = now - prevFrameTimestamp
         if dt > 0.004 && dt < 0.5 {
           let linearSpeed = simd_distance(camPos, prevPos) / Float(dt)
           let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
+          linSpeedSample = linearSpeed
+          angSpeedRadSample = angularSpeed
           isSteadyForKeyframe = (linearSpeed < 0.52 && angularSpeed < 0.72)
           isSteadyForDepth = (linearSpeed < 0.78 && angularSpeed < 1.10)
+          if trackingStr == "normal" && !isSteadyForKeyframe {
+            recentTooFastUntil = now + 1.2
+          }
         }
       }
       prevFrameCamPos = camPos
       prevFrameCamFwd = camFwd
       prevFrameTimestamp = now
+      latestFrameTimestamp = now
+
+      captureAudit.recordFrame(
+        timestamp: now,
+        camPos: camPos,
+        camFwd: camFwd,
+        trackingStr: trackingStr,
+        linSpeed: linSpeedSample,
+        angSpeedRad: angSpeedRadSample
+      )
 
       let currentGen = currentSessionGeneration()
 
-      if trackingStr == "normal",
-         now - lastDepthAt >= 0.22,
-         depthEstimator.isReady,
-         !depthEstimator.isBusy {
-        anchorLock.lock()
-        let planesSnapshot = cachedPlanesForDepth
-        let anchorsSnapshot = cachedAnchorsForDepth
-        let captureKf = wantKeyframeForDepth && isSteadyForKeyframe
-        if captureKf {
-          wantKeyframeForDepth = false
-        }
-        let captureDepthOnly = !captureKf && wantDepthFrameForDepth && isSteadyForDepth
-        if captureDepthOnly {
-          wantDepthFrameForDepth = false
-        }
-        anchorLock.unlock()
+      if trackingStr == "normal", now - lastDepthAt >= 0.22 {
+        let ready = depthEstimator.isReady
+        let busy = depthEstimator.isBusy
+        if !ready || busy {
+          captureAudit.recordDepthGate(notReady: !ready, busy: busy)
+        } else {
+          anchorLock.lock()
+          let planesSnapshot = cachedPlanesForDepth
+          let anchorsSnapshot = cachedAnchorsForDepth
+          let kfWantedNow = wantKeyframeForDepth
+          let captureKf = wantKeyframeForDepth && isSteadyForKeyframe
+          if captureKf {
+            wantKeyframeForDepth = false
+            inFlightKeyframeCapture = true
+          }
+          let captureDepthOnly = !captureKf && wantDepthFrameForDepth && isSteadyForDepth
+          if captureDepthOnly {
+            wantDepthFrameForDepth = false
+            inFlightDepthOnlyCapture = true
+          }
+          anchorLock.unlock()
 
-        if let packet = depthEstimator.tryPreparePacket(
-          from: frame,
-          planeSnapshots: planesSnapshot,
-          anchorPoints: anchorsSnapshot,
-          captureKeyframe: captureKf,
-          captureDepthOnly: captureDepthOnly
-        ) {
-          lastDepthAt = now
-          depthQueue.async { [weak self] in
-            guard let self = self else { return }
-            if let batch = self.depthEstimator.processPacket(packet) {
-              self.reconQueue.async { [weak self] in
-                guard let self = self, self.currentSessionGeneration() == currentGen else { return }
-                self.reconstructor.ingestDepthBatch(batch)
-                let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
-                let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
+          captureAudit.recordDepthDispatch(
+            kfWantedNow: kfWantedNow,
+            isSteadyForKf: isSteadyForKeyframe,
+            captureKf: captureKf,
+            captureDepthOnly: captureDepthOnly
+          )
+
+          if let packet = depthEstimator.tryPreparePacket(
+            from: frame,
+            planeSnapshots: planesSnapshot,
+            anchorPoints: anchorsSnapshot,
+            captureKeyframe: captureKf,
+            captureDepthOnly: captureDepthOnly
+          ) {
+            lastDepthAt = now
+            depthQueue.async { [weak self] in
+              guard let self = self else { return }
+              if let batch = self.depthEstimator.processPacket(packet) {
+                self.reconQueue.async { [weak self] in
+                  guard let self = self else { return }
+                  guard self.currentSessionGeneration() == currentGen else {
+                    self.anchorLock.lock()
+                    if captureKf { self.inFlightKeyframeCapture = false }
+                    if captureDepthOnly { self.inFlightDepthOnlyCapture = false }
+                    self.anchorLock.unlock()
+                    return
+                  }
+                  let outcomes = self.reconstructor.ingestDepthBatch(batch)
+                  let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
+                  let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
+                  self.captureAudit.recordBatchResult(
+                    calError: batch.calibrationError,
+                    camFwd: camFwd,
+                    kfOutcome: outcomes.kfOutcome,
+                    depthOnlyOutcome: outcomes.depthOnlyOutcome
+                  )
+                  self.anchorLock.lock()
+                  if captureKf { self.inFlightKeyframeCapture = false }
+                  if captureDepthOnly { self.inFlightDepthOnlyCapture = false }
+                  if !self.inFlightKeyframeCapture {
+                    self.wantKeyframeForDepth = nextNeedKf
+                  }
+                  if !self.inFlightDepthOnlyCapture {
+                    self.wantDepthFrameForDepth = nextNeedDepth
+                  }
+                  self.anchorLock.unlock()
+                }
+              } else {
+                self.captureAudit.recordBatchFailed(captureKf: captureKf, captureDepthOnly: captureDepthOnly)
                 self.anchorLock.lock()
-                self.wantKeyframeForDepth = nextNeedKf
-                self.wantDepthFrameForDepth = nextNeedDepth
+                if captureKf {
+                  self.inFlightKeyframeCapture = false
+                  if self.currentSessionGeneration() == currentGen {
+                    self.wantKeyframeForDepth = true
+                  }
+                }
+                if captureDepthOnly {
+                  self.inFlightDepthOnlyCapture = false
+                  if self.currentSessionGeneration() == currentGen {
+                    self.wantDepthFrameForDepth = true
+                  }
+                }
                 self.anchorLock.unlock()
               }
-            } else if captureKf || captureDepthOnly {
-              self.anchorLock.lock()
-              if captureKf { self.wantKeyframeForDepth = true }
-              if captureDepthOnly { self.wantDepthFrameForDepth = true }
-              self.anchorLock.unlock()
             }
+          } else {
+            captureAudit.recordBatchFailed(captureKf: captureKf, captureDepthOnly: captureDepthOnly)
+            anchorLock.lock()
+            if captureKf {
+              inFlightKeyframeCapture = false
+              wantKeyframeForDepth = true
+            }
+            if captureDepthOnly {
+              inFlightDepthOnlyCapture = false
+              wantDepthFrameForDepth = true
+            }
+            anchorLock.unlock()
           }
-        } else if captureKf || captureDepthOnly {
-          anchorLock.lock()
-          if captureKf { wantKeyframeForDepth = true }
-          if captureDepthOnly { wantDepthFrameForDepth = true }
-          anchorLock.unlock()
         }
       }
 
@@ -872,6 +1358,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             featurePoints: sampledFeatures
           )
           let snapshot = self.reconstructor.reconstruct(cameraTransform: camTransform)
+          self.captureAudit.setKeyframeCount(snapshot.keyframeCount)
           let liveDelta = self.reconstructor.drainPendingLivePatches()
           let anchors = self.reconstructor.getVisibleAnchorPoints(cameraTransform: camTransform, maxCount: 200)
           let allPlanes = self.reconstructor.getPlaneSnapshots()
@@ -881,8 +1368,12 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           self.anchorLock.lock()
           self.cachedAnchorsForDepth = anchors
           self.cachedPlanesForDepth = allPlanes
-          self.wantKeyframeForDepth = needKf
-          self.wantDepthFrameForDepth = needDepth
+          if !self.inFlightKeyframeCapture {
+            self.wantKeyframeForDepth = needKf
+          }
+          if !self.inFlightDepthOnlyCapture {
+            self.wantDepthFrameForDepth = needDepth
+          }
           self.anchorLock.unlock()
 
           DispatchQueue.main.async { [weak self] in
@@ -1200,6 +1691,12 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
               polygonOverride: worldRoundedPoly
             )
           : nil
+        let auditDict = self.captureAudit.exportDictionary(
+          finalKeyframes: snap.keyframeCount,
+          finalDepthOnly: self.reconstructor.depthOnlyFrameCount,
+          depthFramesProcessed: snap.depthFrames,
+          liveTriangles: snap.liveTriangleCount
+        )
 
         DispatchQueue.main.async { [weak self] in
           guard let self = self else { return }
@@ -1239,7 +1736,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             "inferredWallCount": roundedInferred.filter { $0 }.count,
             "confidence": snap.confidence,
             "partial": roundedInferred.contains(true),
-            "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud"
+            "deviceInfo": usedNeuralDepth ? "Apple ARKit + CoreML Neural Depth" : "Apple ARKit 6-DoF SLAM Point Cloud",
+            "captureAudit": auditDict
           ]
           if let scanMeshManifest = scanMeshManifest {
             payload["scanMesh"] = scanMeshManifest
@@ -1283,13 +1781,18 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cachedAnchorsForDepth.removeAll()
     wantKeyframeForDepth = true
     wantDepthFrameForDepth = true
+    inFlightKeyframeCapture = false
+    inFlightDepthOnlyCapture = false
     anchorLock.unlock()
     prevFrameCamPos = nil
     prevFrameCamFwd = nil
     prevFrameTimestamp = 0
+    latestFrameTimestamp = 0
+    recentTooFastUntil = 0
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
+    captureAudit.reset()
 
     cornerPoints.removeAll()
     cornerNodes.forEach { $0.removeFromParentNode() }

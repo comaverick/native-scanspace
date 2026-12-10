@@ -212,7 +212,11 @@ export default function IPhoneScannerScreen() {
           partial: Boolean(payload.partial),
           coverage: Number.isFinite(payload.coverage) ? payload.coverage : 100,
           inferredWallCount: Number.isFinite(payload.inferredWallCount) ? payload.inferredWallCount : 0,
-          deviceInfo: payload.deviceInfo || 'Apple ARKit'
+          deviceInfo: payload.deviceInfo || 'Apple ARKit',
+          captureAudit:
+            payload.captureAudit && typeof payload.captureAudit === 'object' && !Array.isArray(payload.captureAudit)
+              ? payload.captureAudit
+              : null
         }
       });
       if (Platform.OS !== 'web') {

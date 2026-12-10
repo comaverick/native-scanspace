@@ -611,6 +611,8 @@ final class NeuralDepthEstimator {
 
     var capturedKeyframe: CapturedDepthKeyframe? = nil
     var capturedDepthOnly: CapturedDepthKeyframe? = nil
+    var kfRejectedReason: String? = nil
+    var depthOnlyRejectedReason: String? = nil
     if packet.captureKeyframe && cal.medianRelError < 0.18 {
       var encodedJPEG: (data: Data, width: Int, height: Int, uvIsUnpadded: Bool, cropX0: Int)? = nil
       if packet.hasHighResKeyframe,
@@ -722,7 +724,11 @@ final class NeuralDepthEstimator {
           padX: packet.padX,
           medianRelError: cal.medianRelError
         )
+      } else {
+        kfRejectedReason = "jpeg_encode_failed"
       }
+    } else if packet.captureKeyframe {
+      kfRejectedReason = "high_cal_error"
     } else if packet.captureDepthOnly && cal.medianRelError < 0.14 {
       let isPortrait = packet.fitWidth < Float(Self.modelWidth) * 0.9
       let gridCols = isPortrait ? 48 : 64
@@ -803,6 +809,8 @@ final class NeuralDepthEstimator {
         padX: packet.padX,
         medianRelError: cal.medianRelError
       )
+    } else if packet.captureDepthOnly {
+      depthOnlyRejectedReason = "high_cal_error"
     }
 
     lock.lock()
@@ -824,7 +832,9 @@ final class NeuralDepthEstimator {
       inlierCount: cal.inlierCount,
       keyframe: capturedKeyframe,
       depthOnlyFrame: capturedDepthOnly,
-      previewGrid: previewGrid
+      previewGrid: previewGrid,
+      kfRejectedReason: kfRejectedReason,
+      depthOnlyRejectedReason: depthOnlyRejectedReason
     )
   }
 

@@ -37,6 +37,8 @@ struct CalibratedDepthBatch {
   let keyframe: CapturedDepthKeyframe?
   let depthOnlyFrame: CapturedDepthKeyframe?
   let previewGrid: LiveDepthPreviewGrid?
+  let kfRejectedReason: String?
+  let depthOnlyRejectedReason: String?
 
   init(
     samples: [DepthPointSample],
@@ -44,7 +46,9 @@ struct CalibratedDepthBatch {
     inlierCount: Int,
     keyframe: CapturedDepthKeyframe? = nil,
     depthOnlyFrame: CapturedDepthKeyframe? = nil,
-    previewGrid: LiveDepthPreviewGrid? = nil
+    previewGrid: LiveDepthPreviewGrid? = nil,
+    kfRejectedReason: String? = nil,
+    depthOnlyRejectedReason: String? = nil
   ) {
     self.samples = samples
     self.calibrationError = calibrationError
@@ -52,6 +56,8 @@ struct CalibratedDepthBatch {
     self.keyframe = keyframe
     self.depthOnlyFrame = depthOnlyFrame
     self.previewGrid = previewGrid
+    self.kfRejectedReason = kfRejectedReason
+    self.depthOnlyRejectedReason = depthOnlyRejectedReason
   }
 }
 
@@ -249,15 +255,18 @@ final class RoomReconstructor {
     }
   }
 
-  func ingestDepthBatch(_ batch: CalibratedDepthBatch) {
+  @discardableResult
+  func ingestDepthBatch(_ batch: CalibratedDepthBatch) -> (kfOutcome: String?, depthOnlyOutcome: String?) {
     depthFrameCount += 1
+    var kfOutcome: String? = batch.kfRejectedReason
+    var depthOnlyOutcome: String? = batch.depthOnlyRejectedReason
     if let kf = batch.keyframe {
-      scanMeshBuilder.addKeyframe(kf)
+      kfOutcome = scanMeshBuilder.addKeyframe(kf)
     }
     if let df = batch.depthOnlyFrame {
-      scanMeshBuilder.addDepthFrame(df)
+      depthOnlyOutcome = scanMeshBuilder.addDepthFrame(df)
     }
-    if let grid = batch.previewGrid {
+    if (batch.keyframe != nil || batch.depthOnlyFrame != nil), let grid = batch.previewGrid {
       appendLivePreviewGrid(grid)
     }
     for s in batch.samples {
@@ -273,6 +282,7 @@ final class RoomReconstructor {
         accumulateVoxel(in: &depthSurfaceVoxels, key: key, pos: s.position, normal: s.normal, color: s.color, weight: s.confidence, cap: 10000)
       }
     }
+    return (kfOutcome, depthOnlyOutcome)
   }
 
   func drainPendingLivePatches() -> (resetToken: Int, patches: [LivePreviewPatch]) {
@@ -435,6 +445,10 @@ final class RoomReconstructor {
 
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
     return scanMeshBuilder.shouldCaptureKeyframe(cameraTransform: cameraTransform)
+  }
+
+  var depthOnlyFrameCount: Int {
+    scanMeshBuilder.depthOnlyFrameCount
   }
 
   func shouldCaptureDepthFrame(cameraTransform: simd_float4x4) -> Bool {

@@ -177,7 +177,8 @@ final class ScanMeshBuilder {
     return minNewScore > minExistingPair * 1.35
   }
 
-  func addKeyframe(_ kf: CapturedDepthKeyframe) {
+  @discardableResult
+  func addKeyframe(_ kf: CapturedDepthKeyframe) -> String {
     let cos13 = cos(Float(13.0 * .pi / 180.0))
     var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<keyframes.count {
@@ -187,8 +188,9 @@ final class ScanMeshBuilder {
       if dist < 0.35 && dot > cos13 {
         if kf.medianRelError < ex.medianRelError * 0.85 {
           keyframes[i] = kf
+          return "upgraded"
         }
-        return
+        return "duplicate"
       }
       let pairScore = Self.viewPairDistance(posA: kf.cameraPos, fwdA: kf.cameraFwd, posB: ex.cameraPos, fwdB: ex.cameraFwd)
       if pairScore < minNewScore {
@@ -198,7 +200,7 @@ final class ScanMeshBuilder {
 
     if keyframes.count < maxKeyframes {
       keyframes.append(kf)
-      return
+      return "added"
     }
 
     var bestI = -1
@@ -220,9 +222,10 @@ final class ScanMeshBuilder {
       }
     }
 
-    guard bestI >= 0 && bestJ >= 0 && minNewScore > minExistingPair * 1.20 else { return }
+    guard bestI >= 0 && bestJ >= 0 && minNewScore > minExistingPair * 1.20 else { return "rejected_dense" }
     let replaceIdx = keyframes[bestI].medianRelError >= keyframes[bestJ].medianRelError ? bestI : bestJ
     keyframes[replaceIdx] = kf
+    return "replaced"
   }
 
   func shouldCaptureDepthFrame(cameraTransform: simd_float4x4) -> Bool {
@@ -271,7 +274,8 @@ final class ScanMeshBuilder {
     return minNewScore > cachedMinDepthPairScore * 1.25
   }
 
-  func addDepthFrame(_ df: CapturedDepthKeyframe) {
+  @discardableResult
+  func addDepthFrame(_ df: CapturedDepthKeyframe) -> String {
     let cos6_5 = cos(Float(6.5 * .pi / 180.0))
     var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<depthOnlyFrames.count {
@@ -284,8 +288,9 @@ final class ScanMeshBuilder {
           if depthOnlyFrames.count >= maxDepthOnlyFrames {
             recomputeMinDepthPair()
           }
+          return "upgraded"
         }
-        return
+        return "duplicate"
       }
       let pairScore = Self.viewPairDistance(posA: df.cameraPos, fwdA: df.cameraFwd, posB: ex.cameraPos, fwdB: ex.cameraFwd)
       if pairScore < minNewScore {
@@ -298,7 +303,7 @@ final class ScanMeshBuilder {
       if depthOnlyFrames.count >= maxDepthOnlyFrames {
         recomputeMinDepthPair()
       }
-      return
+      return "added"
     }
 
     guard cachedMinDepthPairI >= 0,
@@ -306,13 +311,14 @@ final class ScanMeshBuilder {
           cachedMinDepthPairI < depthOnlyFrames.count,
           cachedMinDepthPairJ < depthOnlyFrames.count,
           minNewScore > cachedMinDepthPairScore * 1.15 else {
-      return
+      return "rejected_dense"
     }
     let replaceIdx = depthOnlyFrames[cachedMinDepthPairI].medianRelError >= depthOnlyFrames[cachedMinDepthPairJ].medianRelError
       ? cachedMinDepthPairI
       : cachedMinDepthPairJ
     depthOnlyFrames[replaceIdx] = df
     recomputeMinDepthPair()
+    return "replaced"
   }
 
   /// Edge-preserving bilateral filter + 1-pixel silhouette erosion around depth jumps.

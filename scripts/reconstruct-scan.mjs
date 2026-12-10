@@ -3335,7 +3335,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   }
 
   runMRFPasses(20);
-  absorbSmallTexturePatches(96);
+  absorbSmallTexturePatches(160);
 
   for (let pass = 0; pass < 24; pass++) {
     const filled = new Int32Array(assignedKf);
@@ -3383,8 +3383,49 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       assignedKf[t] = anyFallbackKf[t];
     }
   }
+
+  // Front-facing boundary photo inheritance for genuine blind-spot caps (no depth-occlusion gate)
+  for (let pass = 0; pass < 16; pass++) {
+    const filled = new Int32Array(assignedKf);
+    let changed = false;
+    for (let t = 0; t < triCount; t++) {
+      if (assignedKf[t] >= 0) continue;
+      const base = t * 3;
+      const i0 = fusedMesh.indices[base] * 3, i1 = fusedMesh.indices[base + 1] * 3, i2 = fusedMesh.indices[base + 2] * 3;
+      const p0x = fusedMesh.vertices[i0], p0y = fusedMesh.vertices[i0 + 1], p0z = fusedMesh.vertices[i0 + 2];
+      const p1x = fusedMesh.vertices[i1], p1y = fusedMesh.vertices[i1 + 1], p1z = fusedMesh.vertices[i1 + 2];
+      const p2x = fusedMesh.vertices[i2], p2y = fusedMesh.vertices[i2 + 1], p2z = fusedMesh.vertices[i2 + 2];
+      const cx = (p0x + p1x + p2x) / 3, cy = (p0y + p1y + p2y) / 3, cz = (p0z + p1z + p2z) / 3;
+      const fnx = faceNormals[t * 3], fny = faceNormals[t * 3 + 1], fnz = faceNormals[t * 3 + 2];
+      for (const nb of triNeighbors[t]) {
+        const nbKf = assignedKf[nb];
+        if (nbKf < 0) continue;
+        const meta = alignedInputs[nbKf].kf.meta;
+        const tcx = meta.cameraPos[0] - cx, tcy = meta.cameraPos[1] - cy, tcz = meta.cameraPos[2] - cz;
+        const tcLen = Math.hypot(tcx, tcy, tcz);
+        if (tcLen <= 1e-4) continue;
+        const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
+        if (cosView < 0.02) continue;
+        const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
+        const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
+        const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
+        if (pr0 && pr1 && pr2 &&
+            pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02 &&
+            pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02 &&
+            pr2.u >= -0.02 && pr2.u <= 1.02 && pr2.v >= -0.02 && pr2.v <= 1.02 &&
+            pr0.zCam >= 0.22 && pr0.zCam <= 6.5 &&
+            pr1.zCam >= 0.22 && pr1.zCam <= 6.5 &&
+            pr2.zCam >= 0.22 && pr2.zCam <= 6.5) {
+          filled[t] = nbKf; changed = true; break;
+        }
+      }
+    }
+    assignedKf.set(filled);
+    if (!changed) break;
+  }
+
   runMRFPasses(8);
-  absorbSmallTexturePatches(64);
+  absorbSmallTexturePatches(110);
 
   // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
   const kfMaxSafeGain = new Float64Array(kCount).fill(1.22);
@@ -3474,13 +3515,56 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
   }
 
-  // 5. Group triangles per keyframe + fallback chunk
+  // 5. Group triangles per keyframe + front-facing fallback chunk (cull back-facing TSDF back-shells)
+  const camCentroid = [0, 0, 0];
+  if (kCount > 0) {
+    for (let k = 0; k < kCount; k++) {
+      const cp = alignedInputs[k].kf.meta.cameraPos;
+      camCentroid[0] += cp[0]; camCentroid[1] += cp[1]; camCentroid[2] += cp[2];
+    }
+    camCentroid[0] /= kCount; camCentroid[1] /= kCount; camCentroid[2] /= kCount;
+  }
+
+  function isBackFacingFallbackTri(t) {
+    const base = t * 3;
+    const i0 = fusedMesh.indices[base] * 3, i1 = fusedMesh.indices[base + 1] * 3, i2 = fusedMesh.indices[base + 2] * 3;
+    const cx = (fusedMesh.vertices[i0] + fusedMesh.vertices[i1] + fusedMesh.vertices[i2]) / 3;
+    const cy = (fusedMesh.vertices[i0 + 1] + fusedMesh.vertices[i1 + 1] + fusedMesh.vertices[i2 + 1]) / 3;
+    const cz = (fusedMesh.vertices[i0 + 2] + fusedMesh.vertices[i1 + 2] + fusedMesh.vertices[i2 + 2]) / 3;
+    const fnx = faceNormals[t * 3], fny = faceNormals[t * 3 + 1], fnz = faceNormals[t * 3 + 2];
+
+    let hasViewingKf = false;
+    let bestViewDot = -2.0;
+    for (let k = 0; k < kCount; k++) {
+      const meta = alignedInputs[k].kf.meta;
+      const prC = projectWorldPoint(cx, cy, cz, meta, true);
+      if (!prC || prC.u < 0 || prC.u > 1 || prC.v < 0 || prC.v > 1 || prC.zCam < 0.25 || prC.zCam > 6.5) continue;
+      hasViewingKf = true;
+      const dx = meta.cameraPos[0] - cx, dy = meta.cameraPos[1] - cy, dz = meta.cameraPos[2] - cz;
+      const dl = Math.hypot(dx, dy, dz);
+      if (dl > 1e-4) {
+        const d = (fnx * dx + fny * dy + fnz * dz) / dl;
+        if (d > bestViewDot) bestViewDot = d;
+      }
+    }
+    const cdx = camCentroid[0] - cx, cdy = camCentroid[1] - cy, cdz = camCentroid[2] - cz;
+    const cdl = Math.hypot(cdx, cdy, cdz) || 1.0;
+    const toCenterDot = (fnx * cdx + fny * cdy + fnz * cdz) / cdl;
+    return (hasViewingKf ? bestViewDot : toCenterDot) < -0.05;
+  }
+
   const trisByKf = Array.from({ length: kCount }, () => []);
   const fallbackTris = [];
+  let culledBackfaceFallbackTris = 0;
   for (let t = 0; t < triCount; t++) {
     const k = assignedKf[t];
-    if (k >= 0 && k < kCount) trisByKf[k].push(t);
-    else fallbackTris.push(t);
+    if (k >= 0 && k < kCount) {
+      trisByKf[k].push(t);
+    } else if (isBackFacingFallbackTri(t)) {
+      culledBackfaceFallbackTris++;
+    } else {
+      fallbackTris.push(t);
+    }
   }
 
   const packedChunks = [];
@@ -3543,12 +3627,15 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
       if (validTri && localIdx.length === 3) {
         chunkIndices.push(localIdx[0], localIdx[1], localIdx[2]);
+      } else if (isBackFacingFallbackTri(t)) {
+        culledBackfaceFallbackTris++;
       } else {
         fallbackTris.push(t);
       }
     }
     flushChunk();
   }
+  console.error('[TextureFallback]', JSON.stringify({ culledBackfaceFallbackTris, keptFallbackTris: fallbackTris.length }));
 
   if (fallbackTris.length > 0) {
     // 6-pass boundary-anchored Laplacian RGB smoothing on untextured hole_fill vertices

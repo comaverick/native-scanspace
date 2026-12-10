@@ -492,6 +492,75 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   };
 }
 
+function buildWarmBackingWallResolver(walls) {
+  const bright = [];
+  for (const w of Array.isArray(walls) ? walls : []) {
+    const hex = w?.material?.color;
+    if (typeof hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(hex)) continue;
+    const [rb, gb, bb] = parseHexBytes(hex);
+    const r = rb / 255;
+    const g = gb / 255;
+    const b = bb / 255;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (lum >= 0.48) bright.push({ r, g, b, lum });
+  }
+  bright.sort((a, b) => a.lum - b.lum);
+  const med = bright.length ? bright[Math.floor(bright.length / 2)] : { r: 0.847, g: 0.824, b: 0.780 };
+  return (hex) => {
+    const hasValid = typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex);
+    const [rb, gb, bb] = hasValid ? parseHexBytes(hex) : [216, 210, 199];
+    let r = rb / 255;
+    let g = gb / 255;
+    let b = bb / 255;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (lum < 0.55) {
+      r = r * 0.30 + med.r * 0.70;
+      g = g * 0.30 + med.g * 0.70;
+      b = b * 0.30 + med.b * 0.70;
+      lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    if (lum < 0.55) {
+      const lift = (0.55 - lum) / Math.max(0.05, 1.0 - lum);
+      r = r + (0.92 - r) * lift;
+      g = g + (0.90 - g) * lift;
+      b = b + (0.86 - b) * lift;
+    }
+    return new THREE.Color(r, g, b);
+  };
+}
+
+function createSubtleFloorBackingTexture() {
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  const baseR = 207;
+  const baseG = 195;
+  const baseB = 177;
+  for (let y = 0; y < size; y++) {
+    const seamY = y === 0 || y === 32;
+    for (let x = 0; x < size; x++) {
+      const seamX = x === 0 || x === 32;
+      const hash = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+      const noise = ((hash - Math.floor(hash)) - 0.5) * 10;
+      const wave = Math.sin(x * 0.22) * Math.cos(y * 0.22) * 4;
+      const seamDelta = (seamX || seamY) ? -12 : 0;
+      const off = (y * size + x) * 4;
+      data[off] = Math.max(0, Math.min(255, Math.round(baseR + noise + wave + seamDelta)));
+      data[off + 1] = Math.max(0, Math.min(255, Math.round(baseG + noise + wave + seamDelta)));
+      data[off + 2] = Math.max(0, Math.min(255, Math.round(baseB + noise + wave + seamDelta)));
+      data[off + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(1 / 1.5, 1 / 1.5);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function computeFittedBackingPolygon(floorPolygon, chunks, ceilingHeight) {
   if (!Array.isArray(chunks) || !chunks.length || !Array.isArray(floorPolygon) || floorPolygon.length < 3) {
     return floorPolygon;
@@ -1163,8 +1232,15 @@ export function RoomViewport3D({
       const backingFloorGeo = backingPoly === room.floorPolygon ? floorGeo : new THREE.ShapeGeometry(backingShape);
 
       if (!floorCustomized) {
+        const backFloorColor = new THREE.Color(room.floorMaterial.color || '#cbc0ae');
+        const floorLum = 0.2126 * backFloorColor.r + 0.7152 * backFloorColor.g + 0.0722 * backFloorColor.b;
+        if (floorLum < 0.58) {
+          backFloorColor.lerp(new THREE.Color('#cbc0ae'), 0.65);
+        }
+        backFloorColor.multiplyScalar(floorDim);
         const backFloorMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(room.floorMaterial.color || '#b99d7a').multiplyScalar(floorDim),
+          color: backFloorColor,
+          map: createSubtleFloorBackingTexture(),
           roughness: 0.96,
           metalness: 0,
           depthWrite: false
@@ -1180,6 +1256,7 @@ export function RoomViewport3D({
         roomGroup.add(backFloor);
       }
 
+      const resolveBackingWallColor = buildWarmBackingWallResolver(room.walls);
       const polySign = signedArea(backingPoly) >= 0 ? 1 : -1;
       const useInsetWalls = backingPoly.length === room.walls.length;
       const backWallCutH = mode === 'first' ? null : Math.max(1.5, room.ceilingHeight - 0.18);
@@ -1198,7 +1275,7 @@ export function RoomViewport3D({
           height: wHeight
         }, polySign, chunks);
         const backWallMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(wall.material.color || '#e2ddd5').multiplyScalar(wallDim),
+          color: resolveBackingWallColor(wall.material.color || '#e2ddd5').multiplyScalar(wallDim),
           roughness: 0.96,
           metalness: 0,
           side: THREE.FrontSide,

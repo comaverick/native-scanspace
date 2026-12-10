@@ -2533,7 +2533,7 @@ final class ScanMeshBuilder {
     }
 
     runMRFPasses(20)
-    absorbSmallTexturePatches(96)
+    absorbSmallTexturePatches(160)
 
     // Connected neighbor keyframe propagation across up to 24 passes (stopping early, coplanar + depth-gated)
     for _ in 0..<24 {
@@ -2590,9 +2590,48 @@ final class ScanMeshBuilder {
       }
     }
 
+    // Front-facing boundary photo inheritance for genuine blind-spot caps (no depth-occlusion gate)
+    for _ in 0..<16 {
+      var filled = assignedKf
+      var changed = false
+      for t in 0..<triCount where assignedKf[t] < 0 {
+        let base = t * 3
+        let p0 = fusedMesh.vertices[fusedMesh.indices[base]]
+        let p1 = fusedMesh.vertices[fusedMesh.indices[base + 1]]
+        let p2 = fusedMesh.vertices[fusedMesh.indices[base + 2]]
+        let c = (p0 + p1 + p2) * (1.0 / 3.0)
+        let fnT = faceNormals[t]
+        for nb in triNeighbors[t] {
+          let nbKf = assignedKf[nb]
+          guard nbKf >= 0 else { continue }
+          let kf = alignedInputs[nbKf].kf
+          let toCamRaw = kf.cameraPos - c
+          let toCamLen = simd_length(toCamRaw)
+          guard toCamLen > 1e-4 else { continue }
+          let cosView = simd_dot(fnT, toCamRaw / toCamLen)
+          guard cosView >= 0.02 else { continue }
+          if let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
+             let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
+             let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
+             pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02,
+             pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02,
+             pr2.u >= -0.02 && pr2.u <= 1.02 && pr2.v >= -0.02 && pr2.v <= 1.02,
+             pr0.zCam >= 0.22 && pr0.zCam <= 6.5,
+             pr1.zCam >= 0.22 && pr1.zCam <= 6.5,
+             pr2.zCam >= 0.22 && pr2.zCam <= 6.5 {
+            filled[t] = nbKf
+            changed = true
+            break
+          }
+        }
+      }
+      assignedKf = filled
+      if !changed { break }
+    }
+
     // Quick 8-pass MRF cleanup + small-patch absorption after propagation so borders stay cohesive
     runMRFPasses(8)
-    absorbSmallTexturePatches(64)
+    absorbSmallTexturePatches(110)
 
     // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
     var kfMaxSafeGain = [Float](repeating: 1.22, count: kCount)
@@ -2727,14 +2766,55 @@ final class ScanMeshBuilder {
       }
     }
 
-    // 5. Group triangles per keyframe & pack into SCM1 chunks (zero dropped triangles)
+    // 5. Group triangles per keyframe & pack into SCM1 chunks (cull back-facing TSDF back-shells from fallback)
+    var camCentroid = SIMD3<Float>(0, 0, 0)
+    if kCount > 0 {
+      for k in 0..<kCount {
+        camCentroid += alignedInputs[k].kf.cameraPos
+      }
+      camCentroid /= Float(kCount)
+    }
+
+    func isBackFacingFallbackTri(_ t: Int) -> Bool {
+      let base = t * 3
+      let c = (
+        fusedMesh.vertices[fusedMesh.indices[base]] +
+        fusedMesh.vertices[fusedMesh.indices[base + 1]] +
+        fusedMesh.vertices[fusedMesh.indices[base + 2]]
+      ) * (1.0 / 3.0)
+      let fn = faceNormals[t]
+
+      var hasViewingKf = false
+      var bestViewDot: Float = -2.0
+      for k in 0..<kCount {
+        let kf = alignedInputs[k].kf
+        guard let prC = Self.projectWorldPointAllowEdge(c, into: kf),
+              prC.u >= 0.0 && prC.u <= 1.0 && prC.v >= 0.0 && prC.v <= 1.0 &&
+              prC.zCam >= 0.25 && prC.zCam <= 6.5 else {
+          continue
+        }
+        hasViewingKf = true
+        let toCamRaw = kf.cameraPos - c
+        let toCamLen = simd_length(toCamRaw)
+        if toCamLen > 1e-4 {
+          let d = simd_dot(fn, toCamRaw / toCamLen)
+          if d > bestViewDot { bestViewDot = d }
+        }
+      }
+
+      let toCenterRaw = camCentroid - c
+      let toCenterLen = max(Float(1e-4), simd_length(toCenterRaw))
+      let toCenterDot = simd_dot(fn, toCenterRaw / toCenterLen)
+      return (hasViewingKf ? bestViewDot : toCenterDot) < -0.05
+    }
+
     var trisByKf = [[Int]](repeating: [], count: kCount)
     var fallbackTris: [Int] = []
     for t in 0..<triCount {
       let k = assignedKf[t]
       if k >= 0 && k < kCount {
         trisByKf[k].append(t)
-      } else {
+      } else if !isBackFacingFallbackTri(t) {
         fallbackTris.append(t)
       }
     }
@@ -2840,7 +2920,7 @@ final class ScanMeshBuilder {
           chunkIndices.append(localIdx[0])
           chunkIndices.append(localIdx[1])
           chunkIndices.append(localIdx[2])
-        } else {
+        } else if !isBackFacingFallbackTri(t) {
           fallbackTris.append(t)
         }
       }

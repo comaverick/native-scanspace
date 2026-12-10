@@ -585,6 +585,95 @@ function renderHtml(scanId) {
       return geo;
     }
 
+    function hexToRgb01(hex) {
+      if (typeof hex !== 'string' || !/^#[0-9a-f]{6}$/i.test(hex)) return null;
+      return [
+        parseInt(hex.slice(1, 3), 16) / 255,
+        parseInt(hex.slice(3, 5), 16) / 255,
+        parseInt(hex.slice(5, 7), 16) / 255
+      ];
+    }
+
+    function rgb01ToHex(r, g, b) {
+      return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
+    }
+
+    function resolveWarmBackingColors(wallBaseColors) {
+      const bright = [];
+      for (const hex of Array.isArray(wallBaseColors) ? wallBaseColors : []) {
+        const rgb = hexToRgb01(hex);
+        if (!rgb) continue;
+        const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        if (lum >= 0.48) bright.push({ rgb, lum });
+      }
+      bright.sort((a, b) => a.lum - b.lum);
+      const medianRgb = bright.length
+        ? bright[Math.floor(bright.length / 2)].rgb
+        : [0.847, 0.824, 0.780]; // #d8d2c7
+      return (hex) => {
+        const rgb = hexToRgb01(hex);
+        if (!rgb) return rgb01ToHex(medianRgb[0], medianRgb[1], medianRgb[2]);
+        let [r, g, b] = rgb;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (lum < 0.55) {
+          r = r * 0.30 + medianRgb[0] * 0.70;
+          g = g * 0.30 + medianRgb[1] * 0.70;
+          b = b * 0.30 + medianRgb[2] * 0.70;
+          lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        if (lum < 0.55) {
+          const lift = (0.55 - lum) / Math.max(0.05, 1.0 - lum);
+          r = r + (0.92 - r) * lift;
+          g = g + (0.90 - g) * lift;
+          b = b + (0.86 - b) * lift;
+        }
+        return rgb01ToHex(r, g, b);
+      };
+    }
+
+    let subtleFloorBackingTex = null;
+    function getSubtleFloorBackingTexture() {
+      if (subtleFloorBackingTex) return subtleFloorBackingTex;
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#cfc3b1';
+      ctx.fillRect(0, 0, size, size);
+      let seed = 1337;
+      const rand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+      for (let i = 0; i < 420; i++) {
+        const x = rand() * size;
+        const y = rand() * size;
+        const rad = 10 + rand() * 34;
+        const light = rand() > 0.5;
+        ctx.fillStyle = light ? 'rgba(255, 250, 240, 0.045)' : 'rgba(120, 102, 82, 0.045)';
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = 'rgba(135, 120, 102, 0.14)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, 1, size - 2, size - 2);
+      ctx.beginPath();
+      ctx.moveTo(size * 0.5, 0);
+      ctx.lineTo(size * 0.5, size);
+      ctx.moveTo(0, size * 0.5);
+      ctx.lineTo(size, size * 0.5);
+      ctx.stroke();
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(1 / 1.5, 1 / 1.5);
+      subtleFloorBackingTex = tex;
+      return tex;
+    }
+
     function rebuildBackingShell(header, wallBaseColors, roomCeilH, chunks) {
       scene.remove(backingGroup);
       backingGroup = new THREE.Group();
@@ -610,7 +699,8 @@ function renderHtml(scanId) {
 
       const floorGeo = new THREE.ShapeGeometry(shape);
       const backFloorMat = new THREE.MeshStandardMaterial({
-        color: '#c2b19a',
+        color: '#ffffff',
+        map: getSubtleFloorBackingTexture(),
         roughness: 0.96,
         metalness: 0,
         side: THREE.DoubleSide,
@@ -622,21 +712,15 @@ function renderHtml(scanId) {
       backFloor.renderOrder = -10;
       backingGroup.add(backFloor);
 
+      const pickWarmWallHex = resolveWarmBackingColors(wallBaseColors);
       const polySign = signedArea2D(poly) >= 0 ? 1 : -1;
       for (let i = 0; i < poly.length; i++) {
         const a = poly[i], b = poly[(i + 1) % poly.length];
         const dx = b.x - a.x, dz = b.z - a.z;
         const len = Math.hypot(dx, dz);
         if (len < 0.08) continue;
-        let wallHex = '#ddd8cf';
         const candHex = Array.isArray(wallBaseColors) ? wallBaseColors[i] : null;
-        if (typeof candHex === 'string' && /^#[0-9a-f]{6}$/i.test(candHex)) {
-          const r = parseInt(candHex.slice(1, 3), 16) / 255;
-          const g = parseInt(candHex.slice(3, 5), 16) / 255;
-          const bl = parseInt(candHex.slice(5, 7), 16) / 255;
-          const luma = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-          if (luma >= 0.15) wallHex = candHex;
-        }
+        const wallHex = pickWarmWallHex(candHex);
         const wallMat = new THREE.MeshStandardMaterial({
           color: wallHex,
           roughness: 0.96,

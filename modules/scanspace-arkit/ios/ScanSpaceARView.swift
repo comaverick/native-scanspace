@@ -22,6 +22,30 @@ private struct CoverageSecond {
   var live = LiveCoverageCounters()
 }
 
+private enum ScanHint {
+  case tooClose
+  case tooFar
+  /// The current view is already saved. `turn` points at a direction without eye-level photos, if there is one.
+  case alreadySeen(turn: ScanTurn?)
+  case missingDirection(ScanTurn)
+}
+
+private enum ScanTurn {
+  case here
+  case left
+  case right
+  case around
+
+  var instruction: String {
+    switch self {
+    case .here: return "Hold the phone level and face this side"
+    case .left: return "Turn left and hold the phone level"
+    case .right: return "Turn right and hold the phone level"
+    case .around: return "Turn around and hold the phone level"
+    }
+  }
+}
+
 private final class CaptureAuditTracker {
   private static let coverageTimelineSchema = [
     "tSec", "tris", "liveCells", "kfs", "depthOnly",
@@ -93,6 +117,11 @@ private final class CaptureAuditTracker {
   private var sectorClearedCells = [Int](repeating: 0, count: 36)
   private var sectorLastClearedPct = [Int](repeating: -1, count: 36)
 
+  // Live hints: smoothed share of the view that is too close or too far, and when a new view was last wanted.
+  private var nearShare: Float = 0
+  private var farShare: Float = 0
+  private var lastNewViewAt: TimeInterval = 0
+
   func reset() {
     lock.lock()
     defer { lock.unlock() }
@@ -148,6 +177,9 @@ private final class CaptureAuditTracker {
     sectorGridCells = [Int](repeating: 0, count: 36)
     sectorClearedCells = [Int](repeating: 0, count: 36)
     sectorLastClearedPct = [Int](repeating: -1, count: 36)
+    nearShare = 0
+    farShare = 0
+    lastNewViewAt = 0
   }
 
   private static func sectorIndex(for camFwd: SIMD3<Float>) -> Int {
@@ -193,6 +225,42 @@ private final class CaptureAuditTracker {
     return walkRadiusM
   }
 
+  /// What the person should do differently right now, or nil if the scan is going fine.
+  func currentHint(camFwd: SIMD3<Float>) -> ScanHint? {
+    lock.lock()
+    defer { lock.unlock() }
+    if nearShare > 0.60 { return .tooClose }
+    if farShare > 0.50 { return .tooFar }
+    guard latestKfCount >= 12 else { return nil }
+    let turn = turnToMissingDirection(camFwd: camFwd)
+    if lastNewViewAt > 0 && lastFrameAt - lastNewViewAt >= 3.0 {
+      return .alreadySeen(turn: turn)
+    }
+    if latestKfCount >= 24, let turn = turn {
+      return .missingDirection(turn)
+    }
+    return nil
+  }
+
+  /// Nearest direction without eye-level photos. One empty 30 degree bin is covered by its neighbours' photos,
+  /// so only two or more empty bins side by side count. Caller must hold `lock`.
+  private func turnToMissingDirection(camFwd: SIMD3<Float>) -> ScanTurn? {
+    let levelPhotos = Array(yawPitchKeyframes[12..<24])
+    let yawDeg = atan2(camFwd.x, -camFwd.z) * 180.0 / .pi
+    var nearest: Float? = nil
+    for bin in 0..<12 where levelPhotos[bin] == 0 {
+      guard levelPhotos[(bin + 1) % 12] == 0 || levelPhotos[(bin + 11) % 12] == 0 else { continue }
+      var diff = (Float(bin) + 0.5) * 30.0 - yawDeg
+      while diff > 180.0 { diff -= 360.0 }
+      while diff < -180.0 { diff += 360.0 }
+      if abs(diff) < abs(nearest ?? 999.0) { nearest = diff }
+    }
+    guard let diff = nearest else { return nil }
+    if abs(diff) <= 20.0 { return .here }
+    if abs(diff) >= 135.0 { return .around }
+    return diff > 0 ? .right : .left
+  }
+
   /// Seconds on the `trajectory` / `coverageTimeline` clock, or nil before the first frame.
   func secondsSinceStart(at timestamp: TimeInterval) -> Double? {
     lock.lock()
@@ -214,6 +282,12 @@ private final class CaptureAuditTracker {
     latestLiveCells = liveCells
     latestDepthOnlyCount = depthOnlyCount
     guard counters.cells > 0 else { return }
+
+    if counters.depthSamples > 0 {
+      let samples = Float(counters.depthSamples)
+      nearShare = nearShare * 0.6 + (Float(counters.nearSamples) / samples) * 0.4
+      farShare = farShare * 0.6 + (Float(counters.farSamples) / samples) * 0.4
+    }
 
     coverageSecond.live.cells += counters.cells
     coverageSecond.live.revealed += counters.revealed
@@ -379,6 +453,8 @@ private final class CaptureAuditTracker {
     }
     if !kfWantedNow && !depthWantedNow {
       coverageSecond.poseAlreadyCaptured += 1
+    } else {
+      lastNewViewAt = lastFrameAt
     }
     if kfWantedNow {
       kfWantedCount += 1
@@ -1284,11 +1360,32 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       ? "neural-depth"
       : (NeuralDepthEstimator.isModelBundled() ? "neural-initializing" : "slam-cloud")
 
+    let hint = captureAudit.currentHint(camFwd: prevFrameCamFwd ?? SIMD3<Float>(0, 0, -1))
+    var hintText: String? = nil
+    switch hint {
+    case .tooClose:
+      hintText = "Too close. Step back until the wall is about 1 m away."
+    case .tooFar:
+      hintText = "Too far. Walk closer, within about 3 m of the wall."
+    case .alreadySeen(let turn) where snapshot.floorLocked:
+      if let turn = turn {
+        hintText = "This view is already saved. \(turn.instruction)."
+      } else if snapshot.inferredWallCount > 0 {
+        hintText = "This view is already saved. Step to a new spot."
+      }
+    case .missingDirection(let turn) where snapshot.floorLocked && snapshot.scannedWallCount >= 2:
+      hintText = "\(turn.instruction): no eye-level photos there yet. Or tap Finish."
+    default:
+      break
+    }
+
     let guidance: String
     if trackingStr != "normal" {
       guidance = "Move your iPhone slowly to start scanning."
     } else if latestFrameTimestamp > 0 && latestFrameTimestamp < recentTooFastUntil {
-      guidance = "Slow down slightly so 3D photos stay sharp."
+      guidance = "Slow down. Photos are skipped while you move this fast."
+    } else if let hintText = hintText {
+      guidance = hintText
     } else if !snapshot.floorLocked {
       guidance = "Tilt slightly down at the floor and wall edge to lock 3D scale."
     } else if snapshot.scannedWallCount < 2 {

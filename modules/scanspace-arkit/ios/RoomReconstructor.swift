@@ -96,6 +96,10 @@ struct LiveCoverageCounters {
   var longEdge = 0
   var grazing = 0
   var triangleCap = 0
+  /// Depth samples in the frame, and how many are too close or too far for a sharp, accurate scan.
+  var depthSamples = 0
+  var nearSamples = 0
+  var farSamples = 0
 }
 
 struct PreviewSurfel {
@@ -399,6 +403,14 @@ final class RoomReconstructor {
     }
     let gridCells = (rows - 1) * (cols - 1)
     liveCoverageCounters.cells += gridCells
+    for z in grid.depths where z > 0.30 {
+      liveCoverageCounters.depthSamples += 1
+      if z < 0.70 {
+        liveCoverageCounters.nearSamples += 1
+      } else if z > 3.50 {
+        liveCoverageCounters.farSamples += 1
+      }
+    }
     guard totalLiveTriangles < Self.maxLiveTriangles else {
       liveCoverageCounters.triangleCap += gridCells
       return

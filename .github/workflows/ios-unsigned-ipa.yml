@@ -2,6 +2,11 @@ name: Build Standalone iOS IPA (Unsigned)
 
 on:
   workflow_dispatch:
+    inputs:
+      debug_recording:
+        description: 'TEST BUILD ONLY: record and upload the AR screen of every scan'
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -87,6 +92,9 @@ jobs:
       - name: Build unsigned Release iOS app
         working-directory: ios
         shell: bash
+        env:
+          # Empty (off) for automatic builds and for manual builds without the checkbox.
+          EXPO_PUBLIC_SCAN_DEBUG_RECORDING: ${{ inputs.debug_recording && '1' || '' }}
         run: |
           WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)
@@ -154,6 +162,6 @@ jobs:
       - name: Upload AnchorHardware-unsigned.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AnchorHardware-unsigned-ipa
+          name: AnchorHardware-unsigned-ipa${{ inputs.debug_recording && '-DEBUG-RECORDING' || '' }}
           path: ios/AnchorHardware-unsigned.ipa
           retention-days: 14

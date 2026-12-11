@@ -67,6 +67,10 @@ public class ScanSpaceARKitModule: Module {
         view.setPhase(phase)
       }
 
+      Prop("debugRecording") { (view: ScanSpaceARView, enabled: Bool) in
+        view.setDebugRecording(enabled)
+      }
+
       AsyncFunction("markCorner") { (view: ScanSpaceARView) in
         DispatchQueue.main.async {
           view.markCorner()

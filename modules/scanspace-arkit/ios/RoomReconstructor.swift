@@ -82,6 +82,23 @@ struct LivePreviewPatch {
   }
 }
 
+/// Why preview-grid cells did or did not turn from blue to scanned. Counts only; drained after each depth batch.
+struct LiveCoverageCounters {
+  var cells = 0
+  var revealed = 0
+  var alreadyCovered = 0
+  /// Skipped because another quad of the same frame had just claimed the 7.5 cm cell. Close up, quads are
+  /// smaller than a cell, so the rest of that cell keeps its blue tint.
+  var sameCellClaimed = 0
+  /// Still blue and clearable, but no photo or depth frame was saved for this batch.
+  var notCaptured = 0
+  var depthRange = 0
+  var depthJump = 0
+  var longEdge = 0
+  var grazing = 0
+  var triangleCap = 0
+}
+
 struct PreviewSurfel {
   let position: SIMD3<Float>
   let normal: SIMD3<Float>
@@ -166,6 +183,8 @@ final class RoomReconstructor {
     let nBin: Int8
   }
 
+  static let maxLiveTriangles = 120000
+
   private let voxelSize: Float = 0.10
   private var planes: [UUID: PlaneAnchorSnapshot] = [:]
 
@@ -178,6 +197,7 @@ final class RoomReconstructor {
   private var liveCoveredCells: Set<LiveCoverageCell> = []
   private var pendingLivePatches: [LivePreviewPatch] = []
   private var totalLiveTriangles: Int = 0
+  private var liveCoverageCounters = LiveCoverageCounters()
   private var nextLivePatchId: Int = 1
   private var liveResetToken: Int = 0
 
@@ -198,6 +218,7 @@ final class RoomReconstructor {
     liveCoveredCells.removeAll()
     pendingLivePatches.removeAll()
     totalLiveTriangles = 0
+    liveCoverageCounters = LiveCoverageCounters()
     nextLivePatchId = 1
     liveResetToken += 1
     cameraPathXZ.removeAll()
@@ -266,8 +287,9 @@ final class RoomReconstructor {
     if let df = batch.depthOnlyFrame {
       depthOnlyOutcome = scanMeshBuilder.addDepthFrame(df)
     }
-    if (batch.keyframe != nil || batch.depthOnlyFrame != nil), let grid = batch.previewGrid {
-      appendLivePreviewGrid(grid)
+    if let grid = batch.previewGrid {
+      let isCaptured = batch.keyframe != nil || batch.depthOnlyFrame != nil
+      appendLivePreviewGrid(grid, reveal: isCaptured)
     }
     for s in batch.samples {
       let key = voxelKey(for: s.position)
@@ -291,15 +313,31 @@ final class RoomReconstructor {
     return (liveResetToken, drained)
   }
 
-  private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid) {
+  var liveTriangleCount: Int { totalLiveTriangles }
+
+  var liveCoveredCellCount: Int { liveCoveredCells.count }
+
+  func drainLiveCoverageCounters() -> LiveCoverageCounters {
+    let drained = liveCoverageCounters
+    liveCoverageCounters = LiveCoverageCounters()
+    return drained
+  }
+
+  /// `reveal: false` only counts what is still blue (capture audit); it adds no geometry.
+  private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid, reveal: Bool) {
     let cols = grid.cols
     let rows = grid.rows
     let count = cols * rows
     guard cols >= 2, rows >= 2,
           grid.worldPoints.count == count,
           grid.worldNormals.count == count,
-          grid.depths.count == count,
-          totalLiveTriangles < 120000 else {
+          grid.depths.count == count else {
+      return
+    }
+    let gridCells = (rows - 1) * (cols - 1)
+    liveCoverageCounters.cells += gridCells
+    guard totalLiveTriangles < Self.maxLiveTriangles else {
+      liveCoverageCounters.triangleCap += gridCells
       return
     }
 
@@ -310,6 +348,7 @@ final class RoomReconstructor {
     var patchLineIndices: [Int32] = []
     var localWireRemap = [Int32](repeating: -1, count: count)
     var emittedEdges: Set<UInt64> = []
+    var cellsClaimedByThisGrid: Set<LiveCoverageCell> = []
 
     func mapWireVert(_ gridIdx: Int) -> Int32 {
       let existing = localWireRemap[gridIdx]
@@ -337,7 +376,10 @@ final class RoomReconstructor {
     var addedTris = 0
     for r in 0..<(rows - 1) {
       for c in 0..<(cols - 1) {
-        guard totalLiveTriangles + addedTris < 120000 else { break }
+        guard totalLiveTriangles + addedTris < Self.maxLiveTriangles else {
+          liveCoverageCounters.triangleCap += (cols - 1) - c
+          break
+        }
 
         let tl = r * cols + c
         let tr = tl + 1
@@ -349,13 +391,17 @@ final class RoomReconstructor {
               z1 >= 0.38 && z1 <= 5.0 &&
               z2 >= 0.38 && z2 <= 5.0 &&
               z3 >= 0.38 && z3 <= 5.0 else {
+          liveCoverageCounters.depthRange += 1
           continue
         }
 
         let avgZ = (z0 + z1 + z2 + z3) * 0.25
         let minZ = min(min(z0, z1), min(z2, z3))
         let maxZ = max(max(z0, z1), max(z2, z3))
-        guard (maxZ - minZ) <= avgZ * 0.16 else { continue }
+        guard (maxZ - minZ) <= avgZ * 0.16 else {
+          liveCoverageCounters.depthJump += 1
+          continue
+        }
 
         let pTL = grid.worldPoints[tl]
         let pTR = grid.worldPoints[tr]
@@ -367,18 +413,23 @@ final class RoomReconstructor {
               simd_distance(pTR, pBR) <= maxEdge,
               simd_distance(pBR, pBL) <= maxEdge,
               simd_distance(pBL, pTL) <= maxEdge else {
+          liveCoverageCounters.longEdge += 1
           continue
         }
 
         let nSum = grid.worldNormals[tl] + grid.worldNormals[tr] + grid.worldNormals[bl] + grid.worldNormals[br]
         let nLen = simd_length(nSum)
-        guard nLen > 1e-4 else { continue }
+        guard nLen > 1e-4 else {
+          liveCoverageCounters.grazing += 1
+          continue
+        }
         let n = nSum / nLen
 
         let center = (pTL + pTR + pBL + pBR) * 0.25
         let toCamRaw = grid.cameraPos - center
         let toCamLen = simd_length(toCamRaw)
         guard toCamLen > 1e-4, abs(simd_dot(n, toCamRaw / toCamLen)) >= 0.16 else {
+          liveCoverageCounters.grazing += 1
           continue
         }
 
@@ -398,7 +449,24 @@ final class RoomReconstructor {
           gz: Int32(floor(center.z / cellSize)),
           nBin: nBin
         )
-        guard liveCoveredCells.insert(cell).inserted else { continue }
+        guard reveal else {
+          if liveCoveredCells.contains(cell) {
+            liveCoverageCounters.alreadyCovered += 1
+          } else {
+            liveCoverageCounters.notCaptured += 1
+          }
+          continue
+        }
+        guard liveCoveredCells.insert(cell).inserted else {
+          if cellsClaimedByThisGrid.contains(cell) {
+            liveCoverageCounters.sameCellClaimed += 1
+          } else {
+            liveCoverageCounters.alreadyCovered += 1
+          }
+          continue
+        }
+        cellsClaimedByThisGrid.insert(cell)
+        liveCoverageCounters.revealed += 1
 
         // Expand mask quad slightly around center so adjacent frames seal tightly without thin blue cracks
         let maskBase = Int32(patchMaskVerts.count)

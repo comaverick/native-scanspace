@@ -14,6 +14,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { area, distance, material, normalizeRoom, placementValid } from '@/features/scanspace/core/domain';
 import { buildRoomFromScannedCorners, computeCeilingHeightFromPitch, computeFloorDistanceFromPitch, detectIPhoneScanCapabilities, normalizeAngleDelta, projectCornerXZ } from '@/features/scanspace/core/iphoneMath';
 import { uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
+import { SCAN_DEBUG_RECORDING } from '@/features/scanspace/core/scanDebug';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 
@@ -216,7 +217,8 @@ export default function IPhoneScannerScreen() {
           captureAudit:
             payload.captureAudit && typeof payload.captureAudit === 'object' && !Array.isArray(payload.captureAudit)
               ? payload.captureAudit
-              : null
+              : null,
+          debugRecording: SCAN_DEBUG_RECORDING ? payload.debugRecording : null
         }
       });
       if (Platform.OS !== 'web') {
@@ -655,7 +657,7 @@ export default function IPhoneScannerScreen() {
   const activeKeyframes = nativeTelemetry?.keyframeCount || 0;
   const targetValid = engineMode === 'simulator' || (engineMode === 'native-arkit' ? Boolean(nativeTelemetry?.floorLocked) : phase === 'corners' ? floorReading.valid : ceilingReading.valid);
   return <View style={styles.cameraScreen}>
-      {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => {
+      {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} {...(SCAN_DEBUG_RECORDING ? { debugRecording: true } : null)} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => {
         setIsBuildingMesh(false);
         setError(e.nativeEvent.message);
       }} /> : engineMode === 'simulator' ? <View style={styles.simBackdrop}>

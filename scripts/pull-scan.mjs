@@ -159,6 +159,85 @@ async function downloadStorageObject(objectPath) {
   return new Uint8Array(buf);
 }
 
+/** Downloads an object that not every scan has. Returns false when it is missing. */
+async function downloadOptional(scanId, fileName, outDir) {
+  try {
+    const bytes = await downloadStorageObject(`${scanId}/${fileName}`);
+    await fs.writeFile(path.join(outDir, fileName), bytes);
+    console.log(`Downloaded ${fileName} (${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB)`);
+    return true;
+  } catch (err) {
+    console.log(`No ${fileName}: ${String(err.message).slice(0, 120)}`);
+    return false;
+  }
+}
+
+// Why a preview cell stayed blue, and why a photo or depth frame was not saved.
+const BLUE_REASONS = {
+  sameCell: 'close-up gaps (cell already claimed)',
+  noCapture: 'no frame saved',
+  range: 'too close or too far',
+  jump: 'depth jump',
+  edge: 'edge too long',
+  grazing: 'grazing angle',
+  cap: 'triangle limit reached'
+};
+const CAPTURE_REASONS = {
+  poseSeen: 'view already captured',
+  kfSpeed: 'photo: moving too fast',
+  kfDup: 'photo: duplicate view',
+  kfDense: 'photo: slots full',
+  kfCalFail: 'photo: depth calibration failed',
+  doSpeed: 'depth: moving too fast',
+  doDup: 'depth: duplicate view',
+  doCalFail: 'depth: calibration failed'
+};
+
+/** Text summary of `captureAudit.coverageTimeline`, or '' for scans made before audit version 2. */
+export function summarizeCoverageTimeline(audit) {
+  const schema = audit?.coverageTimelineSchema;
+  const timeline = audit?.coverageTimeline;
+  if (!Array.isArray(schema) || !Array.isArray(timeline) || timeline.length === 0) return '';
+  const rows = timeline.map(values => Object.fromEntries(schema.map((name, i) => [name, Number(values[i]) || 0])));
+  const total = key => rows.reduce((sum, row) => sum + row[key], 0);
+  const ranked = reasons => Object.entries(reasons)
+    .map(([key, label]) => ({ label, count: total(key) }))
+    .filter(item => item.count > 0)
+    .sort((a, b) => b.count - a.count);
+  const blueCount = row => Object.keys(BLUE_REASONS).reduce((sum, key) => sum + row[key], 0);
+
+  const gridCells = total('gridCells');
+  const last = rows[rows.length - 1];
+  const lines = [
+    `Coverage timeline: ${rows.length} rows to ${last.tSec}s, ${last.tris}/${audit.liveTriangleCap} live triangles, ${last.kfs} photos, ${last.depthOnly} depth frames`
+  ];
+  if (gridCells > 0) {
+    lines.push('Why cells stayed blue:');
+    for (const { label, count } of ranked(BLUE_REASONS)) {
+      lines.push(`  ${((count / gridCells) * 100).toFixed(1).padStart(5)}%  ${label}`);
+    }
+  }
+  const captureReasons = ranked(CAPTURE_REASONS);
+  if (captureReasons.length) {
+    lines.push('Why frames were not saved:');
+    for (const { label, count } of captureReasons) lines.push(`  ${String(count).padStart(5)}x  ${label}`);
+  }
+  const worst = rows
+    .filter(row => row.gridCells > 0)
+    .map(row => ({ row, pct: (blueCount(row) / row.gridCells) * 100 }))
+    .sort((a, b) => b.pct - a.pct)
+    .slice(0, 5);
+  if (worst.length) {
+    lines.push('Seconds with the most blue in view:');
+    for (const { row, pct } of worst) {
+      const top = Object.keys(BLUE_REASONS).reduce((best, key) => (row[key] > row[best] ? key : best));
+      const error = row.calLast >= 0 ? `${(row.calLast * 100).toFixed(1)}%` : 'none';
+      lines.push(`  ${row.tSec.toFixed(1).padStart(6)}s  ${pct.toFixed(0).padStart(3)}% blue, mostly ${BLUE_REASONS[top]}, depth error ${error}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--list')) {
@@ -199,6 +278,12 @@ async function main() {
     }
   }
 
+  await downloadOptional(row.id, 'mesh_da3.bin', outDir);
+  const recording = row.metadata?.debugRecording;
+  if (await downloadOptional(row.id, 'debug_screen.mp4', outDir) && recording) {
+    console.log(`debug_screen.mp4 starts at ${recording.startT}s on the captureAudit clock`);
+  }
+
   const parsed = parseSCR1Bundle(rawBytes);
   await fs.writeFile(path.join(outDir, 'header.json'), JSON.stringify(parsed.header, null, 2));
 
@@ -217,6 +302,9 @@ async function main() {
     metadata: row.metadata
   };
   await fs.writeFile(path.join(outDir, 'room-preview.json'), JSON.stringify(previewMeta, null, 2));
+
+  const coverageSummary = summarizeCoverageTimeline(row.metadata?.scanMetadata?.captureAudit);
+  if (coverageSummary) console.log(coverageSummary);
 
   console.log(`Extracted ${parsed.keyframes.length} keyframes to ${outDir}`);
   console.log(`Preview locally with: node scripts/preview-scan.mjs ${row.id}`);

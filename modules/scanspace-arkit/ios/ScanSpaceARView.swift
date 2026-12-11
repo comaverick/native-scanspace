@@ -8,12 +8,38 @@ import simd
 import RoomPlan
 #endif
 
+/// Events and preview-grid counts collected since the previous `coverageTimeline` row.
+private struct CoverageSecond {
+  var kfSpeedBlocked = 0
+  var kfDuplicate = 0
+  var kfRejectedDense = 0
+  var kfCalFailed = 0
+  var depthOnlySpeedBlocked = 0
+  var depthOnlyDuplicate = 0
+  var depthOnlyCalFailed = 0
+  var poseAlreadyCaptured = 0
+  var acceptedCalErrors: [Float] = []
+  var live = LiveCoverageCounters()
+}
+
 private final class CaptureAuditTracker {
+  private static let coverageTimelineSchema = [
+    "tSec", "tris", "liveCells", "kfs", "depthOnly",
+    "kfSpeed", "kfDup", "kfDense", "kfCalFail",
+    "doSpeed", "doDup", "doCalFail", "poseSeen",
+    "calMed", "calLast", "sector",
+    "gridCells", "revealed", "covered", "sameCell", "noCapture",
+    "range", "jump", "edge", "grazing", "cap"
+  ]
+  private static let maxCoverageRows = 300
+
   private let lock = NSLock()
   private var sessionStartTimestamp: TimeInterval = 0
   private var lastTrajectorySampleAt: TimeInterval = 0
   private var startPosXZ: SIMD2<Float>? = nil
   private var prevWalkPosXZ: SIMD2<Float>? = nil
+  private var lastWalkSampleAt: TimeInterval = 0
+  private var lastFrameAt: TimeInterval = 0
   private var walkDistanceM: Float = 0
   private var walkRadiusM: Float = 0
 
@@ -55,6 +81,18 @@ private final class CaptureAuditTracker {
   private var pendingEventCode: Int = 0
   private var latestKfCount: Int = 0
 
+  private var coverageTimeline: [[Double]] = []
+  private var coverageSecond = CoverageSecond()
+  private var lastCoverageRowAt: TimeInterval = 0
+  private var latestDepthOnlyCount: Int = 0
+  private var latestLiveTriangles: Int = 0
+  private var latestLiveCells: Int = 0
+  private var latestCalError: Float = -1
+  private var latestGridSector: Int = -1
+  private var sectorGridCells = [Int](repeating: 0, count: 36)
+  private var sectorClearedCells = [Int](repeating: 0, count: 36)
+  private var sectorLastClearedPct = [Int](repeating: -1, count: 36)
+
   func reset() {
     lock.lock()
     defer { lock.unlock() }
@@ -62,6 +100,8 @@ private final class CaptureAuditTracker {
     lastTrajectorySampleAt = 0
     startPosXZ = nil
     prevWalkPosXZ = nil
+    lastWalkSampleAt = 0
+    lastFrameAt = 0
     walkDistanceM = 0
     walkRadiusM = 0
     totalARFrames = 0
@@ -97,6 +137,17 @@ private final class CaptureAuditTracker {
     trajectory.removeAll(keepingCapacity: true)
     pendingEventCode = 0
     latestKfCount = 0
+    coverageTimeline.removeAll(keepingCapacity: true)
+    coverageSecond = CoverageSecond()
+    lastCoverageRowAt = 0
+    latestDepthOnlyCount = 0
+    latestLiveTriangles = 0
+    latestLiveCells = 0
+    latestCalError = -1
+    latestGridSector = -1
+    sectorGridCells = [Int](repeating: 0, count: 36)
+    sectorClearedCells = [Int](repeating: 0, count: 36)
+    sectorLastClearedPct = [Int](repeating: -1, count: 36)
   }
 
   private static func sectorIndex(for camFwd: SIMD3<Float>) -> Int {
@@ -142,6 +193,76 @@ private final class CaptureAuditTracker {
     return walkRadiusM
   }
 
+  /// Seconds on the `trajectory` / `coverageTimeline` clock, or nil before the first frame.
+  func secondsSinceStart(at timestamp: TimeInterval) -> Double? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard sessionStartTimestamp > 0 else { return nil }
+    return Self.round2(timestamp - sessionStartTimestamp)
+  }
+
+  func recordLiveCoverage(
+    _ counters: LiveCoverageCounters,
+    camFwd: SIMD3<Float>,
+    liveTriangles: Int,
+    liveCells: Int,
+    depthOnlyCount: Int
+  ) {
+    lock.lock()
+    defer { lock.unlock() }
+    latestLiveTriangles = liveTriangles
+    latestLiveCells = liveCells
+    latestDepthOnlyCount = depthOnlyCount
+    guard counters.cells > 0 else { return }
+
+    coverageSecond.live.cells += counters.cells
+    coverageSecond.live.revealed += counters.revealed
+    coverageSecond.live.alreadyCovered += counters.alreadyCovered
+    coverageSecond.live.sameCellClaimed += counters.sameCellClaimed
+    coverageSecond.live.notCaptured += counters.notCaptured
+    coverageSecond.live.depthRange += counters.depthRange
+    coverageSecond.live.depthJump += counters.depthJump
+    coverageSecond.live.longEdge += counters.longEdge
+    coverageSecond.live.grazing += counters.grazing
+    coverageSecond.live.triangleCap += counters.triangleCap
+
+    let sec = Self.sectorIndex(for: camFwd)
+    let cleared = counters.revealed + counters.alreadyCovered
+    latestGridSector = sec
+    sectorGridCells[sec] += counters.cells
+    sectorClearedCells[sec] += cleared
+    sectorLastClearedPct[sec] = (cleared * 100) / counters.cells
+  }
+
+  /// Caller must hold `lock`.
+  private func appendCoverageRow(at timestamp: TimeInterval) {
+    lastCoverageRowAt = timestamp
+    let s = coverageSecond
+    coverageSecond = CoverageSecond()
+    guard coverageTimeline.count < Self.maxCoverageRows else { return }
+    let sortedErrors = s.acceptedCalErrors.sorted()
+    let medianError = sortedErrors.isEmpty ? -1.0 : Self.round3(Double(sortedErrors[sortedErrors.count / 2]))
+
+    var row: [Double] = [Self.round2(max(0.0, timestamp - sessionStartTimestamp))]
+    let gauges: [Int] = [latestLiveTriangles, latestLiveCells, latestKfCount, latestDepthOnlyCount]
+    let rejects: [Int] = [
+      s.kfSpeedBlocked, s.kfDuplicate, s.kfRejectedDense, s.kfCalFailed,
+      s.depthOnlySpeedBlocked, s.depthOnlyDuplicate, s.depthOnlyCalFailed, s.poseAlreadyCaptured
+    ]
+    let live: [Int] = [
+      latestGridSector,
+      s.live.cells, s.live.revealed, s.live.alreadyCovered, s.live.sameCellClaimed, s.live.notCaptured,
+      s.live.depthRange, s.live.depthJump, s.live.longEdge, s.live.grazing, s.live.triangleCap
+    ]
+    row.append(contentsOf: gauges.map { Double($0) })
+    row.append(contentsOf: rejects.map { Double($0) })
+    row.append(medianError)
+    row.append(Self.round3(Double(latestCalError)))
+    row.append(contentsOf: live.map { Double($0) })
+    coverageTimeline.append(row)
+    latestGridSector = -1
+  }
+
   func recordFrame(
     timestamp: TimeInterval,
     camPos: SIMD3<Float>,
@@ -155,7 +276,9 @@ private final class CaptureAuditTracker {
 
     if sessionStartTimestamp == 0 {
       sessionStartTimestamp = timestamp
+      lastCoverageRowAt = timestamp
     }
+    lastFrameAt = timestamp
     totalARFrames += 1
     switch trackingStr {
     case "normal":
@@ -173,14 +296,22 @@ private final class CaptureAuditTracker {
         if rDist > walkRadiusM && rDist < 30.0 {
           walkRadiusM = rDist
         }
-        let step = simd_distance(posXZ, pPos)
-        if step >= 0.02 && step < 1.5 {
-          walkDistanceM += step
+        // Sampled at 2 Hz: single-frame steps are only millimetres. Movement under 5 cm stays pending
+        // (hand shake), and a jump of 1.5 m or more is a tracking relocalization, not walking.
+        if timestamp - lastWalkSampleAt >= 0.5 {
+          lastWalkSampleAt = timestamp
+          let step = simd_distance(posXZ, pPos)
+          if step >= 0.05 {
+            if step < 1.5 {
+              walkDistanceM += step
+            }
+            prevWalkPosXZ = posXZ
+          }
         }
-        prevWalkPosXZ = posXZ
       } else {
         startPosXZ = posXZ
         prevWalkPosXZ = posXZ
+        lastWalkSampleAt = timestamp
       }
 
       if let ls = linSpeed, let ar = angSpeedRad, ls.isFinite, ar.isFinite {
@@ -219,6 +350,10 @@ private final class CaptureAuditTracker {
       ])
       pendingEventCode = 0
     }
+
+    if timestamp - lastCoverageRowAt >= 1.0 {
+      appendCoverageRow(at: timestamp)
+    }
   }
 
   func recordDepthGate(notReady: Bool, busy: Bool) {
@@ -231,16 +366,25 @@ private final class CaptureAuditTracker {
   func recordDepthDispatch(
     kfWantedNow: Bool,
     isSteadyForKf: Bool,
+    depthWantedNow: Bool,
+    isSteadyForDepth: Bool,
     captureKf: Bool,
     captureDepthOnly: Bool
   ) {
     lock.lock()
     defer { lock.unlock() }
     depthDispatchAttempts += 1
+    if !captureKf && depthWantedNow && !isSteadyForDepth {
+      coverageSecond.depthOnlySpeedBlocked += 1
+    }
+    if !kfWantedNow && !depthWantedNow {
+      coverageSecond.poseAlreadyCaptured += 1
+    }
     if kfWantedNow {
       kfWantedCount += 1
       if !isSteadyForKf {
         kfBlockedBySpeed += 1
+        coverageSecond.kfSpeedBlocked += 1
         if pendingEventCode == 0 {
           pendingEventCode = 2
         }
@@ -255,10 +399,12 @@ private final class CaptureAuditTracker {
     defer { lock.unlock() }
     if captureKf {
       kfCalFailed += 1
+      coverageSecond.kfCalFailed += 1
       if pendingEventCode == 0 { pendingEventCode = 4 }
     }
     if captureDepthOnly {
       depthOnlyCalFailed += 1
+      coverageSecond.depthOnlyCalFailed += 1
     }
   }
 
@@ -273,6 +419,15 @@ private final class CaptureAuditTracker {
 
     if calError.isFinite && calErrors.count < 400 {
       calErrors.append(calError)
+    }
+    if calError.isFinite {
+      latestCalError = calError
+      let saved: Set<String> = ["added", "upgraded", "replaced"]
+      let keptFrame = kfOutcome.map { saved.contains($0) } ?? false
+      let keptDepth = depthOnlyOutcome.map { saved.contains($0) } ?? false
+      if keptFrame || keptDepth {
+        coverageSecond.acceptedCalErrors.append(calError)
+      }
     }
 
     let sec = Self.sectorIndex(for: camFwd)
@@ -292,10 +447,13 @@ private final class CaptureAuditTracker {
         pendingEventCode = 1
       case "duplicate":
         kfDuplicate += 1
+        coverageSecond.kfDuplicate += 1
       case "rejected_dense":
         kfRejectedDense += 1
+        coverageSecond.kfRejectedDense += 1
       case "high_cal_error", "jpeg_encode_failed":
         kfHighCalError += 1
+        coverageSecond.kfCalFailed += 1
         if pendingEventCode == 0 { pendingEventCode = 4 }
       default:
         break
@@ -309,8 +467,10 @@ private final class CaptureAuditTracker {
         if pendingEventCode == 0 { pendingEventCode = 3 }
       case "duplicate", "rejected_dense":
         depthOnlyDuplicate += 1
+        coverageSecond.depthOnlyDuplicate += 1
       case "high_cal_error":
         depthOnlyHighCalError += 1
+        coverageSecond.depthOnlyCalFailed += 1
       default:
         break
       }
@@ -326,9 +486,12 @@ private final class CaptureAuditTracker {
     lock.lock()
     defer { lock.unlock() }
 
-    let durationSec = sessionStartTimestamp > 0 && lastTrajectorySampleAt >= sessionStartTimestamp
-      ? Self.round2(lastTrajectorySampleAt - sessionStartTimestamp)
+    let durationSec = sessionStartTimestamp > 0 && lastFrameAt >= sessionStartTimestamp
+      ? Self.round2(lastFrameAt - sessionStartTimestamp)
       : 0.0
+    if sessionStartTimestamp > 0 && lastFrameAt > lastCoverageRowAt {
+      appendCoverageRow(at: lastFrameAt)
+    }
     let avgLin = speedSamples > 0 ? Self.round2(Double(sumLinSpeed / Float(speedSamples))) : 0.0
     let avgAng = speedSamples > 0 ? Self.round2(Double(sumAngSpeedDeg / Float(speedSamples))) : 0.0
 
@@ -350,7 +513,7 @@ private final class CaptureAuditTracker {
     }
 
     return [
-      "version": 1,
+      "version": 2,
       "durationSec": durationSec,
       "walkDistanceM": Self.round2(Double(walkDistanceM)),
       "walkRadiusM": Self.round2(Double(walkRadiusM)),
@@ -403,6 +566,14 @@ private final class CaptureAuditTracker {
         "keyframes": yawPitchKeyframes,
         "blindVisitedSectors": blindVisitedSectors
       ],
+      "liveSectors": [
+        "gridCells": sectorGridCells,
+        "clearedCells": sectorClearedCells,
+        "lastClearedPct": sectorLastClearedPct
+      ],
+      "liveTriangleCap": RoomReconstructor.maxLiveTriangles,
+      "coverageTimelineSchema": Self.coverageTimelineSchema,
+      "coverageTimeline": coverageTimeline,
       "trajectorySchema": ["tSec", "x", "y", "z", "yawDeg", "pitchDeg", "linMps", "angDps", "track", "kfs", "evt"],
       "trajectory": trajectory
     ]
@@ -451,6 +622,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var latestFrameTimestamp: TimeInterval = 0
   private var recentTooFastUntil: TimeInterval = 0
   private var lastLiveResetToken: Int = -1
+  private var isDebugRecordingEnabled = false
+  private var debugRecorder: DebugScreenRecorder?
   private lazy var liveMaskMaterial: SCNMaterial = {
     let mat = SCNMaterial()
     mat.diffuse.contents = UIColor.white
@@ -531,6 +704,27 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
+  /// Test builds only; JS never sets this unless EXPO_PUBLIC_SCAN_DEBUG_RECORDING=1 at build time.
+  func setDebugRecording(_ enabled: Bool) {
+    isDebugRecordingEnabled = enabled
+    if enabled {
+      startDebugRecorderIfNeeded()
+    } else {
+      stopDebugRecorder()
+    }
+  }
+
+  private func startDebugRecorderIfNeeded() {
+    guard isDebugRecordingEnabled, debugRecorder == nil,
+          activeMode == "arkit-autoscan", let sceneView = arSceneView else { return }
+    debugRecorder = DebugScreenRecorder(sceneView: sceneView)
+  }
+
+  private func stopDebugRecorder() {
+    debugRecorder?.cancel()
+    debugRecorder = nil
+  }
+
   func setPhase(_ phase: String) {
     currentPhase = phase
     if activeMode == "arkit-measure" {
@@ -601,6 +795,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
   private func stopAllSessions() {
     _ = bumpSessionGeneration()
+    stopDebugRecorder()
     arSceneView?.session.pause()
     arSceneView?.removeFromSuperview()
     arSceneView = nil
@@ -854,6 +1049,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     previewNode.renderingOrder = 20
     sceneView.scene.rootNode.addChildNode(previewNode)
     roomPreviewNode = previewNode
+    startDebugRecorderIfNeeded()
 
     let config = ARWorldTrackingConfiguration()
     config.planeDetection = [.horizontal, .vertical]
@@ -1225,6 +1421,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         linSpeed: linSpeedSample,
         angSpeedRad: angSpeedRadSample
       )
+      debugRecorder?.captureIfNeeded(at: now)
 
       let currentGen = currentSessionGeneration()
 
@@ -1238,6 +1435,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let planesSnapshot = cachedPlanesForDepth
           let anchorsSnapshot = cachedAnchorsForDepth
           let kfWantedNow = wantKeyframeForDepth
+          let depthWantedNow = wantDepthFrameForDepth
           let captureKf = wantKeyframeForDepth && isSteadyForKeyframe
           if captureKf {
             wantKeyframeForDepth = false
@@ -1253,6 +1451,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           captureAudit.recordDepthDispatch(
             kfWantedNow: kfWantedNow,
             isSteadyForKf: isSteadyForKeyframe,
+            depthWantedNow: depthWantedNow,
+            isSteadyForDepth: isSteadyForDepth,
             captureKf: captureKf,
             captureDepthOnly: captureDepthOnly
           )
@@ -1281,6 +1481,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                     camFwd: camFwd,
                     kfOutcome: outcomes.kfOutcome,
                     depthOnlyOutcome: outcomes.depthOnlyOutcome
+                  )
+                  self.captureAudit.recordLiveCoverage(
+                    self.reconstructor.drainLiveCoverageCounters(),
+                    camFwd: camFwd,
+                    liveTriangles: self.reconstructor.liveTriangleCount,
+                    liveCells: self.reconstructor.liveCoveredCellCount,
+                    depthOnlyCount: self.reconstructor.depthOnlyFrameCount
                   )
                   self.anchorLock.lock()
                   if self.sessionGeneration == currentGen {
@@ -1636,6 +1843,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     if activeMode == "arkit-autoscan" {
       guard !isFinishingScan else { return }
       isFinishingScan = true
+      debugRecorder?.setPaused(true)
       let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
       let currentGen = currentSessionGeneration()
       let usedNeuralDepth = depthEstimator.hasProducedDepth
@@ -1704,11 +1912,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           }
 
           guard snap.polygon.count >= 3 && snap.areaSqm >= 1.0 else {
+            self.debugRecorder?.setPaused(false)
             self.onError(["message": "Sweep a bit more of your floor and at least 1 wall (min 1 m²), then tap Finish & Build 3D Room."])
             return
           }
 
           guard valid else {
+            self.debugRecorder?.setPaused(false)
             self.onError(["message": "Room outline too small or incomplete. Sweep a bit wider across the room before finishing."])
             return
           }
@@ -1739,7 +1949,29 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           if let scanMeshManifest = scanMeshManifest {
             payload["scanMesh"] = scanMeshManifest
           }
-          self.onRoomCaptured(payload)
+
+          // Test builds only: add the debug video. Without a recorder the scan is delivered right away.
+          guard let recorder = self.debugRecorder else {
+            self.onRoomCaptured(payload)
+            return
+          }
+          self.debugRecorder = nil
+          guard let meshUri = scanMeshManifest?["meshUri"] as? String, let meshURL = URL(string: meshUri) else {
+            recorder.cancel()
+            self.onRoomCaptured(payload)
+            return
+          }
+          let basePayload = payload
+          recorder.finish(into: meshURL.deletingLastPathComponent()) { [weak self] recording in
+            guard let self = self, self.currentSessionGeneration() == currentGen else { return }
+            var finalPayload = basePayload
+            if var info = recording, let startTimestamp = info["startTimestamp"] as? TimeInterval {
+              info["startTimestamp"] = nil
+              info["startT"] = self.captureAudit.secondsSinceStart(at: startTimestamp) ?? 0.0
+              finalPayload["debugRecording"] = info
+            }
+            self.onRoomCaptured(finalPayload)
+          }
         }
       }
       return

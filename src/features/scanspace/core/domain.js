@@ -30,6 +30,17 @@ function sanitizeLocalUri(value) {
   return /^(file:\/\/\/[^\r\n]+|\/(?!\/)[^\r\n]*)$/.test(trimmed) ? trimmed : '';
 }
 
+function sanitizeDebugRecording(raw) {
+  const uri = sanitizeLocalUri(raw?.uri);
+  if (!uri) return null;
+  return {
+    uri,
+    bytes: Math.max(0, Math.round(Number(raw.bytes) || 0)),
+    durationSec: Math.max(0, Number(raw.durationSec) || 0),
+    startT: Math.max(0, Number(raw.startT) || 0)
+  };
+}
+
 function sanitizeScanMesh(raw) {
   if (!raw || typeof raw !== 'object' || (raw.version !== 1 && raw.version !== 2)) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
@@ -332,6 +343,7 @@ export function normalizeRoom(input) {
     throw new Error('Object IDs must be unique.');
   }
   const sm = input.scanMetadata || {};
+  const debugRecording = sanitizeDebugRecording(sm.debugRecording);
   const validModes = ['iphone-ar', 'lidar', 'depth', 'assisted', 'manual', 'sample'];
   const capturedMesh = Array.isArray(input.capturedMesh)
     ? input.capturedMesh.slice(0, 1500).filter(entry =>
@@ -380,7 +392,8 @@ export function normalizeRoom(input) {
       captureAudit:
         sm.captureAudit && typeof sm.captureAudit === 'object' && !Array.isArray(sm.captureAudit)
           ? sm.captureAudit
-          : null
+          : null,
+      ...(debugRecording ? { debugRecording } : {})
     }
   };
 }

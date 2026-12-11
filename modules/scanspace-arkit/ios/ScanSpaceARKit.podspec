@@ -11,7 +11,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks       = 'ARKit', 'SceneKit', 'UIKit', 'CoreML', 'CoreImage', 'Accelerate'
+  s.frameworks       = 'ARKit', 'SceneKit', 'UIKit', 'CoreML', 'CoreImage', 'Accelerate', 'AVFoundation', 'CoreMedia', 'CoreVideo'
   s.weak_frameworks  = 'RoomPlan'
 
   s.pod_target_xcconfig = {

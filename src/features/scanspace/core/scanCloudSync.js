@@ -2,6 +2,7 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import { randomUuid } from '@/lib/crypto';
 import { surfaceAreas } from './domain';
+import { SCAN_DEBUG_RECORDING } from './scanDebug';
 
 export const SUPABASE_URL =
   process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://mvyikzmpppigubpthipn.supabase.co';
@@ -312,6 +313,18 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
   }
 }
 
+/** Test builds only. Runs beside DA3 and never changes the sync state, so a failure cannot affect the scan. */
+async function uploadDebugRecording(recording, objectPath) {
+  try {
+    const bytes = await new File(recording.uri).bytes();
+    if (bytes.byteLength > 0 && bytes.byteLength <= MAX_UPLOAD_BYTES) {
+      await uploadStorageBinary(objectPath, bytes);
+    }
+  } catch (err) {
+    console.warn('Debug recording upload skipped:', err instanceof Error ? err.message : err);
+  }
+}
+
 /**
  * Automatically uploads a completed ARKit raw scan capture bundle (`raw_scan.scraw`)
  * and compiled `mesh.bin` + metadata to Supabase so scans can be re-reconstructed
@@ -369,6 +382,9 @@ export async function uploadRawScanCapture(room, options = {}) {
       floorArea = 0;
     }
 
+    const debugRecording = SCAN_DEBUG_RECORDING ? room.scanMetadata?.debugRecording : null;
+    const debugRecordingPath = `${scanId}/debug_screen.mp4`;
+
     const payload = {
       id: scanId,
       room_name: String(room.name || 'ARKit Scanned Room').slice(0, 100),
@@ -383,7 +399,15 @@ export async function uploadRawScanCapture(room, options = {}) {
       metadata: {
         floorPolygon: Array.isArray(room.floorPolygon) ? room.floorPolygon : [],
         scanMetadata: room.scanMetadata || {},
-        scanMesh: buildCompactManifest(room)
+        scanMesh: buildCompactManifest(room),
+        ...(debugRecording ? {
+          debugRecording: {
+            path: debugRecordingPath,
+            bytes: debugRecording.bytes,
+            durationSec: debugRecording.durationSec,
+            startT: debugRecording.startT
+          }
+        } : {})
       }
     };
 
@@ -409,6 +433,10 @@ export async function uploadRawScanCapture(room, options = {}) {
       bundleBytes: rawBytes.byteLength,
       error: ''
     });
+
+    if (debugRecording) {
+      void uploadDebugRecording(debugRecording, debugRecordingPath);
+    }
 
     if (DA3_CLOUD_URL) {
       await enhanceScanWithCloudDA3({

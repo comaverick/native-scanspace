@@ -3470,7 +3470,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   absorbSmallTexturePatches(110);
 
   // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
-  const kfMaxSafeGain = new Float64Array(kCount).fill(1.22);
+  const kfMaxSafeGain = new Float64Array(kCount).fill(1.38);
   for (let k = 0; k < kCount; k++) {
     const rgb = alignedInputs[k].kf.rgbGrid;
     const lumas = [];
@@ -3480,7 +3480,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     if (lumas.length >= 20) {
       lumas.sort((a, b) => a - b);
       const p95 = lumas[Math.floor(lumas.length * 0.95)];
-      kfMaxSafeGain[k] = clamp(0.88 / Math.max(0.15, p95), 1.0, 1.22);
+      kfMaxSafeGain[k] = clamp(0.98 / Math.max(0.15, p95), 1.0, 1.38);
     }
   }
 

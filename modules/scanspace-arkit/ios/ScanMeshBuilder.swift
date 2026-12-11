@@ -2644,7 +2644,7 @@ final class ScanMeshBuilder {
     absorbSmallTexturePatches(110)
 
     // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance
-    var kfMaxSafeGain = [Float](repeating: 1.22, count: kCount)
+    var kfMaxSafeGain = [Float](repeating: 1.38, count: kCount)
     for k in 0..<kCount {
       let rgb = alignedInputs[k].kf.rgbGrid
       var lumas: [Float] = []
@@ -2657,7 +2657,7 @@ final class ScanMeshBuilder {
       if lumas.count >= 20 {
         lumas.sort()
         let p95 = lumas[(lumas.count * 95) / 100]
-        kfMaxSafeGain[k] = max(Float(1.0), min(Float(1.22), Float(0.88) / max(Float(0.15), p95)))
+        kfMaxSafeGain[k] = max(Float(1.0), min(Float(1.38), Float(0.98) / max(Float(0.15), p95)))
       }
     }
 

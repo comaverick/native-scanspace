@@ -81,6 +81,8 @@ final class ScanMeshBuilder {
   private var cachedMinDepthPairScore: Float = Float.greatestFiniteMagnitude
   private var cachedMinDepthPairI: Int = -1
   private var cachedMinDepthPairJ: Int = -1
+  /// Set by `refineOutline`, used and cleared by the `buildAndSaveScanMesh` call that follows it.
+  private var pendingAlignment: (keyframes: [AlignedKeyframeInput], depthOnly: [AlignedKeyframeInput])?
 
   var keyframeCount: Int {
     keyframes.count
@@ -93,6 +95,7 @@ final class ScanMeshBuilder {
   func reset() {
     keyframes.removeAll()
     depthOnlyFrames.removeAll()
+    pendingAlignment = nil
     cachedMinDepthPairScore = Float.greatestFiniteMagnitude
     cachedMinDepthPairI = -1
     cachedMinDepthPairJ = -1
@@ -920,12 +923,8 @@ final class ScanMeshBuilder {
   private static func alignAllKeyframes(
     keyframes: [CapturedDepthKeyframe],
     filtered: [(points: [SIMD3<Float>], depths: [Float], validMask: [Bool])],
-    walls: [WallSegment2D],
-    floorY: Float,
-    maxWallY: Float
+    floorY: Float
   ) -> [AlignedKeyframeInput] {
-    _ = walls
-    _ = maxWallY
     let kCount = keyframes.count
     let rawPoints = filtered.map(\.points)
     let rawDepths = filtered.map(\.depths)
@@ -1695,6 +1694,195 @@ final class ScanMeshBuilder {
     return out
   }
 
+  private func alignFrames(
+    floorY: Float
+  ) -> (keyframes: [AlignedKeyframeInput], depthOnly: [AlignedKeyframeInput]) {
+    let alignedKeyframes = Self.alignAllKeyframes(
+      keyframes: keyframes,
+      filtered: keyframes.map { Self.filterKeyframeGrid($0) },
+      floorY: floorY
+    )
+    let alignedDepthOnly = Self.alignDepthOnlyFrames(
+      depthFrames: depthOnlyFrames,
+      anchorInputs: alignedKeyframes,
+      floorY: floorY
+    )
+    return (alignedKeyframes, alignedDepthOnly)
+  }
+
+  private struct OutlineSide {
+    let origin: SIMD2<Float>
+    let dir: SIMD2<Float>
+    let len: Float
+    let inward: SIMD2<Float>
+    /// Wall area seen at each inward offset: number of 15 cm wall cells, smoothed over neighbouring offsets.
+    let support: [Float]
+  }
+
+  /// Moves the outline onto the walls of the aligned depth. The outline is found in the live depth, and aligning
+  /// the frames with each other moves walls by 10-20 cm, which left real walls outside it. All sides turn together
+  /// by at most 4 degrees, so right angles stay; then each side moves to its own wall.
+  func refineOutline(_ polygon: [SIMD2<Float>], floorY: Float, ceilingHeight: Double) -> [SIMD2<Float>] {
+    guard !keyframes.isEmpty, polygon.count >= 3 else { return polygon }
+    let aligned = alignFrames(floorY: floorY)
+    pendingAlignment = aligned
+
+    let searchOut: Float = -0.50
+    let binM: Float = 0.02
+    let binCount = 45
+    let cellM: Float = 0.15
+
+    // 1. Wall points above most furniture
+    let minY = floorY + 0.80
+    let maxY = floorY + Float(ceilingHeight) - 0.15
+    guard maxY > minY else { return polygon }
+    let yCells = Int((maxY - minY) / cellM) + 1
+    var wallPoints: [(pos: SIMD2<Float>, normal: SIMD2<Float>, yCell: Int)] = []
+    for input in aligned.keyframes + aligned.depthOnly {
+      let normals = input.kf.worldNormals
+      let count = min(min(input.points.count, normals.count), min(input.depths.count, input.validMask.count))
+      for i in 0..<count where input.validMask[i] && input.depths[i] <= 4.0 {
+        let p = input.points[i]
+        let n = normals[i]
+        guard abs(n.y) < 0.35, p.y > minY, p.y < maxY else { continue }
+        let flat = SIMD2<Float>(n.x, n.z)
+        let flatLen = simd_length(flat)
+        guard flatLen > 1e-4 else { continue }
+        wallPoints.append((
+          pos: SIMD2<Float>(p.x, p.z),
+          normal: flat / flatLen,
+          yCell: min(yCells - 1, Int((p.y - minY) / cellM))
+        ))
+      }
+    }
+    guard wallPoints.count >= 2000 else { return polygon }
+
+    // 2. How much wall each side sees at every offset, for one rotation of the whole outline
+    let cornerCount = polygon.count
+    let center = polygon.reduce(SIMD2<Float>(0, 0)) { $0 + $1 } / Float(cornerCount)
+    let isCounterClockwise = Self.signedArea2D(polygon) >= 0
+
+    func sides(rotatedBy angle: Float) -> [OutlineSide] {
+      let c = cos(angle)
+      let s = sin(angle)
+      let corners = polygon.map { corner -> SIMD2<Float> in
+        let d = corner - center
+        return center + SIMD2<Float>(c * d.x - s * d.y, s * d.x + c * d.y)
+      }
+      var result: [OutlineSide] = []
+      for i in 0..<cornerCount {
+        let a = corners[i]
+        let edge = corners[(i + 1) % cornerCount] - a
+        let len = max(1e-4, simd_length(edge))
+        let dir = edge / len
+        let inward = isCounterClockwise ? SIMD2<Float>(-dir.y, dir.x) : SIMD2<Float>(dir.y, -dir.x)
+
+        let tCells = Int((len + 0.20) / cellM) + 1
+        var hits = [UInt8](repeating: 0, count: binCount * tCells * yCells)
+        var cellsPerBin = [Float](repeating: 0, count: binCount)
+        for wp in wallPoints where simd_dot(wp.normal, inward) > 0.90 {
+          let rel = wp.pos - a
+          let offset = simd_dot(rel, inward) - searchOut
+          let t = simd_dot(rel, dir) + 0.10
+          guard offset >= 0, t >= 0, t < len + 0.20 else { continue }
+          let bin = Int(offset / binM)
+          guard bin < binCount else { continue }
+          let slot = (bin * tCells + min(tCells - 1, Int(t / cellM))) * yCells + wp.yCell
+          // A cell counts once, when it gets its second point
+          if hits[slot] < 2 {
+            hits[slot] += 1
+            if hits[slot] == 2 { cellsPerBin[bin] += 1 }
+          }
+        }
+
+        var support = [Float](repeating: 0, count: binCount)
+        let kernel: [Float] = [0.25, 0.5, 1.0, 0.5, 0.25]
+        for b in 0..<binCount {
+          for k in 0..<kernel.count {
+            let src = b + k - 2
+            if src >= 0 && src < binCount { support[b] += cellsPerBin[src] * kernel[k] }
+          }
+        }
+        result.append(OutlineSide(origin: a, dir: dir, len: len, inward: inward, support: support))
+      }
+      return result
+    }
+
+    // 3. Best rotation: the one where the walls look thinnest, so their cells pile up in few bins
+    var best: [OutlineSide] = []
+    var bestScore = -Float.greatestFiniteMagnitude
+    for step in -8...8 {
+      let degrees = Float(step) * 0.5
+      let candidate = sides(rotatedBy: degrees * .pi / 180.0)
+      var score = -abs(degrees) * 0.01
+      for side in candidate {
+        score += sqrt(side.support.reduce(Float(0)) { $0 + $1 * $1 })
+      }
+      if score > bestScore {
+        bestScore = score
+        best = candidate
+      }
+    }
+
+    // 4. Move each side to its outermost clear wall
+    let cameras = keyframes.map { SIMD2<Float>($0.cameraPos.x, $0.cameraPos.z) }
+    var offsets = [Float](repeating: 0, count: best.count)
+    for (i, side) in best.enumerated() {
+      let top = side.support.max() ?? 0
+      guard top >= 25.0 * min(1.0, side.len / 2.0) else { continue }
+      let peak = (1..<(binCount - 1)).first { b in
+        side.support[b] >= top * 0.5
+          && side.support[b] >= side.support[b - 1]
+          && side.support[b] >= side.support[b + 1]
+      }
+      guard let peak = peak else { continue }
+      // Median within 12 cm of the peak: steadier than the peak itself
+      let lo = max(0, peak - 6)
+      let hi = min(binCount - 1, peak + 6)
+      let half = side.support[lo...hi].reduce(Float(0), +) * 0.5
+      var sum: Float = 0
+      var medianBin = peak
+      for b in lo...hi {
+        sum += side.support[b]
+        if sum >= half {
+          medianBin = b
+          break
+        }
+      }
+      var offset = searchOut + (Float(medianBin) + 0.5) * binM
+      if offset > 0 {
+        // Never pull a side in past the place the person stood
+        let nearestCamera = cameras.map { simd_dot($0 - side.origin, side.inward) }.min() ?? 0
+        offset = min(offset, max(0, nearestCamera - 0.10))
+      }
+      offsets[i] = offset
+    }
+
+    // 5. New corners where neighbouring sides meet
+    var refined: [SIMD2<Float>] = []
+    for i in 0..<best.count {
+      let prevIdx = (i + best.count - 1) % best.count
+      let prev = best[prevIdx]
+      let next = best[i]
+      let p = prev.origin + prev.inward * offsets[prevIdx]
+      let q = next.origin + next.inward * offsets[i]
+      let det = prev.dir.x * next.dir.y - prev.dir.y * next.dir.x
+      if abs(det) > 0.25 {
+        let d = q - p
+        let t = (d.x * next.dir.y - d.y * next.dir.x) / det
+        refined.append(p + prev.dir * t)
+      } else {
+        refined.append(q)
+      }
+    }
+
+    let oldArea = abs(Self.signedArea2D(polygon))
+    let newArea = abs(Self.signedArea2D(refined))
+    let maxMove = zip(polygon, refined).map { simd_distance($0, $1) }.max() ?? 0
+    guard newArea > oldArea * 0.75, newArea < oldArea * 1.40, maxMove < 1.0 else { return polygon }
+    return refined
+  }
+
   func buildAndSaveScanMesh(
     polygon: [SIMD2<Float>],
     floorY: Float,
@@ -1722,22 +1910,11 @@ final class ScanMeshBuilder {
     }
     guard !walls.isEmpty else { return nil }
 
-    let maxWallY = floorY + Float(ceilingHeight) + 0.15
-
     // Step 0: Filter depth grids (bilateral + silhouette erosion) & 2-pass affine alignment
-    let filteredGrids = keyframes.map { Self.filterKeyframeGrid($0) }
-    let alignedInputs = Self.alignAllKeyframes(
-      keyframes: keyframes,
-      filtered: filteredGrids,
-      walls: walls,
-      floorY: floorY,
-      maxWallY: maxWallY
-    )
-    let alignedDepthOnly = Self.alignDepthOnlyFrames(
-      depthFrames: depthOnlyFrames,
-      anchorInputs: alignedInputs,
-      floorY: floorY
-    )
+    let aligned = pendingAlignment ?? alignFrames(floorY: floorY)
+    pendingAlignment = nil
+    let alignedInputs = aligned.keyframes
+    let alignedDepthOnly = aligned.depthOnly
     let tsdfInputs = alignedInputs + alignedDepthOnly
 
     // Step 1: Primary — Unified Volumetric TSDF Fusion + Surface Nets (true 3D geometry)

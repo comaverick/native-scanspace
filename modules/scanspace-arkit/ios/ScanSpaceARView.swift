@@ -1954,7 +1954,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           return
         }
 
-        let snap = self.reconstructor.reconstruct(cameraTransform: camTransform)
+        let snap = self.reconstructor.refineOutline(self.reconstructor.reconstruct(cameraTransform: camTransform))
         let minX = snap.polygon.map(\.x).min() ?? 0
         let minZ = snap.polygon.map(\.y).min() ?? 0
 

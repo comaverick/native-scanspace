@@ -110,9 +110,9 @@ struct PreviewSurfel {
 }
 
 struct ReconstructedRoomSnapshot {
-  let polygon: [SIMD2<Float>]
+  var polygon: [SIMD2<Float>]
   let wallsInferred: [Bool]
-  let areaSqm: Double
+  var areaSqm: Double
   let roomWidth: Double
   let roomLength: Double
   let floorY: Float
@@ -128,7 +128,7 @@ struct ReconstructedRoomSnapshot {
   let liveTriangleCount: Int
   let sampledWallColor: String
   let sampledFloorColor: String
-  let placedSurfaces: [[String: Any]]
+  var placedSurfaces: [[String: Any]]
   let cameraPosXZ: SIMD2<Float>
   let cameraDirXZ: SIMD2<Float>
 }
@@ -616,6 +616,19 @@ final class RoomReconstructor {
 
   func shouldCaptureDepthFrame(cameraTransform: simd_float4x4) -> Bool {
     return scanMeshBuilder.shouldCaptureDepthFrame(cameraTransform: cameraTransform)
+  }
+
+  /// For the finished scan only: moves the outline onto the walls of the aligned depth. Too slow for live updates.
+  func refineOutline(_ snapshot: ReconstructedRoomSnapshot) -> ReconstructedRoomSnapshot {
+    var refined = snapshot
+    refined.polygon = scanMeshBuilder.refineOutline(
+      snapshot.polygon,
+      floorY: snapshot.floorY,
+      ceilingHeight: snapshot.ceilingHeight
+    )
+    refined.areaSqm = Self.polygonArea(refined.polygon)
+    refined.placedSurfaces = extractPlacedSurfaces(floorY: snapshot.floorY, polygon: refined.polygon)
+    return refined
   }
 
   func exportTexturedScanMesh(

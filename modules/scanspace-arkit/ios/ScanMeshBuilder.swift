@@ -29,6 +29,63 @@ struct CapturedDepthKeyframe {
   let fitWidth: Float
   let padX: Float
   let medianRelError: Float
+
+  /// Share of the picture with visible edges: brightness steps between neighbouring blocks of 4 x 4 grid points.
+  /// Plain wall and ceiling views score under 0.12.
+  func detailScore() -> Float {
+    let block = 4
+    let cols = gridCols / block
+    let rows = gridRows / block
+    guard cols >= 2, rows >= 2, rgbGrid.count == gridCols * gridRows else { return 1.0 }
+    var luma = [Float](repeating: 0, count: cols * rows)
+    let weights = SIMD3<Float>(0.299, 0.587, 0.114) / Float(block * block)
+    for gy in 0..<(rows * block) {
+      for gx in 0..<(cols * block) {
+        luma[(gy / block) * cols + gx / block] += simd_dot(rgbGrid[gy * gridCols + gx], weights)
+      }
+    }
+    var edges = 0
+    for r in 0..<(rows - 1) {
+      for c in 0..<(cols - 1) {
+        let here = luma[r * cols + c]
+        let step = max(abs(luma[r * cols + c + 1] - here), abs(luma[(r + 1) * cols + c] - here))
+        if step > 0.08 { edges += 1 }
+      }
+    }
+    return Float(edges) / Float((cols - 1) * (rows - 1))
+  }
+
+  /// The depth of this view without its photo, at the half-size grid that depth-only frames use.
+  func asDepthOnlyFrame() -> CapturedDepthKeyframe {
+    let cols = gridCols / 2
+    let rows = gridRows / 2
+    let picks = (0..<(cols * rows)).map { ($0 / cols) * 2 * gridCols + ($0 % cols) * 2 }
+    return CapturedDepthKeyframe(
+      jpegData: Data(),
+      texWidth: 0,
+      texHeight: 0,
+      uvIsUnpadded: true,
+      cropX0: 0,
+      gridCols: cols,
+      gridRows: rows,
+      worldPoints: picks.map { worldPoints[$0] },
+      worldNormals: picks.map { worldNormals[$0] },
+      depths: picks.map { depths[$0] },
+      rgbGrid: picks.map { rgbGrid[$0] },
+      uvGrid: [],
+      cameraPos: cameraPos,
+      cameraFwd: cameraFwd,
+      cameraTransform: cameraTransform,
+      invCameraTransform: invCameraTransform,
+      intrinsics: intrinsics,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
+      orientation: orientation,
+      fitWidth: fitWidth,
+      padX: padX,
+      medianRelError: medianRelError
+    )
+  }
 }
 
 private struct OverlapVoxelKey: Hashable {
@@ -76,12 +133,22 @@ final class ScanMeshBuilder {
   private static let eyeLevelSlots = 28
   private static let eyeLevelMaxSin: Float = sin(Float(20.0 * .pi / 180.0))
 
+  // Photos of plain wall or ceiling hold little to see. A few are kept, far apart, so those surfaces still get a photo.
+  private static let blankDetailScore: Float = 0.12
+  private static let maxBlankKeyframes = 4
+  private static let blankMinSpacingM: Float = 0.90
+  private static let blankMinAngleCos: Float = cos(Float(35.0 * .pi / 180.0))
+  // Around a view skipped as blank, no new photo is tried. Tighter than the photo spacing: furniture may be just beside it.
+  private static let skippedBlankSpacingM: Float = 0.30
+  private static let skippedBlankAngleCos: Float = cos(Float(12.0 * .pi / 180.0))
+  private var skippedBlankViews: [(pos: SIMD3<Float>, fwd: SIMD3<Float>)] = []
+
   private var depthOnlyFrames: [CapturedDepthKeyframe] = []
   private let maxDepthOnlyFrames = 140
   private var cachedMinDepthPairScore: Float = Float.greatestFiniteMagnitude
   private var cachedMinDepthPairI: Int = -1
   private var cachedMinDepthPairJ: Int = -1
-  /// Set by `refineOutline`, used and cleared by the `buildAndSaveScanMesh` call that follows it.
+  /// Set by `refineOutline`, also used by `refineCeilingHeight`, and cleared by the `buildAndSaveScanMesh` call that follows it.
   private var pendingAlignment: (keyframes: [AlignedKeyframeInput], depthOnly: [AlignedKeyframeInput])?
 
   var keyframeCount: Int {
@@ -94,6 +161,7 @@ final class ScanMeshBuilder {
 
   func reset() {
     keyframes.removeAll()
+    skippedBlankViews.removeAll()
     depthOnlyFrames.removeAll()
     pendingAlignment = nil
     cachedMinDepthPairScore = Float.greatestFiniteMagnitude
@@ -182,6 +250,12 @@ final class ScanMeshBuilder {
     let fLen = simd_length(rawFwd)
     let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
 
+    for view in skippedBlankViews
+    where simd_distance(camPos, view.pos) < Self.skippedBlankSpacingM
+      && simd_dot(camFwd, view.fwd) > Self.skippedBlankAngleCos {
+      return false
+    }
+
     var minNewScore = Float.greatestFiniteMagnitude
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
@@ -203,15 +277,30 @@ final class ScanMeshBuilder {
     return pair.fillsReserve || minNewScore > pair.score * 1.35
   }
 
+  private static func isBlank(_ kf: CapturedDepthKeyframe) -> Bool {
+    return kf.detailScore() < blankDetailScore
+  }
+
+  private func hasRoomForBlank(_ kf: CapturedDepthKeyframe) -> Bool {
+    guard keyframes.count < maxKeyframes else { return false }
+    let blanks = keyframes.filter { Self.isBlank($0) }
+    return blanks.count < Self.maxBlankKeyframes && !blanks.contains {
+      simd_distance(kf.cameraPos, $0.cameraPos) < Self.blankMinSpacingM
+        && simd_dot(kf.cameraFwd, $0.cameraFwd) > Self.blankMinAngleCos
+    }
+  }
+
+  /// Returns "blank" when the photo was skipped for showing only plain wall or ceiling. Its depth is kept.
   @discardableResult
   func addKeyframe(_ kf: CapturedDepthKeyframe) -> String {
+    let isBlank = Self.isBlank(kf)
     var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<keyframes.count {
       let ex = keyframes[i]
       let dist = simd_distance(kf.cameraPos, ex.cameraPos)
       let dot = simd_dot(kf.cameraFwd, ex.cameraFwd)
       if dist < Self.keyframeMinSpacingM && dot > Self.keyframeMinAngleCos {
-        if kf.medianRelError < ex.medianRelError * 0.85 {
+        if kf.medianRelError < ex.medianRelError * 0.85 && (!isBlank || Self.isBlank(ex)) {
           keyframes[i] = kf
           return "upgraded"
         }
@@ -221,6 +310,12 @@ final class ScanMeshBuilder {
       if pairScore < minNewScore {
         minNewScore = pairScore
       }
+    }
+
+    if isBlank && !hasRoomForBlank(kf) {
+      skippedBlankViews.append((pos: kf.cameraPos, fwd: kf.cameraFwd))
+      addDepthFrame(kf.asDepthOnlyFrame())
+      return "blank"
     }
 
     if keyframes.count < maxKeyframes {
@@ -1881,6 +1976,64 @@ final class ScanMeshBuilder {
     let maxMove = zip(polygon, refined).map { simd_distance($0, $1) }.max() ?? 0
     guard newArea > oldArea * 0.75, newArea < oldArea * 1.40, maxMove < 1.0 else { return polygon }
     return refined
+  }
+
+  /// The ceiling height in the aligned depth: the height with the most downward-facing surface, within 40 cm of the
+  /// live value. Aligning the frames moves the ceiling by 5-10 cm. Call after `refineOutline`.
+  func refineCeilingHeight(_ ceilingHeight: Double, floorY: Float) -> Double {
+    guard let aligned = pendingAlignment else { return ceilingHeight }
+    let live = Float(ceilingHeight)
+    let binM: Float = 0.02
+    let binCount = 40
+    let cellM: Float = 0.15
+    let lowest = live - 0.40
+
+    var hits: [SIMD3<Int32>: Int] = [:]
+    var cellsPerBin = [Float](repeating: 0, count: binCount)
+    for input in aligned.keyframes + aligned.depthOnly {
+      let normals = input.kf.worldNormals
+      let count = min(min(input.points.count, normals.count), min(input.depths.count, input.validMask.count))
+      let aboveCamera = input.kf.cameraPos.y + 0.25
+      for i in 0..<count where input.validMask[i] && input.depths[i] <= 4.0 && normals[i].y < -0.85 {
+        let p = input.points[i]
+        let height = p.y - floorY
+        guard height > max(1.95, lowest), height < 5.5, p.y > aboveCamera else { continue }
+        let bin = Int((height - lowest) / binM)
+        guard bin < binCount else { continue }
+        let key = SIMD3<Int32>(Int32(floor(p.x / cellM)), Int32(bin), Int32(floor(p.z / cellM)))
+        // A cell counts once, when it gets its second point
+        let seen = hits[key, default: 0]
+        guard seen < 2 else { continue }
+        hits[key] = seen + 1
+        if seen == 1 { cellsPerBin[bin] += 1 }
+      }
+    }
+
+    var support = [Float](repeating: 0, count: binCount)
+    let kernel: [Float] = [0.25, 0.5, 1.0, 0.5, 0.25]
+    for b in 0..<binCount {
+      for k in 0..<kernel.count {
+        let src = b + k - 2
+        if src >= 0 && src < binCount { support[b] += cellsPerBin[src] * kernel[k] }
+      }
+    }
+    // About 1 square metre of ceiling at one height
+    guard let top = support.max(), top >= 45, let peak = support.firstIndex(of: top) else { return ceilingHeight }
+
+    let lo = max(0, peak - 6)
+    let hi = min(binCount - 1, peak + 6)
+    let half = support[lo...hi].reduce(Float(0), +) * 0.5
+    var sum: Float = 0
+    var medianBin = peak
+    for b in lo...hi {
+      sum += support[b]
+      if sum >= half {
+        medianBin = b
+        break
+      }
+    }
+    let refined = lowest + (Float(medianBin) + 0.5) * binM
+    return max(2.0, min(5.5, Double(round(refined * 100) / 100)))
   }
 
   func buildAndSaveScanMesh(

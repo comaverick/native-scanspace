@@ -91,6 +91,7 @@ private final class CaptureAuditTracker {
   private var kfDuplicate: Int = 0
   private var kfReplaced: Int = 0
   private var kfRejectedDense: Int = 0
+  private var kfBlank: Int = 0
 
   private var depthOnlyDispatched: Int = 0
   private var depthOnlyCalFailed: Int = 0
@@ -155,6 +156,7 @@ private final class CaptureAuditTracker {
     kfDuplicate = 0
     kfReplaced = 0
     kfRejectedDense = 0
+    kfBlank = 0
     depthOnlyDispatched = 0
     depthOnlyCalFailed = 0
     depthOnlyHighCalError = 0
@@ -527,6 +529,10 @@ private final class CaptureAuditTracker {
       case "rejected_dense":
         kfRejectedDense += 1
         coverageSecond.kfRejectedDense += 1
+      case "blank":
+        kfBlank += 1
+        // Its depth went to the depth-only frames
+        if pendingEventCode == 0 { pendingEventCode = 3 }
       case "high_cal_error", "jpeg_encode_failed":
         kfHighCalError += 1
         coverageSecond.kfCalFailed += 1
@@ -620,6 +626,7 @@ private final class CaptureAuditTracker {
         "kfDuplicate": kfDuplicate,
         "kfReplaced": kfReplaced,
         "kfRejectedDense": kfRejectedDense,
+        "kfBlank": kfBlank,
         "depthOnlyDispatched": depthOnlyDispatched,
         "depthOnlyCalFailed": depthOnlyCalFailed,
         "depthOnlyHighCalError": depthOnlyHighCalError,

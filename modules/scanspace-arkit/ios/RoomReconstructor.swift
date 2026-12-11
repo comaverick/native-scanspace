@@ -117,7 +117,7 @@ struct ReconstructedRoomSnapshot {
   let roomLength: Double
   let floorY: Float
   let floorLocked: Bool
-  let ceilingHeight: Double
+  var ceilingHeight: Double
   let scannedWallCount: Int
   let inferredWallCount: Int
   let coverage: Int
@@ -618,7 +618,7 @@ final class RoomReconstructor {
     return scanMeshBuilder.shouldCaptureDepthFrame(cameraTransform: cameraTransform)
   }
 
-  /// For the finished scan only: moves the outline onto the walls of the aligned depth. Too slow for live updates.
+  /// For the finished scan only: fits the outline and the ceiling height to the aligned depth. Too slow for live updates.
   func refineOutline(_ snapshot: ReconstructedRoomSnapshot) -> ReconstructedRoomSnapshot {
     var refined = snapshot
     refined.polygon = scanMeshBuilder.refineOutline(
@@ -626,6 +626,7 @@ final class RoomReconstructor {
       floorY: snapshot.floorY,
       ceilingHeight: snapshot.ceilingHeight
     )
+    refined.ceilingHeight = scanMeshBuilder.refineCeilingHeight(snapshot.ceilingHeight, floorY: snapshot.floorY)
     refined.areaSqm = Self.polygonArea(refined.polygon)
     refined.placedSurfaces = extractPlacedSurfaces(floorY: snapshot.floorY, polygon: refined.polygon)
     return refined

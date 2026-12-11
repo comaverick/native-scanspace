@@ -52,6 +52,18 @@ public class ScanSpaceARKitModule: Module {
       #endif
     }
 
+    Function("startWarmTracking") {
+      DispatchQueue.main.async {
+        WarmTrackingSession.shared.start()
+      }
+    }
+
+    Function("stopWarmTracking") {
+      DispatchQueue.main.async {
+        WarmTrackingSession.shared.stop()
+      }
+    }
+
     View(ScanSpaceARView.self) {
       Events("onTelemetry", "onRoomCaptured", "onError")
 

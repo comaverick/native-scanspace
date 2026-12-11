@@ -313,6 +313,61 @@ final class TSDFSurfaceReconstructor {
     return out
   }
 
+  /// Depth points above the ceiling, at spots where at least two frames saw the ceiling itself, are depth errors: photos
+  /// of a plain ceiling give poor depth. Points over spots without a seen ceiling stay, in case the room is higher there.
+  static func dropPointsAboveCeiling(_ inputs: [AlignedKeyframeInput], ceilingY: Float) -> [AlignedKeyframeInput] {
+    let cell: Float = 0.30
+    func spot(_ p: SIMD3<Float>) -> SIMD2<Int32> {
+      return SIMD2<Int32>(Int32(floor(p.x / cell)), Int32(floor(p.z / cell)))
+    }
+
+    var firstFrame: [SIMD2<Int32>: Int] = [:]
+    var confirmed = Set<SIMD2<Int32>>()
+    for (k, input) in inputs.enumerated() {
+      let normals = input.kf.worldNormals
+      let count = min(input.validMask.count, min(input.points.count, normals.count))
+      for i in 0..<count where input.validMask[i] && normals[i].y <= -0.7 {
+        let p = input.points[i]
+        guard abs(p.y - ceilingY) < 0.12 else { continue }
+        let key = spot(p)
+        if let seenBy = firstFrame[key] {
+          if seenBy != k { confirmed.insert(key) }
+        } else {
+          firstFrame[key] = k
+        }
+      }
+    }
+    guard !confirmed.isEmpty else { return inputs }
+
+    var covered = Set<SIMD2<Int32>>()
+    for key in confirmed {
+      for dx in Int32(-1)...1 {
+        for dz in Int32(-1)...1 {
+          covered.insert(SIMD2<Int32>(key.x + dx, key.y + dz))
+        }
+      }
+    }
+
+    return inputs.map { input in
+      var validMask = input.validMask
+      var dropped = false
+      let count = min(validMask.count, input.points.count)
+      for i in 0..<count where validMask[i] && input.points[i].y > ceilingY + 0.20 {
+        guard covered.contains(spot(input.points[i])) else { continue }
+        validMask[i] = false
+        dropped = true
+      }
+      guard dropped else { return input }
+      return AlignedKeyframeInput(
+        kf: input.kf,
+        depths: input.depths,
+        points: input.points,
+        validMask: validMask,
+        weightScale: input.weightScale
+      )
+    }
+  }
+
   static func reconstruct(
     inputs: [AlignedKeyframeInput],
     polygon: [SIMD2<Float>],

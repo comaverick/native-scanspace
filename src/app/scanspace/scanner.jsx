@@ -1,13 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { DeviceMotion } from 'expo-sensors';
 import * as Haptics from 'expo-haptics';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Polygon, Text as SvgText } from 'react-native-svg';
-import { getNativeARCapabilities, getNativeScanSpaceARView } from '@/modules/scanspace-arkit';
+import { getNativeARCapabilities, getNativeScanSpaceARView, startWarmTracking, stopWarmTracking } from '@/modules/scanspace-arkit';
 import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -75,6 +75,21 @@ export default function IPhoneScannerScreen() {
       active = false;
     };
   }, []);
+
+  // Find the phone's position while the guide is open, so the scan does not start with that wait.
+  // When the live scan starts, the native view takes the running camera over, so it must not be stopped here.
+  const isStartingLiveScanRef = useRef(false);
+  const warmsUpTracking = phase === 'guide' && canUseNativeAR && !nativeCaps.roomPlanSupported && Boolean(permission?.granted);
+  useFocusEffect(useCallback(() => {
+    if (!warmsUpTracking) return;
+    isStartingLiveScanRef.current = false;
+    // After leaving a scan, its own camera session has to stop first
+    const timer = setTimeout(startWarmTracking, 600);
+    return () => {
+      clearTimeout(timer);
+      if (!isStartingLiveScanRef.current) stopWarmTracking();
+    };
+  }, [warmsUpTracking]));
 
   // Fallback CoreMotion sensor listener (only active in Expo Go camera-motion mode)
   useEffect(() => {
@@ -144,6 +159,7 @@ export default function IPhoneScannerScreen() {
       }
     }
     if (mode === 'native-arkit' && canUseNativeAR) {
+      isStartingLiveScanRef.current = arPreference === 'arkit-autoscan';
       setNativeScanChoice(arPreference);
       setEngineMode('native-arkit');
       setPhase('corners');
@@ -590,6 +606,12 @@ export default function IPhoneScannerScreen() {
                 {error}
               </Text>
             </View>}
+
+          {warmsUpTracking && <Text style={[styles.guideStepDesc, {
+          color: colors.muted
+        }]}>
+              The camera is already on to find the phone&apos;s position. Nothing is saved yet. Take a small step to the side before you start.
+            </Text>}
 
           {canUseNativeAR ? <>
               {nativeCaps.roomPlanSupported ? (

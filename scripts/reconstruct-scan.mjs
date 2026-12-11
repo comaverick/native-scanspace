@@ -1262,6 +1262,52 @@ function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTrian
   return out;
 }
 
+/**
+ * Depth points above the ceiling, at spots where at least two frames saw the ceiling itself, are depth errors: photos of
+ * a plain ceiling give poor depth. Points over spots without a seen ceiling stay, in case part of the room is higher.
+ */
+export function dropPointsAboveCeiling(inputs, floorY, ceilingHeight) {
+  const CELL = 0.30;
+  const ceilingY = floorY + ceilingHeight;
+  const keyAt = (x, z) => `${Math.floor(x / CELL)},${Math.floor(z / CELL)}`;
+
+  const firstFrame = new Map();
+  const confirmed = new Set();
+  inputs.forEach((input, k) => {
+    const { points, validMask } = input;
+    const normals = input.kf.worldNormals;
+    for (let i = 0; i < validMask.length; i++) {
+      if (!validMask[i] || normals[i * 3 + 1] > -0.7) continue;
+      if (Math.abs(points[i * 3 + 1] - ceilingY) >= 0.12) continue;
+      const key = keyAt(points[i * 3], points[i * 3 + 2]);
+      const seenBy = firstFrame.get(key);
+      if (seenBy === undefined) firstFrame.set(key, k);
+      else if (seenBy !== k) confirmed.add(key);
+    }
+  });
+  if (!confirmed.size) return inputs;
+
+  const covered = new Set();
+  for (const key of confirmed) {
+    const [cx, cz] = key.split(',').map(Number);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) covered.add(`${cx + dx},${cz + dz}`);
+    }
+  }
+
+  return inputs.map(input => {
+    const { points } = input;
+    let validMask = null;
+    for (let i = 0; i < input.validMask.length; i++) {
+      if (!input.validMask[i] || points[i * 3 + 1] <= ceilingY + 0.20) continue;
+      if (!covered.has(keyAt(points[i * 3], points[i * 3 + 2]))) continue;
+      validMask ??= input.validMask.slice();
+      validMask[i] = 0;
+    }
+    return validMask ? { ...input, validMask } : input;
+  });
+}
+
 export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   if (!inputs.length || polygon.length < 3) return null;
   let minPolyX = Number.MAX_VALUE, maxPolyX = -Number.MAX_VALUE;
@@ -4049,7 +4095,12 @@ async function main() {
   const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);
   const alignedDepthOnly = alignDepthOnlyFrames(depthOnlyFrames, alignedInputs, floorY);
   const tsdfInputs = alignedDepthOnly.length ? alignedInputs.concat(alignedDepthOnly) : alignedInputs;
-  const fusedMesh = reconstructTSDF(tsdfInputs, polygon, floorY, ceilingHeight);
+  const fusedMesh = reconstructTSDF(
+    dropPointsAboveCeiling(tsdfInputs, floorY, ceilingHeight),
+    polygon,
+    floorY,
+    ceilingHeight
+  );
   if (!fusedMesh) throw new Error('TSDF reconstruction returned null');
 
   const out = buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ);

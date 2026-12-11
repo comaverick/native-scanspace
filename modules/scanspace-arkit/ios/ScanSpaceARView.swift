@@ -756,6 +756,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var isDebugRecordingEnabled = false
   private var debugRecorder: DebugScreenRecorder?
   private let cameraLock = CameraExposureLock()
+  private var warmStart: [String: Any] = ["used": false]
   private var seenMaskNode: SCNNode?
   private var lightVeilNode: SCNNode?
   /// Counts as see-through, so it is drawn in the same pass as the veils and `renderingOrder` decides between them.
@@ -909,6 +910,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private func startSession() {
     let mode = resolveEffectiveMode()
     activeMode = mode
+    if mode != "arkit-autoscan" {
+      WarmTrackingSession.shared.stop()
+    }
 
     if mode == "unsupported" {
       onError(["message": "ARKit world tracking is not available on this device or simulator."])
@@ -1156,7 +1160,18 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       self?.reconstructor.reset()
     }
 
-    let sceneView = ARSCNView(frame: bounds)
+    let warm = WarmTrackingSession.shared.take()
+    if let warm = warm {
+      warmStart = [
+        "used": true,
+        "seconds": (warm.seconds * 100).rounded() / 100,
+        "wasTracking": warm.isTracking
+      ]
+    } else {
+      warmStart = ["used": false]
+    }
+    let sceneView = warm?.view ?? ARSCNView(frame: bounds)
+    sceneView.frame = bounds
     sceneView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     sceneView.delegate = self
     sceneView.session.delegate = self
@@ -1206,7 +1221,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
       config.frameSemantics.insert(.sceneDepth)
     }
-    sceneView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    // Without options a warm session keeps the position it already found
+    sceneView.session.run(config, options: warm == nil ? [.resetTracking, .removeExistingAnchors] : [])
     cameraLock.start()
 
     let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
@@ -1655,7 +1671,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let anchorsSnapshot = cachedAnchorsForDepth
           let kfWantedNow = wantKeyframeForDepth
           let depthWantedNow = wantDepthFrameForDepth
-          let captureKf = wantKeyframeForDepth && isSteadyForKeyframe
+          let captureKf = wantKeyframeForDepth && isSteadyForKeyframe && cameraLock.isReadyForPhotos
           if captureKf {
             wantKeyframeForDepth = false
             inFlightKeyframeCapture = true
@@ -2121,7 +2137,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           depthFramesProcessed: snap.depthFrames,
           liveTriangles: snap.liveTriangleCount
         )
-        let cameraDict: [String: Any] = ["camera": self.cameraLock.exportDictionary()]
+        let cameraDict: [String: Any] = [
+          "camera": self.cameraLock.exportDictionary(),
+          "warmStart": self.warmStart
+        ]
         let auditDict = captureDict.merging(cameraDict) { _, new in new }
 
         DispatchQueue.main.async { [weak self] in

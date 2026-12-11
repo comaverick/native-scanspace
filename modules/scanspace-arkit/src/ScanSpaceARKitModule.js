@@ -31,6 +31,15 @@ export function getNativeARCapabilities() {
     };
   }
 }
+/** Starts position tracking before the scan. Does nothing without camera permission, and stops by itself after 90 s. */
+export function startWarmTracking() {
+  nativeModule?.startWarmTracking?.();
+}
+
+export function stopWarmTracking() {
+  nativeModule?.stopWarmTracking?.();
+}
+
 let cachedNativeView = null;
 
 export function getNativeScanSpaceARView() {

@@ -129,19 +129,26 @@ final class ScanMeshBuilder {
   // Photos closer than this to an existing one, in both position and direction, count as the same view.
   private static let keyframeMinSpacingM: Float = 0.45
   private static let keyframeMinAngleCos: Float = cos(Float(18.0 * .pi / 180.0))
+  // While many slots are free, a view that mostly waits for a photo may be this close to an existing one.
+  private static let neededMinSpacingM: Float = 0.30
+  private static let neededMinAngleCos: Float = cos(Float(12.0 * .pi / 180.0))
+  private static let neededMinShare: Float = 0.60
+  private static let neededMaxKeyframes = 48
   // Photo slots kept for views within 20 degrees of level. Walls at eye height are what people look at.
   private static let eyeLevelSlots = 28
   private static let eyeLevelMaxSin: Float = sin(Float(20.0 * .pi / 180.0))
 
-  // Photos of plain wall or ceiling hold little to see. A few are kept, far apart, so those surfaces still get a photo.
+  // Photos of plain wall or ceiling hold little to see, but the cloud room has a hole where there is no photo at all.
+  // They may use free slots. Once the slots are full, all but a few make room for views with more to see.
   private static let blankDetailScore: Float = 0.12
-  private static let maxBlankKeyframes = 4
-  private static let blankMinSpacingM: Float = 0.90
-  private static let blankMinAngleCos: Float = cos(Float(35.0 * .pi / 180.0))
+  private static let keptBlankKeyframes = 4
   // Around a view skipped as blank, no new photo is tried. Tighter than the photo spacing: furniture may be just beside it.
   private static let skippedBlankSpacingM: Float = 0.30
   private static let skippedBlankAngleCos: Float = cos(Float(12.0 * .pi / 180.0))
   private var skippedBlankViews: [(pos: SIMD3<Float>, fwd: SIMD3<Float>)] = []
+
+  /// Where the latest view without a photo was taken, and how much of it waits for one.
+  private var photoNeed: (pos: SIMD3<Float>, share: Float)?
 
   private var depthOnlyFrames: [CapturedDepthKeyframe] = []
   private let maxDepthOnlyFrames = 140
@@ -166,6 +173,7 @@ final class ScanMeshBuilder {
   func reset() {
     keyframes.removeAll()
     skippedBlankViews.removeAll()
+    photoNeed = nil
     depthOnlyFrames.removeAll()
     pendingAlignment = nil
     cachedMinDepthPairScore = Float.greatestFiniteMagnitude
@@ -237,6 +245,31 @@ final class ScanMeshBuilder {
     return best
   }
 
+  func notePhotoNeed(share: Float, at cameraPos: SIMD3<Float>, isPhoto: Bool) {
+    photoNeed = isPhoto ? nil : (cameraPos, share)
+  }
+
+  /// The photo to replace first when every slot is taken: the spare photo of plain wall closest to any other photo.
+  private func spareBlankIndex() -> Int? {
+    let blanks = keyframes.indices.filter { Self.isBlank(keyframes[$0]) }
+    guard blanks.count > Self.keptBlankKeyframes else { return nil }
+    var best: (index: Int, score: Float)?
+    for i in blanks {
+      for j in keyframes.indices where j != i {
+        let score = Self.viewPairDistance(
+          posA: keyframes[i].cameraPos,
+          fwdA: keyframes[i].cameraFwd,
+          posB: keyframes[j].cameraPos,
+          fwdB: keyframes[j].cameraFwd
+        )
+        if score < (best?.score ?? Float.greatestFiniteMagnitude) {
+          best = (i, score)
+        }
+      }
+    }
+    return best?.index
+  }
+
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
     if keyframes.isEmpty {
       return true
@@ -260,12 +293,19 @@ final class ScanMeshBuilder {
       return false
     }
 
+    var mayTakeCloserView = false
+    if let need = photoNeed, keyframes.count < Self.neededMaxKeyframes {
+      mayTakeCloserView = need.share >= Self.neededMinShare && simd_distance(need.pos, camPos) < 0.20
+    }
+
     var minNewScore = Float.greatestFiniteMagnitude
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
       let dot = simd_dot(camFwd, kf.cameraFwd)
       if dist < Self.keyframeMinSpacingM && dot > Self.keyframeMinAngleCos {
-        return kf.medianRelError > 0.09
+        if kf.medianRelError > 0.09 { return true }
+        guard mayTakeCloserView,
+              dist >= Self.neededMinSpacingM || dot <= Self.neededMinAngleCos else { return false }
       }
       let pairScore = Self.viewPairDistance(posA: camPos, fwdA: camFwd, posB: kf.cameraPos, fwdB: kf.cameraFwd)
       if pairScore < minNewScore {
@@ -277,21 +317,13 @@ final class ScanMeshBuilder {
       return true
     }
 
+    if spareBlankIndex() != nil { return true }
     guard let pair = closestReplaceablePair(newFwd: camFwd) else { return false }
     return pair.fillsReserve || minNewScore > pair.score * 1.35
   }
 
   private static func isBlank(_ kf: CapturedDepthKeyframe) -> Bool {
     return kf.detailScore() < blankDetailScore
-  }
-
-  private func hasRoomForBlank(_ kf: CapturedDepthKeyframe) -> Bool {
-    guard keyframes.count < maxKeyframes else { return false }
-    let blanks = keyframes.filter { Self.isBlank($0) }
-    return blanks.count < Self.maxBlankKeyframes && !blanks.contains {
-      simd_distance(kf.cameraPos, $0.cameraPos) < Self.blankMinSpacingM
-        && simd_dot(kf.cameraFwd, $0.cameraFwd) > Self.blankMinAngleCos
-    }
   }
 
   /// Returns "blank" when the photo was skipped for showing only plain wall or ceiling. Its depth is kept.
@@ -308,7 +340,9 @@ final class ScanMeshBuilder {
           keyframes[i] = kf
           return "upgraded"
         }
-        return "duplicate"
+        // `shouldCaptureKeyframe` let this view through because much of it still had no photo
+        let isCloserView = dist >= Self.neededMinSpacingM || dot <= Self.neededMinAngleCos
+        guard isCloserView, keyframes.count < Self.neededMaxKeyframes else { return "duplicate" }
       }
       let pairScore = Self.viewPairDistance(posA: kf.cameraPos, fwdA: kf.cameraFwd, posB: ex.cameraPos, fwdB: ex.cameraFwd)
       if pairScore < minNewScore {
@@ -316,7 +350,7 @@ final class ScanMeshBuilder {
       }
     }
 
-    if isBlank && !hasRoomForBlank(kf) {
+    if isBlank && keyframes.count >= maxKeyframes {
       skippedBlankViews.append((pos: kf.cameraPos, fwd: kf.cameraFwd))
       addDepthFrame(kf.asDepthOnlyFrame())
       return "blank"
@@ -325,6 +359,12 @@ final class ScanMeshBuilder {
     if keyframes.count < maxKeyframes {
       keyframes.append(kf)
       return "added"
+    }
+
+    if let spare = spareBlankIndex() {
+      addDepthFrame(keyframes[spare].asDepthOnlyFrame())
+      keyframes[spare] = kf
+      return "replaced"
     }
 
     guard let pair = closestReplaceablePair(newFwd: kf.cameraFwd),
@@ -2106,7 +2146,10 @@ final class ScanMeshBuilder {
 
     // Step 1: Primary — Unified Volumetric TSDF Fusion + Surface Nets (true 3D geometry)
     if let fusedMesh = TSDFSurfaceReconstructor.reconstruct(
-      inputs: tsdfInputs,
+      inputs: TSDFSurfaceReconstructor.dropPointsAboveCeiling(
+        tsdfInputs,
+        ceilingY: floorY + Float(ceilingHeight)
+      ),
       polygon: polygon,
       floorY: floorY,
       ceilingHeight: ceilingHeight

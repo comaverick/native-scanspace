@@ -13,6 +13,8 @@ final class CameraExposureLock {
   private static let minAutoSeconds: TimeInterval = 1.5
   /// A little darker than the median, so lamps and windows burn out less.
   private static let highlightStops: Double = 0.25
+  /// Photos wait for the fixed exposure, but never longer than this.
+  private static let maxPhotoWaitSeconds: TimeInterval = 4.0
   private static let maxOffsetStops: Float = 2.0
   /// Corrections never move the exposure further than this from the first fixed value.
   private static let maxCorrectionStops: Double = 2.5
@@ -36,10 +38,14 @@ final class CameraExposureLock {
 
   // Guarded by `stateLock`
   private var latestStops: Double?
+  private var isSettled = false
   private var summary: [String: Any] = ["supported": false, "locked": false]
 
   func start() {
     lastUpdateAt = 0
+    stateLock.lock()
+    isSettled = false
+    stateLock.unlock()
     queue.async { [weak self] in
       guard let self = self else { return }
       self.device = nil
@@ -54,6 +60,7 @@ final class CameraExposureLock {
       let canLock = self.device?.isExposureModeSupported(.custom) ?? false
       self.stateLock.lock()
       self.latestStops = nil
+      self.isSettled = !canLock
       self.summary = ["supported": canLock, "locked": false, "moves": 0]
       self.stateLock.unlock()
       self.useAutomatic()
@@ -74,6 +81,13 @@ final class CameraExposureLock {
     queue.async { [weak self] in
       self?.step(at: timestamp, isTracking: isTracking)
     }
+  }
+
+  /// False for the first moments, while the camera still changes its exposure on its own.
+  var isReadyForPhotos: Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return isSettled
   }
 
   /// Light gathered per photo in stops, log2(seconds x ISO). Equal values mean equally exposed photos.
@@ -99,6 +113,7 @@ final class CameraExposureLock {
 
     let began = startedAt ?? timestamp
     startedAt = began
+    if timestamp - began >= Self.maxPhotoWaitSeconds { markSettled() }
 
     guard let held = lockedLight else {
       samples.append(light)
@@ -163,11 +178,18 @@ final class CameraExposureLock {
     if isMove {
       summary["moves"] = ((summary["moves"] as? Int) ?? 0) + 1
     } else {
+      isSettled = true
       summary["locked"] = true
       summary["lockedAtSec"] = (seconds * 100).rounded() / 100
     }
     summary["shutterSec"] = (duration * 100_000).rounded() / 100_000
     summary["iso"] = iso.rounded()
+    stateLock.unlock()
+  }
+
+  private func markSettled() {
+    stateLock.lock()
+    isSettled = true
     stateLock.unlock()
   }
 

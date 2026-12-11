@@ -325,7 +325,16 @@ final class RoomReconstructor {
     }
     if let grid = batch.previewGrid {
       let isCaptured = batch.keyframe != nil || batch.depthOnlyFrame != nil
+      let before = liveCoverageCounters
       appendLivePreviewGrid(grid, reveal: isCaptured, isPhoto: batch.keyframe != nil)
+      let cells = liveCoverageCounters.cells - before.cells
+      let waiting = liveCoverageCounters.needsPhoto - before.needsPhoto
+        + liveCoverageCounters.notCaptured - before.notCaptured
+      scanMeshBuilder.notePhotoNeed(
+        share: cells > 0 ? Float(waiting) / Float(cells) : 0,
+        at: grid.cameraPos,
+        isPhoto: batch.keyframe != nil
+      )
     }
     for s in batch.samples {
       let key = voxelKey(for: s.position)

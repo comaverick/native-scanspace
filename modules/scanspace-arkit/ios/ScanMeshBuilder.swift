@@ -69,6 +69,12 @@ struct ProjectedPoint {
 final class ScanMeshBuilder {
   private var keyframes: [CapturedDepthKeyframe] = []
   private let maxKeyframes = 64
+  // Photos closer than this to an existing one, in both position and direction, count as the same view.
+  private static let keyframeMinSpacingM: Float = 0.45
+  private static let keyframeMinAngleCos: Float = cos(Float(18.0 * .pi / 180.0))
+  // Photo slots kept for views within 20 degrees of level. Walls at eye height are what people look at.
+  private static let eyeLevelSlots = 28
+  private static let eyeLevelMaxSin: Float = sin(Float(20.0 * .pi / 180.0))
 
   private var depthOnlyFrames: [CapturedDepthKeyframe] = []
   private let maxDepthOnlyFrames = 140
@@ -125,6 +131,37 @@ final class ScanMeshBuilder {
     return dist + angle * 1.4
   }
 
+  private static func isEyeLevel(_ fwd: SIMD3<Float>) -> Bool {
+    return abs(fwd.y) < eyeLevelMaxSin
+  }
+
+  /// With every slot taken: the closest pair of photos, one of which a new view may replace. Eye-level photos are
+  /// left out while there are no more than `eyeLevelSlots` of them. `fillsReserve` means the new view is an
+  /// eye-level one that is still short of that number, so it goes in even if it is not a far-away view.
+  private func closestReplaceablePair(newFwd: SIMD3<Float>) -> (i: Int, j: Int, score: Float, fillsReserve: Bool)? {
+    let eyeLevelCount = keyframes.reduce(0) { $0 + (Self.isEyeLevel($1.cameraFwd) ? 1 : 0) }
+    let newIsEyeLevel = Self.isEyeLevel(newFwd)
+    let fillsReserve = newIsEyeLevel && eyeLevelCount < Self.eyeLevelSlots
+    let protectsEyeLevel = fillsReserve || (!newIsEyeLevel && eyeLevelCount <= Self.eyeLevelSlots)
+    let pool = keyframes.indices.filter { !(protectsEyeLevel && Self.isEyeLevel(keyframes[$0].cameraFwd)) }
+
+    var best: (i: Int, j: Int, score: Float, fillsReserve: Bool)?
+    for a in 0..<pool.count {
+      for b in (a + 1)..<pool.count {
+        let score = Self.viewPairDistance(
+          posA: keyframes[pool[a]].cameraPos,
+          fwdA: keyframes[pool[a]].cameraFwd,
+          posB: keyframes[pool[b]].cameraPos,
+          fwdB: keyframes[pool[b]].cameraFwd
+        )
+        if score < (best?.score ?? Float.greatestFiniteMagnitude) {
+          best = (pool[a], pool[b], score, fillsReserve)
+        }
+      }
+    }
+    return best
+  }
+
   func shouldCaptureKeyframe(cameraTransform: simd_float4x4) -> Bool {
     if keyframes.isEmpty {
       return true
@@ -141,13 +178,12 @@ final class ScanMeshBuilder {
     )
     let fLen = simd_length(rawFwd)
     let camFwd = fLen > 1e-4 ? (rawFwd / fLen) : SIMD3<Float>(0, 0, -1)
-    let cos13 = cos(Float(13.0 * .pi / 180.0))
 
     var minNewScore = Float.greatestFiniteMagnitude
     for kf in keyframes {
       let dist = simd_distance(camPos, kf.cameraPos)
       let dot = simd_dot(camFwd, kf.cameraFwd)
-      if dist < 0.35 && dot > cos13 {
+      if dist < Self.keyframeMinSpacingM && dot > Self.keyframeMinAngleCos {
         return kf.medianRelError > 0.09
       }
       let pairScore = Self.viewPairDistance(posA: camPos, fwdA: camFwd, posB: kf.cameraPos, fwdB: kf.cameraFwd)
@@ -160,32 +196,18 @@ final class ScanMeshBuilder {
       return true
     }
 
-    var minExistingPair = Float.greatestFiniteMagnitude
-    for i in 0..<keyframes.count {
-      for j in (i + 1)..<keyframes.count {
-        let pairScore = Self.viewPairDistance(
-          posA: keyframes[i].cameraPos,
-          fwdA: keyframes[i].cameraFwd,
-          posB: keyframes[j].cameraPos,
-          fwdB: keyframes[j].cameraFwd
-        )
-        if pairScore < minExistingPair {
-          minExistingPair = pairScore
-        }
-      }
-    }
-    return minNewScore > minExistingPair * 1.35
+    guard let pair = closestReplaceablePair(newFwd: camFwd) else { return false }
+    return pair.fillsReserve || minNewScore > pair.score * 1.35
   }
 
   @discardableResult
   func addKeyframe(_ kf: CapturedDepthKeyframe) -> String {
-    let cos13 = cos(Float(13.0 * .pi / 180.0))
     var minNewScore = Float.greatestFiniteMagnitude
     for i in 0..<keyframes.count {
       let ex = keyframes[i]
       let dist = simd_distance(kf.cameraPos, ex.cameraPos)
       let dot = simd_dot(kf.cameraFwd, ex.cameraFwd)
-      if dist < 0.35 && dot > cos13 {
+      if dist < Self.keyframeMinSpacingM && dot > Self.keyframeMinAngleCos {
         if kf.medianRelError < ex.medianRelError * 0.85 {
           keyframes[i] = kf
           return "upgraded"
@@ -203,27 +225,9 @@ final class ScanMeshBuilder {
       return "added"
     }
 
-    var bestI = -1
-    var bestJ = -1
-    var minExistingPair = Float.greatestFiniteMagnitude
-    for i in 0..<keyframes.count {
-      for j in (i + 1)..<keyframes.count {
-        let pairScore = Self.viewPairDistance(
-          posA: keyframes[i].cameraPos,
-          fwdA: keyframes[i].cameraFwd,
-          posB: keyframes[j].cameraPos,
-          fwdB: keyframes[j].cameraFwd
-        )
-        if pairScore < minExistingPair {
-          minExistingPair = pairScore
-          bestI = i
-          bestJ = j
-        }
-      }
-    }
-
-    guard bestI >= 0 && bestJ >= 0 && minNewScore > minExistingPair * 1.20 else { return "rejected_dense" }
-    let replaceIdx = keyframes[bestI].medianRelError >= keyframes[bestJ].medianRelError ? bestI : bestJ
+    guard let pair = closestReplaceablePair(newFwd: kf.cameraFwd),
+          pair.fillsReserve || minNewScore > pair.score * 1.20 else { return "rejected_dense" }
+    let replaceIdx = keyframes[pair.i].medianRelError >= keyframes[pair.j].medianRelError ? pair.i : pair.j
     keyframes[replaceIdx] = kf
     return "replaced"
   }

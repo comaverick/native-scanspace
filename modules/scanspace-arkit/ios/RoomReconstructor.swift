@@ -1322,9 +1322,17 @@ final class RoomReconstructor {
     var vMax = percentile(vVals, 0.98)
 
     // Always contain camera walking path with 0.25 m margin
+    var camUMin = Float.greatestFiniteMagnitude
+    var camUMax = -Float.greatestFiniteMagnitude
+    var camVMin = Float.greatestFiniteMagnitude
+    var camVMax = -Float.greatestFiniteMagnitude
     for c in cameraPathXZ {
       let cu = simd_dot(c, axisU)
       let cv = simd_dot(c, axisV)
+      camUMin = min(camUMin, cu)
+      camUMax = max(camUMax, cu)
+      camVMin = min(camVMin, cv)
+      camVMax = max(camVMax, cv)
       uMin = min(uMin, cu - 0.25)
       uMax = max(uMax, cu + 0.25)
       vMin = min(vMin, cv - 0.25)
@@ -1343,29 +1351,47 @@ final class RoomReconstructor {
     var vNegScanned = false
     var vPosScanned = false
 
-    // Outer perimeter wall along -U (normal ~ +axisU, offset = uMin)
-    if let best = uNegCandidates
-      .filter({ $0.offset <= uMin + 0.75 || ($0.offset < uMin + (uMax - uMin) * 0.30) })
-      .min(by: { $0.offset < $1.offset }) {
-      uMin = min(uMin, best.offset)
+    // Where one side of the room belongs, as an inward-normal offset (smaller = further out). Depth noise spills
+    // 20-40 cm past a wall, so the side sits on the detected wall itself, even when that pulls it inward. It only
+    // stays at the noisy outer bound when measured floor or wall surfaces show the room continues past that wall.
+    let totalFloorWeight = max(Float(1.0), floorPoints.reduce(Float(0)) { $0 + $1.weight })
+    func sideOffset(_ candidates: [DetectedWallLine], outerBound: Float, cameraBound: Float) -> Float {
+      let topSupport = candidates.map { $0.support }.max() ?? 0
+      let strong = candidates.filter { $0.support >= topSupport * 0.20 }
+      guard let wall = strong.min(by: { $0.offset < $1.offset }) else { return outerBound }
+      var floorBeyond: Float = 0
+      for fp in floorPoints where simd_dot(wall.normal, fp.pos) - wall.offset < -0.30 {
+        floorBeyond += fp.weight
+      }
+      var wallBeyond: Float = 0
+      for ob in wallObs where simd_dot(wall.normal, ob.pos) - wall.offset < -0.35 {
+        wallBeyond += ob.weight
+      }
+      if floorBeyond > totalFloorWeight * 0.08 || wallBeyond > wall.support * 0.25 {
+        return min(outerBound, candidates.map { $0.offset }.min() ?? outerBound)
+      }
+      return min(wall.offset, cameraBound - 0.10)
+    }
+
+    // Perimeter wall along -U has normal ~ +axisU, so its offset is uMin; along +U the offset is -uMax
+    let uNegNear = uNegCandidates.filter { $0.offset <= uMin + max(0.75, (uMax - uMin) * 0.30) }
+    if !uNegNear.isEmpty {
+      uMin = sideOffset(uNegNear, outerBound: uMin, cameraBound: camUMin)
       uNegScanned = true
     }
-    if let best = uPosCandidates
-      .filter({ -$0.offset >= uMax - 0.75 || (-$0.offset > uMax - (uMax - uMin) * 0.30) })
-      .max(by: { -$0.offset < -$1.offset }) {
-      uMax = max(uMax, -best.offset)
+    let uPosNear = uPosCandidates.filter { -$0.offset >= uMax - max(0.75, (uMax - uMin) * 0.30) }
+    if !uPosNear.isEmpty {
+      uMax = -sideOffset(uPosNear, outerBound: -uMax, cameraBound: -camUMax)
       uPosScanned = true
     }
-    if let best = vNegCandidates
-      .filter({ $0.offset <= vMin + 0.75 || ($0.offset < vMin + (vMax - vMin) * 0.30) })
-      .min(by: { $0.offset < $1.offset }) {
-      vMin = min(vMin, best.offset)
+    let vNegNear = vNegCandidates.filter { $0.offset <= vMin + max(0.75, (vMax - vMin) * 0.30) }
+    if !vNegNear.isEmpty {
+      vMin = sideOffset(vNegNear, outerBound: vMin, cameraBound: camVMin)
       vNegScanned = true
     }
-    if let best = vPosCandidates
-      .filter({ -$0.offset >= vMax - 0.75 || (-$0.offset > vMax - (vMax - vMin) * 0.30) })
-      .max(by: { -$0.offset < -$1.offset }) {
-      vMax = max(vMax, -best.offset)
+    let vPosNear = vPosCandidates.filter { -$0.offset >= vMax - max(0.75, (vMax - vMin) * 0.30) }
+    if !vPosNear.isEmpty {
+      vMax = -sideOffset(vPosNear, outerBound: -vMax, cameraBound: -camVMax)
       vPosScanned = true
     }
 
@@ -1396,16 +1422,17 @@ final class RoomReconstructor {
       !uNegScanned
     ]
 
-    // 7B. Sutherland-Hodgman clipping ONLY for tall, ARKit-verified non-orthogonal outer walls
+    // 7B. Sutherland-Hodgman clipping ONLY for tall, strongly observed non-orthogonal outer walls. A slanted wall
+    // must hold up against the room's main walls: a wrong slant cuts a corner off a rectangular room.
+    let strongestSupport = walls.map { $0.support }.max() ?? 0
     let orthoLimitCos = cos(Float(18.0 * .pi / 180.0))
     let rectArea = Self.polygonArea(poly)
-    let totalFloorWeightForClip = max(1.0, floorPoints.reduce(Float(0)) { $0 + $1.weight })
     let angledWalls = walls.filter { w in
       let maxDot = max(abs(simd_dot(w.normal, axisU)), abs(simd_dot(w.normal, axisV)))
       guard maxDot < orthoLimitCos &&
         w.hasVerticalPlane &&
         w.span >= 1.45 &&
-        w.support >= 35.0 &&
+        w.support >= max(35.0, strongestSupport * 0.25) &&
         w.maxY >= floorY + 1.60 &&
         (simd_dot(w.normal, interiorCenter) - w.offset) >= 0.40 else {
         return false
@@ -1416,7 +1443,15 @@ final class RoomReconstructor {
           behindFloorW += fp.weight
         }
       }
-      return behindFloorW <= totalFloorWeightForClip * 0.08
+      let along = SIMD2<Float>(w.normal.y, -w.normal.x) // same direction as extractWallLines' tangent for unsnapped walls
+      var behindWallW: Float = 0
+      for ob in wallObs where (simd_dot(w.normal, ob.pos) - w.offset) < -0.25 {
+        let t = simd_dot(along, ob.pos)
+        if t > w.minT - 0.30 && t < w.maxT + 0.30 {
+          behindWallW += ob.weight
+        }
+      }
+      return behindFloorW <= totalFloorWeight * 0.08 && behindWallW <= w.support * 0.10
     }
     for aw in angledWalls {
       let (clipped, clippedInf) = clipPolygonWithHalfPlane(

@@ -1181,7 +1181,8 @@ function makeTSDFBlock() {
   };
 }
 
-function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTriangles = 36) {
+/** With `triangleArea`, a part's size is its area in triangles of that area, so finer triangles do not count for more. */
+function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTriangles = 36, triangleArea = 0) {
   const vertexCount = Math.floor(vertices.length / 3);
   const triCount = Math.floor(indices.length / 3);
   if (triCount < 10 || vertexCount <= 0) return [];
@@ -1219,8 +1220,14 @@ function removeSmallIslands(indices, vertices, walls, floorY, ceilingY, minTrian
       }
     }
 
-    let shouldKeep = queue.length >= minTriangles;
-    if (shouldKeep && queue.length < 90) {
+    let size = queue.length;
+    if (triangleArea > 0) {
+      let area = 0;
+      for (const t of queue) area += triangleAreaAt(indices, vertices, t);
+      size = area / triangleArea;
+    }
+    let shouldKeep = size >= minTriangles;
+    if (shouldKeep && size < 90) {
       let minY = Number.MAX_VALUE;
       let maxY = -Number.MAX_VALUE;
       let minWD = Number.MAX_VALUE;
@@ -1308,7 +1315,329 @@ export function dropPointsAboveCeiling(inputs, floorY, ceilingHeight) {
   });
 }
 
-export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
+function triangleAreaAt(indices, vertices, t) {
+  const a = indices[t * 3] * 3, b = indices[t * 3 + 1] * 3, c = indices[t * 3 + 2] * 3;
+  const ux = vertices[b] - vertices[a], uy = vertices[b + 1] - vertices[a + 1], uz = vertices[b + 2] - vertices[a + 2];
+  const vx = vertices[c] - vertices[a], vy = vertices[c + 1] - vertices[a + 1], vz = vertices[c + 2] - vertices[a + 2];
+  return Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
+}
+
+// Finer detail for furniture, used by the cloud worker only. Needs `input.kf.fineDepth`.
+const FINE_VOXEL_SIZE = VOXEL_SIZE / 2;
+const FINE_TRUNC_POS = 0.08;
+const FINE_TRUNC_NEG = 0.10;
+// Within the first distance of a wall, the floor or the ceiling nothing changes; from the second on it is all fine.
+const FINE_ZONE_START_M = 0.08;
+const FINE_ZONE_FULL_M = 0.12;
+const FINE_MIN_WEIGHT = 0.25;
+const FINE_HIDDEN_PHOTOS = 3;
+
+/**
+ * The fine depth of one photo, moved by the same correction that alignment gave the coarse depth:
+ * 1 / aligned = (s + gu * u + gv * v) / depth + t, solved here by least squares.
+ */
+function alignFineDepth(input) {
+  const { kf } = input;
+  const fine = kf.fineDepth;
+  const { gridCols: cols, gridRows: rows, padX, fitWidth } = kf.meta;
+  if (!fine) return null;
+  const imageU = c => (8.0 + ((c + 0.5) / cols) * (fitWidth - 16.0)) / fitWidth - 0.5;
+  const imageV = r => (8.0 + ((r + 0.5) / rows) * (MODEL_HEIGHT - 16.0)) / MODEL_HEIGHT - 0.5;
+
+  const A = Array.from({ length: 4 }, () => new Array(4).fill(0));
+  const b = new Array(4).fill(0);
+  let used = 0;
+  for (let r = 0; r < rows; r += 2) {
+    for (let c = 0; c < cols; c += 2) {
+      const i = r * cols + c;
+      const from = kf.depths[i], to = input.depths[i];
+      if (!input.validMask[i] || !(from > 0.3) || !(to > 0.3)) continue;
+      const row = [1 / from, 1, imageU(c) / from, imageV(r) / from];
+      for (let x = 0; x < 4; x++) {
+        b[x] += row[x] / to;
+        for (let y = 0; y < 4; y++) A[x][y] += row[x] * row[y];
+      }
+      used++;
+    }
+  }
+  if (used < 60) return null;
+  for (let x = 0; x < 4; x++) A[x][x] += 1e-6 * used;
+  const fit = solve4x4(A, b);
+  if (!fit) return null;
+
+  const { cols: fCols, rows: fRows, depths } = fine;
+  const out = new Float32Array(fCols * fRows);
+  for (let r = 0; r < fRows; r++) {
+    for (let c = 0; c < fCols; c++) {
+      const i = r * fCols + c;
+      const z = depths[i];
+      if (!(z > 0.3)) continue;
+      // Next to a depth step the value may belong to neither side
+      const left = c > 0 ? depths[i - 1] : z, right = c + 1 < fCols ? depths[i + 1] : z;
+      const up = r > 0 ? depths[i - fCols] : z, down = r + 1 < fRows ? depths[i + fCols] : z;
+      if (Math.max(Math.abs(left - z), Math.abs(right - z), Math.abs(up - z), Math.abs(down - z)) > 0.08 * z) continue;
+      const u = (c + 0.5) / fCols - 0.5, v = (r + 0.5) / fRows - 0.5;
+      const inverse = (fit[0] + fit[2] * u + fit[3] * v) / z + fit[1];
+      const aligned = inverse > 0 ? 1 / inverse : 0;
+      if (aligned >= 0.40 && aligned <= 5.2) out[i] = aligned;
+    }
+  }
+  return { cols: fCols, rows: fRows, depths: out, padX, fitWidth };
+}
+
+/** Photo position (0..1, upright) to sensor pixels. The inverse of `sensorToModel`. */
+function uprightToSensor(u, v, meta) {
+  const { imageWidth: w, imageHeight: h, orientation } = meta;
+  switch (orientation) {
+    case 6: return [v * w, (1.0 - u) * h];
+    case 8: return [(1.0 - v) * w, u * h];
+    case 3: return [(1.0 - u) * w, (1.0 - v) * h];
+    default: return [u * w, v * h];
+  }
+}
+
+/**
+ * Doubles the volume's resolution. Near walls, floor and ceiling it keeps the coarse values; elsewhere the fine depth
+ * replaces them where it saw the spot. Returns the new blocks by key, each as [block, bx, by, bz].
+ */
+function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY, ceilingY) {
+  const vs = FINE_VOXEL_SIZE;
+  const blockSize = vs * BLOCK_DIM;
+  const fineBlocks = new Map();
+  const addBlock = (bx, by, bz) => {
+    const key = blockKeyInt(bx, by, bz);
+    if (!fineBlocks.has(key)) fineBlocks.set(key, [makeTSDFBlock(), bx, by, bz]);
+  };
+  const fineShare = (x, y, z) => {
+    const vertical = Math.min(y - floorY, ceilingY - y);
+    if (vertical <= FINE_ZONE_START_M || !pointInsidePolygon2D(x, z, polygon)) return 0;
+    const distance = Math.min(vertical, minWallDistance2D(x, z, walls));
+    return clamp((distance - FINE_ZONE_START_M) / (FINE_ZONE_FULL_M - FINE_ZONE_START_M), 0, 1);
+  };
+
+  // Blocks around the coarse surface
+  for (const [block, bx, by, bz] of blockEntries) {
+    for (let i = 0; i < BLOCK_VOXELS; i++) {
+      if (block.weight[i] < 0.18 || Math.abs(block.tsdf[i]) > 0.7) continue;
+      const lx = i & 7, ly = (i >> 3) & 7, lz = i >> 6;
+      addBlock(bx * 2 + (lx >> 2), by * 2 + (ly >> 2), bz * 2 + (lz >> 2));
+    }
+  }
+
+  const views = [];
+  for (const input of inputs) {
+    const depth = alignFineDepth(input);
+    if (!depth) continue;
+    const meta = input.kf.meta;
+    const [fx, , , , fy, , cx, cy] = meta.intrinsics;
+    const T = meta.cameraTransform;
+    views.push({ depth, meta, fx, fy, cx, cy });
+
+    // Blocks around furniture that only the fine depth shows
+    for (let r = 1; r < depth.rows; r += 3) {
+      for (let c = 1; c < depth.cols; c += 3) {
+        const z = depth.depths[r * depth.cols + c];
+        if (!(z > 0)) continue;
+        const [su, sv] = uprightToSensor((c + 0.5) / depth.cols, (r + 0.5) / depth.rows, meta);
+        const x = ((su - cx) / fx) * z, y = ((cy - sv) / fy) * z;
+        const wx = T[0] * x + T[4] * y - T[8] * z + T[12];
+        const wy = T[1] * x + T[5] * y - T[9] * z + T[13];
+        const wz = T[2] * x + T[6] * y - T[10] * z + T[14];
+        if (fineShare(wx, wy, wz) <= 0) continue;
+        for (let s = 0; s < 8; s++) {
+          addBlock(
+            Math.floor((wx + (s & 1 ? 0.05 : -0.05)) / blockSize),
+            Math.floor((wy + (s & 2 ? 0.05 : -0.05)) / blockSize),
+            Math.floor((wz + (s & 4 ? 0.05 : -0.05)) / blockSize)
+          );
+        }
+      }
+    }
+  }
+
+  const share = new Float32Array(BLOCK_VOXELS);
+  const sumT = new Float32Array(BLOCK_VOXELS);
+  const sumW = new Float32Array(BLOCK_VOXELS);
+  const hiddenIn = new Uint8Array(BLOCK_VOXELS);
+  for (const [block, bx, by, bz] of fineBlocks.values()) {
+    share.fill(0); sumT.fill(0); sumW.fill(0); hiddenIn.fill(0);
+    let anyFine = false;
+    for (let i = 0; i < BLOCK_VOXELS; i++) {
+      const gx = bx * BLOCK_DIM + (i & 7), gy = by * BLOCK_DIM + ((i >> 3) & 7), gz = bz * BLOCK_DIM + (i >> 6);
+      share[i] = fineShare((gx + 0.5) * vs, (gy + 0.5) * vs, (gz + 0.5) * vs);
+      if (share[i] > 0) anyFine = true;
+
+      // Coarse value between the eight nearest coarse voxels; the nearest one decides if the spot counts as seen
+      const nearest = sampleCoarse(gx >> 1, gy >> 1, gz >> 1);
+      if (!nearest || nearest.weight < 0.18) continue;
+      const ox = gx & 1 ? 1 : -1, oy = gy & 1 ? 1 : -1, oz = gz & 1 ? 1 : -1;
+      let t = 0, w = 0;
+      for (let s = 0; s < 8; s++) {
+        const near = s === 0
+          ? nearest
+          : sampleCoarse((gx >> 1) + (s & 1 ? ox : 0), (gy >> 1) + (s & 2 ? oy : 0), (gz >> 1) + (s & 4 ? oz : 0));
+        if (!near || near.weight < 0.18) continue;
+        const part = (s & 1 ? 0.25 : 0.75) * (s & 2 ? 0.25 : 0.75) * (s & 4 ? 0.25 : 0.75);
+        t += near.tsdf * part;
+        w += part;
+      }
+      block.tsdf[i] = t / w;
+      block.weight[i] = nearest.weight;
+      block.colorR[i] = nearest.rgb[0];
+      block.colorG[i] = nearest.rgb[1];
+      block.colorB[i] = nearest.rgb[2];
+      block.colorWeight[i] = 1;
+    }
+    if (!anyFine) continue;
+
+    const centerX = (bx + 0.5) * blockSize, centerY = (by + 0.5) * blockSize, centerZ = (bz + 0.5) * blockSize;
+    for (const { depth, meta, fx, fy, cx, cy } of views) {
+      const m = meta.invCameraTransform;
+      const ccx = m[0] * centerX + m[4] * centerY + m[8] * centerZ + m[12];
+      const ccy = m[1] * centerX + m[5] * centerY + m[9] * centerZ + m[13];
+      const ccz = -(m[2] * centerX + m[6] * centerY + m[10] * centerZ + m[14]);
+      if (ccz < 0.3 || ccz > 5.2 || Math.abs(ccx) > ccz + 0.3 || Math.abs(ccy) > ccz + 0.3) continue;
+
+      for (let i = 0; i < BLOCK_VOXELS; i++) {
+        if (share[i] <= 0) continue;
+        const x = (bx * BLOCK_DIM + (i & 7) + 0.5) * vs;
+        const y = (by * BLOCK_DIM + ((i >> 3) & 7) + 0.5) * vs;
+        const z = (bz * BLOCK_DIM + (i >> 6) + 0.5) * vs;
+        const zCam = -(m[2] * x + m[6] * y + m[10] * z + m[14]);
+        if (zCam < 0.35) continue;
+        const su = fx * ((m[0] * x + m[4] * y + m[8] * z + m[12]) / zCam) + cx;
+        const sv = cy - fy * ((m[1] * x + m[5] * y + m[9] * z + m[13]) / zCam);
+        if (su < 4 || su > meta.imageWidth - 4 || sv < 4 || sv > meta.imageHeight - 4) continue;
+        const [mx, my] = sensorToModel(su, sv, meta.imageWidth, meta.imageHeight, meta.orientation, meta.fitWidth, meta.padX);
+        const gx = ((mx - depth.padX) / depth.fitWidth) * depth.cols - 0.5;
+        const gy = (my / MODEL_HEIGHT) * depth.rows - 0.5;
+        const c0 = Math.floor(gx), r0 = Math.floor(gy);
+        if (c0 < 0 || r0 < 0 || c0 + 1 >= depth.cols || r0 + 1 >= depth.rows) continue;
+        const i00 = r0 * depth.cols + c0;
+        const z00 = depth.depths[i00], z10 = depth.depths[i00 + 1];
+        const z01 = depth.depths[i00 + depth.cols], z11 = depth.depths[i00 + depth.cols + 1];
+        if (!(z00 > 0 && z10 > 0 && z01 > 0 && z11 > 0)) continue;
+        const tx = gx - c0, ty = gy - r0;
+        const seen = (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
+        const sdf = seen - zCam;
+        if (sdf < -FINE_TRUNC_NEG) {
+          hiddenIn[i]++;
+          continue;
+        }
+        // Near photos show more detail. A surface seen at a flat angle changes depth quickly between two grid points.
+        const slope = Math.max(Math.abs(z10 - z00), Math.abs(z01 - z00)) / (0.01 * zCam);
+        // Behind the surface the photo knows less the deeper it goes, so thin parts stay thin.
+        const trust = sdf > FINE_TRUNC_POS ? 1 : 1 / (1 + slope);
+        const depthFade = clamp((sdf + FINE_TRUNC_NEG) / 0.075, 0.05, 1);
+        const w = (trust * depthFade) / (0.4 + 0.35 * zCam * zCam);
+        sumT[i] += Math.min(sdf, FINE_TRUNC_POS) * w;
+        sumW[i] += w;
+      }
+    }
+
+    for (let i = 0; i < BLOCK_VOXELS; i++) {
+      if (sumW[i] < FINE_MIN_WEIGHT) {
+        // Behind a surface in several photos and seen by none: a guess here would add a false back side
+        if (hiddenIn[i] >= FINE_HIDDEN_PHOTOS && sumW[i] === 0 && share[i] >= 0.5) block.weight[i] = 0;
+        continue;
+      }
+      const distance = sumT[i] / sumW[i];
+      const t = distance >= 0 ? distance / TRUNC_POS : distance / TRUNC_NEG;
+      if (block.weight[i] > 0) {
+        block.tsdf[i] += (t - block.tsdf[i]) * share[i];
+      } else if (share[i] >= 0.5) {
+        block.tsdf[i] = t;
+        block.weight[i] = sumW[i];
+      }
+    }
+  }
+  return fineBlocks;
+}
+
+/** Merges the vertices of each `VOXEL_SIZE` cell whose surface is flat, so walls and cabinet doors stay light. */
+function mergeFlatCells(vertices, colors, indices) {
+  const vertexCount = vertices.length / 3;
+  const cellOf = new Int32Array(vertexCount);
+  const cellIds = new Map();
+  for (let v = 0; v < vertexCount; v++) {
+    const key = cellKeyStr(
+      Math.floor(vertices[v * 3] / VOXEL_SIZE),
+      Math.floor(vertices[v * 3 + 1] / VOXEL_SIZE),
+      Math.floor(vertices[v * 3 + 2] / VOXEL_SIZE)
+    );
+    if (!cellIds.has(key)) cellIds.set(key, cellIds.size);
+    cellOf[v] = cellIds.get(key);
+  }
+
+  const cells = Array.from({ length: cellIds.size }, () => ({ n: 0, p: [0, 0, 0], c: [0, 0, 0], normal: [0, 0, 0], area: 0, flat: false, index: -1 }));
+  for (let v = 0; v < vertexCount; v++) {
+    const cell = cells[cellOf[v]];
+    cell.n++;
+    for (let k = 0; k < 3; k++) {
+      cell.p[k] += vertices[v * 3 + k];
+      cell.c[k] += colors[v * 3 + k];
+    }
+  }
+  for (let t = 0; t + 2 < indices.length; t += 3) {
+    const a = indices[t] * 3, b = indices[t + 1] * 3, c = indices[t + 2] * 3;
+    const u = [0, 1, 2].map(k => vertices[b + k] - vertices[a + k]);
+    const w = [0, 1, 2].map(k => vertices[c + k] - vertices[a + k]);
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    const area = Math.hypot(n[0], n[1], n[2]);
+    for (const cell of new Set([cellOf[indices[t]], cellOf[indices[t + 1]], cellOf[indices[t + 2]]])) {
+      cells[cell].area += area;
+      for (let k = 0; k < 3; k++) cells[cell].normal[k] += n[k];
+    }
+  }
+  for (const cell of cells) {
+    const length = Math.hypot(...cell.normal);
+    for (let k = 0; k < 3; k++) {
+      cell.p[k] /= cell.n;
+      cell.c[k] /= cell.n;
+      cell.normal[k] /= Math.max(length, 1e-9);
+    }
+    cell.flat = cell.n > 1 && length >= 0.97 * cell.area;
+  }
+  for (let v = 0; v < vertexCount; v++) {
+    const cell = cells[cellOf[v]];
+    const offset = [0, 1, 2].reduce((sum, k) => sum + (vertices[v * 3 + k] - cell.p[k]) * cell.normal[k], 0);
+    if (Math.abs(offset) > 0.007) cell.flat = false;
+  }
+
+  const outVertices = [];
+  const outColors = [];
+  const remap = new Int32Array(vertexCount);
+  for (let v = 0; v < vertexCount; v++) {
+    const cell = cells[cellOf[v]];
+    if (cell.flat && cell.index >= 0) {
+      remap[v] = cell.index;
+      continue;
+    }
+    remap[v] = outVertices.length / 3;
+    if (cell.flat) {
+      cell.index = remap[v];
+      outVertices.push(...cell.p);
+      outColors.push(...cell.c);
+    } else {
+      outVertices.push(vertices[v * 3], vertices[v * 3 + 1], vertices[v * 3 + 2]);
+      outColors.push(colors[v * 3], colors[v * 3 + 1], colors[v * 3 + 2]);
+    }
+  }
+  const outIndices = [];
+  const seen = new Set();
+  for (let t = 0; t + 2 < indices.length; t += 3) {
+    const a = remap[indices[t]], b = remap[indices[t + 1]], c = remap[indices[t + 2]];
+    if (a === b || b === c || c === a) continue;
+    const key = [a, b, c].sort((x, y) => x - y).join();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    outIndices.push(a, b, c);
+  }
+  return { vertices: outVertices, colors: outColors, indices: outIndices };
+}
+
+/** `fineDetail` doubles the resolution away from walls, floor and ceiling. The cloud worker uses it; the app does not. */
+export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDetail = false } = {}) {
   if (!inputs.length || polygon.length < 3) return null;
   let minPolyX = Number.MAX_VALUE, maxPolyX = -Number.MAX_VALUE;
   let minPolyZ = Number.MAX_VALUE, maxPolyZ = -Number.MAX_VALUE;
@@ -1328,9 +1657,9 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   const maxBoundY = ceilingY + 0.85;
   const walls = buildWallSegments(polygon);
 
-  const vs = VOXEL_SIZE;
+  let vs = VOXEL_SIZE;
   const invVs = 1.0 / vs;
-  const blocks = new Map();
+  let blocks = new Map();
   const blockCoords = new Map();
 
   function allocBlock(bx, by, bz) {
@@ -2092,14 +2421,22 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
   }
 
+  if (fineDetail) {
+    const coarse = activeEntries.map(([, block, bx, by, bz]) => [block, bx, by, bz]);
+    const refined = refineVolume(coarse, sampleVoxel, inputs, walls, polygon, floorY, ceilingY);
+    blocks = new Map(Array.from(refined, ([key, [block]]) => [key, block]));
+    activeEntries = Array.from(refined, ([key, entry]) => [key, ...entry]);
+    vs = FINE_VOXEL_SIZE;
+  }
+
   // Step D: Dual Surface Nets extraction
   const edgePairs = [
     [0, 1], [2, 3], [4, 5], [6, 7],
     [0, 2], [1, 3], [4, 6], [5, 7],
     [0, 4], [1, 5], [2, 6], [3, 7]
   ];
-  const rawVerts = [];
-  const rawColors = [];
+  let rawVerts = [];
+  let rawColors = [];
   const cellToVert = new Map();
 
   for (const [, , bx, by, bz] of activeEntries) {
@@ -2164,7 +2501,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
   }
 
   if (rawVerts.length < 36) return null;
-  const rawIndices = [];
+  let rawIndices = [];
   function emitQuad(a, b, c, d) {
     const ax = rawVerts[a * 3], ay = rawVerts[a * 3 + 1], az = rawVerts[a * 3 + 2];
     const bx = rawVerts[b * 3], by = rawVerts[b * 3 + 1], bz = rawVerts[b * 3 + 2];
@@ -2226,6 +2563,10 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
   }
 
+  if (fineDetail) {
+    ({ vertices: rawVerts, colors: rawColors, indices: rawIndices } = mergeFlatCells(rawVerts, rawColors, rawIndices));
+  }
+
   // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon unless several views agree on them,
   // then island pruning & compaction
   const outsideViews = countViewsOutsidePolygon(inputs, polygon, walls);
@@ -2246,7 +2587,8 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
     if (keep) clippedIndices.push(a, b, c);
   }
-  const cleanIndicesRaw = removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36);
+  const coarseTriangleArea = fineDetail ? VOXEL_SIZE * VOXEL_SIZE / 2 : 0;
+  const cleanIndicesRaw = removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36, coarseTriangleArea);
   if (cleanIndicesRaw.length < 30) return null;
 
   const rawVertCount = rawVerts.length / 3;
@@ -2328,10 +2670,12 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     triCentroids[t * 3 + 2] = (p0z + p1z + p2z) / 3;
   }
 
+  // Finer triangles need more passes to smooth over the same distance
+  const smoothingPasses = fineDetail ? 6 : 3;
   let filteredNormals = new Float32Array(triNormals);
   const sigmaN = 0.10;
   const invTwoSigmaSq = -0.5 / (sigmaN * sigmaN);
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < smoothingPasses; pass++) {
     const nextNormals = new Float32Array(filteredNormals);
     for (let t = 0; t < triCount; t++) {
       const nxT = filteredNormals[t * 3], nyT = filteredNormals[t * 3 + 1], nzT = filteredNormals[t * 3 + 2];
@@ -2357,7 +2701,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     filteredNormals = nextNormals;
   }
 
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < smoothingPasses; pass++) {
     for (let t = 0; t < triCount; t++) {
       const base = t * 3;
       const i0 = indices[base] * 3, i1 = indices[base + 1] * 3, i2 = indices[base + 2] * 3;
@@ -2769,7 +3113,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
         let cur = firstB;
         let prev = startA;
         let loop = null;
-        const maxWalk = 360;
+        const maxWalk = fineDetail ? 720 : 360;
 
         while (walkPath.length < maxWalk) {
           if (posInWalk.has(cur)) {
@@ -2829,7 +3173,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
         }
 
         const m = loop.length;
-        if (m < 3 || m > 260) continue;
+        if (m < 3 || m > (fineDetail ? 520 : 260)) continue;
 
         let perim = 0;
         let minX = Number.MAX_VALUE, maxX = -Number.MAX_VALUE;
@@ -3009,7 +3353,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
 
   fillClosedMeshHoles(computeUnitNormals());
 
-  return { vertices, normals: computeUnitNormals(), colors, indices };
+  return { vertices, normals: computeUnitNormals(), colors, indices, fineDetail };
 }
 
 function colorCubeUV(r, g, b) {
@@ -3421,7 +3765,13 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         }
       }
 
-      if (comp.length >= maxPatchTris || borderVotes.size === 0) continue;
+      let patchSize = comp.length;
+      if (fusedMesh.fineDetail) {
+        let area = 0;
+        for (const t of comp) area += triangleAreaAt(fusedMesh.indices, fusedMesh.vertices, t);
+        patchSize = area / (VOXEL_SIZE * VOXEL_SIZE / 2);
+      }
+      if (patchSize >= maxPatchTris || borderVotes.size === 0) continue;
       const sortedNbs = Array.from(borderVotes.entries()).sort((a, b) => b[1] - a[1]);
 
       for (const t of comp) {
@@ -3465,7 +3815,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
   }
 
-  runMRFPasses(20);
+  runMRFPasses(fusedMesh.fineDetail ? 40 : 20);
   absorbSmallTexturePatches(160);
 
   for (let pass = 0; pass < 24; pass++) {
@@ -3560,7 +3910,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     if (!changed) break;
   }
 
-  runMRFPasses(8);
+  runMRFPasses(fusedMesh.fineDetail ? 16 : 8);
   absorbSmallTexturePatches(110);
 
   // Compute highlight-safe maximum gain cap per keyframe from 95th-percentile luminance

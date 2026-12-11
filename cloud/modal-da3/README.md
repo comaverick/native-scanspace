@@ -2,7 +2,7 @@
 
 Serverless GPU endpoint that upgrades uploaded `raw_scan.scraw` bundles using **`depth-anything/DA3NESTED-GIANT-LARGE-1.1`** + ScanSpace TSDF reconstruction (`mesh_da3.bin`).
 
-Modal's starter tier includes **\$30/month in free serverless GPU credits** (~5,000+ scans/month on L4 at ~\$0.005/scan).
+Modal's starter tier includes **\$30/month in free serverless GPU credits** (about 600 scans a month at an estimated \$0.05 per scan on L4, container start and idle time included).
 
 ## 4-Step Deploy
 
@@ -23,4 +23,4 @@ Modal's starter tier includes **\$30/month in free serverless GPU credits** (~5,
    ```env
    EXPO_PUBLIC_DA3_CLOUD_URL=https://<workspace>--scanspace-da3-da3worker-enhance-scan.modal.run
    ```
-   Restart `npx expo start` (or include `.env` in your next EAS / local build). Every completed iPhone scan will automatically upgrade in ~15–25s after uploading!
+   Restart `npx expo start` (or include `.env` in your next EAS / local build). Every completed iPhone scan will automatically upgrade about 2 to 2.5 minutes after uploading (estimate).

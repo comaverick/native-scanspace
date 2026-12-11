@@ -26,6 +26,10 @@ DEFAULT_SUPABASE_URL = "https://mvyikzmpppigubpthipn.supabase.co"
 DEFAULT_SUPABASE_KEY = "sb_publishable_RSPxWy-wgaC8XfRjxJAYPg_FxTB1WJU"
 DEFAULT_MODEL_ID = "depth-anything/DA3NESTED-GIANT-LARGE-1.1"
 SCR1_MAGIC = 0x53435231
+# (longest image side, photos per chunk, step between chunks). The next one is used when the GPU runs out of memory.
+DA3_CONFIGS = [(504, 12, 6), (504, 8, 4), (364, 12, 6), (336, 8, 4)]
+# Depth samples per photo, as a multiple of the phone's depth grid in each direction
+DEPTH_GRID_SCALE = 2
 
 
 def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
@@ -254,8 +258,7 @@ if modal is not None:
             grid_dims = parsed["grid_dims"]
             n_frames = len(img_paths)
 
-            configs = [(364, 12, 6), (336, 8, 4)]
-            for res, chunk_sz, step in configs:
+            for res, chunk_sz, step in DA3_CONFIGS:
                 try:
                     starts = list(range(0, max(1, n_frames - chunk_sz + 1), step))
                     if starts[-1] + chunk_sz < n_frames:
@@ -283,14 +286,15 @@ if modal is not None:
                             if rotated_flags[idx]:
                                 d = np.rot90(d, k=1)
                                 c = np.rot90(c, k=1)
-                            tw, th = grid_dims[idx]
+                            tw, th = (n * DEPTH_GRID_SCALE for n in grid_dims[idx])
+                            # NEAREST: a mean across an object's edge floats in the air between object and wall
                             d_rs = np.array(
-                                Image.fromarray(d, mode="F").resize((tw, th), Image.BILINEAR),
+                                Image.fromarray(d, mode="F").resize((tw, th), Image.NEAREST),
                                 dtype=np.float32,
                                 copy=True,
                             )
                             c_rs = np.array(
-                                Image.fromarray(c, mode="F").resize((tw, th), Image.BILINEAR),
+                                Image.fromarray(c, mode="F").resize((tw, th), Image.NEAREST),
                                 dtype=np.float32,
                                 copy=True,
                             )
@@ -310,7 +314,7 @@ if modal is not None:
                     for i in range(n_frames):
                         merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
                         offsets.append(cursor)
-                        dims_out.append([grid_dims[i][0], grid_dims[i][1]])
+                        dims_out.append([n * DEPTH_GRID_SCALE for n in grid_dims[i]])
                         flat_parts.append(merged)
                         cursor += merged.size
                     return np.concatenate(flat_parts), offsets, dims_out, f"{self.model_id}@res{res}_chunk{chunk_sz}"

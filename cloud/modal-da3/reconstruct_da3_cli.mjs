@@ -32,6 +32,11 @@ function bilinearSample(arr, offset, cols, rows, fx, fy) {
   const v10 = arr[offset + y0 * cols + x1];
   const v01 = arr[offset + y1 * cols + x0];
   const v11 = arr[offset + y1 * cols + x1];
+  // Across a depth step the mean would float between both sides, which shows up as spikes
+  const low = Math.min(v00, v10, v01, v11);
+  if (Math.max(v00, v10, v01, v11) - low > 0.08 * low) {
+    return ty < 0.5 ? (tx < 0.5 ? v00 : v10) : (tx < 0.5 ? v01 : v11);
+  }
   return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
 }
 
@@ -81,8 +86,8 @@ async function main() {
     )
     .replace('const thresh = 0.14 * z;', 'const thresh = 0.12 * z;')
     .replace(
-      'removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36)',
-      'removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 90)'
+      'removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36, coarseTriangleArea)',
+      'removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 90, coarseTriangleArea)'
     )
     .replace(
       '      textureFile: pc.textureFile,',
@@ -96,6 +101,7 @@ async function main() {
       buildWallSegments,
       filterKeyframeGrid,
       alignAllKeyframes,
+      dropPointsAboveCeiling,
       reconstructTSDF,
       buildTexturedSCM1V2,
     } = await import(pathToFileURL(tmpLibPath).href);
@@ -267,6 +273,12 @@ async function main() {
       kf.depths = newDepths;
       kf.worldPoints = newWorldPoints;
       kf.worldNormals = newNormals;
+      // The same depth at the worker's full grid, for furniture
+      kf.fineDepth = {
+        cols: srcCols,
+        rows: srcRows,
+        depths: depthsF32.subarray(srcOffset, srcOffset + srcCols * srcRows),
+      };
     }
 
     const polygon = header.polygon || [];
@@ -279,7 +291,13 @@ async function main() {
 
     const filtered = keyframes.map(filterKeyframeGrid);
     const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);
-    const fusedMesh = reconstructTSDF(alignedInputs, polygon, floorY, ceilingHeight);
+    const fusedMesh = reconstructTSDF(
+      dropPointsAboveCeiling(alignedInputs, floorY, ceilingHeight),
+      polygon,
+      floorY,
+      ceilingHeight,
+      { fineDetail: true }
+    );
     if (!fusedMesh) {
       throw new Error('DA3 TSDF reconstruction returned null');
     }

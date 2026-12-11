@@ -10,11 +10,76 @@ export const SUPABASE_PUBLISHABLE_KEY =
   process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   'sb_publishable_RSPxWy-wgaC8XfRjxJAYPg_FxTB1WJU';
 
+export const DA3_CLOUD_URL = (
+  process.env.EXPO_PUBLIC_DA3_CLOUD_URL ||
+  'https://maverickhalili--scanspace-da3-da3worker-enhance-scan.us-east.modal.run'
+).trim();
+
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const SCR1_MAGIC = 0x53435231;
+
+// Valid 16x16 warm neutral (#e8e2d8) fallback JPEG for any residual hole_fill tris
+const HOLE_FILL_JPEG_B64 =
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD6eooorlNj/9k=';
+
+const B64_LOOKUP = (() => {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < chars.length; i++) table[chars.charCodeAt(i)] = i;
+  return table;
+})();
+
+function base64ToUint8Array(b64) {
+  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((clean.length * 3) / 4 - pad);
+  let p = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = B64_LOOKUP[clean.charCodeAt(i)] ?? 0;
+    const b = B64_LOOKUP[clean.charCodeAt(i + 1)] ?? 0;
+    const c = B64_LOOKUP[clean.charCodeAt(i + 2)] ?? 0;
+    const d = B64_LOOKUP[clean.charCodeAt(i + 3)] ?? 0;
+    const triple = (a << 18) | (b << 12) | (c << 6) | d;
+    if (p < out.length) out[p++] = (triple >> 16) & 255;
+    if (p < out.length) out[p++] = (triple >> 8) & 255;
+    if (p < out.length) out[p++] = triple & 255;
+  }
+  return out;
+}
+
+function extractJpegsFromSCR1(rawBytes, neededIndices) {
+  const u8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  if (u8.byteLength < 12) {
+    throw new Error('SCR1 container truncated.');
+  }
+  const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const magic = view.getUint32(0, true);
+  const version = view.getUint32(4, true);
+  const headerLen = view.getUint32(8, true);
+  if (magic !== SCR1_MAGIC || version !== 1 || 12 + headerLen > u8.byteLength) {
+    throw new Error('Invalid SCR1 capture container.');
+  }
+  const headerJson = new TextDecoder().decode(u8.subarray(12, 12 + headerLen));
+  const header = JSON.parse(headerJson);
+  const payloadBase = 12 + headerLen;
+  const keyframes = Array.isArray(header?.keyframes) ? header.keyframes : [];
+  const extracted = new Map();
+  for (const kfIdx of neededIndices) {
+    const kf = keyframes[kfIdx];
+    if (!kf || !(kf.jpegLength > 0)) continue;
+    const start = payloadBase + kf.jpegOffset;
+    const end = start + kf.jpegLength;
+    if (start >= payloadBase && end <= u8.byteLength) {
+      extracted.set(kfIdx, u8.slice(start, end));
+    }
+  }
+  return extracted;
+}
 
 let cloudSyncState = {
   status: 'idle',
   scanId: '',
+  bundlePath: '',
   bundleBytes: 0,
   error: ''
 };
@@ -99,20 +164,170 @@ async function uploadStorageBinary(objectPath, bytes) {
   }
 }
 
+async function downloadStorageBinary(objectPath) {
+  const url = `${SUPABASE_URL}/storage/v1/object/scan-captures/${objectPath}`;
+  const resp = await fetch(url, {
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
+    }
+  });
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => '');
+    throw new Error(`Storage download failed (${resp.status}): ${detail.slice(0, 140)}`);
+  }
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+/**
+ * Calls the deployed Modal Depth Anything 3 (DA3) serverless GPU worker to upgrade
+ * an uploaded `raw_scan.scraw` capture into higher-accuracy `mesh_da3.bin` geometry
+ * and swaps the upgraded assets seamlessly into local device storage + store state.
+ */
+export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnhanced }) {
+  if (!DA3_CLOUD_URL || Platform.OS === 'web' || !scanId || !bundlePath || !room?.scanMesh?.meshUri) {
+    return null;
+  }
+
+  emitCloudSyncState({
+    status: 'enhancing',
+    scanId,
+    bundlePath,
+    error: ''
+  });
+
+  try {
+    const resp = await fetch(DA3_CLOUD_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scanId,
+        bundlePath,
+        supabaseUrl: SUPABASE_URL,
+        supabaseKey: SUPABASE_PUBLISHABLE_KEY
+      })
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`DA3 worker HTTP ${resp.status}: ${detail.slice(0, 160)}`);
+    }
+    const result = await resp.json();
+    if (!result?.ok || !result?.meshPath || !Array.isArray(result?.manifest?.keyframes)) {
+      throw new Error(result?.error || 'DA3 cloud worker did not return a valid mesh.');
+    }
+
+    const meshBytes = await downloadStorageBinary(result.meshPath);
+    const localMeshUri = String(room.scanMesh.meshUri);
+    const lastSlash = localMeshUri.lastIndexOf('/');
+    const scanDir = lastSlash >= 0 ? localMeshUri.slice(0, lastSlash) : '';
+    if (!scanDir) {
+      throw new Error('Could not resolve local scan directory.');
+    }
+
+    const da3MeshUri = `${scanDir}/mesh_da3.bin`;
+    await new File(da3MeshUri).write(meshBytes);
+
+    const neededKfIndices = new Set();
+    let needsHoleFill = false;
+    for (const kf of result.manifest.keyframes) {
+      if (Number.isInteger(kf.rawKfIndex) && kf.rawKfIndex >= 0) {
+        neededKfIndices.add(kf.rawKfIndex);
+      } else if (kf.textureFile === 'hole_fill.jpg') {
+        needsHoleFill = true;
+      }
+    }
+
+    const localKfUris = new Map();
+    if (neededKfIndices.size > 0 && room.scanMesh.rawCaptureUri) {
+      const rawBytes = await new File(room.scanMesh.rawCaptureUri).bytes();
+      const extracted = extractJpegsFromSCR1(rawBytes, neededKfIndices);
+      for (const [kfIdx, jpegBytes] of extracted.entries()) {
+        const texUri = `${scanDir}/da3_kf_${kfIdx}.jpg`;
+        await new File(texUri).write(jpegBytes);
+        localKfUris.set(kfIdx, texUri);
+      }
+    }
+
+    let holeFillUri = '';
+    if (needsHoleFill) {
+      holeFillUri = `${scanDir}/da3_hole_fill.jpg`;
+      await new File(holeFillUri).write(base64ToUint8Array(HOLE_FILL_JPEG_B64));
+    }
+
+    const mappedKeyframes = result.manifest.keyframes
+      .map(kf => {
+        const textureUri = Number.isInteger(kf.rawKfIndex) && kf.rawKfIndex >= 0
+          ? localKfUris.get(kf.rawKfIndex)
+          : holeFillUri;
+        if (!textureUri) return null;
+        return {
+          id: kf.id,
+          textureUri,
+          width: kf.width,
+          height: kf.height,
+          vertexOffset: kf.vertexOffset,
+          vertexCount: kf.vertexCount,
+          indexOffset: kf.indexOffset,
+          indexCount: kf.indexCount,
+          colorGain: Array.isArray(kf.colorGain) ? kf.colorGain : [1, 1, 1]
+        };
+      })
+      .filter(Boolean);
+
+    if (!mappedKeyframes.length) {
+      throw new Error('No keyframe textures resolved for DA3 mesh.');
+    }
+
+    const enhancedManifest = {
+      version: result.manifest.version || 2,
+      meshUri: da3MeshUri,
+      triangleCount: result.manifest.triangleCount,
+      vertexCount: result.manifest.vertexCount,
+      wallBaseColors: result.manifest.wallBaseColors || room.scanMesh.wallBaseColors || [],
+      keyframes: mappedKeyframes,
+      cloudEnhanced: true,
+      cloudModel: result.manifest.cloudModel || 'DA3NESTED-GIANT-LARGE-1.1',
+      rawCaptureUri: room.scanMesh.rawCaptureUri,
+      rawCaptureBytes: room.scanMesh.rawCaptureBytes,
+      rawKeyframeCount: room.scanMesh.rawKeyframeCount
+    };
+
+    onEnhanced?.(enhancedManifest);
+    emitCloudSyncState({
+      status: 'enhanced',
+      scanId,
+      bundlePath,
+      error: ''
+    });
+    return enhancedManifest;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Cloud DA3 enhancement failed.';
+    emitCloudSyncState({
+      status: 'enhance_error',
+      scanId,
+      bundlePath,
+      error: message
+    });
+    return null;
+  }
+}
+
 /**
  * Automatically uploads a completed ARKit raw scan capture bundle (`raw_scan.scraw`)
  * and compiled `mesh.bin` + metadata to Supabase so scans can be re-reconstructed
- * and visually debugged offline on desktop.
+ * and visually debugged offline on desktop, and optionally upgraded via Cloud DA3.
  */
-export async function uploadRawScanCapture(room) {
+export async function uploadRawScanCapture(room, options = {}) {
   if (Platform.OS === 'web' || !room?.scanMesh?.rawCaptureUri) {
     return null;
   }
 
   const scanId = randomUuid();
+  const bundlePath = `${scanId}/raw_scan.scraw`;
   emitCloudSyncState({
     status: 'uploading',
     scanId,
+    bundlePath,
     bundleBytes: Number(room.scanMesh.rawCaptureBytes) || 0,
     error: ''
   });
@@ -127,8 +342,8 @@ export async function uploadRawScanCapture(room) {
       throw new Error('Raw scan bundle exceeds 50 MB upload cap.');
     }
 
-    const bundlePath = `${scanId}/raw_scan.scraw`;
-    await uploadStorageBinary(bundlePath, rawBytes);
+    const bundleObjPath = `${scanId}/raw_scan.scraw`;
+    await uploadStorageBinary(bundleObjPath, rawBytes);
 
     let meshPath = null;
     let meshBytesLen = 0;
@@ -161,7 +376,7 @@ export async function uploadRawScanCapture(room) {
       keyframe_count: Number(room.scanMesh.rawKeyframeCount || room.scanMesh.keyframes?.length || 0),
       floor_area_m2: Math.round(floorArea * 100) / 100,
       ceiling_height_m: Math.round((Number(room.ceilingHeight) || 2.6) * 1000) / 1000,
-      bundle_path: bundlePath,
+      bundle_path: bundleObjPath,
       bundle_bytes: rawBytes.byteLength,
       mesh_path: meshPath,
       mesh_bytes: meshBytesLen,
@@ -190,9 +405,20 @@ export async function uploadRawScanCapture(room) {
     emitCloudSyncState({
       status: 'synced',
       scanId,
+      bundlePath: bundleObjPath,
       bundleBytes: rawBytes.byteLength,
       error: ''
     });
+
+    if (DA3_CLOUD_URL) {
+      await enhanceScanWithCloudDA3({
+        scanId,
+        bundlePath: bundleObjPath,
+        room,
+        onEnhanced: options?.onEnhanced
+      });
+    }
+
     return {
       scanId,
       bundleBytes: rawBytes.byteLength

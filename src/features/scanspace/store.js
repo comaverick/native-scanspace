@@ -267,6 +267,53 @@ export const useScanSpaceStore = create((set, get) => ({
   setReviewDraft: room => set({
     reviewDraft: room
   }),
+  applyEnhancedScanMesh: (rawCaptureUri, enhancedScanMesh) => {
+    if (!rawCaptureUri || !enhancedScanMesh) return;
+    const state = get();
+    const patchRoom = candidate => {
+      if (!candidate || candidate.scanMesh?.rawCaptureUri !== rawCaptureUri) return candidate;
+      const next = clone(candidate);
+      next.scanMesh = enhancedScanMesh;
+      if (enhancedScanMesh.cloudModel && next.scanMetadata) {
+        const baseInfo = String(next.scanMetadata.deviceInfo || 'Apple ARKit').replace(/\s*\+\s*Cloud DA3.*$/, '');
+        next.scanMetadata.deviceInfo = `${baseInfo} + Cloud DA3`;
+      }
+      return normalizeRoom(next);
+    };
+
+    const nextReviewDraft = patchRoom(state.reviewDraft);
+    const nextRoom = patchRoom(state.room);
+    const nextOriginal = patchRoom(state.original);
+    const nextDraft = patchRoom(state.draft);
+    let savedChanged = false;
+    const nextSavedSpaces = state.savedSpaces.map(item => {
+      if (item?.kind !== 'room' || item.room?.scanMesh?.rawCaptureUri !== rawCaptureUri) return item;
+      const updated = patchRoom(item.room);
+      if (!updated) return item;
+      savedChanged = true;
+      return {
+        ...item,
+        updatedAt: new Date().toISOString(),
+        byteSize: JSON.stringify(updated).length,
+        room: updated
+      };
+    });
+
+    if (nextDraft && nextDraft !== state.draft) {
+      persistDraft(nextDraft);
+    }
+    if (savedChanged) {
+      persistSpaces(nextSavedSpaces);
+    }
+
+    set({
+      ...(nextReviewDraft !== state.reviewDraft ? { reviewDraft: nextReviewDraft } : {}),
+      ...(nextRoom !== state.room ? { room: nextRoom } : {}),
+      ...(nextOriginal !== state.original ? { original: nextOriginal } : {}),
+      ...(nextDraft !== state.draft ? { draft: nextDraft } : {}),
+      ...(savedChanged ? { savedSpaces: nextSavedSpaces } : {})
+    });
+  },
   openRoom: (raw, spaceId = null) => {
     const normalized = normalizeRoom(raw);
     persistDraft(normalized);

@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { clone, distance, lShapedRoom, normalizeRoom, rectangle, surfaceAreas } from '@/features/scanspace/core/domain';
-import { getScanCloudSyncState, subscribeScanCloudSync, uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
+import { enhanceScanWithCloudDA3, getScanCloudSyncState, subscribeScanCloudSync, uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 
@@ -42,7 +42,14 @@ export default function RoomReviewScreen() {
   }, [draft]);
   function handleSubmit() {
     try {
-      const normalized = normalizeRoom(draft);
+      const sameCapture =
+        Boolean(draft.scanMesh?.rawCaptureUri) &&
+        reviewDraft?.scanMesh?.rawCaptureUri === draft.scanMesh?.rawCaptureUri;
+      const normalized = normalizeRoom({
+        ...draft,
+        ...(sameCapture && reviewDraft?.scanMesh ? { scanMesh: clone(reviewDraft.scanMesh) } : {}),
+        ...(sameCapture && reviewDraft?.scanMetadata ? { scanMetadata: clone(reviewDraft.scanMetadata) } : {})
+      });
       setReviewDraft(null);
       openRoom(normalized, null);
       router.replace('/scanspace/editor');
@@ -448,25 +455,47 @@ export default function RoomReviewScreen() {
           tape measure before buying.
         </Text>
 
-        {Boolean(draft.scanMesh?.rawCaptureUri) && cloudSync.status !== 'idle' && <Pressable disabled={cloudSync.status !== 'error'} onPress={() => {
-        if (cloudSync.status === 'error') {
-          void uploadRawScanCapture(draft);
-        }
-      }} style={[styles.cloudSyncChip, {
-        backgroundColor: cloudSync.status === 'error' ? colors.dangerSoft : colors.surface,
-        borderColor: cloudSync.status === 'error' ? colors.danger : colors.line
-      }]}>
-            <Ionicons name={cloudSync.status === 'synced' ? 'cloud-done-outline' : cloudSync.status === 'error' ? 'cloud-offline-outline' : 'cloud-upload-outline'} size={16} color={cloudSync.status === 'error' ? colors.danger : colors.accent} />
-            <Text style={[styles.cloudSyncText, {
-          color: cloudSync.status === 'error' ? colors.danger : colors.ink
-        }]}>
-              {cloudSync.status === 'uploading'
-                ? `Uploading raw scan${cloudSync.bundleBytes ? ` (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)` : ''}…`
+        {Boolean(draft.scanMesh?.rawCaptureUri) && cloudSync.status !== 'idle' && (() => {
+          const isErr = cloudSync.status === 'error' || cloudSync.status === 'enhance_error';
+          const isDone = cloudSync.status === 'synced' || cloudSync.status === 'enhanced';
+          const label = cloudSync.status === 'uploading'
+            ? `Uploading raw scan${cloudSync.bundleBytes ? ` (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)` : ''}…`
+            : cloudSync.status === 'enhancing'
+              ? 'Enhancing 3D room with Depth Anything 3…'
+              : cloudSync.status === 'enhanced'
+                ? 'Enhanced with Depth Anything 3 (Cloud)'
                 : cloudSync.status === 'synced'
                   ? `Synced raw scan to cloud (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)`
-                  : `Cloud sync failed · Tap to retry`}
+                  : cloudSync.status === 'enhance_error'
+                    ? 'DA3 cloud enhance failed · Tap to retry'
+                    : 'Cloud sync failed · Tap to retry';
+          const iconName = isDone ? 'cloud-done-outline' : isErr ? 'cloud-offline-outline' : 'cloud-upload-outline';
+          return <Pressable disabled={!isErr} onPress={() => {
+            const onEnhanced = enhancedMesh => {
+              useScanSpaceStore.getState().applyEnhancedScanMesh(draft.scanMesh?.rawCaptureUri, enhancedMesh);
+            };
+            if (cloudSync.status === 'enhance_error' && cloudSync.scanId && cloudSync.bundlePath) {
+              void enhanceScanWithCloudDA3({
+                scanId: cloudSync.scanId,
+                bundlePath: cloudSync.bundlePath,
+                room: draft,
+                onEnhanced
+              });
+            } else if (cloudSync.status === 'error') {
+              void uploadRawScanCapture(draft, { onEnhanced });
+            }
+          }} style={[styles.cloudSyncChip, {
+            backgroundColor: isErr ? colors.dangerSoft : colors.surface,
+            borderColor: isErr ? colors.danger : colors.line
+          }]}>
+            <Ionicons name={iconName} size={16} color={isErr ? colors.danger : colors.accent} />
+            <Text style={[styles.cloudSyncText, {
+              color: isErr ? colors.danger : colors.ink
+            }]}>
+              {label}
             </Text>
-          </Pressable>}
+          </Pressable>;
+        })()}
 
         {Boolean(error) && <View style={[styles.errorBox, {
         backgroundColor: colors.dangerSoft

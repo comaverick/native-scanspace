@@ -1,0 +1,441 @@
+"""Modal serverless GPU worker for ScanSpace Depth Anything 3 (DA3) reconstruction."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+try:
+    import modal
+except ImportError:  # Allows importing pure-Python helpers locally without modal installed
+    modal = None
+
+
+DEFAULT_SUPABASE_URL = "https://mvyikzmpppigubpthipn.supabase.co"
+DEFAULT_SUPABASE_KEY = "sb_publishable_RSPxWy-wgaC8XfRjxJAYPg_FxTB1WJU"
+DEFAULT_MODEL_ID = "depth-anything/DA3NESTED-GIANT-LARGE-1.1"
+SCR1_MAGIC = 0x53435231
+
+
+def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
+    """Parse an SCR1 raw_scan.scraw container into upright/rotated images + OpenCV w2c/K."""
+    if len(raw_bytes) < 12:
+        raise ValueError(f"SCR1 container truncated ({len(raw_bytes)} bytes)")
+    magic, version, header_len = struct.unpack("<III", raw_bytes[:12])
+    if magic != SCR1_MAGIC:
+        raise ValueError(f"Invalid SCR1 magic: 0x{magic:08x}")
+    if version != 1:
+        raise ValueError(f"Unsupported SCR1 version: {version}")
+
+    payload_base = 12 + header_len
+    if payload_base > len(raw_bytes):
+        raise ValueError("SCR1 header exceeds payload length")
+
+    header = json.loads(raw_bytes[12:payload_base].decode("utf-8"))
+    kfs = header.get("keyframes") or []
+    if not kfs:
+        raise ValueError("SCR1 contains zero keyframes")
+
+    min_x = float(header.get("minX") or 0.0)
+    floor_y = float(header.get("floorY") or 0.0)
+    min_z = float(header.get("minZ") or 0.0)
+    origin_shift = np.array([min_x, floor_y, min_z], dtype=np.float64)
+
+    img_dir = Path(work_dir) / "imgs"
+    rot_dir = Path(work_dir) / "imgs_rot"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    rot_dir.mkdir(parents=True, exist_ok=True)
+
+    f_gl2cv = np.diag([1.0, -1.0, -1.0, 1.0])
+    r_cw90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    img_paths: list[str] = []
+    extrinsics_list: list[np.ndarray] = []
+    intrinsics_list: list[np.ndarray] = []
+    rotated_flags: list[bool] = []
+    grid_dims: list[tuple[int, int]] = []
+    names: list[str] = []
+
+    for idx, kf in enumerate(kfs):
+        j_off = int(kf.get("jpegOffset") or 0)
+        j_len = int(kf.get("jpegLength") or 0)
+        if j_len <= 0:
+            raise ValueError(f"Keyframe {idx} missing embedded JPEG")
+
+        j_start = payload_base + j_off
+        j_end = j_start + j_len
+        if j_end > len(raw_bytes):
+            raise ValueError(f"Keyframe {idx} JPEG bounds exceed file size")
+
+        name = f"kf_{idx:03d}.jpg"
+        up_path = img_dir / name
+        up_path.write_bytes(raw_bytes[j_start:j_end])
+
+        with Image.open(up_path) as im:
+            w_up, h_up = im.size
+
+        c2w_gl = np.array(kf["cameraTransform"], dtype=np.float64).reshape(4, 4).T
+        c2w_gl[:3, 3] -= origin_shift
+        w2c_gl = np.linalg.inv(c2w_gl)
+        w2c_sens = f_gl2cv @ w2c_gl
+
+        intr = np.array(kf["intrinsics"], dtype=np.float64).reshape(3, 3).T
+        fx, fy = float(intr[0, 0]), float(intr[1, 1])
+        cx, cy = float(intr[0, 2]), float(intr[1, 2])
+        w_s = float(kf["imageWidth"])
+        h_s = float(kf["imageHeight"])
+        orient = int(kf.get("orientation") or 1)
+
+        if orient == 6:  # .right (90 deg CW sensor -> upright)
+            sx, sy = w_up / h_s, h_up / w_s
+            k_up = np.array(
+                [[fy * sx, 0.0, (h_s - cy) * sx], [0.0, fx * sy, cx * sy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            r_cv = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        elif orient == 8:  # .left (90 deg CCW sensor -> upright)
+            sx, sy = w_up / h_s, h_up / w_s
+            k_up = np.array(
+                [[fy * sx, 0.0, cy * sx], [0.0, fx * sy, (w_s - cx) * sy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            r_cv = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        elif orient == 3:  # .down (180 deg)
+            sx, sy = w_up / w_s, h_up / h_s
+            k_up = np.array(
+                [[fx * sx, 0.0, (w_s - cx) * sx], [0.0, fy * sy, (h_s - cy) * sy], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            r_cv = np.array([[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        else:  # .up (1)
+            sx, sy = w_up / w_s, h_up / h_s
+            k_up = np.array([[fx * sx, 0.0, cx * sx], [0.0, fy * sy, cy * sy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            r_cv = np.eye(3, dtype=np.float64)
+
+        w2c_up = np.eye(4, dtype=np.float64)
+        w2c_up[:3, :3] = r_cv @ w2c_sens[:3, :3]
+        w2c_up[:3, 3] = r_cv @ w2c_sens[:3, 3]
+
+        names.append(name)
+        grid_dims.append((int(kf["gridCols"]), int(kf["gridRows"])))
+
+        if w_up > h_up:
+            with Image.open(up_path) as im:
+                arr_rot = np.rot90(np.asarray(im.convert("RGB")), k=3)
+            rot_path = rot_dir / name
+            Image.fromarray(arr_rot).save(rot_path, quality=96)
+            fx_u, fy_u = k_up[0, 0], k_up[1, 1]
+            cx_u, cy_u = k_up[0, 2], k_up[1, 2]
+            k_rot = np.array([[fy_u, 0.0, h_up - cy_u], [0.0, fx_u, cx_u], [0.0, 0.0, 1.0]], dtype=np.float32)
+            w2c_rot = np.eye(4, dtype=np.float32)
+            w2c_rot[:3, :3] = (r_cw90 @ w2c_up[:3, :3]).astype(np.float32)
+            w2c_rot[:3, 3] = (r_cw90 @ w2c_up[:3, 3]).astype(np.float32)
+            img_paths.append(str(rot_path))
+            extrinsics_list.append(w2c_rot)
+            intrinsics_list.append(k_rot)
+            rotated_flags.append(True)
+        else:
+            img_paths.append(str(up_path))
+            extrinsics_list.append(w2c_up.astype(np.float32))
+            intrinsics_list.append(k_up.astype(np.float32))
+            rotated_flags.append(False)
+
+    return {
+        "img_paths": img_paths,
+        "extrinsics": np.stack(extrinsics_list, axis=0),
+        "intrinsics": np.stack(intrinsics_list, axis=0),
+        "rotated_flags": rotated_flags,
+        "grid_dims": grid_dims,
+        "names": names,
+    }
+
+
+if modal is not None:
+    _RESOLVED = Path(__file__).resolve()
+    REPO_ROOT = _RESOLVED.parents[2] if len(_RESOLVED.parents) > 2 else _RESOLVED.parent
+
+    app = modal.App("scanspace-da3")
+    hf_volume = modal.Volume.from_name("scanspace-da3-hf-cache", create_if_missing=True)
+
+    image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .apt_install("git", "curl", "ca-certificates")
+        .run_commands(
+            "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*",
+            "git clone --depth 1 https://github.com/ByteDance-Seed/Depth-Anything-3.git /opt/Depth-Anything-3",
+        )
+        .pip_install(
+            "fastapi[standard]",
+            "torch",
+            "torchvision",
+            "numpy",
+            "pillow",
+            "addict",
+            "omegaconf",
+            "einops",
+            "safetensors",
+            "huggingface_hub",
+            "timm",
+            "e3nn",
+            "pillow-heif",
+            "evo",
+            "requests",
+        )
+        .pip_install("opencv-python-headless", "imageio", "trimesh", "plyfile")
+        .run_commands(
+            "python -c \"import sys, types; sys.path.insert(0, '/opt/Depth-Anything-3/src'); "
+            "import depth_anything_3.utils as u; f = types.ModuleType('depth_anything_3.utils.export'); "
+            "f.export = lambda *a, **k: None; sys.modules['depth_anything_3.utils.export'] = f; "
+            "setattr(u, 'export', f); from depth_anything_3.api import DepthAnything3; print('DA3_IMPORT_OK')\""
+        )
+        .env({"HF_HOME": "/models/hf-cache", "TORCH_HOME": "/models/hf-cache"})
+        .add_local_file(
+            str(REPO_ROOT / "scripts" / "pull-scan.mjs"),
+            "/opt/scanspace/scripts/pull-scan.mjs",
+        )
+        .add_local_file(
+            str(REPO_ROOT / "scripts" / "reconstruct-scan.mjs"),
+            "/opt/scanspace/scripts/reconstruct-scan.mjs",
+        )
+        .add_local_file(
+            str(REPO_ROOT / "cloud" / "modal-da3" / "reconstruct_da3_cli.mjs"),
+            "/opt/scanspace/reconstruct_da3_cli.mjs",
+        )
+    )
+
+    @app.cls(
+        image=image,
+        gpu="L4",
+        volumes={"/models/hf-cache": hf_volume},
+        timeout=300,
+        scaledown_window=30,
+        max_containers=1,
+    )
+    class DA3Worker:
+        @modal.enter()
+        def load_model(self):
+            import torch
+
+            src_path = "/opt/Depth-Anything-3/src"
+            if src_path not in sys.path:
+                sys.path.insert(0, src_path)
+
+            import depth_anything_3.utils as _da3_utils
+
+            fake_export = types.ModuleType("depth_anything_3.utils.export")
+            fake_export.export = lambda *a, **k: None
+            sys.modules["depth_anything_3.utils.export"] = fake_export
+            setattr(_da3_utils, "export", fake_export)
+
+            from depth_anything_3.api import DepthAnything3
+
+            self.torch = torch
+            self.model_id = DEFAULT_MODEL_ID
+            self.model = DepthAnything3.from_pretrained(self.model_id).to("cuda").eval()
+            hf_volume.commit()
+
+        def _infer_chunked_depths(self, parsed: dict) -> tuple[np.ndarray, list[int], list[list[int]], str]:
+            torch = self.torch
+            img_paths = parsed["img_paths"]
+            extrinsics = parsed["extrinsics"]
+            intrinsics = parsed["intrinsics"]
+            rotated_flags = parsed["rotated_flags"]
+            grid_dims = parsed["grid_dims"]
+            n_frames = len(img_paths)
+
+            configs = [(364, 12, 6), (336, 8, 4)]
+            for res, chunk_sz, step in configs:
+                try:
+                    starts = list(range(0, max(1, n_frames - chunk_sz + 1), step))
+                    if starts[-1] + chunk_sz < n_frames:
+                        starts.append(max(0, n_frames - chunk_sz))
+
+                    depth_sum = [None] * n_frames
+                    w_sum = [None] * n_frames
+
+                    for s in starts:
+                        e = min(n_frames, s + chunk_sz)
+                        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                            pred = self.model.inference(
+                                image=img_paths[s:e],
+                                extrinsics=extrinsics[s:e],
+                                intrinsics=intrinsics[s:e],
+                                process_res=res,
+                                process_res_method="upper_bound_resize",
+                                export_dir=None,
+                            )
+                        d_chunk = pred.depth
+                        c_chunk = pred.conf if getattr(pred, "conf", None) is not None else np.ones_like(d_chunk)
+                        for k_local, idx in enumerate(range(s, e)):
+                            d = d_chunk[k_local].astype(np.float32)
+                            c = np.clip(c_chunk[k_local].astype(np.float32), 1e-3, 1e4)
+                            if rotated_flags[idx]:
+                                d = np.rot90(d, k=1)
+                                c = np.rot90(c, k=1)
+                            tw, th = grid_dims[idx]
+                            d_rs = np.array(
+                                Image.fromarray(d, mode="F").resize((tw, th), Image.BILINEAR),
+                                dtype=np.float32,
+                                copy=True,
+                            )
+                            c_rs = np.array(
+                                Image.fromarray(c, mode="F").resize((tw, th), Image.BILINEAR),
+                                dtype=np.float32,
+                                copy=True,
+                            )
+                            if depth_sum[idx] is None:
+                                depth_sum[idx] = (d_rs * c_rs).copy()
+                                w_sum[idx] = c_rs.copy()
+                            else:
+                                depth_sum[idx] += d_rs * c_rs
+                                w_sum[idx] += c_rs
+                        del pred
+                        torch.cuda.empty_cache()
+
+                    flat_parts = []
+                    offsets = []
+                    dims_out = []
+                    cursor = 0
+                    for i in range(n_frames):
+                        merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
+                        offsets.append(cursor)
+                        dims_out.append([grid_dims[i][0], grid_dims[i][1]])
+                        flat_parts.append(merged)
+                        cursor += merged.size
+                    return np.concatenate(flat_parts), offsets, dims_out, f"{self.model_id}@res{res}_chunk{chunk_sz}"
+                except torch.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+
+            raise RuntimeError("Depth Anything 3 ran out of GPU VRAM on all chunk sizes")
+
+        @modal.fastapi_endpoint(method="POST")
+        def enhance_scan(self, body: dict):
+            import requests
+
+            t0 = time.time()
+            scan_id = str(body.get("scanId") or "").strip()
+            bundle_path = str(body.get("bundlePath") or (f"{scan_id}/raw_scan.scraw" if scan_id else "")).strip()
+            supabase_url = str(body.get("supabaseUrl") or DEFAULT_SUPABASE_URL).rstrip("/")
+            supabase_key = str(body.get("supabaseKey") or DEFAULT_SUPABASE_KEY).strip()
+
+            if not scan_id or not bundle_path:
+                return {"ok": False, "error": "scanId and bundlePath are required"}
+
+            headers = {
+                "apikey": supabase_key,
+                "Authorization": f"Bearer {supabase_key}",
+            }
+
+            work_dir = tempfile.mkdtemp(prefix=f"da3_{scan_id[:8]}_")
+            try:
+                dl_url = f"{supabase_url}/storage/v1/object/scan-captures/{bundle_path}"
+                dl_resp = requests.get(dl_url, headers=headers, timeout=90)
+                if dl_resp.status_code != 200:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to download {bundle_path} ({dl_resp.status_code})",
+                    }
+                raw_bytes = dl_resp.content
+                raw_path = os.path.join(work_dir, "raw_scan.scraw")
+                with open(raw_path, "wb") as f:
+                    f.write(raw_bytes)
+
+                parsed = parse_scr1_for_da3(raw_bytes, work_dir)
+                t_da3 = time.time()
+                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(parsed)
+                da3_ms = int((time.time() - t_da3) * 1000)
+
+                depths_bin_path = os.path.join(work_dir, "depths.f32")
+                meta_path = os.path.join(work_dir, "depths_meta.json")
+                depths_flat.astype("<f4", copy=False).tofile(depths_bin_path)
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "count": len(parsed["names"]),
+                            "names": parsed["names"],
+                            "offsets": offsets,
+                            "dims": dims_out,
+                            "model": used_model,
+                        },
+                        f,
+                    )
+
+                out_mesh_path = os.path.join(work_dir, "mesh_da3.bin")
+                out_manifest_path = os.path.join(work_dir, "manifest_da3.json")
+                proc = subprocess.run(
+                    [
+                        "node",
+                        "/opt/scanspace/reconstruct_da3_cli.mjs",
+                        "--raw",
+                        raw_path,
+                        "--depths-bin",
+                        depths_bin_path,
+                        "--meta",
+                        meta_path,
+                        "--out-mesh",
+                        out_mesh_path,
+                        "--out-manifest",
+                        out_manifest_path,
+                        "--scripts-dir",
+                        "/opt/scanspace/scripts",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error": f"TSDF reconstruction failed: {proc.stderr[-600:] or proc.stdout[-600:]}",
+                    }
+
+                with open(out_mesh_path, "rb") as f:
+                    mesh_bytes = f.read()
+                with open(out_manifest_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+
+                mesh_obj_path = f"{scan_id}/mesh_da3.bin"
+                manifest_obj_path = f"{scan_id}/manifest_da3.json"
+
+                up_mesh = requests.post(
+                    f"{supabase_url}/storage/v1/object/scan-captures/{mesh_obj_path}",
+                    headers={**headers, "Content-Type": "application/octet-stream", "x-upsert": "true"},
+                    data=mesh_bytes,
+                    timeout=90,
+                )
+                if not up_mesh.ok:
+                    return {"ok": False, "error": f"Failed to upload {mesh_obj_path} ({up_mesh.status_code})"}
+
+                up_manifest = requests.post(
+                    f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",
+                    headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
+                    data=json.dumps(manifest).encode("utf-8"),
+                    timeout=30,
+                )
+                if not up_manifest.ok:
+                    return {"ok": False, "error": f"Failed to upload {manifest_obj_path} ({up_manifest.status_code})"}
+
+                return {
+                    "ok": True,
+                    "scanId": scan_id,
+                    "meshPath": mesh_obj_path,
+                    "manifestPath": manifest_obj_path,
+                    "meshBytes": len(mesh_bytes),
+                    "da3Ms": da3_ms,
+                    "totalMs": int((time.time() - t0) * 1000),
+                    "manifest": manifest,
+                    "stats": manifest.get("stats", {}),
+                }
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)

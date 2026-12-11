@@ -86,6 +86,10 @@ function sanitizeScanMesh(raw) {
     vertexCount,
     wallBaseColors,
     keyframes,
+    ...(raw.cloudEnhanced === true ? {
+      cloudEnhanced: true,
+      cloudModel: sanitizeText(raw.cloudModel, 80)
+    } : {}),
     ...(rawCaptureUri ? {
       rawCaptureUri,
       rawCaptureBytes,

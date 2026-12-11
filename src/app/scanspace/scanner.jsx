@@ -223,7 +223,11 @@ export default function IPhoneScannerScreen() {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
       setReviewDraft(built);
-      void uploadRawScanCapture(built);
+      void uploadRawScanCapture(built, {
+        onEnhanced: enhancedMesh => {
+          useScanSpaceStore.getState().applyEnhancedScanMesh(built.scanMesh?.rawCaptureUri, enhancedMesh);
+        }
+      });
       router.replace('/scanspace/review');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Scanned geometry could not form a valid closed room. Try scanning wider corners.');
@@ -317,7 +321,11 @@ export default function IPhoneScannerScreen() {
         deviceModel: capabilities?.deviceModel
       });
       setReviewDraft(built);
-      void uploadRawScanCapture(built);
+      void uploadRawScanCapture(built, {
+        onEnhanced: enhancedMesh => {
+          useScanSpaceStore.getState().applyEnhancedScanMesh(built.scanMesh?.rawCaptureUri, enhancedMesh);
+        }
+      });
       router.replace('/scanspace/review');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not build room outline.');

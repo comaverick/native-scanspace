@@ -228,7 +228,7 @@ export default function IPhoneScannerScreen() {
           useScanSpaceStore.getState().applyEnhancedScanMesh(built.scanMesh?.rawCaptureUri, enhancedMesh);
         }
       });
-      router.replace('/scanspace/review');
+      router.replace('/scanspace/processing');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Scanned geometry could not form a valid closed room. Try scanning wider corners.');
     }
@@ -326,7 +326,7 @@ export default function IPhoneScannerScreen() {
           useScanSpaceStore.getState().applyEnhancedScanMesh(built.scanMesh?.rawCaptureUri, enhancedMesh);
         }
       });
-      router.replace('/scanspace/review');
+      router.replace('/scanspace/processing');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not build room outline.');
     }

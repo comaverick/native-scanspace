@@ -65,6 +65,9 @@ function RootNavigator() {
         <Stack.Screen name="scanspace/scanner" options={{
         gestureEnabled: false
       }} />
+        <Stack.Screen name="scanspace/processing" options={{
+        gestureEnabled: false
+      }} />
         <Stack.Screen name="scanspace/review" />
         <Stack.Screen name="scanspace/editor" options={{
         gestureEnabled: false

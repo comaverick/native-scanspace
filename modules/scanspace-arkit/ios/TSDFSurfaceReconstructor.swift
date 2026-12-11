@@ -48,6 +48,12 @@ final class TSDFSurfaceReconstructor {
   private static let blockVoxels: Int = 512
   private static let maxBlocks: Int = 12000
 
+  private static let outsideClipM: Float = 0.24
+  // A real wall the outline missed is kept up to this far outside it. Farther out it may be a mirror or another room.
+  private static let outsideKeepM: Float = 0.80
+  private static let outsideKeepMinViews: Int = 3
+  private static let outsideCellM: Float = 0.15
+
   private static func signedArea2D(_ poly: [SIMD2<Float>]) -> Float {
     var sum: Float = 0
     for i in 0..<poly.count {
@@ -116,6 +122,39 @@ final class TSDFSurfaceReconstructor {
     let gx: Int32
     let gy: Int32
     let gz: Int32
+  }
+
+  private static func outsideCellKey(_ p: SIMD3<Float>) -> CellKey {
+    return CellKey(
+      gx: Int32(floor(p.x / outsideCellM)),
+      gy: Int32(floor(p.y / outsideCellM)),
+      gz: Int32(floor(p.z / outsideCellM))
+    )
+  }
+
+  /// Counts how many different views measured a surface in each cell that lies just outside the outline.
+  private static func countViewsOutsidePolygon(
+    inputs: [AlignedKeyframeInput],
+    polygon: [SIMD2<Float>],
+    walls: [TSDFWallSegment2D]
+  ) -> [CellKey: Int] {
+    var views: [CellKey: Int] = [:]
+    for input in inputs {
+      guard input.points.count == input.validMask.count else { continue }
+      var cellsInThisView: Set<CellKey> = []
+      for i in 0..<input.points.count where input.validMask[i] {
+        let p = input.points[i]
+        let p2 = SIMD2<Float>(p.x, p.z)
+        if pointInsidePolygon2D(p2, polygon: polygon) { continue }
+        let wallDist = minWallDistance2D(p2, walls: walls)
+        guard wallDist > outsideClipM - outsideCellM, wallDist <= outsideKeepM + outsideCellM else { continue }
+        cellsInThisView.insert(outsideCellKey(p))
+      }
+      for cell in cellsInThisView {
+        views[cell, default: 0] += 1
+      }
+    }
+    return views
   }
 
   private final class TSDFBlock {
@@ -1322,7 +1361,9 @@ final class TSDFSurfaceReconstructor {
       }
     }
 
-    // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon, then island pruning & vertex compaction
+    // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon unless several views agree on them,
+    // then island pruning & vertex compaction
+    let outsideViews = countViewsOutsidePolygon(inputs: inputs, polygon: polygon, walls: walls)
     var clippedIndices: [Int] = []
     clippedIndices.reserveCapacity(rawIndices.count)
     var triIdx = 0
@@ -1336,7 +1377,18 @@ final class TSDFSurfaceReconstructor {
       let mx = (pA.x + pB.x + pC.x) / Float(3.0)
       let mz = (pA.z + pB.z + pC.z) / Float(3.0)
       let mp = SIMD2<Float>(mx, mz)
-      if polygon.count < 3 || pointInsidePolygon2D(mp, polygon: polygon) || minWallDistance2D(mp, walls: walls) <= 0.24 {
+      var keep = pointInsidePolygon2D(mp, polygon: polygon)
+      if !keep {
+        let wallDist = minWallDistance2D(mp, walls: walls)
+        if wallDist <= outsideClipM {
+          keep = true
+        } else if wallDist <= outsideKeepM {
+          let my = (pA.y + pB.y + pC.y) / Float(3.0)
+          let cell = outsideCellKey(SIMD3<Float>(mx, my, mz))
+          keep = (outsideViews[cell] ?? 0) >= outsideKeepMinViews
+        }
+      }
+      if keep {
         clippedIndices.append(a)
         clippedIndices.append(b)
         clippedIndices.append(c)

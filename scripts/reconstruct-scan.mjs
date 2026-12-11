@@ -1136,6 +1136,38 @@ export function alignDepthOnlyFrames(depthOnlyFrames, anchorInputs, floorY) {
   return accepted;
 }
 
+const OUTSIDE_CLIP_M = 0.24;
+// A real wall the outline missed is kept up to this far outside it. Farther out it may be a mirror or another room.
+const OUTSIDE_KEEP_M = 0.80;
+const OUTSIDE_KEEP_MIN_VIEWS = 3;
+const OUTSIDE_CELL_M = 0.15;
+
+function outsideCellKey(x, y, z) {
+  return `${Math.floor(x / OUTSIDE_CELL_M)},${Math.floor(y / OUTSIDE_CELL_M)},${Math.floor(z / OUTSIDE_CELL_M)}`;
+}
+
+/** Counts how many different views measured a surface in each cell that lies just outside the outline. */
+function countViewsOutsidePolygon(inputs, polygon, walls) {
+  const cells = new Map();
+  inputs.forEach((input, viewIdx) => {
+    for (let i = 0; i < input.depths.length; i++) {
+      if (!input.validMask[i]) continue;
+      const px = input.points[i * 3], pz = input.points[i * 3 + 2];
+      if (pointInsidePolygon2D(px, pz, polygon)) continue;
+      const wallDist = minWallDistance2D(px, pz, walls);
+      if (wallDist <= OUTSIDE_CLIP_M - OUTSIDE_CELL_M || wallDist > OUTSIDE_KEEP_M + OUTSIDE_CELL_M) continue;
+      const key = outsideCellKey(px, input.points[i * 3 + 1], pz);
+      const cell = cells.get(key);
+      if (!cell) cells.set(key, { views: 1, lastView: viewIdx });
+      else if (cell.lastView !== viewIdx) {
+        cell.views += 1;
+        cell.lastView = viewIdx;
+      }
+    }
+  });
+  return cells;
+}
+
 function makeTSDFBlock() {
   const tsdf = new Float32Array(BLOCK_VOXELS);
   tsdf.fill(1.0);
@@ -2148,15 +2180,25 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight) {
     }
   }
 
-  // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon, then island pruning & compaction
+  // Step E1: Clip exterior fragments > 0.24 m outside RoomPlan polygon unless several views agree on them,
+  // then island pruning & compaction
+  const outsideViews = countViewsOutsidePolygon(inputs, polygon, walls);
   const clippedIndices = [];
   for (let i = 0; i + 2 < rawIndices.length; i += 3) {
     const a = rawIndices[i], b = rawIndices[i + 1], c = rawIndices[i + 2];
     const mx = (rawVerts[a * 3] + rawVerts[b * 3] + rawVerts[c * 3]) / 3;
     const mz = (rawVerts[a * 3 + 2] + rawVerts[b * 3 + 2] + rawVerts[c * 3 + 2]) / 3;
-    if (polygon.length < 3 || pointInsidePolygon2D(mx, mz, polygon) || minWallDistance2D(mx, mz, walls) <= 0.24) {
-      clippedIndices.push(a, b, c);
+    let keep = pointInsidePolygon2D(mx, mz, polygon);
+    if (!keep) {
+      const wallDist = minWallDistance2D(mx, mz, walls);
+      if (wallDist <= OUTSIDE_CLIP_M) {
+        keep = true;
+      } else if (wallDist <= OUTSIDE_KEEP_M) {
+        const my = (rawVerts[a * 3 + 1] + rawVerts[b * 3 + 1] + rawVerts[c * 3 + 1]) / 3;
+        keep = (outsideViews.get(outsideCellKey(mx, my, mz))?.views ?? 0) >= OUTSIDE_KEEP_MIN_VIEWS;
+      }
     }
+    if (keep) clippedIndices.push(a, b, c);
   }
   const cleanIndicesRaw = removeSmallIslands(clippedIndices, rawVerts, walls, floorY, ceilingY, 36);
   if (cleanIndicesRaw.length < 30) return null;

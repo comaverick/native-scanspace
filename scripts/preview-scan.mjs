@@ -447,10 +447,11 @@ function renderHtml(scanId) {
           dists.sort((u, v) => u - v);
           const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
           if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
+          else if (p05 < 0.06) insets[i] = Math.max(p05 - 0.06, -0.3);
         }
       }
 
-      if (insets.every(v => v <= 0)) return poly;
+      if (insets.every(v => v === 0)) return poly;
       const out = [];
       for (let i = 0; i < n; i++) {
         const iPrev = (i - 1 + n) % n;

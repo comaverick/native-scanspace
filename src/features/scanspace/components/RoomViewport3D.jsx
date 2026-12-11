@@ -606,10 +606,12 @@ function computeFittedBackingPolygon(floorPolygon, chunks, ceilingHeight) {
     if (dists.length >= 40) {
       dists.sort((u, v) => u - v);
       const p05 = dists[Math.floor(0.05 * (dists.length - 1))];
+      // Keep the backing just behind the scanned wall: inward if the outline is too wide, outward if it runs through it.
       if (p05 > 0.18) insets[i] = Math.min(p05 - 0.06, 0.85);
+      else if (p05 < 0.06) insets[i] = Math.max(p05 - 0.06, -0.3);
     }
   }
-  if (!insets.some(v => v > 0)) return floorPolygon;
+  if (insets.every(v => v === 0)) return floorPolygon;
   const fitted = [];
   for (let i = 0; i < n; i++) {
     const iPrev = (i - 1 + n) % n;

@@ -1271,10 +1271,6 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                 self.reconQueue.async { [weak self] in
                   guard let self = self else { return }
                   guard self.currentSessionGeneration() == currentGen else {
-                    self.anchorLock.lock()
-                    if captureKf { self.inFlightKeyframeCapture = false }
-                    if captureDepthOnly { self.inFlightDepthOnlyCapture = false }
-                    self.anchorLock.unlock()
                     return
                   }
                   let outcomes = self.reconstructor.ingestDepthBatch(batch)
@@ -1287,28 +1283,29 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                     depthOnlyOutcome: outcomes.depthOnlyOutcome
                   )
                   self.anchorLock.lock()
-                  if captureKf { self.inFlightKeyframeCapture = false }
-                  if captureDepthOnly { self.inFlightDepthOnlyCapture = false }
-                  if !self.inFlightKeyframeCapture {
-                    self.wantKeyframeForDepth = nextNeedKf
-                  }
-                  if !self.inFlightDepthOnlyCapture {
-                    self.wantDepthFrameForDepth = nextNeedDepth
+                  if self.sessionGeneration == currentGen {
+                    if captureKf { self.inFlightKeyframeCapture = false }
+                    if captureDepthOnly { self.inFlightDepthOnlyCapture = false }
+                    if !self.inFlightKeyframeCapture {
+                      self.wantKeyframeForDepth = nextNeedKf
+                    }
+                    if !self.inFlightDepthOnlyCapture {
+                      self.wantDepthFrameForDepth = nextNeedDepth
+                    }
                   }
                   self.anchorLock.unlock()
                 }
               } else {
                 self.captureAudit.recordBatchFailed(captureKf: captureKf, captureDepthOnly: captureDepthOnly)
                 self.anchorLock.lock()
-                if captureKf {
-                  self.inFlightKeyframeCapture = false
-                  if self.currentSessionGeneration() == currentGen {
+                let isSameGen = (self.sessionGeneration == currentGen)
+                if isSameGen {
+                  if captureKf {
+                    self.inFlightKeyframeCapture = false
                     self.wantKeyframeForDepth = true
                   }
-                }
-                if captureDepthOnly {
-                  self.inFlightDepthOnlyCapture = false
-                  if self.currentSessionGeneration() == currentGen {
+                  if captureDepthOnly {
+                    self.inFlightDepthOnlyCapture = false
                     self.wantDepthFrameForDepth = true
                   }
                 }

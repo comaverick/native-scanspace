@@ -1205,8 +1205,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let angularSpeed = acos(max(-1.0, min(1.0, simd_dot(camFwd, prevFwd)))) / Float(dt)
           linSpeedSample = linearSpeed
           angSpeedRadSample = angularSpeed
-          isSteadyForKeyframe = (linearSpeed < 0.52 && angularSpeed < 0.72)
-          isSteadyForDepth = (linearSpeed < 0.78 && angularSpeed < 1.10)
+          isSteadyForKeyframe = (linearSpeed < 0.60 && angularSpeed < 0.95)
+          isSteadyForDepth = (linearSpeed < 0.90 && angularSpeed < 1.35)
           if trackingStr == "normal" && !isSteadyForKeyframe {
             recentTooFastUntil = now + 1.2
           }

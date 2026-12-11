@@ -40,6 +40,7 @@ final class NeuralDepthEstimator {
   private var _isReady = false
   private var _isBusy = false
   private var _hasProducedDepth = false
+  private var lastValidCal: (a: Float, b: Float)? = nil
 
   private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private var inputBuffer: CVPixelBuffer?
@@ -90,6 +91,7 @@ final class NeuralDepthEstimator {
   func resetSessionFlag() {
     lock.lock()
     _hasProducedDepth = false
+    lastValidCal = nil
     lock.unlock()
   }
 
@@ -312,6 +314,7 @@ final class NeuralDepthEstimator {
     }
     let hiPortraitBuf = highResPortraitBuffer
     let hiLandscapeBuf = highResLandscapeBuffer
+    let cachedCal = lastValidCal
     lock.unlock()
 
     guard let provider = try? MLDictionaryFeatureProvider(dictionary: [
@@ -494,7 +497,19 @@ final class NeuralDepthEstimator {
       }
     }
 
-    guard let cal = Self.calibrateInverseDepth(pairs) else {
+    let cal: (a: Float, b: Float, inlierCount: Int, medianRelError: Float)
+    var usedFallbackCal = false
+    if let directCal = Self.calibrateInverseDepth(pairs) {
+      cal = directCal
+      if directCal.medianRelError < 0.12 {
+        lock.lock()
+        lastValidCal = (a: directCal.a, b: directCal.b)
+        lock.unlock()
+      }
+    } else if packet.captureKeyframe, let prev = cachedCal {
+      cal = (a: prev.a, b: prev.b, inlierCount: 0, medianRelError: 0.145)
+      usedFallbackCal = true
+    } else {
       return nil
     }
 
@@ -594,20 +609,22 @@ final class NeuralDepthEstimator {
           continue
         }
 
-        let distFactor: Float = cRes.depth <= 2.8 ? 1.0 : (cRes.depth <= 4.0 ? 0.50 : 0.22)
-        let sampleConf = conf * distFactor
+        if !usedFallbackCal {
+          let distFactor: Float = cRes.depth <= 2.8 ? 1.0 : (cRes.depth <= 4.0 ? 0.50 : 0.22)
+          let sampleConf = conf * distFactor
 
-        samples.append(DepthPointSample(
-          position: cRes.world,
-          normal: normal,
-          color: sampleRGB(mx: mx, my: my),
-          kind: kind,
-          confidence: sampleConf
-        ))
+          samples.append(DepthPointSample(
+            position: cRes.world,
+            normal: normal,
+            color: sampleRGB(mx: mx, my: my),
+            kind: kind,
+            confidence: sampleConf
+          ))
+        }
       }
     }
 
-    guard !samples.isEmpty else { return nil }
+    guard !samples.isEmpty || usedFallbackCal else { return nil }
 
     var capturedKeyframe: CapturedDepthKeyframe? = nil
     var capturedDepthOnly: CapturedDepthKeyframe? = nil
@@ -644,6 +661,7 @@ final class NeuralDepthEstimator {
         var depths = [Float](repeating: 0, count: totalGrid)
         var rgbGrid = [SIMD3<Float>](repeating: .zero, count: totalGrid)
         var uvGrid = [SIMD2<Float>](repeating: .zero, count: totalGrid)
+        var validGridCount = 0
 
         for gy in 0..<gridRows {
           let my = yMin + (Float(gy) + 0.5) * (yMax - yMin) / Float(gridRows)
@@ -688,7 +706,12 @@ final class NeuralDepthEstimator {
             worldPoints[idx] = cRes.world
             worldNormals[idx] = normal
             depths[idx] = cRes.depth
+            validGridCount += 1
           }
+        }
+
+        if usedFallbackCal && validGridCount < 40 {
+          return nil
         }
 
         let rawFwd = SIMD3<Float>(

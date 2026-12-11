@@ -93,6 +93,9 @@ jobs:
         working-directory: ios
         shell: bash
         env:
+          # Stamped into every scan, so an audit can tell which build made it.
+          EXPO_PUBLIC_APP_BUILD_NUMBER: ${{ github.run_number }}
+          EXPO_PUBLIC_APP_COMMIT: ${{ github.sha }}
           # Empty (off) for automatic builds and for manual builds without the checkbox.
           EXPO_PUBLIC_SCAN_DEBUG_RECORDING: ${{ inputs.debug_recording && '1' || '' }}
         run: |

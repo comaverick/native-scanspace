@@ -11,6 +11,7 @@ import { getNativeARCapabilities, getNativeScanSpaceARView } from '@/modules/sca
 import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { APP_BUILD } from '@/features/scanspace/core/appBuild';
 import { area, distance, material, normalizeRoom, placementValid } from '@/features/scanspace/core/domain';
 import { buildRoomFromScannedCorners, computeCeilingHeightFromPitch, computeFloorDistanceFromPitch, detectIPhoneScanCapabilities, normalizeAngleDelta, projectCornerXZ } from '@/features/scanspace/core/iphoneMath';
 import { uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
@@ -214,6 +215,7 @@ export default function IPhoneScannerScreen() {
           coverage: Number.isFinite(payload.coverage) ? payload.coverage : 100,
           inferredWallCount: Number.isFinite(payload.inferredWallCount) ? payload.inferredWallCount : 0,
           deviceInfo: payload.deviceInfo || 'Apple ARKit',
+          appBuild: APP_BUILD,
           captureAudit:
             payload.captureAudit && typeof payload.captureAudit === 'object' && !Array.isArray(payload.captureAudit)
               ? payload.captureAudit

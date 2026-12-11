@@ -303,6 +303,9 @@ async function main() {
   };
   await fs.writeFile(path.join(outDir, 'room-preview.json'), JSON.stringify(previewMeta, null, 2));
 
+  const build = row.metadata?.scanMetadata?.appBuild;
+  if (build) console.log(`App build: ${build.version} (${build.buildNumber || 'no build number'}) commit ${build.commit}`);
+
   const coverageSummary = summarizeCoverageTimeline(row.metadata?.scanMetadata?.captureAudit);
   if (coverageSummary) console.log(coverageSummary);
 

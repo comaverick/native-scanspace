@@ -389,6 +389,13 @@ export function normalizeRoom(input) {
       coverage: validateNumber(sm.coverage ?? 0, 0, 100, 'Scan coverage'),
       inferredWallCount: validateNumber(sm.inferredWallCount ?? 0, 0, 32, 'Inferred wall count'),
       deviceInfo: sanitizeText(sm.deviceInfo, 250),
+      ...(sm.appBuild ? {
+        appBuild: {
+          version: sanitizeText(sm.appBuild.version, 20),
+          buildNumber: sanitizeText(sm.appBuild.buildNumber, 20),
+          commit: sanitizeText(sm.appBuild.commit, 40)
+        }
+      } : {}),
       captureAudit:
         sm.captureAudit && typeof sm.captureAudit === 'object' && !Array.isArray(sm.captureAudit)
           ? sm.captureAudit

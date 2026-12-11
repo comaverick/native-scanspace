@@ -174,7 +174,7 @@ async function downloadOptional(scanId, fileName, outDir) {
 
 // Why a preview cell stayed blue, and why a photo or depth frame was not saved.
 const BLUE_REASONS = {
-  sameCell: 'close-up gaps (cell already claimed)',
+  partBlue: 'small leftovers (under 35% of the square)',
   noCapture: 'no frame saved',
   range: 'too close or too far',
   jump: 'depth jump',

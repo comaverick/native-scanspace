@@ -87,9 +87,8 @@ struct LiveCoverageCounters {
   var cells = 0
   var revealed = 0
   var alreadyCovered = 0
-  /// Skipped because another quad of the same frame had just claimed the 7.5 cm cell. Close up, quads are
-  /// smaller than a cell, so the rest of that cell keeps its blue tint.
-  var sameCellClaimed = 0
+  /// Skipped although a small part (under 35%) of the quad was still blue.
+  var partlyCovered = 0
   /// Still blue and clearable, but no photo or depth frame was saved for this batch.
   var notCaptured = 0
   var depthRange = 0
@@ -176,14 +175,16 @@ private struct DetectedWallLine {
 }
 
 final class RoomReconstructor {
-  private struct LiveCoverageCell: Hashable {
-    let gx: Int32
-    let gy: Int32
-    let gz: Int32
-    let nBin: Int8
-  }
-
   static let maxLiveTriangles = 120000
+
+  // Live coverage is tracked on the surface in 2.5 cm cells, 7.5 cm deep along the surface's main axis.
+  private static let coverageCellM: Float = 0.025
+  private static let coverageDepthM: Float = 0.075
+  /// A quad is drawn when at least this share of it is still blue.
+  private static let coverageMinNewShare: Float = 0.35
+  /// 2x2 preview quads up to this size are drawn as one, so close-up frames stay cheap.
+  private static let coverageMergeEdgeM: Float = 0.15
+  private static let coverageMergeEdgeNearCapM: Float = 0.45
 
   private let voxelSize: Float = 0.10
   private var planes: [UUID: PlaneAnchorSnapshot] = [:]
@@ -194,7 +195,7 @@ final class RoomReconstructor {
   private var depthSurfaceVoxels: [VoxelKey: VoxelCell] = [:]
   private var slamVoxels: [VoxelKey: VoxelCell] = [:]
 
-  private var liveCoveredCells: Set<LiveCoverageCell> = []
+  private var liveCoveredCells: Set<UInt64> = []
   private var pendingLivePatches: [LivePreviewPatch] = []
   private var totalLiveTriangles: Int = 0
   private var liveCoverageCounters = LiveCoverageCounters()
@@ -323,6 +324,68 @@ final class RoomReconstructor {
     return drained
   }
 
+  private struct CoverageCell {
+    let key: UInt64
+    /// The cells just in front and behind. Depth noise moves a surface by a few cm between frames.
+    let nearerKey: UInt64
+    let fartherKey: UInt64
+  }
+
+  private func isCovered(_ cell: CoverageCell) -> Bool {
+    return liveCoveredCells.contains(cell.key)
+      || liveCoveredCells.contains(cell.nearerKey)
+      || liveCoveredCells.contains(cell.fartherKey)
+  }
+
+  /// The coverage cells under one preview quad, without duplicates.
+  private static func coverageFootprint(
+    pTL: SIMD3<Float>, pTR: SIMD3<Float>, pBL: SIMD3<Float>, pBR: SIMD3<Float>,
+    uSpan: Float, vSpan: Float, normal n: SIMD3<Float>
+  ) -> [CoverageCell] {
+    let ax = abs(n.x), ay = abs(n.y), az = abs(n.z)
+    let axis: Int
+    if ax >= ay && ax >= az {
+      axis = 0
+    } else if ay >= ax && ay >= az {
+      axis = 1
+    } else {
+      axis = 2
+    }
+    let facing = UInt64(axis * 2 + (n[axis] >= 0 ? 0 : 1))
+    var cellSize = SIMD3<Float>(repeating: coverageCellM)
+    cellSize[axis] = coverageDepthM
+    var depthStep = SIMD3<Int64>(repeating: 0)
+    depthStep[axis] = 1
+
+    // 20 bits per axis: +-13 km at 2.5 cm
+    func packed(_ g: SIMD3<Int64>) -> UInt64 {
+      let x = UInt64(bitPattern: g.x) & 0xFFFFF
+      let y = UInt64(bitPattern: g.y) & 0xFFFFF
+      let z = UInt64(bitPattern: g.z) & 0xFFFFF
+      return (facing << 60) | (x << 40) | (y << 20) | z
+    }
+
+    let nu = max(1, Int(ceil(uSpan / coverageCellM)))
+    let nv = max(1, Int(ceil(vSpan / coverageCellM)))
+    var seen: Set<UInt64> = []
+    var cells: [CoverageCell] = []
+    cells.reserveCapacity(nu * nv)
+    for i in 0..<nu {
+      let u = (Float(i) + 0.5) / Float(nu)
+      let top = pTL + (pTR - pTL) * u
+      let bottom = pBL + (pBR - pBL) * u
+      for j in 0..<nv {
+        let v = (Float(j) + 0.5) / Float(nv)
+        let q = (top + (bottom - top) * v) / cellSize
+        let g = SIMD3<Int64>(Int64(floor(q.x)), Int64(floor(q.y)), Int64(floor(q.z)))
+        let key = packed(g)
+        guard seen.insert(key).inserted else { continue }
+        cells.append(CoverageCell(key: key, nearerKey: packed(g &- depthStep), fartherKey: packed(g &+ depthStep)))
+      }
+    }
+    return cells
+  }
+
   /// `reveal: false` only counts what is still blue (capture audit); it adds no geometry.
   private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid, reveal: Bool) {
     let cols = grid.cols
@@ -341,14 +404,12 @@ final class RoomReconstructor {
       return
     }
 
-    let cellSize: Float = 0.075
     var patchMaskVerts: [SIMD3<Float>] = []
     var patchTriIndices: [Int32] = []
     var patchWireVerts: [SIMD3<Float>] = []
     var patchLineIndices: [Int32] = []
     var localWireRemap = [Int32](repeating: -1, count: count)
     var emittedEdges: Set<UInt64> = []
-    var cellsClaimedByThisGrid: Set<LiveCoverageCell> = []
 
     func mapWireVert(_ gridIdx: Int) -> Int32 {
       let existing = localWireRemap[gridIdx]
@@ -374,126 +435,148 @@ final class RoomReconstructor {
     }
 
     var addedTris = 0
+
+    /// Tests the quad that spans `step` grid squares and draws it if enough of it is still blue.
+    func processQuad(r: Int, c: Int, step: Int, maxMergedEdge: Float?) -> Bool {
+      let tl = r * cols + c
+      let tr = tl + step
+      let bl = (r + step) * cols + c
+      let br = bl + step
+      // Merged quads are only a first try: their squares are counted one by one afterwards if this one fails.
+      let counts = maxMergedEdge == nil
+      let stepF = Float(step)
+
+      let z0 = grid.depths[tl], z1 = grid.depths[tr], z2 = grid.depths[bl], z3 = grid.depths[br]
+      guard z0 >= 0.38 && z0 <= 5.0 &&
+            z1 >= 0.38 && z1 <= 5.0 &&
+            z2 >= 0.38 && z2 <= 5.0 &&
+            z3 >= 0.38 && z3 <= 5.0 else {
+        if counts { liveCoverageCounters.depthRange += 1 }
+        return false
+      }
+
+      let avgZ = (z0 + z1 + z2 + z3) * 0.25
+      let minZ = min(min(z0, z1), min(z2, z3))
+      let maxZ = max(max(z0, z1), max(z2, z3))
+      guard (maxZ - minZ) <= avgZ * 0.16 * stepF else {
+        if counts { liveCoverageCounters.depthJump += 1 }
+        return false
+      }
+
+      let pTL = grid.worldPoints[tl]
+      let pTR = grid.worldPoints[tr]
+      let pBL = grid.worldPoints[bl]
+      let pBR = grid.worldPoints[br]
+
+      let topEdge = simd_distance(pTL, pTR)
+      let rightEdge = simd_distance(pTR, pBR)
+      let bottomEdge = simd_distance(pBR, pBL)
+      let leftEdge = simd_distance(pBL, pTL)
+      let longestEdge = max(max(topEdge, rightEdge), max(bottomEdge, leftEdge))
+      guard longestEdge <= (maxMergedEdge ?? max(0.22, avgZ * 0.14)) else {
+        if counts { liveCoverageCounters.longEdge += 1 }
+        return false
+      }
+
+      let nSum = grid.worldNormals[tl] + grid.worldNormals[tr] + grid.worldNormals[bl] + grid.worldNormals[br]
+      let nLen = simd_length(nSum)
+      guard nLen > 1e-4 else {
+        if counts { liveCoverageCounters.grazing += 1 }
+        return false
+      }
+      let n = nSum / nLen
+
+      let center = (pTL + pTR + pBL + pBR) * 0.25
+      let toCamRaw = grid.cameraPos - center
+      let toCamLen = simd_length(toCamRaw)
+      guard toCamLen > 1e-4, abs(simd_dot(n, toCamRaw / toCamLen)) >= 0.16 else {
+        if counts { liveCoverageCounters.grazing += 1 }
+        return false
+      }
+
+      let footprint = Self.coverageFootprint(
+        pTL: pTL, pTR: pTR, pBL: pBL, pBR: pBR,
+        uSpan: max(topEdge, bottomEdge), vSpan: max(leftEdge, rightEdge), normal: n
+      )
+      var newCells = 0
+      for cell in footprint where !isCovered(cell) {
+        newCells += 1
+      }
+      guard Float(newCells) >= Float(footprint.count) * Self.coverageMinNewShare else {
+        if counts {
+          if newCells > 0 {
+            liveCoverageCounters.partlyCovered += 1
+          } else {
+            liveCoverageCounters.alreadyCovered += 1
+          }
+        }
+        return false
+      }
+      guard reveal else {
+        if counts { liveCoverageCounters.notCaptured += 1 }
+        return false
+      }
+      for cell in footprint {
+        liveCoveredCells.insert(cell.key)
+      }
+      liveCoverageCounters.revealed += step * step
+
+      // Expand mask quad slightly around center so adjacent frames seal tightly without thin blue cracks
+      let maskBase = Int32(patchMaskVerts.count)
+      let offset = n * 0.012
+      patchMaskVerts.append(center + (pTL - center) * 1.18 - offset)
+      patchMaskVerts.append(center + (pTR - center) * 1.18 - offset)
+      patchMaskVerts.append(center + (pBL - center) * 1.18 - offset)
+      patchMaskVerts.append(center + (pBR - center) * 1.18 - offset)
+
+      patchTriIndices.append(maskBase)
+      patchTriIndices.append(maskBase + 2)
+      patchTriIndices.append(maskBase + 1)
+
+      patchTriIndices.append(maskBase + 1)
+      patchTriIndices.append(maskBase + 2)
+      patchTriIndices.append(maskBase + 3)
+
+      // Pure orthogonal square quad edges (no diagonal triangle slash) for Polycam grid style
+      let wTL = mapWireVert(tl)
+      let wTR = mapWireVert(tr)
+      let wBL = mapWireVert(bl)
+      let wBR = mapWireVert(br)
+      emitWireEdge(wTL, wTR)
+      emitWireEdge(wTR, wBR)
+      emitWireEdge(wBR, wBL)
+      emitWireEdge(wBL, wTL)
+      addedTris += 2
+      return true
+    }
+
+    // 1. Merged 2x2 squares where they are small enough. Near the triangle cap bigger ones are merged too.
+    var drawnInMergedQuad = [Bool](repeating: false, count: count)
+    if reveal {
+      let nearCap = totalLiveTriangles > Self.maxLiveTriangles * 3 / 4
+      let mergeEdge = nearCap ? Self.coverageMergeEdgeNearCapM : Self.coverageMergeEdgeM
+      for r in stride(from: 0, to: rows - 2, by: 2) {
+        for c in stride(from: 0, to: cols - 2, by: 2) {
+          guard totalLiveTriangles + addedTris < Self.maxLiveTriangles else { break }
+          if processQuad(r: r, c: c, step: 2, maxMergedEdge: mergeEdge) {
+            let tl = r * cols + c
+            drawnInMergedQuad[tl] = true
+            drawnInMergedQuad[tl + 1] = true
+            drawnInMergedQuad[tl + cols] = true
+            drawnInMergedQuad[tl + cols + 1] = true
+          }
+        }
+      }
+    }
+
+    // 2. Single squares for everything that is left.
     for r in 0..<(rows - 1) {
-      for c in 0..<(cols - 1) {
+      for c in 0..<(cols - 1) where !drawnInMergedQuad[r * cols + c] {
         guard totalLiveTriangles + addedTris < Self.maxLiveTriangles else {
-          liveCoverageCounters.triangleCap += (cols - 1) - c
-          break
-        }
-
-        let tl = r * cols + c
-        let tr = tl + 1
-        let bl = (r + 1) * cols + c
-        let br = bl + 1
-
-        let z0 = grid.depths[tl], z1 = grid.depths[tr], z2 = grid.depths[bl], z3 = grid.depths[br]
-        guard z0 >= 0.38 && z0 <= 5.0 &&
-              z1 >= 0.38 && z1 <= 5.0 &&
-              z2 >= 0.38 && z2 <= 5.0 &&
-              z3 >= 0.38 && z3 <= 5.0 else {
-          liveCoverageCounters.depthRange += 1
+          liveCoverageCounters.triangleCap += 1
           continue
         }
-
-        let avgZ = (z0 + z1 + z2 + z3) * 0.25
-        let minZ = min(min(z0, z1), min(z2, z3))
-        let maxZ = max(max(z0, z1), max(z2, z3))
-        guard (maxZ - minZ) <= avgZ * 0.16 else {
-          liveCoverageCounters.depthJump += 1
-          continue
-        }
-
-        let pTL = grid.worldPoints[tl]
-        let pTR = grid.worldPoints[tr]
-        let pBL = grid.worldPoints[bl]
-        let pBR = grid.worldPoints[br]
-
-        let maxEdge = max(0.22, avgZ * 0.14)
-        guard simd_distance(pTL, pTR) <= maxEdge,
-              simd_distance(pTR, pBR) <= maxEdge,
-              simd_distance(pBR, pBL) <= maxEdge,
-              simd_distance(pBL, pTL) <= maxEdge else {
-          liveCoverageCounters.longEdge += 1
-          continue
-        }
-
-        let nSum = grid.worldNormals[tl] + grid.worldNormals[tr] + grid.worldNormals[bl] + grid.worldNormals[br]
-        let nLen = simd_length(nSum)
-        guard nLen > 1e-4 else {
-          liveCoverageCounters.grazing += 1
-          continue
-        }
-        let n = nSum / nLen
-
-        let center = (pTL + pTR + pBL + pBR) * 0.25
-        let toCamRaw = grid.cameraPos - center
-        let toCamLen = simd_length(toCamRaw)
-        guard toCamLen > 1e-4, abs(simd_dot(n, toCamRaw / toCamLen)) >= 0.16 else {
-          liveCoverageCounters.grazing += 1
-          continue
-        }
-
-        let ax = abs(n.x), ay = abs(n.y), az = abs(n.z)
-        let nBin: Int8
-        if ax >= ay && ax >= az {
-          nBin = n.x >= 0 ? 0 : 1
-        } else if ay >= ax && ay >= az {
-          nBin = n.y >= 0 ? 2 : 3
-        } else {
-          nBin = n.z >= 0 ? 4 : 5
-        }
-
-        let cell = LiveCoverageCell(
-          gx: Int32(floor(center.x / cellSize)),
-          gy: Int32(floor(center.y / cellSize)),
-          gz: Int32(floor(center.z / cellSize)),
-          nBin: nBin
-        )
-        guard reveal else {
-          if liveCoveredCells.contains(cell) {
-            liveCoverageCounters.alreadyCovered += 1
-          } else {
-            liveCoverageCounters.notCaptured += 1
-          }
-          continue
-        }
-        guard liveCoveredCells.insert(cell).inserted else {
-          if cellsClaimedByThisGrid.contains(cell) {
-            liveCoverageCounters.sameCellClaimed += 1
-          } else {
-            liveCoverageCounters.alreadyCovered += 1
-          }
-          continue
-        }
-        cellsClaimedByThisGrid.insert(cell)
-        liveCoverageCounters.revealed += 1
-
-        // Expand mask quad slightly around center so adjacent frames seal tightly without thin blue cracks
-        let maskBase = Int32(patchMaskVerts.count)
-        let offset = n * 0.012
-        patchMaskVerts.append(center + (pTL - center) * 1.18 - offset)
-        patchMaskVerts.append(center + (pTR - center) * 1.18 - offset)
-        patchMaskVerts.append(center + (pBL - center) * 1.18 - offset)
-        patchMaskVerts.append(center + (pBR - center) * 1.18 - offset)
-
-        patchTriIndices.append(maskBase)
-        patchTriIndices.append(maskBase + 2)
-        patchTriIndices.append(maskBase + 1)
-
-        patchTriIndices.append(maskBase + 1)
-        patchTriIndices.append(maskBase + 2)
-        patchTriIndices.append(maskBase + 3)
-
-        // Pure orthogonal square quad edges (no diagonal triangle slash) for Polycam grid style
-        let wTL = mapWireVert(tl)
-        let wTR = mapWireVert(tr)
-        let wBL = mapWireVert(bl)
-        let wBR = mapWireVert(br)
-        emitWireEdge(wTL, wTR)
-        emitWireEdge(wTR, wBR)
-        emitWireEdge(wBR, wBL)
-        emitWireEdge(wBL, wTL)
-        addedTris += 2
+        _ = processQuad(r: r, c: c, step: 1, maxMergedEdge: nil)
       }
     }
 

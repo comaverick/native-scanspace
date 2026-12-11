@@ -28,7 +28,7 @@ private final class CaptureAuditTracker {
     "kfSpeed", "kfDup", "kfDense", "kfCalFail",
     "doSpeed", "doDup", "doCalFail", "poseSeen",
     "calMed", "calLast", "sector",
-    "gridCells", "revealed", "covered", "sameCell", "noCapture",
+    "gridCells", "revealed", "covered", "partBlue", "noCapture",
     "range", "jump", "edge", "grazing", "cap"
   ]
   private static let maxCoverageRows = 300
@@ -218,7 +218,7 @@ private final class CaptureAuditTracker {
     coverageSecond.live.cells += counters.cells
     coverageSecond.live.revealed += counters.revealed
     coverageSecond.live.alreadyCovered += counters.alreadyCovered
-    coverageSecond.live.sameCellClaimed += counters.sameCellClaimed
+    coverageSecond.live.partlyCovered += counters.partlyCovered
     coverageSecond.live.notCaptured += counters.notCaptured
     coverageSecond.live.depthRange += counters.depthRange
     coverageSecond.live.depthJump += counters.depthJump
@@ -251,7 +251,7 @@ private final class CaptureAuditTracker {
     ]
     let live: [Int] = [
       latestGridSector,
-      s.live.cells, s.live.revealed, s.live.alreadyCovered, s.live.sameCellClaimed, s.live.notCaptured,
+      s.live.cells, s.live.revealed, s.live.alreadyCovered, s.live.partlyCovered, s.live.notCaptured,
       s.live.depthRange, s.live.depthJump, s.live.longEdge, s.live.grazing, s.live.triangleCap
     ]
     row.append(contentsOf: gauges.map { Double($0) })

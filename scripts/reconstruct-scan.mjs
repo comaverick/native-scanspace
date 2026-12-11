@@ -2975,6 +2975,31 @@ function colorCubeUV(r, g, b) {
   return [(tileX * 4.0 + 2.0) / 256.0, (tileY * 4.0 + 2.0) / 256.0];
 }
 
+/** Grid points next to a jump in depth. A photo that is off by a few pixels paints the wrong object there. */
+function depthEdgeMask(input) {
+  const { gridCols: cols, gridRows: rows } = input.kf.meta;
+  const depths = input.depths;
+  const mask = new Uint8Array(cols * rows);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let lo = Infinity, hi = 0;
+      for (let y = Math.max(0, r - 1); y <= Math.min(rows - 1, r + 1); y++) {
+        for (let x = Math.max(0, c - 1); x <= Math.min(cols - 1, c + 1); x++) {
+          const z = depths[y * cols + x];
+          if (z > 0.30) { lo = Math.min(lo, z); hi = Math.max(hi, z); }
+        }
+      }
+      if (hi - lo > 0.03 + 0.08 * lo) mask[r * cols + c] = 1;
+    }
+  }
+  return mask;
+}
+
+/** How far in front of the surface a photo's own depth may be. Beyond this it shows another object. */
+function occlusionTolerance(zCam) {
+  return Math.max(0.14, 0.085 * zCam);
+}
+
 function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ) {
   const vCount = fusedMesh.vertices.length / 3;
   const triCount = fusedMesh.indices.length / 3;
@@ -3112,6 +3137,19 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
   }
 
+  // How well a photo fits a surface point: 1 when its own depth agrees, lower when it does not or an object edge is near
+  const edgeMasks = alignedInputs.map(depthEdgeMask);
+  function photoFit(k, proj, zKf) {
+    const meta = alignedInputs[k].kf.meta;
+    const c = clamp(Math.round(proj.fxGrid), 0, meta.gridCols - 1);
+    const r = clamp(Math.round(proj.fyGrid), 0, meta.gridRows - 1);
+    const edgeFactor = edgeMasks[k][r * meta.gridCols + c] ? 0.35 : 1.0;
+    if (zKf === null) return edgeFactor * 0.5;
+    const tol = 0.02 + 0.03 * proj.zCam;
+    const excess = Math.max(0, Math.abs(proj.zCam - zKf) - tol);
+    return edgeFactor * Math.max(0.03, 1.0 - excess / (2.0 * tol));
+  }
+
   const topCandidates = Array.from({ length: triCount }, () => []);
   const assignedKf = new Int32Array(triCount).fill(-1);
   const anyFallbackKf = new Int32Array(triCount).fill(-1);
@@ -3185,9 +3223,13 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       }
 
       const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
-      if (cosView >= 0.04) {
+      const fit = photoFit(k, prC, zKf);
+      const isOccluded = zKf !== null && prC.zCam - zKf > occlusionTolerance(prC.zCam);
+      if (isOccluded) {
+        // Shows something in front of this surface: the blended colour of all views is better than this photo
+      } else if (cosView >= 0.04) {
         const obliquePenalty = cosView >= 0.12 ? 1.0 : 0.20;
-        const anyScore = (Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
+        const anyScore = (fit * Math.max(0.05, cosView + 0.20) * centerFactor * expW * pitchFactor * obliquePenalty) / Math.max(0.5, prC.zCam);
         if (anyScore > anyBestScore) { anyBestScore = anyScore; anyBestKf = k; }
       } else if (cosView >= -0.06 && zKf !== null && Math.abs(prC.zCam - zKf) <= Math.max(0.18, 0.10 * prC.zCam)) {
         const anyScore = (0.05 * centerFactor * expW * pitchFactor * 0.08) / Math.max(0.5, prC.zCam);
@@ -3206,7 +3248,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         if (zKf !== null) {
           const occTol = Math.max(0.24, 0.15 * prC.zCam);
           if (Math.abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= Math.max(0.24, 0.12 * prC.zCam)) {
-            const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
+            const score = (fit * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
           }
@@ -3215,7 +3257,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           const nr = clamp(Math.round(prC.fyGrid), 0, meta.gridRows - 1);
           const rawZ = input.depths[nr * meta.gridCols + nc];
           if (rawZ >= 0.40 && rawZ <= 5.2 && Math.abs(prC.zCam - rawZ) <= Math.max(0.32, 0.20 * prC.zCam) && (prC.zCam - rawZ) <= Math.max(0.26, 0.13 * prC.zCam)) {
-            const score = (0.65 * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
+            const score = (fit * 0.65 * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.pow(Math.max(0.5, prC.zCam), 0.75) * calPen);
             strictCands.push({ kfIdx: k, score });
             continue;
           }
@@ -3231,9 +3273,9 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         pr2.zCam >= 0.25 && pr2.zCam <= 6.2;
       if (cosView >= 0.12 && inBoundsRelaxed) {
         let occOk = true;
-        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam) && (prC.zCam - zKf) <= Math.max(0.35, 0.18 * prC.zCam);
+        if (zKf !== null) occOk = Math.abs(prC.zCam - zKf) <= Math.max(0.60, 0.35 * prC.zCam) && !isOccluded;
         if (occOk) {
-          const score = (Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
+          const score = (fit * Math.pow(cosView, 1.8) * centerFactor * expW * pitchFactor) / (Math.max(0.5, prC.zCam) * calPen);
           relaxedCands.push({ kfIdx: k, score });
         }
       }
@@ -3294,7 +3336,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         const curVotes = votes.get(cur) || 0;
         let chosen = cur, chosenVotes = curVotes;
         for (const cand of cands) {
-          if (cand.score < bestScore * 0.16) continue;
+          if (cand.score < bestScore * 0.25) continue;
           const v = votes.get(cand.kfIdx) || 0;
           if (v > chosenVotes && (v >= 2 || (curVotes === 0 && v >= 1))) {
             chosen = cand.kfIdx; chosenVotes = v;
@@ -3367,7 +3409,8 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
           if (pr0.zCam < 0.25 || pr0.zCam > 6.2 || pr1.zCam < 0.25 || pr1.zCam > 6.2 || pr2.zCam < 0.25 || pr2.zCam > 6.2) continue;
 
           const zKf = sampleAlignedDepth(meta, input.depths, input.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.55, 0.32 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.35, 0.18 * prC.zCam))) continue;
+          if (photoFit(candKf, prC, zKf) < 0.5) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.55, 0.32 * prC.zCam) || (prC.zCam - zKf) > occlusionTolerance(prC.zCam))) continue;
 
           assignedKf[t] = candKf;
           break;
@@ -3411,7 +3454,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
             pr1.u >= -0.04 && pr1.u <= 1.04 && pr1.v >= -0.04 && pr1.v <= 1.04 &&
             pr2.u >= -0.04 && pr2.u <= 1.04 && pr2.v >= -0.04 && pr2.v <= 1.04) {
           const zKf = sampleAlignedDepth(meta, inputNb.depths, inputNb.validMask, prC.fxGrid, prC.fyGrid);
-          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.75, 0.42 * prC.zCam) || (prC.zCam - zKf) > Math.max(0.35, 0.18 * prC.zCam))) continue;
+          if (zKf !== null && (Math.abs(prC.zCam - zKf) > Math.max(0.75, 0.42 * prC.zCam) || (prC.zCam - zKf) > occlusionTolerance(prC.zCam))) continue;
           filled[t] = nbKf; changed = true; break;
         }
       }
@@ -3426,7 +3469,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     }
   }
 
-  // Front-facing boundary photo inheritance for genuine blind-spot caps (no depth-occlusion gate)
+  // Front-facing boundary photo inheritance for genuine blind-spot caps
   for (let pass = 0; pass < 16; pass++) {
     const filled = new Int32Array(assignedKf);
     let changed = false;
@@ -3451,6 +3494,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
         const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
         const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
+        const prC = projectWorldPoint(cx, cy, cz, meta, true);
+        if (prC) {
+          const zKf = sampleAlignedDepth(meta, alignedInputs[nbKf].depths, alignedInputs[nbKf].validMask, prC.fxGrid, prC.fyGrid);
+          if (zKf !== null && prC.zCam - zKf > occlusionTolerance(prC.zCam)) continue;
+        }
         if (pr0 && pr1 && pr2 &&
             pr0.u >= -0.02 && pr0.u <= 1.02 && pr0.v >= -0.02 && pr0.v <= 1.02 &&
             pr1.u >= -0.02 && pr1.u <= 1.02 && pr1.v >= -0.02 && pr1.v <= 1.02 &&
@@ -3506,7 +3554,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
     if (l0 < 0.04 || l0 > 0.94 || l1 < 0.04 || l1 > 0.94) continue;
     if (Math.min(...rgb0) < 0.03 || Math.min(...rgb1) < 0.03) continue;
     seamPairs.push([k0, k1, rgb0, rgb1]);
-    if (seamPairs.length >= 10000) break;
+    if (seamPairs.length >= 40000) break;
   }
 
   let keyframeColorGains = Array.from({ length: kCount }, () => [1.0, 1.0, 1.0]);

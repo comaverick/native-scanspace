@@ -72,6 +72,10 @@ struct LiveDepthPreviewGrid {
 
 struct LivePreviewPatch {
   let id: Int
+  /// Seen but not finished: these hide the strong blue and leave the light blue.
+  let seenVerts: [SIMD3<Float>]
+  let seenTriIndices: [Int32]
+  /// Finished: these hide all blue.
   let maskVerts: [SIMD3<Float>]
   let triIndices: [Int32]
   let wireVerts: [SIMD3<Float>]
@@ -96,6 +100,9 @@ struct LiveCoverageCounters {
   var longEdge = 0
   var grazing = 0
   var triangleCap = 0
+  /// Light blue: saved at least once, but a photo or a second angle is still missing.
+  var needsPhoto = 0
+  var needsAngle = 0
   /// Depth samples in the frame, and how many are too close or too far for a sharp, accurate scan.
   var depthSamples = 0
   var nearSamples = 0
@@ -180,6 +187,7 @@ private struct DetectedWallLine {
 
 final class RoomReconstructor {
   static let maxLiveTriangles = 120000
+  private static let maxSeenTriangles = 80000
 
   // Live coverage is tracked on the surface in 2.5 cm cells, 7.5 cm deep along the surface's main axis.
   private static let coverageCellM: Float = 0.025
@@ -189,6 +197,9 @@ final class RoomReconstructor {
   /// 2x2 preview quads up to this size are drawn as one, so close-up frames stay cheap.
   private static let coverageMergeEdgeM: Float = 0.15
   private static let coverageMergeEdgeNearCapM: Float = 0.45
+  /// Two views count as different angles on a spot when the camera moved this far, or turned this much around it.
+  private static let secondViewDistanceM: Float = 0.25
+  private static let secondViewAngleCos: Float = cos(Float(12.0 * .pi / 180.0))
 
   private let voxelSize: Float = 0.10
   private var planes: [UUID: PlaneAnchorSnapshot] = [:]
@@ -199,9 +210,23 @@ final class RoomReconstructor {
   private var depthSurfaceVoxels: [VoxelKey: VoxelCell] = [:]
   private var slamVoxels: [VoxelKey: VoxelCell] = [:]
 
+  private struct CellViews {
+    /// Index into `coverageViewpoints`
+    let firstView: Int32
+    var hasSecondAngle = false
+    var hasPhoto = false
+  }
+
+  private var cellViews: [UInt64: CellViews] = [:]
+  private var coverageViewpoints: [SIMD3<Float>] = []
+  /// Cells under a drawn "seen" square and under a drawn "finished" square.
+  private var liveSeenCells: Set<UInt64> = []
   private var liveCoveredCells: Set<UInt64> = []
+  private var liveOutline: [SIMD2<Float>] = []
+  private var liveFloorY: Float?
   private var pendingLivePatches: [LivePreviewPatch] = []
   private var totalLiveTriangles: Int = 0
+  private var totalSeenTriangles: Int = 0
   private var liveCoverageCounters = LiveCoverageCounters()
   private var nextLivePatchId: Int = 1
   private var liveResetToken: Int = 0
@@ -220,9 +245,15 @@ final class RoomReconstructor {
     depthCeilingVoxels.removeAll()
     depthSurfaceVoxels.removeAll()
     slamVoxels.removeAll()
+    cellViews.removeAll()
+    coverageViewpoints.removeAll()
+    liveSeenCells.removeAll()
     liveCoveredCells.removeAll()
+    liveOutline.removeAll()
+    liveFloorY = nil
     pendingLivePatches.removeAll()
     totalLiveTriangles = 0
+    totalSeenTriangles = 0
     liveCoverageCounters = LiveCoverageCounters()
     nextLivePatchId = 1
     liveResetToken += 1
@@ -294,7 +325,7 @@ final class RoomReconstructor {
     }
     if let grid = batch.previewGrid {
       let isCaptured = batch.keyframe != nil || batch.depthOnlyFrame != nil
-      appendLivePreviewGrid(grid, reveal: isCaptured)
+      appendLivePreviewGrid(grid, reveal: isCaptured, isPhoto: batch.keyframe != nil)
     }
     for s in batch.samples {
       let key = voxelKey(for: s.position)
@@ -318,7 +349,7 @@ final class RoomReconstructor {
     return (liveResetToken, drained)
   }
 
-  var liveTriangleCount: Int { totalLiveTriangles }
+  var liveTriangleCount: Int { totalLiveTriangles + totalSeenTriangles }
 
   var liveCoveredCellCount: Int { liveCoveredCells.count }
 
@@ -335,10 +366,64 @@ final class RoomReconstructor {
     let fartherKey: UInt64
   }
 
-  private func isCovered(_ cell: CoverageCell) -> Bool {
-    return liveCoveredCells.contains(cell.key)
-      || liveCoveredCells.contains(cell.nearerKey)
-      || liveCoveredCells.contains(cell.fartherKey)
+  private static func contains(_ cell: CoverageCell, in drawn: Set<UInt64>) -> Bool {
+    return drawn.contains(cell.key) || drawn.contains(cell.nearerKey) || drawn.contains(cell.fartherKey)
+  }
+
+  /// The key this spot was first stored under, if it was seen before.
+  private func viewKey(for cell: CoverageCell) -> UInt64? {
+    if cellViews[cell.key] != nil { return cell.key }
+    if cellViews[cell.nearerKey] != nil { return cell.nearerKey }
+    if cellViews[cell.fartherKey] != nil { return cell.fartherKey }
+    return nil
+  }
+
+  private func recordView(_ view: Int32, isPhoto: Bool, of cell: CoverageCell, at center: SIMD3<Float>) {
+    guard let key = viewKey(for: cell), var seen = cellViews[key] else {
+      cellViews[cell.key] = CellViews(firstView: view, hasSecondAngle: false, hasPhoto: isPhoto)
+      return
+    }
+    if isPhoto { seen.hasPhoto = true }
+    if !seen.hasSecondAngle && seen.firstView != view {
+      let first = coverageViewpoints[Int(seen.firstView)]
+      let now = coverageViewpoints[Int(view)]
+      if simd_distance(first, now) >= Self.secondViewDistanceM {
+        seen.hasSecondAngle = true
+      } else {
+        let a = first - center
+        let b = now - center
+        let lengths = simd_length(a) * simd_length(b)
+        seen.hasSecondAngle = lengths > 1e-4 && simd_dot(a, b) / lengths <= Self.secondViewAngleCos
+      }
+    }
+    cellViews[key] = seen
+  }
+
+  /// Floor, ceiling and bare wall: one photo shows all there is. Everything else needs a second angle.
+  private func isFlatRoomSurface(center: SIMD3<Float>, normal n: SIMD3<Float>, cameraY: Float) -> Bool {
+    if n.y < -0.85 { return center.y > cameraY }
+    guard let floorY = liveFloorY else { return false }
+    let height = center.y - floorY
+    if n.y > 0.85 { return abs(height) < 0.12 }
+    guard abs(n.y) < 0.35 else { return false }
+    if height > 1.5 { return true }
+    let p = SIMD2<Float>(center.x, center.z)
+    let flatNormal = SIMD2<Float>(n.x, n.z)
+    for i in liveOutline.indices {
+      let a = liveOutline[i]
+      let edge = liveOutline[(i + 1) % liveOutline.count] - a
+      let len = simd_length(edge)
+      guard len > 0.05 else { continue }
+      let dir = edge / len
+      let side = SIMD2<Float>(-dir.y, dir.x)
+      let along = simd_dot(p - a, dir)
+      if along > -0.10 && along < len + 0.10
+        && abs(simd_dot(p - a, side)) < 0.20
+        && abs(simd_dot(flatNormal, side)) > 0.80 {
+        return true
+      }
+    }
+    return false
   }
 
   /// The coverage cells under one preview quad, without duplicates.
@@ -390,8 +475,9 @@ final class RoomReconstructor {
     return cells
   }
 
-  /// `reveal: false` only counts what is still blue (capture audit); it adds no geometry.
-  private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid, reveal: Bool) {
+  /// Strong blue: not saved yet. Light blue: saved, but a photo is missing, or a second angle on furniture.
+  /// Clear: done. `reveal: false` only counts what is still blue (capture audit); it adds no geometry.
+  private func appendLivePreviewGrid(_ grid: LiveDepthPreviewGrid, reveal: Bool, isPhoto: Bool) {
     let cols = grid.cols
     let rows = grid.rows
     let count = cols * rows
@@ -416,6 +502,16 @@ final class RoomReconstructor {
       return
     }
 
+    var viewIndex: Int32 = -1
+    if reveal {
+      viewIndex = Int32(coverageViewpoints.count)
+      coverageViewpoints.append(grid.cameraPos)
+    }
+    // With every photo slot taken, depth alone has to do, or the blue could never clear.
+    let photoSlotsFull = scanMeshBuilder.isPhotoLimitReached
+
+    var patchSeenVerts: [SIMD3<Float>] = []
+    var patchSeenIndices: [Int32] = []
     var patchMaskVerts: [SIMD3<Float>] = []
     var patchTriIndices: [Int32] = []
     var patchWireVerts: [SIMD3<Float>] = []
@@ -446,10 +542,28 @@ final class RoomReconstructor {
       }
     }
 
-    var addedTris = 0
+    /// Expanded slightly around its center so adjacent squares seal tightly without thin blue cracks.
+    func appendMaskQuad(
+      _ corners: [SIMD3<Float>], center: SIMD3<Float>, normal: SIMD3<Float>,
+      verts: inout [SIMD3<Float>], indices: inout [Int32]
+    ) {
+      let base = Int32(verts.count)
+      let offset = normal * 0.012
+      for corner in corners {
+        verts.append(center + (corner - center) * 1.18 - offset)
+      }
+      let order: [Int32] = [0, 2, 1, 1, 2, 3]
+      for index in order {
+        indices.append(base + index)
+      }
+    }
 
-    /// Tests the quad that spans `step` grid squares and draws it if enough of it is still blue.
-    func processQuad(r: Int, c: Int, step: Int, maxMergedEdge: Float?) -> Bool {
+    var addedTris = 0
+    var addedSeenTris = 0
+
+    /// Notes the new view for the quad that spans `step` grid squares, and draws it if enough of it changed.
+    /// Returns true when the quad was drawn. `maxFinishedEdge` limits finished quads, which also show the white grid.
+    func processQuad(r: Int, c: Int, step: Int, maxMergedEdge: Float?, maxFinishedEdge: Float) -> Bool {
       let tl = r * cols + c
       let tr = tl + step
       let bl = (r + step) * cols + c
@@ -510,44 +624,86 @@ final class RoomReconstructor {
         pTL: pTL, pTR: pTR, pBL: pBL, pBR: pBR,
         uSpan: max(topEdge, bottomEdge), vSpan: max(leftEdge, rightEdge), normal: n
       )
-      var newCells = 0
-      for cell in footprint where !isCovered(cell) {
-        newCells += 1
-      }
-      guard Float(newCells) >= Float(footprint.count) * Self.coverageMinNewShare else {
-        if counts {
-          if newCells > 0 {
-            liveCoverageCounters.partlyCovered += 1
+      let isFlat = isFlatRoomSurface(center: center, normal: n, cameraY: grid.cameraPos.y)
+      var strongBlue = 0
+      var justFinished = 0
+      var finished = 0
+      var lacksPhoto = 0
+      var lacksAngle = 0
+      for cell in footprint {
+        if Self.contains(cell, in: liveCoveredCells) {
+          finished += 1
+          continue
+        }
+        if reveal {
+          recordView(viewIndex, isPhoto: isPhoto, of: cell, at: center)
+        }
+        if let key = viewKey(for: cell), let seen = cellViews[key] {
+          let photoOk = seen.hasPhoto || photoSlotsFull
+          let angleOk = seen.hasSecondAngle || isFlat
+          if photoOk && angleOk {
+            justFinished += 1
+          } else if !photoOk {
+            lacksPhoto += 1
           } else {
-            liveCoverageCounters.alreadyCovered += 1
+            lacksAngle += 1
           }
         }
-        return false
+        if !Self.contains(cell, in: liveSeenCells) {
+          strongBlue += 1
+        }
       }
-      guard reveal else {
-        if counts { liveCoverageCounters.notCaptured += 1 }
-        return false
+
+      let minShare = Float(footprint.count) * Self.coverageMinNewShare
+      let drawsFinished = reveal
+        && Float(justFinished) >= minShare
+        && (finished + justFinished) * 2 >= footprint.count
+      if !drawsFinished {
+        guard Float(strongBlue) >= minShare else {
+          if counts {
+            if lacksPhoto + lacksAngle > footprint.count / 2 {
+              if lacksPhoto >= lacksAngle {
+                liveCoverageCounters.needsPhoto += 1
+              } else {
+                liveCoverageCounters.needsAngle += 1
+              }
+            } else if finished < footprint.count {
+              liveCoverageCounters.partlyCovered += 1
+            } else {
+              liveCoverageCounters.alreadyCovered += 1
+            }
+          }
+          return false
+        }
+        guard reveal else {
+          if counts { liveCoverageCounters.notCaptured += 1 }
+          return false
+        }
+        guard totalSeenTriangles + addedSeenTris < Self.maxSeenTriangles else {
+          if counts { liveCoverageCounters.triangleCap += 1 }
+          return false
+        }
+        for cell in footprint {
+          liveSeenCells.insert(cell.key)
+        }
+        if lacksPhoto >= lacksAngle {
+          liveCoverageCounters.needsPhoto += step * step
+        } else {
+          liveCoverageCounters.needsAngle += step * step
+        }
+        appendMaskQuad([pTL, pTR, pBL, pBR], center: center, normal: n, verts: &patchSeenVerts, indices: &patchSeenIndices)
+        addedSeenTris += 2
+        return true
       }
+
+      // A big merged square is fine for the seen layer only. Its small squares are tried one by one afterwards.
+      guard longestEdge <= maxFinishedEdge else { return false }
       for cell in footprint {
+        liveSeenCells.insert(cell.key)
         liveCoveredCells.insert(cell.key)
       }
       liveCoverageCounters.revealed += step * step
-
-      // Expand mask quad slightly around center so adjacent frames seal tightly without thin blue cracks
-      let maskBase = Int32(patchMaskVerts.count)
-      let offset = n * 0.012
-      patchMaskVerts.append(center + (pTL - center) * 1.18 - offset)
-      patchMaskVerts.append(center + (pTR - center) * 1.18 - offset)
-      patchMaskVerts.append(center + (pBL - center) * 1.18 - offset)
-      patchMaskVerts.append(center + (pBR - center) * 1.18 - offset)
-
-      patchTriIndices.append(maskBase)
-      patchTriIndices.append(maskBase + 2)
-      patchTriIndices.append(maskBase + 1)
-
-      patchTriIndices.append(maskBase + 1)
-      patchTriIndices.append(maskBase + 2)
-      patchTriIndices.append(maskBase + 3)
+      appendMaskQuad([pTL, pTR, pBL, pBR], center: center, normal: n, verts: &patchMaskVerts, indices: &patchTriIndices)
 
       // Pure orthogonal square quad edges (no diagonal triangle slash) for Polycam grid style
       let wTL = mapWireVert(tl)
@@ -570,7 +726,9 @@ final class RoomReconstructor {
       for r in stride(from: 0, to: rows - 2, by: 2) {
         for c in stride(from: 0, to: cols - 2, by: 2) {
           guard totalLiveTriangles + addedTris < Self.maxLiveTriangles else { break }
-          if processQuad(r: r, c: c, step: 2, maxMergedEdge: mergeEdge) {
+          if processQuad(
+            r: r, c: c, step: 2, maxMergedEdge: Self.coverageMergeEdgeNearCapM, maxFinishedEdge: mergeEdge
+          ) {
             let tl = r * cols + c
             drawnInMergedQuad[tl] = true
             drawnInMergedQuad[tl + 1] = true
@@ -588,16 +746,19 @@ final class RoomReconstructor {
           liveCoverageCounters.triangleCap += 1
           continue
         }
-        _ = processQuad(r: r, c: c, step: 1, maxMergedEdge: nil)
+        _ = processQuad(r: r, c: c, step: 1, maxMergedEdge: nil, maxFinishedEdge: Float.greatestFiniteMagnitude)
       }
     }
 
-    if !patchTriIndices.isEmpty {
+    if !patchTriIndices.isEmpty || !patchSeenIndices.isEmpty {
       let patchId = nextLivePatchId
       nextLivePatchId += 1
       totalLiveTriangles += addedTris
+      totalSeenTriangles += addedSeenTris
       pendingLivePatches.append(LivePreviewPatch(
         id: patchId,
+        seenVerts: patchSeenVerts,
+        seenTriIndices: patchSeenIndices,
         maskVerts: patchMaskVerts,
         triIndices: patchTriIndices,
         wireVerts: patchWireVerts,
@@ -795,6 +956,9 @@ final class RoomReconstructor {
       interiorCenter: interiorCenter
     )
 
+    liveOutline = polygon
+    liveFloorY = floorLocked ? floorY : nil
+
     let areaSqm = Self.polygonArea(polygon)
 
     var roomWidth: Double = 0
@@ -848,7 +1012,7 @@ final class RoomReconstructor {
       keyframeCount: scanMeshBuilder.keyframeCount,
       pointCount: totalPointCount,
       confidence: round(confidence * 100) / 100,
-      liveTriangleCount: totalLiveTriangles,
+      liveTriangleCount: liveTriangleCount,
       sampledWallColor: sampledWallColor,
       sampledFloorColor: sampledFloorColor,
       placedSurfaces: placedSurfaces,

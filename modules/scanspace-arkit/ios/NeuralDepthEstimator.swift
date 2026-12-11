@@ -146,6 +146,11 @@ final class NeuralDepthEstimator {
         hiPortraitBuf = Self.makeBGRAPixelBuffer(width: Self.highResPortraitWidth, height: Self.highResPortraitHeight)
         hiLandscapeBuf = Self.makeBGRAPixelBuffer(width: Self.highResLandscapeWidth, height: Self.highResLandscapeHeight)
       }
+      // The first prediction is much slower than the rest. Run it now, not on the first view of the room.
+      if let warmModel = loadedModel, let blank = pixelBuf,
+         let provider = try? MLDictionaryFeatureProvider(dictionary: ["image": MLFeatureValue(pixelBuffer: blank)]) {
+        _ = try? warmModel.prediction(from: provider)
+      }
 
       self.lock.lock()
       self.model = loadedModel

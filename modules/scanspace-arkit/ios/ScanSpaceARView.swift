@@ -25,6 +25,9 @@ private struct CoverageSecond {
 private enum ScanHint {
   case tooClose
   case tooFar
+  /// Most of the view is light blue and waits for a photo, or for a second angle.
+  case needsPhoto
+  case needsAngle
   /// The current view is already saved. `turn` points at a direction without eye-level photos, if there is one.
   case alreadySeen(turn: ScanTurn?)
   case missingDirection(ScanTurn)
@@ -53,7 +56,8 @@ private final class CaptureAuditTracker {
     "doSpeed", "doDup", "doCalFail", "poseSeen",
     "calMed", "calLast", "sector",
     "gridCells", "revealed", "covered", "partBlue", "noCapture",
-    "range", "jump", "edge", "grazing", "cap"
+    "range", "jump", "edge", "grazing", "cap",
+    "needPhoto", "needAngle"
   ]
   private static let maxCoverageRows = 300
 
@@ -121,7 +125,15 @@ private final class CaptureAuditTracker {
   // Live hints: smoothed share of the view that is too close or too far, and when a new view was last wanted.
   private var nearShare: Float = 0
   private var farShare: Float = 0
+  private var needsPhotoShare: Float = 0
+  private var needsAngleShare: Float = 0
   private var lastNewViewAt: TimeInterval = 0
+
+  // Where the first seconds go, on the `trajectory` clock
+  private var firstTrackedAt: TimeInterval = 0
+  private var firstDepthAt: TimeInterval = 0
+  private var firstSavedAt: TimeInterval = 0
+  private var limitedReasonFrames: [String: Int] = [:]
 
   func reset() {
     lock.lock()
@@ -181,7 +193,13 @@ private final class CaptureAuditTracker {
     sectorLastClearedPct = [Int](repeating: -1, count: 36)
     nearShare = 0
     farShare = 0
+    needsPhotoShare = 0
+    needsAngleShare = 0
     lastNewViewAt = 0
+    firstTrackedAt = 0
+    firstDepthAt = 0
+    firstSavedAt = 0
+    limitedReasonFrames.removeAll()
   }
 
   private static func sectorIndex(for camFwd: SIMD3<Float>) -> Int {
@@ -233,6 +251,9 @@ private final class CaptureAuditTracker {
     defer { lock.unlock() }
     if nearShare > 0.60 { return .tooClose }
     if farShare > 0.50 { return .tooFar }
+    if needsPhotoShare + needsAngleShare > 0.40 {
+      return needsPhotoShare >= needsAngleShare ? .needsPhoto : .needsAngle
+    }
     guard latestKfCount >= 12 else { return nil }
     let turn = turnToMissingDirection(camFwd: camFwd)
     if lastNewViewAt > 0 && lastFrameAt - lastNewViewAt >= 3.0 {
@@ -291,6 +312,10 @@ private final class CaptureAuditTracker {
       farShare = farShare * 0.6 + (Float(counters.farSamples) / samples) * 0.4
     }
 
+    let cells = Float(counters.cells)
+    needsPhotoShare = needsPhotoShare * 0.6 + (Float(counters.needsPhoto) / cells) * 0.4
+    needsAngleShare = needsAngleShare * 0.6 + (Float(counters.needsAngle) / cells) * 0.4
+
     coverageSecond.live.cells += counters.cells
     coverageSecond.live.revealed += counters.revealed
     coverageSecond.live.alreadyCovered += counters.alreadyCovered
@@ -301,6 +326,8 @@ private final class CaptureAuditTracker {
     coverageSecond.live.longEdge += counters.longEdge
     coverageSecond.live.grazing += counters.grazing
     coverageSecond.live.triangleCap += counters.triangleCap
+    coverageSecond.live.needsPhoto += counters.needsPhoto
+    coverageSecond.live.needsAngle += counters.needsAngle
 
     let sec = Self.sectorIndex(for: camFwd)
     let cleared = counters.revealed + counters.alreadyCovered
@@ -328,7 +355,8 @@ private final class CaptureAuditTracker {
     let live: [Int] = [
       latestGridSector,
       s.live.cells, s.live.revealed, s.live.alreadyCovered, s.live.partlyCovered, s.live.notCaptured,
-      s.live.depthRange, s.live.depthJump, s.live.longEdge, s.live.grazing, s.live.triangleCap
+      s.live.depthRange, s.live.depthJump, s.live.longEdge, s.live.grazing, s.live.triangleCap,
+      s.live.needsPhoto, s.live.needsAngle
     ]
     row.append(contentsOf: gauges.map { Double($0) })
     row.append(contentsOf: rejects.map { Double($0) })
@@ -344,8 +372,10 @@ private final class CaptureAuditTracker {
     camPos: SIMD3<Float>,
     camFwd: SIMD3<Float>,
     trackingStr: String,
+    limitedReason: String?,
     linSpeed: Float?,
-    angSpeedRad: Float?
+    angSpeedRad: Float?,
+    exposureStops: Double?
   ) {
     lock.lock()
     defer { lock.unlock() }
@@ -365,7 +395,12 @@ private final class CaptureAuditTracker {
       unavailableFrames += 1
     }
 
+    if let reason = limitedReason {
+      limitedReasonFrames[reason, default: 0] += 1
+    }
+
     if trackingStr == "normal" {
+      if firstTrackedAt == 0 { firstTrackedAt = timestamp }
       let posXZ = SIMD2<Float>(camPos.x, camPos.z)
       if let sPos = startPosXZ, let pPos = prevWalkPosXZ {
         let rDist = simd_distance(posXZ, sPos)
@@ -422,7 +457,8 @@ private final class CaptureAuditTracker {
         ang,
         trackCode,
         Double(latestKfCount),
-        Double(pendingEventCode)
+        Double(pendingEventCode),
+        Self.round2(exposureStops ?? 0)
       ])
       pendingEventCode = 0
     }
@@ -495,6 +531,7 @@ private final class CaptureAuditTracker {
     lock.lock()
     defer { lock.unlock() }
 
+    if firstDepthAt == 0 { firstDepthAt = lastFrameAt }
     if calError.isFinite && calErrors.count < 400 {
       calErrors.append(calError)
     }
@@ -504,6 +541,7 @@ private final class CaptureAuditTracker {
       let keptFrame = kfOutcome.map { saved.contains($0) } ?? false
       let keptDepth = depthOnlyOutcome.map { saved.contains($0) } ?? false
       if keptFrame || keptDepth {
+        if firstSavedAt == 0 { firstSavedAt = lastFrameAt }
         coverageSecond.acceptedCalErrors.append(calError)
       }
     }
@@ -587,6 +625,10 @@ private final class CaptureAuditTracker {
       maxErr = Self.round3(Double(sorted.last ?? 0))
     }
 
+    func startupSecond(_ timestamp: TimeInterval) -> Double {
+      return timestamp > 0 ? Self.round2(timestamp - sessionStartTimestamp) : -1.0
+    }
+
     var blindVisitedSectors = 0
     for i in 0..<36 {
       if yawPitchVisited[i] >= 15 && yawPitchKeyframes[i] == 0 {
@@ -605,6 +647,12 @@ private final class CaptureAuditTracker {
         "limited": limitedFrames,
         "unavailable": unavailableFrames
       ],
+      "startup": [
+        "trackingSec": startupSecond(firstTrackedAt),
+        "firstDepthSec": startupSecond(firstDepthAt),
+        "firstSavedSec": startupSecond(firstSavedAt),
+        "limitedReasonFrames": limitedReasonFrames
+      ] as [String: Any],
       "motion": [
         "avgLinearMps": avgLin,
         "maxLinearMps": Self.round2(Double(maxLinSpeed)),
@@ -657,7 +705,7 @@ private final class CaptureAuditTracker {
       "liveTriangleCap": RoomReconstructor.maxLiveTriangles,
       "coverageTimelineSchema": Self.coverageTimelineSchema,
       "coverageTimeline": coverageTimeline,
-      "trajectorySchema": ["tSec", "x", "y", "z", "yawDeg", "pitchDeg", "linMps", "angDps", "track", "kfs", "evt"],
+      "trajectorySchema": ["tSec", "x", "y", "z", "yawDeg", "pitchDeg", "linMps", "angDps", "track", "kfs", "evt", "stops"],
       "trajectory": trajectory
     ]
   }
@@ -707,6 +755,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var lastLiveResetToken: Int = -1
   private var isDebugRecordingEnabled = false
   private var debugRecorder: DebugScreenRecorder?
+  private let cameraLock = CameraExposureLock()
+  private var seenMaskNode: SCNNode?
+  private var lightVeilNode: SCNNode?
+  /// Counts as see-through, so it is drawn in the same pass as the veils and `renderingOrder` decides between them.
+  private lazy var seenMaskMaterial: SCNMaterial = {
+    let mat = SCNMaterial()
+    mat.diffuse.contents = UIColor.white
+    mat.transparency = 0.5
+    mat.colorBufferWriteMask = []
+    mat.writesToDepthBuffer = true
+    mat.readsFromDepthBuffer = true
+    mat.isDoubleSided = true
+    mat.lightingModel = .constant
+    return mat
+  }()
   private lazy var liveMaskMaterial: SCNMaterial = {
     let mat = SCNMaterial()
     mat.diffuse.contents = UIColor.white
@@ -887,6 +950,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     scannedMaskNode = nil
     unscannedVeilNode?.removeFromParentNode()
     unscannedVeilNode = nil
+    lightVeilNode?.removeFromParentNode()
+    lightVeilNode = nil
+    seenMaskNode = nil
+    cameraLock.stop()
     scannedWireNode = nil
     roomPreviewNode = nil
     isReconstructingFrame = false
@@ -1105,21 +1172,21 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.scene.rootNode.addChildNode(maskNode)
     scannedMaskNode = maskNode
 
-    let veilGeo = SCNPlane(width: 60.0, height: 60.0)
-    let veilMat = SCNMaterial()
-    veilMat.diffuse.contents = UIColor(red: 0.12, green: 0.30, blue: 0.96, alpha: 0.56)
-    veilMat.lightingModel = .constant
-    veilMat.readsFromDepthBuffer = true
-    veilMat.writesToDepthBuffer = false
-    veilMat.isDoubleSided = true
-    veilGeo.materials = [veilMat]
-    let veilNode = SCNNode(geometry: veilGeo)
-    veilNode.name = "scanspace-unscanned-veil"
-    veilNode.position = SCNVector3(0, 0, -12.0)
-    veilNode.renderingOrder = 0
-    veilNode.isHidden = true
-    sceneView.pointOfView?.addChildNode(veilNode)
-    unscannedVeilNode = veilNode
+    // Drawn in this order: finished mask, light veil, seen mask, strong veil. So finished areas are clear, seen ones
+    // are light blue, and the rest gets both veils.
+    let lightVeil = Self.makeVeilNode(alpha: 0.22, renderingOrder: -8)
+    sceneView.pointOfView?.addChildNode(lightVeil)
+    lightVeilNode = lightVeil
+
+    let seenNode = SCNNode()
+    seenNode.name = "scanspace-seen-mask"
+    seenNode.renderingOrder = -6
+    sceneView.scene.rootNode.addChildNode(seenNode)
+    seenMaskNode = seenNode
+
+    let strongVeil = Self.makeVeilNode(alpha: 0.44, renderingOrder: 0)
+    sceneView.pointOfView?.addChildNode(strongVeil)
+    unscannedVeilNode = strongVeil
 
     let wireNode = SCNNode()
     wireNode.name = "scanspace-scanned-wire"
@@ -1136,11 +1203,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     let config = ARWorldTrackingConfiguration()
     config.planeDetection = [.horizontal, .vertical]
-    config.environmentTexturing = .automatic
     if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
       config.frameSemantics.insert(.sceneDepth)
     }
     sceneView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    cameraLock.start()
 
     let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
     onTelemetry([
@@ -1163,8 +1230,48 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "corners": [],
       "wallsInferred": [],
       "cameraPose": ["x": 0.0, "z": 0.0, "dirX": 0.0, "dirZ": -1.0],
-      "guidance": "Move your iPhone slowly to start scanning."
+      "guidance": Self.trackingGuidance(limitedReason: "initializing")
     ])
+  }
+
+  private static func makeVeilNode(alpha: CGFloat, renderingOrder: Int) -> SCNNode {
+    let geometry = SCNPlane(width: 60.0, height: 60.0)
+    let material = SCNMaterial()
+    material.diffuse.contents = UIColor(red: 0.12, green: 0.30, blue: 0.96, alpha: alpha)
+    material.lightingModel = .constant
+    material.readsFromDepthBuffer = true
+    material.writesToDepthBuffer = false
+    material.isDoubleSided = true
+    geometry.materials = [material]
+    let node = SCNNode(geometry: geometry)
+    node.position = SCNVector3(0, 0, -12.0)
+    node.renderingOrder = renderingOrder
+    return node
+  }
+
+  private static func limitedReason(of state: ARCamera.TrackingState) -> String? {
+    guard case .limited(let reason) = state else { return nil }
+    switch reason {
+    case .initializing: return "initializing"
+    case .excessiveMotion: return "fastMotion"
+    case .insufficientFeatures: return "fewFeatures"
+    case .relocalizing: return "relocalizing"
+    @unknown default: return "other"
+    }
+  }
+
+  /// What to do while ARKit has no position yet.
+  private static func trackingGuidance(limitedReason: String?) -> String {
+    switch limitedReason {
+    case "fastMotion":
+      return "Slow down so the phone can find its position."
+    case "fewFeatures":
+      return "Point at furniture or something with detail, not a plain wall."
+    case "relocalizing":
+      return "Lost position. Point back at an area you already scanned."
+    default:
+      return "Step slowly sideways, facing furniture. Turning on the spot is not enough."
+    }
   }
 
   private func buildPlaneAnchorSnapshot(from planeAnchor: ARPlaneAnchor) -> PlaneAnchorSnapshot {
@@ -1256,36 +1363,36 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
+  private func addMask(verts: [SIMD3<Float>], indices: [Int32], material: SCNMaterial, to parent: SCNNode?) {
+    guard let parent = parent, !verts.isEmpty, !indices.isEmpty else { return }
+    let source = SCNGeometrySource(vertices: verts.map { SCNVector3($0.x, $0.y, $0.z) })
+    let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
+    let geometry = SCNGeometry(sources: [source], elements: [element])
+    geometry.materials = [material]
+    let node = SCNNode(geometry: geometry)
+    node.renderingOrder = parent.renderingOrder
+    parent.addChildNode(node)
+  }
+
   private func updateAutoScanScenePreview(
     _ snapshot: ReconstructedRoomSnapshot,
-    liveDelta: (resetToken: Int, patches: [LivePreviewPatch]),
-    trackingStr: String
+    liveDelta: (resetToken: Int, patches: [LivePreviewPatch])
   ) {
-    if let veilNode = unscannedVeilNode {
-      if veilNode.parent == nil {
-        arSceneView?.pointOfView?.addChildNode(veilNode)
-      }
-      veilNode.isHidden = (trackingStr != "normal")
+    // Blue shows from the first frame, also while ARKit is still finding its position
+    for case let veilNode? in [lightVeilNode, unscannedVeilNode] where veilNode.parent == nil {
+      arSceneView?.pointOfView?.addChildNode(veilNode)
     }
 
     if liveDelta.resetToken != lastLiveResetToken {
       scannedMaskNode?.childNodes.forEach { $0.removeFromParentNode() }
+      seenMaskNode?.childNodes.forEach { $0.removeFromParentNode() }
       scannedWireNode?.childNodes.forEach { $0.removeFromParentNode() }
       lastLiveResetToken = liveDelta.resetToken
     }
 
     for patch in liveDelta.patches {
-      if let maskNode = scannedMaskNode,
-         !patch.maskVerts.isEmpty && !patch.triIndices.isEmpty {
-        let mVerts = patch.maskVerts.map { SCNVector3($0.x, $0.y, $0.z) }
-        let mSrc = SCNGeometrySource(vertices: mVerts)
-        let mElem = SCNGeometryElement(indices: patch.triIndices, primitiveType: .triangles)
-        let mGeo = SCNGeometry(sources: [mSrc], elements: [mElem])
-        mGeo.materials = [liveMaskMaterial]
-        let mChild = SCNNode(geometry: mGeo)
-        mChild.renderingOrder = -10
-        maskNode.addChildNode(mChild)
-      }
+      addMask(verts: patch.seenVerts, indices: patch.seenTriIndices, material: seenMaskMaterial, to: seenMaskNode)
+      addMask(verts: patch.maskVerts, indices: patch.triIndices, material: liveMaskMaterial, to: scannedMaskNode)
 
       if let wireNode = scannedWireNode,
          !patch.wireVerts.isEmpty && !patch.lineIndices.isEmpty {
@@ -1347,7 +1454,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
-  private func emitAutoScanTelemetry(trackingStr: String, snapshot: ReconstructedRoomSnapshot) {
+  private func emitAutoScanTelemetry(trackingStr: String, limitedReason: String?, snapshot: ReconstructedRoomSnapshot) {
     let minX = snapshot.polygon.map(\.x).min() ?? 0
     let minZ = snapshot.polygon.map(\.y).min() ?? 0
     let mappedCorners = snapshot.polygon.map { pt -> [String: Double] in
@@ -1374,6 +1481,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       hintText = "Too close. Step back until the wall is about 1 m away."
     case .tooFar:
       hintText = "Too far. Walk closer, within about 3 m of the wall."
+    case .needsPhoto where snapshot.floorLocked:
+      hintText = "Light blue needs a photo. Hold still on it for a second."
+    case .needsAngle where snapshot.floorLocked:
+      hintText = "Light blue needs a second angle. Step to the side and look again."
     case .alreadySeen(let turn) where snapshot.floorLocked:
       if let turn = turn {
         hintText = "This view is already saved. \(turn.instruction)."
@@ -1388,7 +1499,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
     let guidance: String
     if trackingStr != "normal" {
-      guidance = "Move your iPhone slowly to start scanning."
+      guidance = Self.trackingGuidance(limitedReason: limitedReason)
     } else if latestFrameTimestamp > 0 && latestFrameTimestamp < recentTooFastUntil {
       guidance = "Slow down. Photos are skipped while you move this fast."
     } else if let hintText = hintText {
@@ -1396,7 +1507,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     } else if !snapshot.floorLocked {
       guidance = "Tilt slightly down at the floor and wall edge to lock 3D scale."
     } else if snapshot.scannedWallCount < 2 {
-      guidance = "Floor locked! Sweep across each wall to replace the blue tint with white 3D mesh."
+      guidance = "Floor locked! Sweep across each wall until the blue is gone."
     } else if snapshot.scannedWallCount >= 2 && snapshot.inferredWallCount > 0 && snapshot.keyframeCount < 4 {
       guidance = "Pause ~1s facing each wall for sharper 3D textures (\(snapshot.keyframeCount) views)."
     } else if snapshot.scannedWallCount >= 2 && captureAudit.currentWalkRadiusM() < 0.45 && snapshot.keyframeCount >= 8 {
@@ -1487,6 +1598,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       case .notAvailable:
         trackingStr = "unavailable"
       }
+      let limitedReason = Self.limitedReason(of: frame.camera.trackingState)
+      cameraLock.update(at: now, isTracking: trackingStr == "normal")
 
       let t = frame.camera.transform
       let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
@@ -1522,8 +1635,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         camPos: camPos,
         camFwd: camFwd,
         trackingStr: trackingStr,
+        limitedReason: limitedReason,
         linSpeed: linSpeedSample,
-        angSpeedRad: angSpeedRadSample
+        angSpeedRad: angSpeedRadSample,
+        exposureStops: cameraLock.currentStops()
       )
       debugRecorder?.captureIfNeeded(at: now)
 
@@ -1690,8 +1805,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
             guard self.currentSessionGeneration() == currentGen,
                   self.activeMode == "arkit-autoscan",
                   self.isRunning else { return }
-            self.updateAutoScanScenePreview(snapshot, liveDelta: liveDelta, trackingStr: trackingStr)
-            self.emitAutoScanTelemetry(trackingStr: trackingStr, snapshot: snapshot)
+            self.updateAutoScanScenePreview(snapshot, liveDelta: liveDelta)
+            self.emitAutoScanTelemetry(trackingStr: trackingStr, limitedReason: limitedReason, snapshot: snapshot)
           }
         }
       }
@@ -2000,12 +2115,14 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
               polygonOverride: worldRoundedPoly
             )
           : nil
-        let auditDict = self.captureAudit.exportDictionary(
+        let captureDict = self.captureAudit.exportDictionary(
           finalKeyframes: snap.keyframeCount,
           finalDepthOnly: self.reconstructor.depthOnlyFrameCount,
           depthFramesProcessed: snap.depthFrames,
           liveTriangles: snap.liveTriangleCount
         )
+        let cameraDict: [String: Any] = ["camera": self.cameraLock.exportDictionary()]
+        let auditDict = captureDict.merging(cameraDict) { _, new in new }
 
         DispatchQueue.main.async { [weak self] in
           guard let self = self else { return }

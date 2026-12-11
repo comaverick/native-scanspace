@@ -155,6 +155,10 @@ final class ScanMeshBuilder {
     keyframes.count
   }
 
+  var isPhotoLimitReached: Bool {
+    keyframes.count >= maxKeyframes
+  }
+
   var depthOnlyFrameCount: Int {
     depthOnlyFrames.count
   }
@@ -2036,6 +2040,36 @@ final class ScanMeshBuilder {
     return max(2.0, min(5.5, Double(round(refined * 100) / 100)))
   }
 
+  /// Grid points next to a jump in depth. A photo that is off by a few pixels paints the wrong object there.
+  private static func depthEdgeMask(_ input: AlignedKeyframeInput) -> [Bool] {
+    let cols = input.kf.gridCols
+    let rows = input.kf.gridRows
+    var mask = [Bool](repeating: false, count: cols * rows)
+    guard input.depths.count == cols * rows else { return mask }
+    for r in 0..<rows {
+      for c in 0..<cols {
+        var lo = Float.greatestFiniteMagnitude
+        var hi: Float = 0
+        for y in max(0, r - 1)...min(rows - 1, r + 1) {
+          for x in max(0, c - 1)...min(cols - 1, c + 1) {
+            let z = input.depths[y * cols + x]
+            if z > 0.30 {
+              lo = min(lo, z)
+              hi = max(hi, z)
+            }
+          }
+        }
+        if hi > 0 && hi - lo > 0.03 + 0.08 * lo { mask[r * cols + c] = true }
+      }
+    }
+    return mask
+  }
+
+  /// How far in front of the surface a photo's own depth may be. Beyond this it shows another object.
+  private static func occlusionTolerance(_ zCam: Float) -> Float {
+    return max(Float(0.14), Float(0.085) * zCam)
+  }
+
   func buildAndSaveScanMesh(
     polygon: [SIMD2<Float>],
     floorY: Float,
@@ -2570,6 +2604,19 @@ final class ScanMeshBuilder {
       kfExposureWeight[k] = eq
     }
 
+    // How well a photo fits a surface point: 1 when its own depth agrees, lower when it does not or an object edge is near
+    let edgeMasks = alignedInputs.map { Self.depthEdgeMask($0) }
+    func photoFit(_ k: Int, _ proj: ProjectedPoint, _ zKf: Float?) -> Float {
+      let kf = alignedInputs[k].kf
+      let c = max(0, min(kf.gridCols - 1, Int(round(proj.fxGrid))))
+      let r = max(0, min(kf.gridRows - 1, Int(round(proj.fyGrid))))
+      let edgeFactor: Float = edgeMasks[k][r * kf.gridCols + c] ? 0.35 : 1.0
+      guard let zKf = zKf else { return edgeFactor * 0.5 }
+      let tol = Float(0.02) + Float(0.03) * proj.zCam
+      let excess = max(Float(0), abs(proj.zCam - zKf) - tol)
+      return edgeFactor * max(Float(0.03), Float(1.0) - excess / (Float(2.0) * tol))
+    }
+
     for t in 0..<triCount {
       let base = t * 3
       let i0 = fusedMesh.indices[base]
@@ -2650,11 +2697,19 @@ final class ScanMeshBuilder {
           fyGrid: prC.fyGrid
         )
 
-        if cosView >= 0.04 {
+        let fit = photoFit(k, prC, zKfOpt)
+        var isOccluded = false
+        if let zKf = zKfOpt {
+          isOccluded = prC.zCam - zKf > Self.occlusionTolerance(prC.zCam)
+        }
+
+        if isOccluded {
+          // Shows something in front of this surface: the blended colour of all views is better than this photo
+        } else if cosView >= 0.04 {
           let obliquePenalty: Float = cosView >= 0.12 ? 1.0 : 0.20
           let anyScore = (max(Float(0.05), cosView + Float(0.20)) * centerFactor * expW * pitchFactor * obliquePenalty) / max(Float(0.5), prC.zCam)
-          if anyScore > anyBestScore {
-            anyBestScore = anyScore
+          if fit * anyScore > anyBestScore {
+            anyBestScore = fit * anyScore
             anyBestKf = k
           }
         } else if cosView >= -0.06, let zKf = zKfOpt,
@@ -2679,7 +2734,7 @@ final class ScanMeshBuilder {
             let occTol = max(Float(0.24), Float(0.15) * prC.zCam)
             if abs(prC.zCam - zKf) <= occTol && (prC.zCam - zKf) <= max(Float(0.24), Float(0.12) * prC.zCam) {
               let score = (pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
-              strictCands.append(CandScore(kfIdx: k, score: score))
+              strictCands.append(CandScore(kfIdx: k, score: fit * score))
               continue
             }
           } else if cosView >= 0.20, kf.gridCols > 0, kf.gridRows > 0, !input.depths.isEmpty {
@@ -2688,7 +2743,7 @@ final class ScanMeshBuilder {
             let rawZ = input.depths[nr * kf.gridCols + nc]
             if rawZ >= 0.40 && rawZ <= 5.2 && abs(prC.zCam - rawZ) <= max(Float(0.32), Float(0.20) * prC.zCam) && (prC.zCam - rawZ) <= max(Float(0.26), Float(0.13) * prC.zCam) {
               let score = (Float(0.65) * pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (pow(max(Float(0.5), prC.zCam), Float(0.75)) * calPen)
-              strictCands.append(CandScore(kfIdx: k, score: score))
+              strictCands.append(CandScore(kfIdx: k, score: fit * score))
               continue
             }
           }
@@ -2705,11 +2760,11 @@ final class ScanMeshBuilder {
         if cosView >= 0.12 && inBoundsRelaxed {
           var occOk = true
           if let zKf = zKfOpt {
-            occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam) && (prC.zCam - zKf) <= max(Float(0.35), Float(0.18) * prC.zCam)
+            occOk = abs(prC.zCam - zKf) <= max(Float(0.60), Float(0.35) * prC.zCam) && !isOccluded
           }
           if occOk {
             let score = (pow(cosView, Float(1.8)) * centerFactor * expW * pitchFactor) / (max(Float(0.5), prC.zCam) * calPen)
-            relaxedCands.append(CandScore(kfIdx: k, score: score))
+            relaxedCands.append(CandScore(kfIdx: k, score: fit * score))
           }
         }
       }
@@ -2783,7 +2838,7 @@ final class ScanMeshBuilder {
           let curVotes = votes[cur] ?? 0
           var chosen = cur
           var chosenVotes = curVotes
-          for cand in cands where cand.score >= bestScore * 0.16 {
+          for cand in cands where cand.score >= bestScore * 0.25 {
             let v = votes[cand.kfIdx] ?? 0
             if v > chosenVotes && (v >= 2 || (curVotes == 0 && v >= 1)) {
               chosen = cand.kfIdx
@@ -2855,13 +2910,15 @@ final class ScanMeshBuilder {
               continue
             }
 
-            if let zKf = Self.sampleAlignedDepth(
+            let zKfOpt = Self.sampleAlignedDepth(
               kf: kf,
               depths: input.depths,
               validMask: input.validMask,
               fxGrid: prC.fxGrid,
               fyGrid: prC.fyGrid
-            ), (abs(prC.zCam - zKf) > max(Float(0.55), Float(0.32) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.35), Float(0.18) * prC.zCam)) {
+            )
+            guard photoFit(candKf, prC, zKfOpt) >= 0.5 else { continue }
+            if let zKf = zKfOpt, (abs(prC.zCam - zKf) > max(Float(0.55), Float(0.32) * prC.zCam) || (prC.zCam - zKf) > Self.occlusionTolerance(prC.zCam)) {
               continue
             }
 
@@ -2910,7 +2967,7 @@ final class ScanMeshBuilder {
               validMask: inputNb.validMask,
               fxGrid: prC.fxGrid,
               fyGrid: prC.fyGrid
-            ), (abs(prC.zCam - zKf) > max(Float(0.75), Float(0.42) * prC.zCam) || (prC.zCam - zKf) > max(Float(0.35), Float(0.18) * prC.zCam)) {
+            ), (abs(prC.zCam - zKf) > max(Float(0.75), Float(0.42) * prC.zCam) || (prC.zCam - zKf) > Self.occlusionTolerance(prC.zCam)) {
               continue
             }
             filled[t] = nbKf
@@ -2930,7 +2987,7 @@ final class ScanMeshBuilder {
       }
     }
 
-    // Front-facing boundary photo inheritance for genuine blind-spot caps (no depth-occlusion gate)
+    // Front-facing boundary photo inheritance for genuine blind-spot caps
     for _ in 0..<16 {
       var filled = assignedKf
       var changed = false
@@ -2950,6 +3007,17 @@ final class ScanMeshBuilder {
           guard toCamLen > 1e-4 else { continue }
           let cosView = simd_dot(fnT, toCamRaw / toCamLen)
           guard cosView >= 0.02 else { continue }
+          if let prC = Self.projectWorldPointAllowEdge(c, into: kf),
+             let zKf = Self.sampleAlignedDepth(
+               kf: kf,
+               depths: alignedInputs[nbKf].depths,
+               validMask: alignedInputs[nbKf].validMask,
+               fxGrid: prC.fxGrid,
+               fyGrid: prC.fyGrid
+             ),
+             prC.zCam - zKf > Self.occlusionTolerance(prC.zCam) {
+            continue
+          }
           if let pr0 = Self.projectWorldPointAllowEdge(p0, into: kf),
              let pr1 = Self.projectWorldPointAllowEdge(p1, into: kf),
              let pr2 = Self.projectWorldPointAllowEdge(p2, into: kf),
@@ -3025,7 +3093,7 @@ final class ScanMeshBuilder {
         continue
       }
       seamPairs.append(SeamColorPair(k0: k0, k1: k1, rgb0: rgb0, rgb1: rgb1))
-      if seamPairs.count >= 10000 { break }
+      if seamPairs.count >= 40000 { break }
     }
 
     var keyframeColorGains = [SIMD3<Float>](repeating: SIMD3<Float>(1.0, 1.0, 1.0), count: kCount)

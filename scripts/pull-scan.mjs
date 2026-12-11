@@ -180,7 +180,9 @@ const BLUE_REASONS = {
   jump: 'depth jump',
   edge: 'edge too long',
   grazing: 'grazing angle',
-  cap: 'triangle limit reached'
+  cap: 'triangle limit reached',
+  needPhoto: 'light blue: needs a photo',
+  needAngle: 'light blue: needs a second angle'
 };
 const CAPTURE_REASONS = {
   poseSeen: 'view already captured',
@@ -198,7 +200,12 @@ export function summarizeCoverageTimeline(audit) {
   const schema = audit?.coverageTimelineSchema;
   const timeline = audit?.coverageTimeline;
   if (!Array.isArray(schema) || !Array.isArray(timeline) || timeline.length === 0) return '';
-  const rows = timeline.map(values => Object.fromEntries(schema.map((name, i) => [name, Number(values[i]) || 0])));
+  const rows = timeline.map(values => ({
+    // Scans made before the light blue step do not have these two
+    needPhoto: 0,
+    needAngle: 0,
+    ...Object.fromEntries(schema.map((name, i) => [name, Number(values[i]) || 0]))
+  }));
   const total = key => rows.reduce((sum, row) => sum + row[key], 0);
   const ranked = reasons => Object.entries(reasons)
     .map(([key, label]) => ({ label, count: total(key) }))

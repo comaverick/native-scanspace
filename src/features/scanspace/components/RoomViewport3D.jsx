@@ -467,36 +467,52 @@ function pickTriangles(indices, triangles) {
   return out;
 }
 
-/** A piece of furniture cut out of the scan, placed where the room data says it stands now. */
-const SCANNED_BACK_MATERIAL = new THREE.MeshStandardMaterial({
-  color: '#8f8f8f',
-  roughness: 0.95,
-  metalness: 0,
-  side: THREE.DoubleSide
-});
-SCANNED_BACK_MATERIAL.userData = {
-  shared: true
-};
+/** How much of a piece's depth its closed back keeps: a thin relief of the piece itself, not a flat panel. */
+const BACK_RELIEF_SHARE = 0.08;
 
-/** Flat grey panels on the sides the camera never saw, in the piece's scanned frame. */
-function buildScannedBackPanels(item, sides) {
+/**
+ * Closes the sides the camera never saw with a thin, flattened copy of the piece pressed against that side, in the
+ * piece's own photo colours. It has the piece's outline, so no grey box shows around it.
+ */
+function buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials) {
   const group = new THREE.Group();
-  group.rotation.y = item.scanOrigin.rotation;
-  const { width, height, depth } = item.dimensions;
+  const o = item.scanOrigin;
+  const c = Math.cos(o.rotation);
+  const sn = Math.sin(o.rotation);
+  const { width, depth } = item.dimensions;
   for (const side of sides) {
-    const span = side.axis === 'x' ? depth : width;
-    const panel = new THREE.Mesh(new THREE.PlaneGeometry(span, height), SCANNED_BACK_MATERIAL);
-    panel.position.y = height / 2;
-    if (side.axis === 'x') {
-      panel.position.x = side.sign * (width / 2 - 0.01);
-      panel.rotation.y = Math.PI / 2;
-    } else {
-      panel.position.z = side.sign * (depth / 2 - 0.01);
+    const plane = side.sign * ((side.axis === 'x' ? width : depth) / 2 - 0.005);
+    for (const part of parts) {
+      const source = chunkGeometries[part.chunk];
+      const mat = chunkMaterials[part.chunk];
+      if (!source || !mat) continue;
+      const indices = pickTriangles(source.userData.allIndices, part.triangles);
+      const src = source.attributes.position.array;
+      const pos = new Float32Array(src);
+      for (const v of indices) {
+        const dx = src[v * 3] - o.x;
+        const dz = src[v * 3 + 2] - o.z;
+        let u = dx * c - dz * sn;
+        let w = dx * sn + dz * c;
+        if (side.axis === 'x') u = plane + (u - plane) * BACK_RELIEF_SHARE;
+        else w = plane + (w - plane) * BACK_RELIEF_SHARE;
+        pos[v * 3] = o.x + u * c + w * sn;
+        pos[v * 3 + 2] = o.z - u * sn + w * c;
+      }
+      const geo = new THREE.BufferGeometry();
+      for (const name of Object.keys(source.attributes)) {
+        geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : source.attributes[name]);
+      }
+      geo.setIndex(new THREE.BufferAttribute(indices, 1));
+      // Seen from behind, so both faces
+      const backMat = mat.side === THREE.DoubleSide ? mat : mat.clone();
+      if (backMat !== mat) backMat.side = THREE.DoubleSide;
+      const mesh = new THREE.Mesh(geo, backMat);
+      mesh.userData = {
+        selectId: item.id
+      };
+      group.add(mesh);
     }
-    panel.userData = {
-      selectId: item.id
-    };
-    group.add(panel);
   }
   return group;
 }
@@ -530,7 +546,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   // At its scanned place the wall hides the open side; once moved, close it
   if (isMovedFromScan(item)) {
     const sides = wallFacingSides(item, polygon);
-    if (sides.length) outer.add(buildScannedBackPanels(item, sides));
+    if (sides.length) inner.add(buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials));
   }
   if (isSelected) {
     const { width, height, depth } = item.dimensions;

@@ -9,6 +9,8 @@ const FLOOR_BAND = 0.08;
 /** Flat surfaces lower than this under a piece are floor. */
 const UNDER_FLOOR_Y = 0.035;
 /** Loose bits up to this many cells (6 cm each) from a piece go with it. */
+/** Bits this far outside a piece's footprint still count as torn from it. */
+const FRINGE_MARGIN = 0.03;
 const ABSORB_CELLS = 2;
 const CEILING_BAND = 0.15;
 const WALL_BAND = 0.07;
@@ -423,10 +425,25 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
         }
         continue;
       }
-      if (y < FLOOR_BAND && isFlat) continue;
+      // Torn bits left standing inside a piece's footprint go with the floor under it: hidden once the piece moves
+      const fringe = () => {
+        if (isWallShell(walls, x, z, nrm)) return;
+        const f = objects.findIndex(o => y < o.dimensions.height + 0.05 && insideFootprint(o, x, z, FRINGE_MARGIN));
+        if (f >= 0) {
+          add(under, objects[f].id, ci, t);
+          stats[f].under++;
+        }
+      };
+      if (y < FLOOR_BAND && isFlat) {
+        fringe();
+        continue;
+      }
       if (isWallShell(walls, x, z, nrm)) continue;
       const n = nearestPiece(x, y, z);
-      if (n < 0 || y > objects[n].dimensions.height + 0.1) continue;
+      if (n < 0 || y > objects[n].dimensions.height + 0.1) {
+        fringe();
+        continue;
+      }
       add(pieceTris, objects[n].id, ci, t);
       stats[n].absorbed++;
     }

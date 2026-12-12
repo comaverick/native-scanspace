@@ -911,8 +911,7 @@ function renderHtml(scanId) {
     }
 
     // Furniture pieces, cut out with the app's own code (src/features/scanspace/core/scanObjects.js)
-    const piecesState = { on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
-    const backMat = new THREE.MeshStandardMaterial({ color: '#8f8f8f', roughness: 0.95, side: THREE.DoubleSide });
+    const piecesState = { backs: true, on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
     const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
     function pickTriangles(indices, list) {
       const out = new Uint16Array(list.length * 3);
@@ -949,14 +948,32 @@ function renderHtml(scanId) {
       grab.position.y = height / 2;
       grab.userData.piece = outer;
       frame.add(grab);
-      if (isMovedFromScan(item)) {
+      // Moved away from its wall: close the unseen side with a thin, flattened copy of the piece (same as the app)
+      if (isMovedFromScan(item) && piecesState.backs) {
+        const o = item.scanOrigin, c = Math.cos(o.rotation), sn = Math.sin(o.rotation);
         for (const side of wallFacingSides(item, piecesState.polygon)) {
-          const panel = new THREE.Mesh(new THREE.PlaneGeometry(side.axis === 'x' ? depth : width, height), backMat);
-          panel.position.y = height / 2;
-          if (side.axis === 'x') { panel.position.x = side.sign * (width / 2 - 0.01); panel.rotation.y = Math.PI / 2; }
-          else panel.position.z = side.sign * (depth / 2 - 0.01);
-          panel.userData.piece = outer;
-          frame.add(panel);
+          const plane = side.sign * ((side.axis === 'x' ? width : depth) / 2 - 0.005);
+          for (const part of piecesState.found.triangles.get(item.scanSourceId) || []) {
+            const src = meshGroup.children[part.chunk];
+            if (!src) continue;
+            const idx = pickTriangles(src.userData.allIndices, part.triangles);
+            const sp = src.geometry.attributes.position.array, pos = new Float32Array(sp);
+            for (const v of idx) {
+              const dx = sp[v * 3] - o.x, dz = sp[v * 3 + 2] - o.z;
+              let u = dx * c - dz * sn, w = dx * sn + dz * c;
+              if (side.axis === 'x') u = plane + (u - plane) * 0.08; else w = plane + (w - plane) * 0.08;
+              pos[v * 3] = o.x + u * c + w * sn;
+              pos[v * 3 + 2] = o.z - u * sn + w * c;
+            }
+            const geo = new THREE.BufferGeometry();
+            for (const name of Object.keys(src.geometry.attributes)) geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : src.geometry.attributes[name]);
+            geo.setIndex(new THREE.BufferAttribute(idx, 1));
+            let mat = src.material;
+            if (mat.side !== THREE.DoubleSide) { mat = mat.clone(); mat.side = THREE.DoubleSide; }
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.userData.piece = outer;
+            inner.add(mesh);
+          }
         }
       }
       outer.add(frame);

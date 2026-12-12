@@ -979,6 +979,9 @@ function renderHtml(scanId) {
       outer.add(frame);
       return outer;
     }
+    // For checks from the browser console: window.scanPieces.items[n].position, then window.scanPieces.rebuild()
+    window.scanPieces = piecesState;
+    piecesState.rebuild = () => rebuildPieceGroup();
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
       if (piecesState.found && piecesState.cutKey !== undefined) {
@@ -988,6 +991,25 @@ function renderHtml(scanId) {
       if (piecesState.group) scene.remove(piecesState.group);
       piecesState.group = new THREE.Group();
       piecesState.items.forEach((item, n) => piecesState.group.add(buildPiece(item, n)));
+      // Where a moved piece stood: wall and floor copied from right beside it, so no flat grey gap shows (same as the app)
+      for (const item of piecesState.items) {
+        if (!isMovedFromScan(item) || !piecesState.backs) continue;
+        for (const part of piecesState.found.patches?.get(item.scanSourceId) || []) {
+          const src = meshGroup.children[part.chunk];
+          if (!src) continue;
+          const idx = pickTriangles(src.userData.allIndices, part.triangles);
+          const sp = src.geometry.attributes.position.array, pos = new Float32Array(sp);
+          for (const v of idx) {
+            pos[v * 3] = sp[v * 3] + part.offset.x;
+            pos[v * 3 + 1] = sp[v * 3 + 1] + part.offset.y;
+            pos[v * 3 + 2] = sp[v * 3 + 2] + part.offset.z;
+          }
+          const geo = new THREE.BufferGeometry();
+          for (const name of Object.keys(src.geometry.attributes)) geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : src.geometry.attributes[name]);
+          geo.setIndex(new THREE.BufferAttribute(idx, 1));
+          piecesState.group.add(new THREE.Mesh(geo, src.material));
+        }
+      }
       scene.add(piecesState.group);
     }
     function applyPieces() {
@@ -1292,7 +1314,7 @@ async function main() {
       const pathname = decodeURIComponent(reqUrl.pathname);
 
       if (pathname === '/' || pathname === '/index.html') {
-        res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'] });
+        res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store' });
         res.end(renderHtml(scanId));
         return;
       }
@@ -1322,7 +1344,8 @@ async function main() {
       }
       const data = await fs.readFile(resolved);
       const ext = path.extname(resolved).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      // No caching: a reload always gets the code and scan on disk now
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
       res.end(data);
     } catch {
       res.writeHead(404);

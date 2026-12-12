@@ -48,7 +48,22 @@ const STACK_GAP_CELLS = 2;
 const MOVED_MARGIN = 0.06;
 /** Bits lying on top of a piece often sit a little above its box: cleared this far up. */
 const MOVED_TOP_MARGIN = 0.15;
+// On the wall behind a tall piece, scraps of what stood on top of it reach higher (a low one keeps its wall)
+const MOVED_WALL_TOP_MARGIN = 0.6;
+const MOVED_WALL_TALL = 1.2;
 const SHADOW_WALL_GAP = 0.35;
+// Small loose bits (a shoe, a chair leg, a scrap on top of a shelf) close to one piece move with it
+// Long thin triangles a piece's scan stretches between its front and what was behind it: fine from where it was
+// scanned, torn sheets once it is moved and seen from the side. They stay behind, hidden.
+const STRETCH_ASPECT = 8;
+const STRETCH_MIN_EDGE = 0.06;
+// ...and faces seen almost edge-on from the photo they came from (over ~81 degrees): depth smeared across them
+const GRAZING_COS = 0.15;
+const ISLAND_CELL = 0.04;
+const ISLAND_MAX_TRIS = 600;
+const ISLAND_REACH = 0.25;
+const ISLAND_ABOVE = 0.5;
+const ISLAND_SHARE = 0.8;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 function insidePolygon(x, z, poly) {
@@ -583,6 +598,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       stats[n].absorbed++;
     }
   });
+  attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
+  dropStretchedSheets(chunks, objects, pieceTris, under, add);
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
   const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
@@ -616,8 +633,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z)) continue;
       const n = objects.findIndex((o, k) => {
-        if (y > o.dimensions.height + MOVED_TOP_MARGIN) return false;
-        if (insideFootprint(o, x, z, MOVED_MARGIN)) return true;
+        if (y > o.dimensions.height + (o.dimensions.height > MOVED_WALL_TALL ? MOVED_WALL_TOP_MARGIN : MOVED_TOP_MARGIN)) return false;
+        if (y < o.dimensions.height + MOVED_TOP_MARGIN && insideFootprint(o, x, z, MOVED_MARGIN)) return true;
         return shadows[k].some(({ w, u0, u1 }) => {
           const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
           const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
@@ -640,6 +657,159 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
   });
 
   return { objects, triangles, under, stats };
+}
+
+/** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */
+function solveLinear(A, b, n) {
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((row, i) => row[n] / row[i]);
+}
+
+/** Where the photo of a chunk was taken from, fitted from its vertices and their texture coordinates (DLT). */
+export function chunkCameraCentre(chunk) {
+  const P = chunk.positions;
+  const U = chunk.uvs;
+  const n = P.length / 3;
+  if (!U || n < 30) return null;
+  const step = Math.max(1, Math.floor(n / 600));
+  const ids = [];
+  for (let v = 0; v < n; v += step) if (Number.isFinite(P[v * 3] + P[v * 3 + 1] + P[v * 3 + 2] + U[v * 2] + U[v * 2 + 1])) ids.push(v);
+  if (ids.length < 12) return null;
+  const mu = [0, 1, 2].map(k => ids.reduce((a, v) => a + P[v * 3 + k], 0) / ids.length);
+  const sc = Math.SQRT2 / (ids.reduce((a, v) => a + Math.hypot(P[v * 3] - mu[0], P[v * 3 + 1] - mu[1], P[v * 3 + 2] - mu[2]), 0) / ids.length || 1);
+  const AtA = Array.from({ length: 11 }, () => new Array(11).fill(0));
+  const Atb = new Array(11).fill(0);
+  const addRow = (row, rhs) => {
+    for (let i = 0; i < 11; i++) {
+      if (!row[i]) continue;
+      Atb[i] += row[i] * rhs;
+      for (let j = 0; j < 11; j++) AtA[i][j] += row[i] * row[j];
+    }
+  };
+  for (const v of ids) {
+    const X = (P[v * 3] - mu[0]) * sc;
+    const Y = (P[v * 3 + 1] - mu[1]) * sc;
+    const Z = (P[v * 3 + 2] - mu[2]) * sc;
+    const u = U[v * 2];
+    const w = U[v * 2 + 1];
+    addRow([X, Y, Z, 1, 0, 0, 0, 0, -u * X, -u * Y, -u * Z], u);
+    addRow([0, 0, 0, 0, X, Y, Z, 1, -w * X, -w * Y, -w * Z], w);
+  }
+  const p = solveLinear(AtA, Atb, 11);
+  if (!p) return null;
+  const c = solveLinear([[p[0], p[1], p[2]], [p[4], p[5], p[6]], [p[8], p[9], p[10]]], [-p[3], -p[7], -1], 3);
+  if (!c || !c.every(Number.isFinite)) return null;
+  return { x: c[0] / sc + mu[0], y: c[1] / sc + mu[1], z: c[2] / sc + mu[2] };
+}
+
+function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
+  const centres = chunks.map(c => chunkCameraCentre(c));
+  for (const o of objects) {
+    const perChunk = pieceTris.get(o.id);
+    if (!perChunk) continue;
+    for (const [ci, list] of perChunk) {
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      const keep = [];
+      for (const t of list) {
+        const a = I[t * 3];
+        const b = I[t * 3 + 1];
+        const c = I[t * 3 + 2];
+        const e = Math.max(...[[a, b], [b, c], [c, a]].map(([p, q]) => (P[p * 3] - P[q * 3]) ** 2 + (P[p * 3 + 1] - P[q * 3 + 1]) ** 2 + (P[p * 3 + 2] - P[q * 3 + 2]) ** 2));
+        const nrm = triangleNormal(P, a, b, c);
+        const sliver = e > STRETCH_MIN_EDGE ** 2 && e / Math.max(1e-10, 2 * nrm.area) > STRETCH_ASPECT;
+        let grazing = false;
+        const cam = centres[ci];
+        if (cam) {
+          const dx = cam.x - (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+          const dy = cam.y - (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+          const dz = cam.z - (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+          grazing = Math.abs(nrm.nx * dx + nrm.ny * dy + nrm.nz * dz) < GRAZING_COS * Math.hypot(dx, dy, dz);
+        }
+        if (sliver || grazing) add(under, o.id, ci, t);
+        else keep.push(t);
+      }
+      perChunk.set(ci, keep);
+    }
+  }
+}
+
+/** Furniture bits no piece took, in small connected clumps: a clump lying (nearly) all within reach of one piece joins
+ * it, so moving the piece does not leave a shoe, a chair leg or a scrap on top of it behind. */
+function attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add) {
+  const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  for (const map of [pieceTris, under]) {
+    for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) taken[ci][t] = 1;
+  }
+  const cellTris = new Map();
+  const centre = new Map();
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const W = chunk.wallIndices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (taken[ci][t]) continue;
+      const a = I[t * 3];
+      const b = I[t * 3 + 1];
+      const c = I[t * 3 + 2];
+      if (W && !(W[a] < -0.5 && W[a] > -1.5)) continue;
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z) || y > ceilingY || y < FLOOR_BAND) continue;
+      if (isWallShell(walls, x, z, triangleNormal(P, a, b, c))) continue;
+      const key = `${Math.floor(x / ISLAND_CELL)},${Math.floor(y / ISLAND_CELL)},${Math.floor(z / ISLAND_CELL)}`;
+      if (!cellTris.has(key)) cellTris.set(key, []);
+      cellTris.get(key).push(ci, t);
+      centre.set(`${ci}:${t}`, [x, y, z]);
+    }
+  });
+  const seen = new Set();
+  for (const start of cellTris.keys()) {
+    if (seen.has(start)) continue;
+    seen.add(start);
+    const stack = [start];
+    const tris = [];
+    while (stack.length) {
+      const key = stack.pop();
+      tris.push(...cellTris.get(key));
+      if (tris.length > ISLAND_MAX_TRIS * 2) continue;
+      const [i, j, k] = key.split(',').map(Number);
+      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) for (let dk = -1; dk <= 1; dk++) {
+        const nk = `${i + di},${j + dj},${k + dk}`;
+        if (!seen.has(nk) && cellTris.has(nk)) {
+          seen.add(nk);
+          stack.push(nk);
+        }
+      }
+    }
+    const count = tris.length / 2;
+    if (count > ISLAND_MAX_TRIS) continue;
+    const votes = new Array(objects.length).fill(0);
+    for (let q = 0; q < tris.length; q += 2) {
+      const [x, y, z] = centre.get(`${tris[q]}:${tris[q + 1]}`);
+      objects.forEach((o, n) => {
+        if (y < o.dimensions.height + ISLAND_ABOVE && insideFootprint(o, x, z, ISLAND_REACH)) votes[n]++;
+      });
+    }
+    const best = votes.indexOf(Math.max(...votes));
+    // only when one piece clearly owns the clump: between two pieces it stays put
+    const rival = votes.some((v, n) => n !== best && v >= count * 0.3);
+    if (best < 0 || votes[best] < count * ISLAND_SHARE || rival) continue;
+    for (let q = 0; q < tris.length; q += 2) add(pieceTris, objects[best].id, tris[q], tris[q + 1]);
+    stats[best].absorbed += count;
+  }
 }
 
 /** Distance to the nearest wall where it was really scanned, or to the outline. */

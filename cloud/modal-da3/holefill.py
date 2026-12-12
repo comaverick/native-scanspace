@@ -14,6 +14,7 @@ Needs numpy and Pillow only (CPU). `python holefill.py ...` runs it on local fil
 from __future__ import annotations
 
 import io
+import os
 import json
 import struct
 
@@ -25,7 +26,7 @@ MARGIN = 0.06  # floor under a piece is filled this much wider than its box
 WALL_BAND = 0.10  # scanned wall counts within this of the fitted wall
 WALL_BAND_BEHIND = 0.04  # ... and behind a piece only this close (bits of the piece itself stay out)
 CONTEXT_BAND = 0.25  # wider band, used only for the colour around holes
-GLARE = 235  # all channels above this: blown-out light, not surface colour
+GLARE = 222  # in the scan's displayed tone (its knee tops out near 245)
 
 
 # ---------- image helpers ----------
@@ -60,12 +61,19 @@ def blur(a, f):
     return _resize(_resize(a, max(2, w // f), max(2, h // f)), w, h)
 
 
+def _box_count(m, r):
+    """How many set pixels are in the (2r+1)^2 square round each pixel (exact, any radius, fast)."""
+    c = np.pad(m.astype(np.int32), ((r + 1, r), (r + 1, r))).cumsum(0).cumsum(1)
+    k = 2 * r + 1
+    return c[k:, k:] - c[:-k, k:] - c[k:, :-k] + c[:-k, :-k]
+
+
 def erode(m, r):
-    return np.asarray(Image.fromarray((m * 255).astype("u1")).filter(ImageFilter.MinFilter(2 * r + 1))) > 0
+    return _box_count(m, r) == (2 * r + 1) ** 2
 
 
 def dilate(m, r):
-    return np.asarray(Image.fromarray((m * 255).astype("u1")).filter(ImageFilter.MaxFilter(2 * r + 1))) > 0
+    return _box_count(m, r) > 0
 
 
 def shift_fill(tex, src, todo, rounds=20, passes=4):
@@ -82,11 +90,27 @@ def shift_fill(tex, src, todo, rounds=20, passes=4):
     return out
 
 
+def _fast_len(n):
+    """Smallest 2^a 3^b 5^c >= n: FFT sizes numpy handles quickly."""
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            q = p35
+            while q < n:
+                q *= 2
+            best = min(best, q)
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
 def _shift_pass(tex, src, todo, rounds):
     H, W, _ = tex.shape
     out = tex.copy()
     left = todo.copy()
-    sh = (2 * H, 2 * W)
+    sh = (_fast_len(2 * H), _fast_len(2 * W))
     Fk = np.fft.rfft2(src.astype(float), sh)
     dy = np.fft.fftfreq(sh[0], 1 / sh[0]).astype(int)[:, None]
     dx = np.fft.fftfreq(sh[1], 1 / sh[1]).astype(int)[None, :]
@@ -132,7 +156,7 @@ def plain_source(img, known, tex, glare_too=True):
     en = blur(np.abs(tex).mean(-1, keepdims=True), 8)[..., 0]
     sat = img.max(-1) - img.min(-1)
     far = np.abs(img - np.median(img[known], 0)).sum(-1)
-    busy = dilate((en > np.percentile(en[known], 80)) | (lum > GLARE) | (sat > np.percentile(sat[known], 88)) | (far > np.percentile(far[known], 85)), 12)
+    busy = dilate((en > np.percentile(en[known], 80)) | (img.min(-1) > GLARE) | (sat > np.percentile(sat[known], 88)) | (far > np.percentile(far[known], 85)), 12)
     src = erode(known, 8) & ~busy
     if glare_too:
         src &= ~dilate(img.min(-1) > GLARE, 30)
@@ -140,6 +164,15 @@ def plain_source(img, known, tex, glare_too=True):
 
 
 # ---------- mesh ----------
+
+def scan_tone(col, gain):
+    """The colour the app's scan shader shows: photo x per-vertex gain, with a soft knee above 0.85, so the filled
+    surfaces meet the scan without a step in brightness."""
+    lit = col / 255.0 * gain
+    over = np.maximum(0.0, lit - 0.85)
+    knee = 0.85 + 0.15 * (over / (0.15 + over))
+    return np.clip(np.where(lit > 0.85, knee, lit), 0, 1) * 255.0
+
 
 def load_mesh(mesh_bytes, manifest):
     """SCM1 v2 mesh: (vertex floats n x 11, triangles, raw keyframe per triangle or -1)."""
@@ -210,11 +243,13 @@ class Room:
         sx = (Wt * x[tt[ti]]).sum(1)
         sy = (Wt * y[tt[ti]]).sum(1)
         uv = (V[T[t[ti]]][:, :, 3:5] * Wt[:, :, None]).sum(1)
+        gain = (V[T[t[ti]]][:, :, 8:11] * Wt[:, :, None]).sum(1)
         col = np.zeros((len(ti), 3))
         for k in np.unique(K[t[ti]]):
             m = K[t[ti]] == k
             im = self.image(int(k))
             col[m] = im[np.clip((uv[m, 1] * im.shape[0]).astype(int), 0, im.shape[0] - 1), np.clip((uv[m, 0] * im.shape[1]).astype(int), 0, im.shape[1] - 1)]
+        col = scan_tone(col, gain)
         W_, H_ = max(1, int(w * PX)), max(1, int(h * PX))
         g = (sx >= 0) & (sx < W_) & (sy >= 0) & (sy < H_)
         pix = (H_ - 1 - sy[g].astype(int)) * W_ + sx[g].astype(int)
@@ -394,6 +429,11 @@ class Room:
                 both = known0 & seen
                 if both.sum() > 500:
                     sn = sn + blur(push_pull(img - sn, both), 8)
+                    # photo bits that still stand out from the scan's own tone around them (torn pale streaks) are
+                    # left to the fill instead
+                    ref = blur(push_pull(img, known0 & inside), 24).mean(-1)
+                    r = sn.mean(-1) / np.maximum(ref, 8)
+                    seen = seen & (r > 0.72) & (r < 1.38)
                 img = np.where(known0[..., None], img, np.where(seen[..., None], sn, img))
                 known = (known0 | seen) & inside
             else:
@@ -433,12 +473,19 @@ class Room:
             tex = texture_of(img)
             # Photos projected from afar are real but soft: they get grain too, copied from the scan's own sharp texture
             k0 = erode(s["known"] & inside, 2) & knownE
+            # sunlight blown out in the scan is real but has no grain left: it gets some, and is toned down a little
+            glare = dilate(img.min(-1) > GLARE, 4) & knownE
+            k0 &= ~glare
             soft = knownE & ~k0
-            src = plain_source(img, k0, tex, glare_too=s["kind"] != "floor")
-            need = max(1, int((~k0 & inside).sum()))
-            enough = lambda m: m.sum() >= 0.05 * need and m.sum() >= 3000
+            # walls copy grain from the scan's own sharp texture; floor tiles read fine in the photos too, and need room
+            src = plain_source(img, k0 if s["kind"] == "wall" else knownE, tex, glare_too=s["kind"] != "floor")
+            need = max(1, int((~knownE & inside).sum()))
+            # the copying runs in passes that reuse what it filled, so a modest plain patch is enough
+            enough = lambda m: m.sum() >= 0.025 * need and m.sum() >= 3000
             if not enough(src):
                 src = plain_source(img, knownE, tex, glare_too=s["kind"] != "floor")
+            if os.environ.get("HOLEFILL_DEBUG"):
+                print(name, "k0", int(k0.sum()), "knownE", int(knownE.sum()), "src", int(src.sum()), "need", need, flush=True)
             if enough(src):
                 q = shift_fill(tex, src, ~k0)
             elif s["kind"] == "wall":
@@ -462,12 +509,13 @@ class Room:
             # copied texture fades further from real surface, so repeats far out stay faint
             near = np.clip(blur(knownE[..., None].astype(float), 40)[..., 0] * 3.0, 0, 1)[..., None]
             # (walls keep more of it: a plain wall with no grain at all looks painted on)
-            far_amp = 0.3 if s["kind"] == "floor" else 0.55
+            far_amp = 0.45 if s["kind"] == "floor" else 0.55
             fill = low * (1.0 + q * (far_amp + (0.8 - far_amp) * near))
             a = np.asarray(Image.fromarray((todo * 255).astype("u1")).filter(ImageFilter.BoxBlur(3))).astype(float) / 255
             a = np.where(todo, 1.0, a)[..., None]
             final = img * (1 - a) + fill * a
             final[soft] *= 1.0 + 0.45 * q[soft]
+            final[glare] = 0.6 * final[glare] + 0.4 * fill[glare]
             final[~inside] = fill[~inside]
             s["real_share"] = float((knownE & inside).sum() / max(1, inside.sum()))
             out[name] = final.clip(0, 255).astype(np.uint8)

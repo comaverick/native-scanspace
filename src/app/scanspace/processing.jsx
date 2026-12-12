@@ -11,8 +11,8 @@ import { enhanceScanWithCloudDA3, getScanCloudSyncState, subscribeScanCloudSync,
 import { estimateScanProgress, scanProgressLabel } from '@/features/scanspace/core/scanProgress';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 
-// The worker itself stops at 10 minutes; a typical scan takes about 5
-const TIMEOUT_MS = 10 * 60 * 1000;
+// The worker itself stops at 15 minutes; a typical scan takes about 5
+const TIMEOUT_MS = 15 * 60 * 1000;
 const TICK_MS = 500;
 
 function formatElapsed(ms) {
@@ -149,7 +149,7 @@ export default function ScanProcessingScreen() {
   const stepText = !needsCloud || readyToOpen ? 'Opening your room…' : scanProgressLabel(estimate, megabytes);
 
   let problemTitle = 'This is taking longer than expected';
-  let problemText = 'DA3 has not finished after 6 minutes. You can try again or open the phone scan now.';
+  let problemText = 'DA3 has not finished after 15 minutes. You can try again or open the phone scan now.';
   if (openError) {
     problemTitle = 'This scan could not be opened';
     problemText = openError;

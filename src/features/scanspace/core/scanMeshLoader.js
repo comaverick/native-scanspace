@@ -2,10 +2,13 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
+import { trimCeilingFringe, trimScanShards } from './scanObjects';
 
 // Hole-filled walls/floor are paused: they repainted whole walls unlike the scan. The data still arrives; flip to show it.
 const SHOW_FILLED_SURFACES = false;
-import { trimCeilingFringe, trimScanShards } from './scanObjects';
+// Smaller copies of each scan photo for surfaces seen from afar, so they stop looking grainy. Costs about a third
+// more texture memory (65 photos: ~400 MB -> ~540 MB); set false if a phone runs short.
+const SCAN_TEXTURE_MIPMAPS = true;
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
 
@@ -17,8 +20,8 @@ function loadKeyframeTexture(textureUri, width, height) {
         tex => {
           tex.colorSpace = THREE.NoColorSpace;
           tex.flipY = false;
-          tex.generateMipmaps = false;
-          tex.minFilter = THREE.LinearFilter;
+          tex.generateMipmaps = SCAN_TEXTURE_MIPMAPS;
+          tex.minFilter = SCAN_TEXTURE_MIPMAPS ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
           tex.magFilter = THREE.LinearFilter;
           tex.wrapS = THREE.ClampToEdgeWrapping;
           tex.wrapT = THREE.ClampToEdgeWrapping;
@@ -38,8 +41,8 @@ function loadKeyframeTexture(textureUri, width, height) {
   });
   tex.colorSpace = THREE.NoColorSpace;
   tex.flipY = false;
-  tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
+  tex.generateMipmaps = SCAN_TEXTURE_MIPMAPS;
+  tex.minFilter = SCAN_TEXTURE_MIPMAPS ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;

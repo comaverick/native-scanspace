@@ -757,6 +757,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var debugRecorder: DebugScreenRecorder?
   private let cameraLock = CameraExposureLock()
   private var warmStart: [String: Any] = ["used": false]
+  private let photoPicker = SharpestFramePicker()
   private var seenMaskNode: SCNNode?
   private var lightVeilNode: SCNNode?
   /// Counts as see-through, so it is drawn in the same pass as the veils and `renderingOrder` decides between them.
@@ -958,6 +959,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     lightVeilNode = nil
     seenMaskNode = nil
     cameraLock.stop()
+    photoPicker.cancel()
     scannedWireNode = nil
     roomPreviewNode = nil
     isReconstructingFrame = false
@@ -1224,6 +1226,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     // Without options a warm session keeps the position it already found
     sceneView.session.run(config, options: warm == nil ? [.resetTracking, .removeExistingAnchors] : [])
     cameraLock.start()
+    photoPicker.reset()
 
     let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
     onTelemetry([
@@ -1660,7 +1663,26 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
       let currentGen = currentSessionGeneration()
 
-      if trackingStr == "normal", now - lastDepthAt >= 0.22 {
+      // A wanted photo waits up to 0.3 s for the sharpest frame. Depth pauses for that moment, tracking does not.
+      var photoFrame: ARFrame? = nil
+      if trackingStr != "normal" {
+        photoPicker.cancel()
+      } else if now - lastDepthAt >= 0.22, depthEstimator.isReady, !depthEstimator.isBusy {
+        anchorLock.lock()
+        let isPhotoWanted = wantKeyframeForDepth
+        anchorLock.unlock()
+        if isPhotoWanted && isSteadyForKeyframe && cameraLock.isReadyForPhotos && !photoPicker.isOpen {
+          photoPicker.open(at: now)
+        }
+        photoFrame = photoPicker.offer(
+          frame,
+          isSteady: isSteadyForKeyframe,
+          linearSpeed: linSpeedSample ?? 0,
+          angularSpeed: angSpeedRadSample ?? 0
+        )
+      }
+
+      if trackingStr == "normal", now - lastDepthAt >= 0.22, !photoPicker.isOpen {
         let ready = depthEstimator.isReady
         let busy = depthEstimator.isBusy
         if !ready || busy {
@@ -1671,7 +1693,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           let anchorsSnapshot = cachedAnchorsForDepth
           let kfWantedNow = wantKeyframeForDepth
           let depthWantedNow = wantDepthFrameForDepth
-          let captureKf = wantKeyframeForDepth && isSteadyForKeyframe && cameraLock.isReadyForPhotos
+          let captureKf = photoFrame != nil
           if captureKf {
             wantKeyframeForDepth = false
             inFlightKeyframeCapture = true
@@ -1685,15 +1707,18 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
 
           captureAudit.recordDepthDispatch(
             kfWantedNow: kfWantedNow,
-            isSteadyForKf: isSteadyForKeyframe,
+            isSteadyForKf: isSteadyForKeyframe || captureKf,
             depthWantedNow: depthWantedNow,
             isSteadyForDepth: isSteadyForDepth,
             captureKf: captureKf,
             captureDepthOnly: captureDepthOnly
           )
 
+          let sourceFrame = photoFrame ?? frame
+          let sourceAxis = sourceFrame.camera.transform.columns.2
+          let sourceFwd = simd_normalize(SIMD3<Float>(-sourceAxis.x, -sourceAxis.y, -sourceAxis.z))
           if let packet = depthEstimator.tryPreparePacket(
-            from: frame,
+            from: sourceFrame,
             planeSnapshots: planesSnapshot,
             anchorPoints: anchorsSnapshot,
             captureKeyframe: captureKf,
@@ -1713,13 +1738,13 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                   let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
                   self.captureAudit.recordBatchResult(
                     calError: batch.calibrationError,
-                    camFwd: camFwd,
+                    camFwd: sourceFwd,
                     kfOutcome: outcomes.kfOutcome,
                     depthOnlyOutcome: outcomes.depthOnlyOutcome
                   )
                   self.captureAudit.recordLiveCoverage(
                     self.reconstructor.drainLiveCoverageCounters(),
-                    camFwd: camFwd,
+                    camFwd: sourceFwd,
                     liveTriangles: self.reconstructor.liveTriangleCount,
                     liveCells: self.reconstructor.liveCoveredCellCount,
                     depthOnlyCount: self.reconstructor.depthOnlyFrameCount
@@ -2082,6 +2107,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       let camTransform = arSceneView?.session.currentFrame?.camera.transform ?? matrix_identity_float4x4
       let currentGen = currentSessionGeneration()
       let usedNeuralDepth = depthEstimator.hasProducedDepth
+      let photoPickerAudit = photoPicker.exportDictionary()
 
       reconQueue.async { [weak self] in
         guard let self = self else { return }
@@ -2139,7 +2165,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         )
         let cameraDict: [String: Any] = [
           "camera": self.cameraLock.exportDictionary(),
-          "warmStart": self.warmStart
+          "warmStart": self.warmStart,
+          "photoPicker": photoPickerAudit
         ]
         let auditDict = captureDict.merging(cameraDict) { _, new in new }
 
@@ -2262,6 +2289,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
     captureAudit.reset()
+    photoPicker.reset()
 
     cornerPoints.removeAll()
     cornerNodes.forEach { $0.removeFromParentNode() }

@@ -76,6 +76,8 @@ const STEP_FLOOR_Y = 0.3;
 const PHOTO_MIN_SHARE = 0.2;
 // Share of a part's cells that may touch another part
 const PHOTO_MAX_SEAM = 0.5;
+// Share of the smaller part that may sit between cells of the bigger part above and below it
+const PHOTO_MAX_INSIDE = 0.65;
 const PHOTO_MIN_SIDE = 0.3;
 const PHOTO_MIN_CELLS = 20;
 const PHOTO_REACH = 0.04;
@@ -670,6 +672,36 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       }
     }
     if (seam.some((s, i) => s > PHOTO_MAX_SEAM * size[i])) return null;
+    // A part held inside the other (things on the shelves of a shelf: shelf above and below them) moves with it
+    const cols = big.map(() => new Map());
+    for (const c of g.cells) {
+      const [cx, cy, cz] = c.key.split(',').map(Number);
+      const m = cols[owner.get(c) ?? 0];
+      const k = cx + ',' + cz;
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(cy);
+    }
+    for (let a = 0; a < big.length; a++) {
+      for (let b = 0; b < big.length; b++) {
+        if (a === b || size[b] > size[a]) continue;
+        let held = 0;
+        for (const c of g.cells) {
+          if ((owner.get(c) ?? 0) !== b) continue;
+          const [cx, cy, cz] = c.key.split(',').map(Number);
+          let above = false, below = false;
+          for (let dx = -1; dx <= 1; dx++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              for (const y of cols[a].get((cx + dx) + ',' + (cz + dz)) || []) {
+                if (y > cy) above = true;
+                if (y < cy) below = true;
+              }
+            }
+          }
+          if (above && below) held++;
+        }
+        if (held > PHOTO_MAX_INSIDE * size[b]) return null;
+      }
+    }
     const parts = big.map(() => {
       const label = groups.length;
       groups.push({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: g.fromFixture, fromSplit: true, fromStep: true, fromPhoto: true });

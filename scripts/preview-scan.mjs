@@ -132,7 +132,7 @@ function renderHtml(scanId) {
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, scanEdgeFade } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -140,6 +140,8 @@ function renderHtml(scanId) {
       attribute float aWallIndex;
       attribute float aWallLuma;
       attribute vec3 aVertGain;
+      attribute float aFade;
+      varying float vFade;
       varying vec2 vUv;
       varying float vWorldY;
       varying float vNormalY;
@@ -149,6 +151,7 @@ function renderHtml(scanId) {
         vWorldY = position.y;
         vNormalY = normal.y;
         vVertGain = aVertGain;
+        vFade = aFade;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     \`;
@@ -161,13 +164,17 @@ function renderHtml(scanId) {
       varying float vWorldY;
       varying float vNormalY;
       varying vec3 vVertGain;
+      varying float vFade;
+      uniform float uFeather;
       void main() {
+        // Where the scan stops, it thins out into the filled surface behind it instead of a hard torn edge
         if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) discard;
         vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
         vec3 over = max(vec3(0.0), lit - 0.85);
         vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
         vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
-        gl_FragColor = vec4(tex, 1.0);
+        // Where the scan stops, it fades into the filled surface behind it instead of a hard torn edge
+        gl_FragColor = vec4(tex, uFeather > 0.5 ? smoothstep(0.0, 1.0, vFade) : 1.0);
       }
     \`;
 
@@ -911,6 +918,9 @@ function renderHtml(scanId) {
       // Torn fringe and loose bits off first, as the app does
       if (new URLSearchParams(location.search).get('trim') !== '0') trimScanShards(parsed.chunks);
       centroid = parsed.centroid;
+      const fades = scanEdgeFade(parsed.chunks);
+      const filledSurfaces = new URLSearchParams(location.search).get('filled') !== '0' && (await fetch('/scan/holefill/planes.json')).ok;
+      piecesState.feather = filledSurfaces;
       rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, parsed.chunks);
 
       scene.remove(meshGroup);
@@ -938,17 +948,20 @@ function renderHtml(scanId) {
         geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
         geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
         geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
+        geo.setAttribute('aFade', new THREE.BufferAttribute(fades[parsed.chunks.indexOf(chunk)], 1));
         geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
         geo.computeVertexNormals();
 
         const mat = new THREE.ShaderMaterial({
           uniforms: {
             uMap: { value: tex },
-            uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) }
+            uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) },
+            uFeather: { value: filledSurfaces ? 1.0 : 0.0 }
           },
           vertexShader: SCAN_VERTEX_SHADER,
           fragmentShader: SCAN_FRAGMENT_SHADER,
           wireframe,
+          transparent: filledSurfaces,
           side: mode === 'first' ? THREE.DoubleSide : THREE.FrontSide
         });
         materials.push(mat);
@@ -1047,25 +1060,6 @@ function renderHtml(scanId) {
       if (piecesState.group) scene.remove(piecesState.group);
       piecesState.group = new THREE.Group();
       piecesState.items.forEach((item, n) => piecesState.group.add(buildPiece(item, n)));
-      // Where a moved piece stood: wall and floor copied from right beside it, so no flat grey gap shows (same as the app)
-      for (const item of piecesState.items) {
-        if (!isMovedFromScan(item) || !piecesState.backs) continue;
-        for (const part of piecesState.found.patches?.get(item.scanSourceId) || []) {
-          const src = meshGroup.children[part.chunk];
-          if (!src) continue;
-          const idx = pickTriangles(src.userData.allIndices, part.triangles);
-          const sp = src.geometry.attributes.position.array, pos = new Float32Array(sp);
-          for (const v of idx) {
-            pos[v * 3] = sp[v * 3] + part.offset.x;
-            pos[v * 3 + 1] = sp[v * 3 + 1] + part.offset.y;
-            pos[v * 3 + 2] = sp[v * 3 + 2] + part.offset.z;
-          }
-          const geo = new THREE.BufferGeometry();
-          for (const name of Object.keys(src.geometry.attributes)) geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : src.geometry.attributes[name]);
-          geo.setIndex(new THREE.BufferAttribute(idx, 1));
-          piecesState.group.add(new THREE.Mesh(geo, src.material));
-        }
-      }
       scene.add(piecesState.group);
     }
     function applyPieces() {
@@ -1087,6 +1081,20 @@ function renderHtml(scanId) {
         hidden[ci].forEach((h, t) => { if (!h) keep.push(t); });
         m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
       });
+      // Soft edges around the gaps moved pieces left (pieces still in place count as there)
+      if (piecesState.feather) {
+        const stay = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
+        for (const it of piecesState.items) {
+          if (isMovedFromScan(it)) continue;
+          for (const part of piecesState.found.triangles.get(it.scanSourceId) || []) for (const t of part.triangles) stay[part.chunk][t] = 1;
+        }
+        const present = piecesState.chunks.map((c, ci) => {
+          const list = [];
+          for (let t = 0; t < c.indices.length / 3; t++) if (!hidden[ci][t] || stay[ci][t]) list.push(t);
+          return { positions: c.positions, wallIndices: c.wallIndices, indices: pickTriangles(c.indices, list) };
+        });
+        scanEdgeFade(present).forEach((f, ci) => meshGroup.children[ci]?.geometry.setAttribute('aFade', new THREE.BufferAttribute(f, 1)));
+      }
       rebuildPieceGroup();
       piecesState.cutKey = leftSpots.join();
       document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;

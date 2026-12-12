@@ -517,31 +517,6 @@ function buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMateri
   return group;
 }
 
-/** Where a moved piece stood: the wall and floor right beside it, drawn again over the gap it left. */
-function buildScanPatch(patchParts, chunkGeometries, chunkMaterials) {
-  const group = new THREE.Group();
-  for (const part of patchParts) {
-    const source = chunkGeometries[part.chunk];
-    const mat = chunkMaterials[part.chunk];
-    if (!source || !mat) continue;
-    const indices = pickTriangles(source.userData.allIndices, part.triangles);
-    const src = source.attributes.position.array;
-    const pos = new Float32Array(src);
-    for (const v of indices) {
-      pos[v * 3] = src[v * 3] + part.offset.x;
-      pos[v * 3 + 1] = src[v * 3 + 1] + part.offset.y;
-      pos[v * 3 + 2] = src[v * 3 + 2] + part.offset.z;
-    }
-    const geo = new THREE.BufferGeometry();
-    for (const name of Object.keys(source.attributes)) {
-      geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : source.attributes[name]);
-    }
-    geo.setIndex(new THREE.BufferAttribute(indices, 1));
-    group.add(new THREE.Mesh(geo, mat));
-  }
-  return group;
-}
-
 function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
@@ -1187,8 +1162,7 @@ export function RoomViewport3D({
           scanObjectsRef.current = {
             source: manifest.meshUri,
             triangles: found.triangles,
-            under: found.under,
-            patches: found.patches
+            under: found.under
           };
           onScannedObjectsRef.current?.(found.objects, manifest.meshUri);
         } catch {
@@ -1621,8 +1595,6 @@ export function RoomViewport3D({
           const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon);
           piece.renderOrder = 1;
           roomGroup.add(piece);
-          const patch = isMovedFromScan(item) ? scanObjects.patches?.get(item.scanSourceId) : null;
-          if (patch?.length) roomGroup.add(buildScanPatch(patch, geometries, materials));
         });
       }
     } else if (ghostForSurfels) {

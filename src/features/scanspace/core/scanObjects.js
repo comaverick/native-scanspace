@@ -37,10 +37,10 @@ const NECK_NEIGHBOURS = 12;
 const NECK_MIN_SHARE = 0.12;
 const NECK_MIN_CELLS = 24;
 const NECK_SMOOTH_PASSES = 3;
-/** Where a piece stood, the wall and floor are filled with a copy of the scan right beside it. */
-const PATCH_WALL_GAP = 0.35;
-const PATCH_LIFT = 0.004;
-const PATCH_WALL_OUT = 0.012;
+/** Once a piece moves, everything within this of its box goes too, and the wall behind it where it stood within
+ * SHADOW_WALL_GAP of a wall. */
+const MOVED_MARGIN = 0.06;
+const SHADOW_WALL_GAP = 0.35;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 function insidePolygon(x, z, poly) {
@@ -543,6 +543,53 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       stats[n].absorbed++;
     }
   });
+  // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
+  // it was pressed against. The filled room surfaces show there instead.
+  const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  for (const map of [pieceTris, under]) {
+    for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) takenTri[ci][t] = 1;
+  }
+  const shadows = objects.map(o => {
+    const org = o.scanOrigin;
+    const c = Math.cos(org.rotation);
+    const s = Math.sin(org.rotation);
+    const hw = o.dimensions.width / 2;
+    const hd = o.dimensions.depth / 2;
+    const corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([u, v]) => ({ x: org.x + u * c + v * s, z: org.z - u * s + v * c }));
+    return walls.flatMap(w => {
+      const d = corners.map(q => (q.x - w.a.x) * w.nx + (q.z - w.a.z) * w.nz - w.offset);
+      if (Math.min(...d) > SHADOW_WALL_GAP) return [];
+      const along = corners.map(q => (q.x - w.a.x) * w.dx + (q.z - w.a.z) * w.dz);
+      return [{ w, u0: Math.min(...along) - MOVED_MARGIN, u1: Math.max(...along) + MOVED_MARGIN }];
+    });
+  });
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (takenTri[ci][t]) continue;
+      const a = I[t * 3];
+      const b = I[t * 3 + 1];
+      const c = I[t * 3 + 2];
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z)) continue;
+      const n = objects.findIndex((o, k) => {
+        if (y > o.dimensions.height + MOVED_MARGIN) return false;
+        if (insideFootprint(o, x, z, MOVED_MARGIN)) return true;
+        return shadows[k].some(({ w, u0, u1 }) => {
+          const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+          const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+          return along > u0 && along < u1 && d < SHADOW_WALL_GAP && d > -0.3;
+        });
+      });
+      if (n >= 0) {
+        add(under, objects[n].id, ci, t);
+        stats[n].under++;
+      }
+    }
+  });
   const toParts = perChunk => [...perChunk].map(([chunk, list]) => ({ chunk, triangles: Uint32Array.from(list) }));
   for (const o of objects) {
     triangles.set(o.id, toParts(pieceTris.get(o.id) || new Map()));
@@ -552,116 +599,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     o.triangleCount = stats[n].own + stats[n].absorbed;
   });
 
-  const patches = buildPatches(chunks, objects, triangles, under, walls, poly, ceilingY);
-  return { objects, triangles, under, patches, stats };
-}
-
-/**
- * Where a piece stood, the camera never saw the wall behind it or the floor under it. For each piece, finds a stretch
- * of plain wall beside it and of plain floor in front of it, the same size, to be drawn again over the gap once the
- * piece moves: the real texture of the room instead of a flat colour.
- * @returns {Map<string, Array<{chunk: number, triangles: Uint32Array, offset: {x: number, y: number, z: number}}>>}
- */
-function buildPatches(chunks, objects, triangles, under, walls, poly, ceilingY) {
-  const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
-  for (const map of [triangles, under]) {
-    for (const parts of map.values()) for (const part of parts) for (const t of part.triangles) taken[part.chunk][t] = 1;
-  }
-  // Untaken wall and floor triangles, with their centre
-  const wallTris = [];
-  const floorTris = [];
-  chunks.forEach((chunk, ci) => {
-    const P = chunk.positions;
-    const I = chunk.indices;
-    for (let t = 0; t < I.length / 3; t++) {
-      if (taken[ci][t]) continue;
-      const a = I[t * 3];
-      const b = I[t * 3 + 1];
-      const c = I[t * 3 + 2];
-      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
-      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
-      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
-      if (!Number.isFinite(x + y + z)) continue;
-      const n = triangleNormal(P, a, b, c);
-      if (y < FLOOR_BAND && Math.abs(n.ny) > 0.8) floorTris.push({ ci, t, x, y, z });
-      else if (Math.abs(n.ny) < 0.5 && y < ceilingY) wallTris.push({ ci, t, x, y, z, n });
-    }
-  });
-  const inAnyFootprint = (x, z) => objects.some(o => insideFootprint(o, x, z, 0.05));
-  const collect = (list, test) => {
-    const perChunk = new Map();
-    let count = 0;
-    for (const tri of list) {
-      if (!test(tri)) continue;
-      if (!perChunk.has(tri.ci)) perChunk.set(tri.ci, []);
-      perChunk.get(tri.ci).push(tri.t);
-      count++;
-    }
-    return { perChunk, count };
-  };
-
-  const patches = new Map();
-  for (const o of objects) {
-    const out = [];
-    const push = (perChunk, offset) => {
-      for (const [chunk, list] of perChunk) out.push({ chunk, triangles: Uint32Array.from(list), offset });
-    };
-    const org = o.scanOrigin;
-    const c = Math.cos(org.rotation);
-    const s = Math.sin(org.rotation);
-    const hw = o.dimensions.width / 2;
-    const hd = o.dimensions.depth / 2;
-    const corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]].map(([u, v]) => ({ x: org.x + u * c + v * s, z: org.z - u * s + v * c }));
-
-    // Floor: the same-sized patch in front, behind or beside the piece, whichever has the most free floor
-    let bestFloor = null;
-    for (const [u, v] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) {
-      const shiftU = u * 2 * hw;
-      const shiftV = v * 2 * hd;
-      const sx = shiftU * c + shiftV * s;
-      const sz = -shiftU * s + shiftV * c;
-      const shifted = { ...o, scanOrigin: { ...org, x: org.x + sx, z: org.z + sz } };
-      const found = collect(floorTris, tri => insideFootprint(shifted, tri.x, tri.z, 0.02) && !inAnyFootprint(tri.x, tri.z));
-      if (!bestFloor || found.count > bestFloor.count) bestFloor = { ...found, sx, sz };
-    }
-    if (bestFloor && bestFloor.count) push(bestFloor.perChunk, { x: -bestFloor.sx, y: PATCH_LIFT, z: -bestFloor.sz });
-
-    // Walls the piece stood against: the stretch of wall beside it, as wide as the piece and a little taller
-    const top = Math.min(ceilingY, o.dimensions.height + 0.2);
-    for (const w of walls) {
-      const d = corners.map(p => (p.x - w.a.x) * w.nx + (p.z - w.a.z) * w.nz - w.offset);
-      if (Math.min(...d) > PATCH_WALL_GAP) continue;
-      const along = corners.map(p => (p.x - w.a.x) * w.dx + (p.z - w.a.z) * w.dz);
-      const u0 = Math.max(0, Math.min(...along) - 0.03);
-      const u1 = Math.min(w.len, Math.max(...along) + 0.03);
-      const span = u1 - u0;
-      if (span < 0.1) continue;
-      const onWall = (tri, y0, y1) => {
-        const dd = (tri.x - w.a.x) * w.nx + (tri.z - w.a.z) * w.nz - w.offset;
-        return dd > -0.2 && dd < 0.15 && tri.y >= y0 && tri.y < y1 && Math.abs(tri.n.nx * w.nx + tri.n.nz * w.nz) > 0.7;
-      };
-      const alongOf = tri => (tri.x - w.a.x) * w.dx + (tri.z - w.a.z) * w.dz;
-      // The wall to the left, to the right, or just above the piece, whichever was seen best
-      const options = [
-        { from: u0 - span, to: u0, y0: 0, y1: top, shift: span, lift: 0 },
-        { from: u1, to: u1 + span, y0: 0, y1: top, shift: -span, lift: 0 }
-      ];
-      if (2 * top <= ceilingY + 0.1) options.push({ from: u0, to: u1, y0: top, y1: 2 * top, shift: 0, lift: -top });
-      let bestWall = null;
-      for (const opt of options) {
-        const found = collect(wallTris, tri => {
-          const a = alongOf(tri);
-          return a >= opt.from && a <= opt.to && onWall(tri, opt.y0, opt.y1) && (opt.lift || !inAnyFootprint(tri.x, tri.z));
-        });
-        if (!bestWall || found.count > bestWall.count) bestWall = { ...found, ...opt };
-      }
-      if (bestWall && bestWall.count) {
-        push(bestWall.perChunk, { x: w.dx * bestWall.shift + w.nx * PATCH_WALL_OUT, y: bestWall.lift, z: w.dz * bestWall.shift + w.nz * PATCH_WALL_OUT });
-      }
-    }
-    patches.set(o.id, out);
-  }
-  return patches;
+  return { objects, triangles, under, stats };
 }
 
 /** Distance to the nearest wall where it was really scanned, or to the outline. */
@@ -814,4 +752,66 @@ export function trimScanShards(chunks) {
     chunk.indices = new chunk.indices.constructor(keep);
   });
   return removed;
+}
+
+/**
+ * For soft edges where the scanned walls, floor and ceiling stop: per vertex, 0 on the open edge of the mesh, 0.5 one
+ * step in, 1 elsewhere. Chunks need `wallIndices` (furniture vertices stay at 1).
+ * @returns {Float32Array[]} one array per chunk
+ */
+export function scanEdgeFade(chunks) {
+  const ids = new Map();
+  const vids = chunks.map(chunk => {
+    const P = chunk.positions;
+    const out = new Int32Array(P.length / 3);
+    for (let v = 0; v < out.length; v++) {
+      const key = `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
+      let id = ids.get(key);
+      if (id === undefined) { id = ids.size; ids.set(key, id); }
+      out[v] = id;
+    }
+    return out;
+  });
+  const edgeCount = new Map();
+  const key = (p, q) => (p < q ? p * 4194304 + q : q * 4194304 + p);
+  chunks.forEach((chunk, ci) => {
+    const I = chunk.indices;
+    const id = vids[ci];
+    for (let t = 0; t < I.length; t += 3) {
+      for (const [p, q] of [[I[t], I[t + 1]], [I[t + 1], I[t + 2]], [I[t + 2], I[t]]]) {
+        const k = key(id[p], id[q]);
+        edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+      }
+    }
+  });
+  const level = new Float32Array(ids.size).fill(1);
+  chunks.forEach((chunk, ci) => {
+    const I = chunk.indices;
+    const id = vids[ci];
+    for (let t = 0; t < I.length; t += 3) {
+      for (const [p, q] of [[I[t], I[t + 1]], [I[t + 1], I[t + 2]], [I[t + 2], I[t]]]) {
+        if (edgeCount.get(key(id[p], id[q])) === 1) { level[id[p]] = 0; level[id[q]] = 0; }
+      }
+    }
+  });
+  // One step in: half
+  const next = new Float32Array(level);
+  chunks.forEach((chunk, ci) => {
+    const I = chunk.indices;
+    const id = vids[ci];
+    for (let t = 0; t < I.length; t += 3) {
+      const a = id[I[t]];
+      const b = id[I[t + 1]];
+      const c = id[I[t + 2]];
+      if (!level[a] || !level[b] || !level[c]) for (const v of [a, b, c]) if (level[v]) next[v] = Math.min(next[v], 0.5);
+    }
+  });
+  // Only the room's own walls, floor and ceiling fade; furniture keeps its edges
+  return vids.map((id, ci) => {
+    const W = chunks[ci].wallIndices;
+    return Float32Array.from(id, (v, i) => {
+      const w = W ? Math.round(W[i]) : 0;
+      return w >= 0 || w === -2 ? next[v] : 1;
+    });
+  });
 }

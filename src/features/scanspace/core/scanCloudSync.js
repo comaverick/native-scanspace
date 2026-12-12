@@ -180,6 +180,37 @@ async function downloadStorageBinary(objectPath) {
   return new Uint8Array(await resp.arrayBuffer());
 }
 
+async function downloadFilledSurfaces(folder, planes, scanDir) {
+  const out = [];
+  for (const p of planes) {
+    const bytes = await downloadStorageBinary(`${folder}/${p.file}`);
+    const textureUri = `${scanDir}/da3_fill_${p.name}.jpg`;
+    await new File(textureUri).write(bytes);
+    out.push({ ...p, textureUri });
+  }
+  return { planes: out };
+}
+
+const FILLED_POLL_MS = 20000;
+const FILLED_WAIT_MS = 8 * 60 * 1000;
+
+/** Looks for the separate job's planes.json (uploaded after its photos) until it appears or time runs out. */
+async function waitForFilledSurfaces(folder, scanDir) {
+  const until = Date.now() + FILLED_WAIT_MS;
+  while (Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, FILLED_POLL_MS));
+    let planes;
+    try {
+      planes = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/planes.json`)));
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(planes) || !planes.length) return null;
+    return downloadFilledSurfaces(folder, planes, scanDir).catch(() => null);
+  }
+  return null;
+}
+
 /**
  * Calls the deployed Modal Depth Anything 3 (DA3) serverless GPU worker to upgrade
  * an uploaded `raw_scan.scraw` capture into higher-accuracy `mesh_da3.bin` geometry
@@ -283,18 +314,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     let filledSurfaces;
     const filled = result.manifest.filledSurfaces;
     if (filled?.folder && Array.isArray(filled.planes) && filled.planes.length) {
-      try {
-        const planes = [];
-        for (const p of filled.planes) {
-          const bytes = await downloadStorageBinary(`${filled.folder}/${p.file}`);
-          const textureUri = `${scanDir}/da3_fill_${p.name}.jpg`;
-          await new File(textureUri).write(bytes);
-          planes.push({ ...p, textureUri });
-        }
-        filledSurfaces = { planes };
-      } catch {
-        filledSurfaces = undefined;
-      }
+      filledSurfaces = await downloadFilledSurfaces(filled.folder, filled.planes, scanDir).catch(() => undefined);
     }
 
     const enhancedManifest = {
@@ -313,6 +333,12 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     };
 
     onEnhanced?.(enhancedManifest);
+    // Made by a separate cloud job a few minutes later: picked up when ready, the room shows meanwhile
+    if (filled?.folder && filled.pending && !filledSurfaces) {
+      void waitForFilledSurfaces(filled.folder, scanDir).then(found => {
+        if (found) onEnhanced?.({ ...enhancedManifest, filledSurfaces: found });
+      });
+    }
     emitCloudSyncState({
       status: 'enhanced',
       scanId,

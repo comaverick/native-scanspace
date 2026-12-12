@@ -184,6 +184,67 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
     }
 
 
+# The filled room surfaces are made by a CPU-only job after the mesh, so the GPU stops billing and the app gets the
+# room first (about +$0.005 a scan). Set False to skip them.
+FILLED_SURFACES = True
+
+
+def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
+    """Only the keyframe JPEGs of an SCR1 capture, as imgs/kf_000.jpg ... (what the mesh's textures refer to)."""
+    _, _, header_len = struct.unpack("<III", raw_bytes[:12])
+    base = 12 + header_len
+    header = json.loads(raw_bytes[12:base].decode("utf-8"))
+    img_dir = Path(work_dir) / "imgs"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    for idx, kf in enumerate(header.get("keyframes") or []):
+        off, n = int(kf.get("jpegOffset") or 0), int(kf.get("jpegLength") or 0)
+        if n > 0:
+            (img_dir / f"kf_{idx:03d}.jpg").write_bytes(raw_bytes[base + off:base + off + n])
+
+
+def make_filled_surfaces(scan_id, raw_bytes, work_dir, mesh_path, manifest_path, manifest, supabase_url, headers):
+    import requests
+
+    if "/opt/scanspace" not in sys.path:
+        here = "/opt/scanspace" if os.path.isdir("/opt/scanspace") else os.path.dirname(os.path.abspath(__file__))
+        sys.path.insert(0, here)
+    import holefill
+
+    _, _, header_len = struct.unpack("<III", raw_bytes[:12])
+    header = json.loads(raw_bytes[12:12 + header_len].decode("utf-8"))
+    min_x, min_z = float(header.get("minX") or 0.0), float(header.get("minZ") or 0.0)
+    polygon = [[float(p[0]) - min_x, float(p[1]) - min_z] for p in header.get("polygon") or []]
+    ceiling = float(header.get("ceilingHeight") or 2.5)
+    if len(polygon) < 3:
+        raise ValueError("no room outline in the capture")
+    pieces_path = os.path.join(work_dir, "pieces.json")
+    proc = subprocess.run(
+        ["node", "/opt/scanspace/scan_pieces_cli.mjs", "--mesh", mesh_path, "--manifest", manifest_path,
+         "--polygon", json.dumps(polygon), "--ceiling", str(ceiling), "--core-dir", "/opt/scanspace/core",
+         "--out", pieces_path],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"pieces: {proc.stderr[-300:]}")
+    with open(mesh_path, "rb") as f:
+        mesh_bytes = f.read()
+    with open(pieces_path, "r", encoding="utf-8") as f:
+        pieces = json.load(f)
+    img_dir = Path(work_dir) / "imgs"
+    files, planes = holefill.build(mesh_bytes, manifest, lambda k: str(img_dir / f"kf_{k:03d}.jpg"), pieces, polygon, ceiling)
+    folder = f"{scan_id}/holefill"
+    for name, data in list(files.items()) + [("planes.json", json.dumps(planes).encode("utf-8"))]:
+        up = requests.post(
+            f"{supabase_url}/storage/v1/object/scan-captures/{folder}/{name}",
+            headers={**headers, "Content-Type": "application/json" if name.endswith(".json") else "image/jpeg", "x-upsert": "true"},
+            data=data,
+            timeout=60,
+        )
+        if not up.ok:
+            raise RuntimeError(f"upload {name} ({up.status_code})")
+    return {"folder": folder, "planes": planes}
+
+
 if modal is not None:
     _RESOLVED = Path(__file__).resolve()
     REPO_ROOT = _RESOLVED.parents[2] if len(_RESOLVED.parents) > 2 else _RESOLVED.parent
@@ -247,7 +308,7 @@ if modal is not None:
         image=image,
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
-        timeout=600,  # mesh ~2 min + filled surfaces ~2-3 min
+        timeout=300,
         scaledown_window=30,
         max_containers=1,
     )
@@ -347,47 +408,6 @@ if modal is not None:
                     torch.cuda.empty_cache()
 
             raise RuntimeError("Depth Anything 3 ran out of GPU VRAM on all chunk sizes")
-
-        def _filled_surfaces(self, scan_id, raw_bytes, work_dir, mesh_path, manifest_path, manifest, supabase_url, headers):
-            import requests
-
-            if "/opt/scanspace" not in sys.path:
-                sys.path.insert(0, "/opt/scanspace")
-            import holefill
-
-            _, _, header_len = struct.unpack("<III", raw_bytes[:12])
-            header = json.loads(raw_bytes[12:12 + header_len].decode("utf-8"))
-            min_x, min_z = float(header.get("minX") or 0.0), float(header.get("minZ") or 0.0)
-            polygon = [[float(p[0]) - min_x, float(p[1]) - min_z] for p in header.get("polygon") or []]
-            ceiling = float(header.get("ceilingHeight") or 2.5)
-            if len(polygon) < 3:
-                raise ValueError("no room outline in the capture")
-            pieces_path = os.path.join(work_dir, "pieces.json")
-            proc = subprocess.run(
-                ["node", "/opt/scanspace/scan_pieces_cli.mjs", "--mesh", mesh_path, "--manifest", manifest_path,
-                 "--polygon", json.dumps(polygon), "--ceiling", str(ceiling), "--core-dir", "/opt/scanspace/core",
-                 "--out", pieces_path],
-                capture_output=True, text=True, timeout=120,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"pieces: {proc.stderr[-300:]}")
-            with open(mesh_path, "rb") as f:
-                mesh_bytes = f.read()
-            with open(pieces_path, "r", encoding="utf-8") as f:
-                pieces = json.load(f)
-            img_dir = Path(work_dir) / "imgs"
-            files, planes = holefill.build(mesh_bytes, manifest, lambda k: str(img_dir / f"kf_{k:03d}.jpg"), pieces, polygon, ceiling)
-            folder = f"{scan_id}/holefill"
-            for name, data in list(files.items()) + [("planes.json", json.dumps(planes).encode("utf-8"))]:
-                up = requests.post(
-                    f"{supabase_url}/storage/v1/object/scan-captures/{folder}/{name}",
-                    headers={**headers, "Content-Type": "application/json" if name.endswith(".json") else "image/jpeg", "x-upsert": "true"},
-                    data=data,
-                    timeout=60,
-                )
-                if not up.ok:
-                    raise RuntimeError(f"upload {name} ({up.status_code})")
-            return {"folder": folder, "planes": planes}
 
         @modal.fastapi_endpoint(method="POST")
         def enhance_scan(self, body: dict):
@@ -511,19 +531,15 @@ if modal is not None:
                             timeout=30,
                         )
 
-                # Filled walls, floor and ceiling for behind the scan. Never fails the scan: on error the app keeps its
-                # plain backing. Opt out with body.filledSurfaces = false.
-                filled_ms = 0
-                if body.get("filledSurfaces", True) is not False:
-                    t_fill = time.time()
+                # Filled walls, floor and ceiling for behind the scan, from a separate CPU job. Never fails the scan: without
+                # them the app keeps its plain backing. body.filledSurfaces = False skips them for one call.
+                if FILLED_SURFACES and body.get("filledSurfaces", True) is not False:
                     try:
-                        manifest["filledSurfaces"] = self._filled_surfaces(
-                            scan_id, raw_bytes, work_dir, out_mesh_path, out_manifest_path, manifest, supabase_url, headers
-                        )
+                        fill_surfaces_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)))
+                        # The app looks for {folder}/planes.json until it appears (it is uploaded last)
+                        manifest["filledSurfaces"] = {"folder": f"{scan_id}/holefill", "pending": True}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["filledSurfacesError"] = str(exc)[-400:]
-                    filled_ms = int((time.time() - t_fill) * 1000)
-                    manifest.setdefault("stats", {})["filledMs"] = filled_ms
 
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",
@@ -547,3 +563,36 @@ if modal is not None:
                 }
             finally:
                 shutil.rmtree(work_dir, ignore_errors=True)
+
+    # numpy work is mostly one core: 2 cores and ~2-3 min is about $0.005 a scan
+    @app.function(image=image, cpu=2.0, memory=4096, timeout=600)
+    def fill_surfaces_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict):
+        """CPU only: filled walls, floor and ceiling for a scan whose mesh_da3.bin is already uploaded."""
+        import requests
+
+        headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+        base = f"{supabase_url.rstrip('/')}/storage/v1/object/scan-captures"
+        work_dir = tempfile.mkdtemp(prefix=f"fill_{scan_id[:8]}_")
+        t0 = time.time()
+        try:
+            got = {}
+            # The manifest comes with the call: its upload may not have happened yet
+            for key, path in (("raw", bundle_path), ("mesh", f"{scan_id}/mesh_da3.bin")):
+                r = requests.get(f"{base}/{path}", headers=headers, timeout=90)
+                if r.status_code != 200:
+                    raise RuntimeError(f"download {path} ({r.status_code})")
+                got[key] = r.content
+            mesh_path = os.path.join(work_dir, "mesh_da3.bin")
+            manifest_path = os.path.join(work_dir, "manifest_da3.json")
+            with open(mesh_path, "wb") as f:
+                f.write(got["mesh"])
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            write_keyframe_photos(got["raw"], work_dir)
+            result = make_filled_surfaces(scan_id, got["raw"], work_dir, mesh_path, manifest_path,
+                                          manifest, supabase_url.rstrip("/"), headers)
+            return {"ok": True, "planes": len(result["planes"]), "ms": int((time.time() - t0) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[-400:]}
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)

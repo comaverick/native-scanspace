@@ -19,9 +19,9 @@ const MIN_TRIANGLES = 60;
 const MIN_SURFACE_M2 = 0.15;
 /** A piece taller than this with less surface than FIXTURE_MAX_FILL m² per m³ of its box is mostly fixtures: a pipe, a window frame. */
 const FIXTURE_HEIGHT = 1.8;
-const FIXTURE_MAX_FILL = 0.8;
+const FIXTURE_MAX_FILL = 1.0;
 /** Columns of cells this close to a wall that rise at least FIXTURE_COLUMN_M are fixtures (pipes, frame sides). */
-const FIXTURE_WALL_M = 0.45;
+const FIXTURE_WALL_M = 0.75;
 const FIXTURE_COLUMN_M = 1.5;
 /** What is left of a fixture piece counts only if it stands on the floor. */
 const FIXTURE_REST_MAX_BOTTOM = 0.4;
@@ -254,7 +254,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     }
     const rest = [];
     for (const col of columns.values()) {
-      const fixture = (col.maxY - col.minY + 1) * VOXEL >= FIXTURE_COLUMN_M && edgeDistance(col.x, col.z, poly) < FIXTURE_WALL_M;
+      const fixture = (col.maxY - col.minY + 1) * VOXEL >= FIXTURE_COLUMN_M && wallDistance(walls, poly, col.x, col.z) < FIXTURE_WALL_M;
       for (const cell of col.cells) {
         if (fixture) {
           fixtureCells.add(cell.id);
@@ -313,6 +313,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     if (!insidePolygon(fp.x, fp.z, poly)) return;
     // A thin, tall, wide piece is a window or door frame
     if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return;
+    // A long, thin strip is a curtain, a board or a bit of wall, not something to move
+    if (Math.min(width, depth) < 0.25 && Math.max(width, depth) > 4 * Math.min(width, depth)) return;
     if (g.fromFixture && g.minY > FIXTURE_REST_MAX_BOTTOM) return;
     if (!g.fromFixture && height > FIXTURE_HEIGHT && g.area < FIXTURE_MAX_FILL * width * depth * height) {
       for (const part of splitFixture(g)) consider(groups[part], part);
@@ -439,6 +441,17 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
   });
 
   return { objects, triangles, under, stats };
+}
+
+/** Distance to the nearest wall where it was really scanned, or to the outline. */
+function wallDistance(walls, poly, x, z) {
+  let best = edgeDistance(x, z, poly);
+  for (const w of walls) {
+    const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+    if (along < -0.2 || along > w.len + 0.2) continue;
+    best = Math.min(best, Math.abs((x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset));
+  }
+  return best;
 }
 
 function isWallShell(walls, x, z, n) {

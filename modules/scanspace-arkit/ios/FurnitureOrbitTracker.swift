@@ -42,6 +42,8 @@ final class FurnitureOrbitTracker {
   private static let wallMarginM: Float = 0.35
   private static let minHits = 3
   private static let minCells = 5
+  /// Neighbouring columns join only when their tops are this close.
+  private static let sameHeightM: Float = 0.35
   private static let maxItems = 12
   private static let maxCells = 60_000
   /// A side counts once this share of the piece's cells was photographed from it.
@@ -177,13 +179,13 @@ final class FurnitureOrbitTracker {
       label[start] = groups.count
       while let cur = stack.popLast() {
         members.append(cur)
-        for dx in -1...1 {
-          for dz in -1...1 where dx != 0 || dz != 0 {
-            let n = ColumnKey(x: cur.x + Int32(dx), z: cur.z + Int32(dz))
-            if keep[n] != nil && label[n] == nil {
-              label[n] = groups.count
-              stack.append(n)
-            }
+        let curTop = keep[cur]!.maxY
+        // Side-to-side neighbours of about the same height: a desk next to a cabinet stays two pieces
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+          let n = ColumnKey(x: cur.x + Int32(dx), z: cur.z + Int32(dz))
+          if let other = keep[n], label[n] == nil, abs(other.maxY - curTop) < Self.sameHeightM {
+            label[n] = groups.count
+            stack.append(n)
           }
         }
       }
@@ -208,10 +210,12 @@ final class FurnitureOrbitTracker {
       let size = hi - lo
       var seen: UInt8 = 0
       var reachable: UInt8 = 0
-      let reach = max(size.x, size.y) * 0.5 + 0.6
       for s in 0..<Self.sides {
         if Float(sideCells[s]) >= Float(members.count) * Self.sideCellShare { seen |= UInt8(1 << s) }
-        let stand = center + Self.sectorDir(s) * reach
+        // Where someone would stand on this side: just past the piece's edge in that direction
+        let dir = Self.sectorDir(s)
+        let reach = abs(dir.x) * size.x * 0.5 + abs(dir.y) * size.y * 0.5 + 0.6
+        let stand = center + dir * reach
         if Self.inside(stand, polygon) && Self.edgeDistance(stand, polygon) > 0.2 { reachable |= UInt8(1 << s) }
       }
       if reachable == 0 { reachable = seen == 0 ? 1 : seen }

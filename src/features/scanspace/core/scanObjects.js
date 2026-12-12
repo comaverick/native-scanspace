@@ -1,0 +1,304 @@
+/**
+ * Splits a scanned room mesh into the room shell (walls, floor, ceiling) and separate furniture pieces, so the
+ * pieces can be moved. Works on the chunks from `parseScanMeshBinary`, in room coordinates (floor at y = 0).
+ * Pure: no three.js, so the same code runs in the app and in the replay scripts.
+ */
+
+const VOXEL = 0.06;
+const FLOOR_BAND = 0.08;
+const CEILING_BAND = 0.15;
+const WALL_BAND = 0.07;
+/** Pieces lower than this, or smaller, stay part of the room. */
+const MIN_HEIGHT = 0.15;
+const MIN_BOX_VOLUME = 0.05;
+const MIN_TRIANGLES = 60;
+const MIN_SURFACE_M2 = 0.1;
+/** Bits that stick out further than this through a wall are dropped. */
+const OUTSIDE_MARGIN = 0.12;
+export const MAX_SCANNED_OBJECTS = 40;
+const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+
+function insidePolygon(x, z, poly) {
+  let isIn = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i];
+    const b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) isIn = !isIn;
+  }
+  return isIn;
+}
+
+function edgeDistance(x, z, poly) {
+  let best = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+    best = Math.min(best, Math.hypot(x - a.x - t * dx, z - a.z - t * dz));
+  }
+  return best;
+}
+
+function triangleNormal(P, a, b, c) {
+  const ux = P[b * 3] - P[a * 3];
+  const uy = P[b * 3 + 1] - P[a * 3 + 1];
+  const uz = P[b * 3 + 2] - P[a * 3 + 2];
+  const vx = P[c * 3] - P[a * 3];
+  const vy = P[c * 3 + 1] - P[a * 3 + 1];
+  const vz = P[c * 3 + 2] - P[a * 3 + 2];
+  const nx = uy * vz - uz * vy;
+  const ny = uz * vx - ux * vz;
+  const nz = ux * vy - uy * vx;
+  const len = Math.hypot(nx, ny, nz);
+  return { nx: nx / (len || 1), ny: ny / (len || 1), nz: nz / (len || 1), area: len / 2 };
+}
+
+/**
+ * The scanned wall can sit a little in front of or behind the room outline. For each wall, finds where most of the
+ * upright surface facing that wall really is, within 0.6 m of the outline.
+ */
+function fitWalls(chunks, poly) {
+  let signed = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    signed += a.x * b.z - b.x * a.z;
+  }
+  const inwardSign = signed > 0 ? 1 : -1;
+  const walls = poly.map((a, i) => {
+    const b = poly[(i + 1) % poly.length];
+    const len = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+    const dx = (b.x - a.x) / len;
+    const dz = (b.z - a.z) / len;
+    // Inward normal, so a positive distance is inside the room
+    return { a, len, dx, dz, nx: -dz * inwardSign, nz: dx * inwardSign, bins: new Float64Array(61), offset: 0 };
+  });
+  for (const chunk of chunks) {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < I.length; t += 3) {
+      const n = triangleNormal(P, I[t], I[t + 1], I[t + 2]);
+      if (Math.abs(n.ny) > 0.3) continue;
+      const x = (P[I[t] * 3] + P[I[t + 1] * 3] + P[I[t + 2] * 3]) / 3;
+      const z = (P[I[t] * 3 + 2] + P[I[t + 1] * 3 + 2] + P[I[t + 2] * 3 + 2]) / 3;
+      for (const w of walls) {
+        if (Math.abs(n.nx * w.nx + n.nz * w.nz) < 0.9) continue;
+        const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+        if (along < 0.1 || along > w.len - 0.1) continue;
+        const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz;
+        if (d < -0.3 || d > 0.6) continue;
+        w.bins[Math.floor((d + 0.3) / 0.015)] += n.area;
+      }
+    }
+  }
+  for (const w of walls) {
+    let best = -1;
+    let total = 0;
+    w.bins.forEach((v, i) => {
+      total += v;
+      // Strongest 4.5 cm band
+      const band = v + (w.bins[i - 1] || 0) + (w.bins[i + 1] || 0);
+      if (best < 0 || band > best.band) best = { i, band };
+    });
+    w.offset = total > 0 && best.band > 0.05 ? (best.i + 0.5) * 0.015 - 0.3 : 0;
+  }
+  return walls;
+}
+
+/** Smallest rectangle around the points, turned in 2 degree steps. */
+function fitFootprint(points) {
+  let best = null;
+  for (let deg = 0; deg < 90; deg += 2) {
+    const a = (deg * Math.PI) / 180;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const [x, z] of points) {
+      const u = x * c - z * s;
+      const v = x * s + z * c;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const areaUV = (maxU - minU) * (maxV - minV);
+    if (!best || areaUV < best.area) best = { area: areaUV, a, minU, maxU, minV, maxV };
+  }
+  const { a, minU, maxU, minV, maxV } = best;
+  const cu = (minU + maxU) / 2;
+  const cv = (minV + maxV) / 2;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  // Inverse of (u, v) = R(a) * (x, z); the same angle is the object's rotation in domain.footprint
+  return {
+    x: cu * c + cv * s,
+    z: -cu * s + cv * c,
+    rotation: a,
+    width: maxU - minU,
+    depth: maxV - minV
+  };
+}
+
+/**
+ * @returns {{ objects: Array, triangles: Map<string, Array<{chunk: number, triangles: Uint32Array}>> }}
+ *   `objects` are ready for room.placedProducts; `triangles` maps each object's scanSourceId to its triangles.
+ */
+export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
+  const poly = floorPolygon;
+  const ceilingY = ceilingHeight - CEILING_BAND;
+  const walls = fitWalls(chunks, poly);
+  const voxels = new Map();
+  const triVoxel = [];
+
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const W = chunk.wallIndices;
+    const keys = new Int32Array(I.length / 3).fill(-1);
+    for (let t = 0; t < I.length; t += 3) {
+      const a = I[t];
+      const b = I[t + 1];
+      const c = I[t + 2];
+      let shellVotes = 0;
+      for (const v of [a, b, c]) {
+        const w = Math.round(W[v]);
+        if (w >= 0 || w === -2) shellVotes++;
+      }
+      if (shellVotes >= 2) continue;
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z) || y < FLOOR_BAND || y > ceilingY) continue;
+      if (!insidePolygon(x, z, poly) && edgeDistance(x, z, poly) > OUTSIDE_MARGIN + 0.3) continue;
+      let isShell = false;
+      const n = triangleNormal(P, a, b, c);
+      for (const w of walls) {
+        const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+        if (along < -0.2 || along > w.len + 0.2) continue;
+        const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+        // Behind the scanned wall, or the wall itself
+        if (d < -OUTSIDE_MARGIN && d > -0.6) isShell = true;
+        else if (d < WALL_BAND && d > -0.6 && Math.abs(n.ny) < 0.5 && Math.abs(n.nx * w.nx + n.nz * w.nz) > 0.7) isShell = true;
+        if (isShell) break;
+      }
+      if (isShell) continue;
+      const key = `${Math.floor(x / VOXEL)},${Math.floor(y / VOXEL)},${Math.floor(z / VOXEL)}`;
+      let cell = voxels.get(key);
+      if (!cell) {
+        cell = { id: voxels.size, key, x, y, z, label: -1, area: 0 };
+        voxels.set(key, cell);
+      }
+      cell.area += n.area;
+      keys[t / 3] = cell.id;
+    }
+    triVoxel.push(keys);
+  });
+
+  // Pieces are voxels that share a face
+  const cells = [...voxels.values()];
+  let labelCount = 0;
+  for (const start of cells) {
+    if (start.label >= 0) continue;
+    start.label = labelCount;
+    const stack = [start];
+    while (stack.length) {
+      const cur = stack.pop();
+      const [cx, cy, cz] = cur.key.split(',').map(Number);
+      for (const [dx, dy, dz] of FACE_NEIGHBOURS) {
+        const n = voxels.get(`${cx + dx},${cy + dy},${cz + dz}`);
+        if (n && n.label < 0) {
+          n.label = labelCount;
+          stack.push(n);
+        }
+      }
+    }
+    labelCount++;
+  }
+
+  const groups = Array.from({ length: labelCount }, () => ({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity }));
+  for (const cell of cells) {
+    const g = groups[cell.label];
+    g.cells.push(cell);
+    g.area += cell.area;
+    g.minY = Math.min(g.minY, cell.y);
+    g.maxY = Math.max(g.maxY, cell.y);
+  }
+  triVoxel.forEach(keys => {
+    for (const id of keys) if (id >= 0) groups[cells[id].label].tris++;
+  });
+
+  const kept = [];
+  groups.forEach((g, label) => {
+    if (g.tris < MIN_TRIANGLES || g.area < MIN_SURFACE_M2) return;
+    const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
+    const width = fp.width + VOXEL;
+    const depth = fp.depth + VOXEL;
+    const height = Math.min(ceilingHeight, g.maxY + VOXEL / 2);
+    if (g.maxY - g.minY + VOXEL < MIN_HEIGHT || height < MIN_HEIGHT) return;
+    if (width * depth * height < MIN_BOX_VOLUME) return;
+    if (!insidePolygon(fp.x, fp.z, poly)) return;
+    // A thin, tall, wide piece is a window or door frame
+    if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return;
+    kept.push({ label, fp, width, depth, height, tris: g.tris });
+  });
+  kept.sort((p, q) => q.tris - p.tris);
+  kept.length = Math.min(kept.length, MAX_SCANNED_OBJECTS);
+  // Ids from the position, so the same mesh always gives the same ids
+  kept.sort((p, q) => p.fp.x - q.fp.x || p.fp.z - q.fp.z);
+
+  const objects = [];
+  const triangles = new Map();
+  const labelToId = new Map();
+  kept.forEach((k, n) => {
+    const id = `scan-${n}-${Math.round(k.fp.x * 100)}-${Math.round(k.fp.z * 100)}`;
+    labelToId.set(k.label, id);
+    const origin = { x: round2(k.fp.x), z: round2(k.fp.z), rotation: round3(k.fp.rotation) };
+    objects.push({
+      id,
+      kind: 'scanned',
+      scanSourceId: id,
+      scanOrigin: origin,
+      productId: '',
+      name: `Scanned item ${n + 1}`,
+      color: '#9a9a9a',
+      position: { x: origin.x, y: 0, z: origin.z },
+      rotation: origin.rotation,
+      dimensions: {
+        width: round2(Math.max(0.05, k.width)),
+        height: round2(Math.max(0.05, k.height)),
+        depth: round2(Math.max(0.05, k.depth))
+      },
+      triangleCount: k.tris
+    });
+  });
+
+  triVoxel.forEach((keys, ci) => {
+    const lists = new Map();
+    keys.forEach((cellId, t) => {
+      if (cellId < 0) return;
+      const id = labelToId.get(cells[cellId].label);
+      if (!id) return;
+      if (!lists.has(id)) lists.set(id, []);
+      lists.get(id).push(t);
+    });
+    for (const [id, list] of lists) {
+      if (!triangles.has(id)) triangles.set(id, []);
+      triangles.get(id).push({ chunk: ci, triangles: Uint32Array.from(list) });
+    }
+  });
+
+  return { objects, triangles };
+}
+
+function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000;
+}

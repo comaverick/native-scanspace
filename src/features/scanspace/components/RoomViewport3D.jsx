@@ -6,7 +6,8 @@ import * as THREE from 'three';
 import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
-import { distance, footprint, inside, placementValid, roomCenter, segmentDistance, signedArea } from '../core/domain';
+import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
+import { segmentScanObjects } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -442,10 +443,74 @@ function buildCapturedScanMeshGroup(capturedMesh) {
   return new THREE.Mesh(geo, mat);
 }
 
-function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false, maxY = 999.0) {
+/** Marks, for each chunk, the triangles that belong to a separate scanned object. */
+function buildScanCutout(chunks, triangles) {
+  const hidden = chunks.map(() => null);
+  for (const parts of triangles.values()) {
+    for (const part of parts) {
+      const chunk = chunks[part.chunk];
+      if (!chunk) continue;
+      if (!hidden[part.chunk]) hidden[part.chunk] = new Uint8Array(chunk.indices.length / 3);
+      for (const t of part.triangles) hidden[part.chunk][t] = 1;
+    }
+  }
+  return hidden;
+}
+
+function pickTriangles(indices, triangles) {
+  const out = new Uint16Array(triangles.length * 3);
+  triangles.forEach((t, n) => {
+    out[n * 3] = indices[t * 3];
+    out[n * 3 + 1] = indices[t * 3 + 1];
+    out[n * 3 + 2] = indices[t * 3 + 2];
+  });
+  return out;
+}
+
+/** A piece of furniture cut out of the scan, placed where the room data says it stands now. */
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected) {
+  const outer = new THREE.Group();
+  outer.position.set(item.position.x, item.position.y, item.position.z);
+  outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
+  outer.userData = {
+    selectId: item.id,
+    isObject: true
+  };
+  const inner = new THREE.Group();
+  inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
+  outer.add(inner);
+  for (const part of parts) {
+    const source = chunkGeometries[part.chunk];
+    const mat = chunkMaterials[part.chunk];
+    if (!source || !mat) continue;
+    const geo = new THREE.BufferGeometry();
+    for (const name of Object.keys(source.attributes)) {
+      geo.setAttribute(name, source.attributes[name]);
+    }
+    geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, part.triangles), 1));
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.userData = {
+      selectId: item.id
+    };
+    inner.add(mesh);
+  }
+  if (isSelected) {
+    const { width, height, depth } = item.dimensions;
+    const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)), new THREE.LineBasicMaterial({
+      color: '#ff8a1f'
+    }));
+    box.position.y = height / 2;
+    box.rotation.y = item.scanOrigin.rotation;
+    outer.add(box);
+  }
+  return outer;
+}
+
+function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false, maxY = 999.0, hidden = null) {
   const group = new THREE.Group();
   const materials = [];
-  for (const chunk of assets.chunks) {
+  const geometries = [];
+  for (const [ci, chunk] of assets.chunks.entries()) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
@@ -455,6 +520,16 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
     geo.computeVertexNormals();
+    geo.userData.allIndices = chunk.indices;
+    const cut = hidden?.[ci];
+    if (cut) {
+      const kept = [];
+      cut.forEach((isHidden, t) => {
+        if (!isHidden) kept.push(t);
+      });
+      geo.setIndex(new THREE.BufferAttribute(pickTriangles(chunk.indices, kept), 1));
+    }
+    geometries.push(geo);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uMap: {
@@ -488,7 +563,8 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   }
   return {
     group,
-    materials
+    materials,
+    geometries
   };
 }
 
@@ -771,7 +847,8 @@ export function RoomViewport3D({
   onSelect,
   onModeChange,
   onToggleBefore,
-  onMoveObject
+  onMoveObject,
+  onScannedObjects
 }) {
   const {
     colors,
@@ -864,6 +941,11 @@ export function RoomViewport3D({
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
   const scanMeshAssetsRef = useRef(null);
+  /** Triangles of each furniture piece found in the loaded scan mesh, by scanSourceId. */
+  const scanObjectsRef = useRef(null);
+  /** The last split, kept per mesh file, because every room edit loads the mesh again. */
+  const scanSplitCacheRef = useRef(null);
+  const onScannedObjectsRef = useRef(onScannedObjects);
   const paletteDataRef = useRef(new Uint8Array(16 * 2 * 4));
   const paletteTexRef = useRef(null);
   const scanShaderMatsRef = useRef([]);
@@ -932,6 +1014,7 @@ export function RoomViewport3D({
   useEffect(() => {
     const cam = cameraStateRef.current;
     roomRef.current = room;
+    onScannedObjectsRef.current = onScannedObjects;
     cam.mode = mode;
     cam.centerX = center.x;
     cam.centerZ = center.z;
@@ -990,13 +1073,14 @@ export function RoomViewport3D({
       const bg = showScanMesh && hasTexturedScan ? '#1d2226' : isDark ? '#1a2022' : '#edf0ef';
       sceneRef.current.background = new THREE.Color(bg);
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, defaultEyeY, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh]);
+  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, defaultEyeY, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh, onScannedObjects]);
 
   // Load binary textured scan mesh + JPEG textures asynchronously
   useEffect(() => {
     let active = true;
     const prev = scanMeshAssetsRef.current;
     scanMeshAssetsRef.current = null;
+    scanObjectsRef.current = null;
     if (prev) prev.dispose();
     const manifest = room.scanMesh;
     if (!manifest?.meshUri || !manifest?.keyframes?.length) {
@@ -1010,6 +1094,26 @@ export function RoomViewport3D({
         return;
       }
       scanMeshAssetsRef.current = assets;
+      // Only the cloud mesh is clean enough to cut into pieces; the phone mesh's walls are too wavy
+      if (assets && manifest.cloudEnhanced) {
+        try {
+          const cached = scanSplitCacheRef.current;
+          const found = cached?.source === manifest.meshUri
+            ? cached.found
+            : segmentScanObjects(assets.chunks, roomRef.current.floorPolygon, roomRef.current.ceilingHeight);
+          scanSplitCacheRef.current = {
+            source: manifest.meshUri,
+            found
+          };
+          scanObjectsRef.current = {
+            source: manifest.meshUri,
+            triangles: found.triangles
+          };
+          onScannedObjectsRef.current?.(found.objects, manifest.meshUri);
+        } catch {
+          scanObjectsRef.current = null;
+        }
+      }
       const cam = cameraStateRef.current;
       const fitted = computeFittedBackingPolygon(roomRef.current.floorPolygon, assets?.chunks, roomRef.current.ceilingHeight);
       walkPolyRef.current = fitted;
@@ -1396,8 +1500,14 @@ export function RoomViewport3D({
     }
 
     // 3. Placed 3D furniture & hardware fixtures (hide auto-detected ar-surf-* placeholder boxes in 3D Scan mode)
+    const scanObjects = showingTexturedScan && scanObjectsRef.current && room.scannedObjectsSource === scanObjectsRef.current.source
+      ? scanObjectsRef.current
+      : null;
     room.placedProducts.forEach(item => {
       if (showingTexturedScan && !item.productId && String(item.id || '').startsWith('ar-surf-')) {
+        return;
+      }
+      if (item.kind === 'scanned' && scanObjects) {
         return;
       }
       const furniture = buildFurnitureGroup(item, selected === item.id);
@@ -1408,12 +1518,25 @@ export function RoomViewport3D({
     // 4. Realistic photo-textured RGB-D scan mesh OR surfel fallback
     if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
       const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
+      const chunks = scanMeshAssetsRef.current.chunks;
+      const hidden = scanObjects ? buildScanCutout(chunks, scanObjects.triangles) : null;
       const {
         group,
-        materials
-      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY);
+        materials,
+        geometries
+      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY, hidden);
       scanShaderMatsRef.current = materials;
       roomGroup.add(group);
+      // Moved or removed pieces leave the plain backing floor and walls visible where they stood
+      if (scanObjects) {
+        room.placedProducts.forEach(item => {
+          const parts = item.kind === 'scanned' ? scanObjects.triangles.get(item.scanSourceId) : null;
+          if (!parts) return;
+          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id);
+          piece.renderOrder = 1;
+          roomGroup.add(piece);
+        });
+      }
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
@@ -1697,7 +1820,8 @@ export function RoomViewport3D({
         x: nextX,
         z: nextZ
       };
-      if (placementValid({
+      const fits = obj.kind === 'scanned' ? scannedPlacementValid : placementValid;
+      if (fits({
         ...obj,
         position: candidatePos
       }, room.floorPolygon)) {

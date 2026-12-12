@@ -207,6 +207,15 @@ export function placementValid(item, polygon) {
   });
 }
 
+/**
+ * Furniture cut out of the scan may already reach a little into a wall, so it only needs its middle inside the room
+ * and its corners no more than 30 cm outside.
+ */
+export function scannedPlacementValid(item, polygon) {
+  if (!inside(item.position, polygon)) return false;
+  return footprint(item).every(p => inside(p, polygon) || polygon.some((a, i) => segmentDistance(p, a, polygon[(i + 1) % polygon.length]) <= 0.3));
+}
+
 export function walkable(p, room, radius = 0.18) {
   if (!inside(p, room.floorPolygon) || room.walls.some(w => segmentDistance(p, w.start, w.end) < radius)) {
     return false;
@@ -314,6 +323,7 @@ export function normalizeRoom(input) {
   const placedProducts = (input.placedProducts || []).map((o, i) => {
     const d = o.dimensions || {};
     const p = o.position || {};
+    const isScanned = o.kind === 'scanned';
     const item = {
       id: sanitizeText(o.id || `object-${i}`, 80),
       productId: sanitizeText(o.productId, 80),
@@ -334,7 +344,19 @@ export function normalizeRoom(input) {
         depth: validateNumber(d.depth, 0.05, 20, 'Object depth')
       }
     };
-    if (!placementValid(item, polygon) || item.position.y + item.dimensions.height > height + EPS) {
+    if (isScanned) {
+      // A piece of the scanned mesh: scanOrigin is where it stood in the scan
+      const origin = o.scanOrigin || {};
+      item.kind = 'scanned';
+      item.scanSourceId = sanitizeText(o.scanSourceId || item.id, 80);
+      item.scanOrigin = {
+        x: validateNumber(origin.x, -50, 50, 'Scanned object X'),
+        z: validateNumber(origin.z, -50, 50, 'Scanned object Z'),
+        rotation: validateNumber(origin.rotation ?? 0, -Math.PI * 20, Math.PI * 20, 'Scanned object rotation')
+      };
+    }
+    const fits = isScanned ? scannedPlacementValid(item, polygon) : placementValid(item, polygon);
+    if (!fits || item.position.y + item.dimensions.height > height + EPS) {
       throw new Error('An object is outside the room.');
     }
     return item;
@@ -376,6 +398,7 @@ export function normalizeRoom(input) {
     floorMaterial: material(input.floorMaterial),
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
+    scannedObjectsSource: sanitizeLocalUri(input.scannedObjectsSource),
     capturedMesh,
     scanMesh: sanitizeScanMesh(input.scanMesh),
     scanMetadata: {

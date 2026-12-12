@@ -10,7 +10,7 @@ import { Radii, Spacing } from '@/constants/theme';
 import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
-import { clone, estimateRoom, material, placementValid, roomCenter, surfaceAreas } from '@/features/scanspace/core/domain';
+import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
@@ -150,6 +150,21 @@ export default function RoomEditorScreen() {
     setMode('top');
     setNotice(`Placed ${product.name}. Drag on Top-Down plan to move.`);
   }
+  // The viewer cut the cloud mesh into pieces; add them once per mesh, so a removed piece stays removed
+  function handleScannedObjects(objects, source) {
+    if (before || !activeRoom || activeRoom.scannedObjectsSource === source) return;
+    try {
+      edit(r => {
+        const others = r.placedProducts.filter(o => o.kind !== 'scanned');
+        const room = Math.max(0, 80 - others.length);
+        const fitting = objects.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);
+        r.placedProducts = [...others, ...fitting.slice(0, room)];
+        r.scannedObjectsSource = source;
+      });
+    } catch {
+      // Leave the room as it was; the scan still shows as one piece
+    }
+  }
   function handleMoveObject(id, position) {
     safeEdit(r => {
       const target = r.placedProducts.find(o => o.id === id);
@@ -222,7 +237,7 @@ export default function RoomEditorScreen() {
           setTab('surfaces');
         }
         setSheetOpen(true);
-      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} />
+      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onScannedObjects={handleScannedObjects} />
 
         {/* Floating iOS Glass Top Bar */}
         <View style={[styles.floatingHeader, {

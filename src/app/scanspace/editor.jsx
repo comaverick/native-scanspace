@@ -162,6 +162,12 @@ export default function RoomEditorScreen() {
   // The viewer cut the cloud mesh into pieces; add them once per mesh, so a removed piece stays removed
   function handleScannedObjects(objects, source) {
     if (before || !activeRoom || activeRoom.scannedObjectsSource === source) return;
+    // The photo outlines come a minute or so after the mesh: they recut its pieces only while nobody has touched them
+    const previous = activeRoom.scannedObjectsSource;
+    if (previous && source === `${previous}#photo`) {
+      const scanned = activeRoom.placedProducts.filter(o => o.kind === 'scanned');
+      if (scanned.length !== activeRoom.scannedObjectsCount || scanned.some(isMovedFromScan)) return;
+    }
     try {
       edit(r => {
         const others = r.placedProducts.filter(o => o.kind !== 'scanned');
@@ -169,6 +175,7 @@ export default function RoomEditorScreen() {
         const fitting = objects.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);
         r.placedProducts = [...others, ...fitting.slice(0, room)];
         r.scannedObjectsSource = source;
+        r.scannedObjectsCount = Math.min(fitting.length, room);
       });
     } catch {
       // Leave the room as it was; the scan still shows as one piece

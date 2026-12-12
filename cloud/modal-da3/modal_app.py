@@ -234,6 +234,7 @@ class ProgressReporter:
 # The filled room surfaces are made by a CPU-only job after the mesh, so the GPU stops billing and the app gets the
 # room first (about +$0.005 a scan). Set False to skip them.
 FILLED_SURFACES = False  # paused: the filled walls looked unlike the scan
+PIECE_OUTLINES = True  # photo outlines that let the app cut merged pieces apart (separate GPU job, never blocks the scan)
 
 
 def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
@@ -247,6 +248,30 @@ def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
         off, n = int(kf.get("jpegOffset") or 0), int(kf.get("jpegLength") or 0)
         if n > 0:
             (img_dir / f"kf_{idx:03d}.jpg").write_bytes(raw_bytes[base + off:base + off + n])
+
+
+def scan_room_outline(raw_bytes: bytes):
+    """The capture's floor outline (mesh coordinates) and ceiling height."""
+    _, _, header_len = struct.unpack("<III", raw_bytes[:12])
+    header = json.loads(raw_bytes[12:12 + header_len].decode("utf-8"))
+    min_x, min_z = float(header.get("minX") or 0.0), float(header.get("minZ") or 0.0)
+    polygon = [[float(p[0]) - min_x, float(p[1]) - min_z] for p in header.get("polygon") or []]
+    return polygon, float(header.get("ceilingHeight") or 2.5)
+
+
+def find_pieces(work_dir, mesh_path, manifest_path, polygon, ceiling):
+    """The app's own shape split (scanObjects.js), run with node: the pieces to outline or fill behind."""
+    pieces_path = os.path.join(work_dir, "pieces.json")
+    proc = subprocess.run(
+        ["node", "/opt/scanspace/scan_pieces_cli.mjs", "--mesh", mesh_path, "--manifest", manifest_path,
+         "--polygon", json.dumps(polygon), "--ceiling", str(ceiling), "--core-dir", "/opt/scanspace/core",
+         "--out", pieces_path],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"pieces: {proc.stderr[-300:]}")
+    with open(pieces_path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def make_filled_surfaces(scan_id, raw_bytes, work_dir, mesh_path, manifest_path, manifest, supabase_url, headers):
@@ -349,6 +374,27 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
+    )
+
+    def _warm_sam():
+        from sam2.build_sam import build_sam2_hf
+        build_sam2_hf("facebook/sam2.1-hiera-large", device="cpu")
+
+    # Piece outlines: its own small image (SAM 2 + node for the app's piece finder), so the depth worker's image is untouched
+    outlines_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .apt_install("git", "curl", "ca-certificates", "libgl1", "libglib2.0-0")
+        .run_commands("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*")
+        .pip_install("torch==2.5.1", "torchvision==0.20.1", index_url="https://download.pytorch.org/whl/cu124")
+        .env({"SAM2_BUILD_CUDA": "0"})
+        .pip_install("git+https://github.com/facebookresearch/sam2.git", "huggingface_hub", "pillow", "numpy", "requests")
+        .run_function(_warm_sam)
+        .run_commands("mkdir -p /opt/scanspace/core && echo '{\"type\":\"module\"}' > /opt/scanspace/core/package.json")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "piece_outlines.py"), "/opt/scanspace/piece_outlines.py")
     )
 
     @app.cls(
@@ -599,6 +645,16 @@ if modal is not None:
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["filledSurfacesError"] = str(exc)[-400:]
 
+                # Photo outlines for cutting merged pieces apart, from a separate GPU job a minute or two later. Never fails the
+                # scan: without them the app cuts by shape alone. body.pieceOutlines = False skips them for one call.
+                if PIECE_OUTLINES and body.get("pieceOutlines", True) is not False:
+                    try:
+                        piece_outlines_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)))
+                        # The app looks for this file until it appears
+                        manifest["photoLabels"] = {"path": f"{scan_id}/photo_labels.json", "pending": True}
+                    except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
+                        manifest["photoLabelsError"] = str(exc)[-400:]
+
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",
                     headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
@@ -651,6 +707,52 @@ if modal is not None:
             result = make_filled_surfaces(scan_id, got["raw"], work_dir, mesh_path, manifest_path,
                                           manifest, supabase_url.rstrip("/"), headers)
             return {"ok": True, "planes": len(result["planes"]), "ms": int((time.time() - t0) * 1000)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[-400:]}
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # About 1-2 minutes of L4 a scan (most of it SAM 2's automatic outlines): roughly $0.02
+    @app.function(image=outlines_image, gpu="L4", cpu=2.0, memory=8192, timeout=600)
+    def piece_outlines_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict):
+        """Uploads {scanId}/photo_labels.json: which pieces the photos show as separate things (piece_outlines.py)."""
+        import requests
+
+        sys.path.insert(0, "/opt/scanspace")
+        import piece_outlines
+
+        headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+        base = f"{supabase_url.rstrip('/')}/storage/v1/object/scan-captures"
+        work_dir = tempfile.mkdtemp(prefix=f"outl_{scan_id[:8]}_")
+        t0 = time.time()
+        try:
+            got = {}
+            for key, path in (("raw", bundle_path), ("mesh", f"{scan_id}/mesh_da3.bin")):
+                r = requests.get(f"{base}/{path}", headers=headers, timeout=90)
+                if r.status_code != 200:
+                    raise RuntimeError(f"download {path} ({r.status_code})")
+                got[key] = r.content
+            mesh_path = os.path.join(work_dir, "mesh_da3.bin")
+            manifest_path = os.path.join(work_dir, "manifest_da3.json")
+            with open(mesh_path, "wb") as f:
+                f.write(got["mesh"])
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            write_keyframe_photos(got["raw"], work_dir)
+            polygon, ceiling = scan_room_outline(got["raw"])
+            if len(polygon) < 3:
+                raise ValueError("no room outline in the capture")
+            pieces = find_pieces(work_dir, mesh_path, manifest_path, polygon, ceiling)
+            img_dir = Path(work_dir) / "imgs"
+            labels, stats = piece_outlines.build(got["mesh"], manifest, lambda k: str(img_dir / f"kf_{k:03d}.jpg"),
+                                                 pieces, polygon, ceiling)
+            labels["stats"] = {**stats, "ms": int((time.time() - t0) * 1000)}
+            up = requests.post(f"{base}/{scan_id}/photo_labels.json",
+                               headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
+                               data=json.dumps(labels, separators=(",", ":")).encode("utf-8"), timeout=60)
+            if not up.ok:
+                raise RuntimeError(f"upload photo_labels.json ({up.status_code})")
+            return {"ok": True, **labels["stats"]}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)[-400:]}
         finally:

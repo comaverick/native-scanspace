@@ -275,6 +275,33 @@ async function waitForFilledSurfaces(folder, scanDir) {
   return null;
 }
 
+const LABELS_POLL_MS = 15000;
+const LABELS_WAIT_MS = 6 * 60 * 1000;
+
+/** Looks for the separate job's photo_labels.json (photo outlines of the pieces) and saves it beside the mesh. */
+async function waitForPhotoLabels(objectPath, scanDir) {
+  const until = Date.now() + LABELS_WAIT_MS;
+  while (Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, LABELS_POLL_MS));
+    let bytes;
+    try {
+      bytes = await downloadStorageBinary(objectPath);
+    } catch {
+      continue;
+    }
+    try {
+      const labels = JSON.parse(new TextDecoder().decode(bytes));
+      if (!Array.isArray(labels?.points) || !labels.points.length) return null;
+      const uri = `${scanDir}/photo_labels.json`;
+      await new File(uri).write(bytes);
+      return uri;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /**
  * Calls the deployed Modal Depth Anything 3 (DA3) serverless GPU worker to upgrade
  * an uploaded `raw_scan.scraw` capture into higher-accuracy `mesh_da3.bin` geometry
@@ -407,10 +434,22 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     };
 
     onEnhanced?.(enhancedManifest);
-    // Made by a separate cloud job a few minutes later: picked up when ready, the room shows meanwhile
+    // Made by separate cloud jobs a minute or more later: picked up when ready, the room shows meanwhile
+    let latestManifest = enhancedManifest;
     if (filled?.folder && filled.pending && !filledSurfaces) {
       void waitForFilledSurfaces(filled.folder, scanDir).then(found => {
-        if (found) onEnhanced?.({ ...enhancedManifest, filledSurfaces: found });
+        if (!found) return;
+        latestManifest = { ...latestManifest, filledSurfaces: found };
+        onEnhanced?.(latestManifest);
+      });
+    }
+    // Photo outlines let the room cut pieces the shape split merged (a chair pushed under a desk)
+    const outlines = result.manifest.photoLabels;
+    if (outlines?.path && scanDir) {
+      void waitForPhotoLabels(outlines.path, scanDir).then(uri => {
+        if (!uri) return;
+        latestManifest = { ...latestManifest, photoLabelsUri: uri };
+        onEnhanced?.(latestManifest);
       });
     }
     emitCloudSyncState({

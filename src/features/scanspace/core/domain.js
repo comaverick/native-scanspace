@@ -99,7 +99,8 @@ function sanitizeScanMesh(raw) {
     keyframes,
     ...(raw.cloudEnhanced === true ? {
       cloudEnhanced: true,
-      cloudModel: sanitizeText(raw.cloudModel, 80)
+      cloudModel: sanitizeText(raw.cloudModel, 80),
+      ...(sanitizeLocalUri(raw.photoLabelsUri) ? { photoLabelsUri: sanitizeLocalUri(raw.photoLabelsUri) } : {})
     } : {}),
     ...(rawCaptureUri ? {
       rawCaptureUri,
@@ -399,6 +400,7 @@ export function normalizeRoom(input) {
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
     scannedObjectsSource: sanitizeLocalUri(input.scannedObjectsSource),
+    scannedObjectsCount: Math.max(0, Math.min(200, Math.round(Number(input.scannedObjectsCount) || 0))),
     capturedMesh,
     scanMesh: sanitizeScanMesh(input.scanMesh),
     scanMetadata: {

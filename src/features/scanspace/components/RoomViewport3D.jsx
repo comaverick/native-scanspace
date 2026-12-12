@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GLView } from 'expo-gl';
+import { File } from 'expo-file-system';
 import { Ionicons } from '@expo/vector-icons';
 import * as THREE from 'three';
 import { GlassSurface } from '@/components/ui/GlassSurface';
@@ -1213,29 +1214,43 @@ export function RoomViewport3D({
         active = false;
       };
     }
-    void loadScanMeshAssets(manifest).then(assets => {
+    void loadScanMeshAssets(manifest).then(async assets => {
       if (!active) {
         assets?.dispose();
         return;
+      }
+      // Photo outlines from the cloud (optional): without them pieces are cut by shape alone
+      let photoLabels = null;
+      if (assets && manifest.cloudEnhanced && manifest.photoLabelsUri) {
+        try {
+          photoLabels = JSON.parse(await new File(manifest.photoLabelsUri).text());
+        } catch {
+          photoLabels = null;
+        }
+        if (!active) {
+          assets.dispose();
+          return;
+        }
       }
       scanMeshAssetsRef.current = assets;
       // Only the cloud mesh is clean enough to cut into pieces; the phone mesh's walls are too wavy
       if (assets && manifest.cloudEnhanced) {
         try {
           const cached = scanSplitCacheRef.current;
-          const found = cached?.source === manifest.meshUri
+          const source = photoLabels ? `${manifest.meshUri}#photo` : manifest.meshUri;
+          const found = cached?.source === source
             ? cached.found
-            : segmentScanObjects(assets.chunks, roomRef.current.floorPolygon, roomRef.current.ceilingHeight);
+            : segmentScanObjects(assets.chunks, roomRef.current.floorPolygon, roomRef.current.ceilingHeight, photoLabels);
           scanSplitCacheRef.current = {
-            source: manifest.meshUri,
+            source,
             found
           };
           scanObjectsRef.current = {
-            source: manifest.meshUri,
+            source,
             triangles: found.triangles,
             under: found.under
           };
-          onScannedObjectsRef.current?.(found.objects, manifest.meshUri);
+          onScannedObjectsRef.current?.(found.objects, source);
         } catch {
           scanObjectsRef.current = null;
         }

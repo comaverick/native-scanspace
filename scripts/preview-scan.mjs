@@ -991,6 +991,9 @@ function renderHtml(scanId) {
     }
     // Rebuilt pieces (image-to-3D test): rebuilt/pieces.json beside the scan lists a .glb per piece id
     (async () => {
+      // photo outlines (SAM 2 test) hand triangles from one piece to another: rebuilt/assign.json
+      const ra = await fetch('/scan/rebuilt/assign.json').catch(() => null);
+      if (ra && ra.ok && new URLSearchParams(location.search).get('assign') !== '0') piecesState.assign = await ra.json();
       if (new URLSearchParams(location.search).get('rebuilt') === '0') return;
       const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
       if (!r || !r.ok) return;
@@ -1130,6 +1133,40 @@ function renderHtml(scanId) {
       if (!piecesState.found) {
         piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight);
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
+        // photo-outline labels by position: each triangle of the two pieces goes to the piece of the nearest labelled point
+        const A = piecesState.assign;
+        if (A && A.pieces) {
+          const grid = new Map(), key = (x, y, z) => Math.floor(x / 0.04) + ',' + Math.floor(y / 0.04) + ',' + Math.floor(z / 0.04);
+          A.points.forEach((p, i) => { const k = key(...p); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i); });
+          const near = (x, y, z) => {
+            let best = -1, bd = 0.0144;
+            const cx = Math.floor(x / 0.04), cy = Math.floor(y / 0.04), cz = Math.floor(z / 0.04);
+            for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+              for (const i of grid.get((cx + a) + ',' + (cy + b) + ',' + (cz + c)) || []) {
+                const p = A.points[i], d = (p[0] - x) ** 2 + (p[1] - y) ** 2 + (p[2] - z) ** 2;
+                if (d < bd) { bd = d; best = i; }
+              }
+            }
+            return best < 0 ? -1 : A.labels[best];
+          };
+          const lists = A.pieces.map(id => piecesState.found.triangles.get(id));
+          if (lists.every(Boolean)) {
+            const out = [new Map(), new Map()];
+            lists.forEach((parts, own) => {
+              for (const part of parts) {
+                const ch = piecesState.chunks[part.chunk];
+                for (const t of part.triangles) {
+                  const i0 = ch.indices[t * 3], i1 = ch.indices[t * 3 + 1], i2 = ch.indices[t * 3 + 2], v = ch.positions;
+                  const l = near((v[i0 * 3] + v[i1 * 3] + v[i2 * 3]) / 3, (v[i0 * 3 + 1] + v[i1 * 3 + 1] + v[i2 * 3 + 1]) / 3, (v[i0 * 3 + 2] + v[i1 * 3 + 2] + v[i2 * 3 + 2]) / 3);
+                  const to = l < 0 ? own : l;
+                  if (!out[to].has(part.chunk)) out[to].set(part.chunk, []);
+                  out[to].get(part.chunk).push(t);
+                }
+              }
+            });
+            A.pieces.forEach((id, n) => piecesState.found.triangles.set(id, [...out[n]].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }))));
+          }
+        }
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
       const leftSpots = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it)));

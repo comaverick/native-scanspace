@@ -140,6 +140,10 @@ def colour_ok(img, known):
         return known
     sat = img.max(-1) - img.min(-1)
     odd = sat > np.percentile(sat[known], 85) + 20
+    # a tint the surface does not have (a green sheet's glow on a grey wall), even when faint
+    chroma = img - img.mean(-1, keepdims=True)
+    off = np.linalg.norm(chroma - np.median(chroma[known], 0), axis=-1)
+    odd |= off > max(14.0, float(np.percentile(off[known], 92)))
     return known & ~dilate(odd & known, 10)
 
 
@@ -499,12 +503,15 @@ class Room:
                 em = np.concatenate([masks[0], np.zeros_like(knownE), masks[1]], 1)
                 te = np.concatenate([np.zeros_like(masks[0]), ~k0, np.zeros_like(masks[1])], 1)
                 W0 = parts[0].shape[1]
+                if os.environ.get("HOLEFILL_DEBUG"):
+                    print(name, "borrow", int(em.sum()), flush=True)
                 q = shift_fill(ext, em, te)[:, W0:W0 + tex.shape[1]] if em.sum() >= 3000 else np.zeros_like(tex)
             else:
                 q = np.zeros_like(tex)
-            if s["kind"] == "floor" and knownE.any():
-                # blown-out sunlight is not floor colour: the fill stays no brighter than most of the real floor
-                cap = np.percentile(img[knownE].mean(-1), 70)
+            if knownE.any():
+                # blown-out sunlight is not surface colour: the fill stays no brighter than most of the real surface
+                # (a wall by a window is mostly glare, so it is held lower)
+                cap = np.percentile(img[knownE].mean(-1), 70 if s["kind"] != "wall" else 55)
                 low = low * np.minimum(1.0, cap / np.maximum(low.mean(-1, keepdims=True), 1))
             # copied texture fades further from real surface, so repeats far out stay faint
             near = np.clip(blur(knownE[..., None].astype(float), 40)[..., 0] * 3.0, 0, 1)[..., None]

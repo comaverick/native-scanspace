@@ -1008,6 +1008,8 @@ export function trimCeilingFringe(chunks, ceilingHeight) {
  * step in, 1 elsewhere. Chunks need `wallIndices` (furniture vertices stay at 1).
  * @returns {Float32Array[]} one array per chunk
  */
+const EDGE_FADE_RINGS = 4;
+
 export function scanEdgeFade(chunks) {
   const ids = new Map();
   const vids = chunks.map(chunk => {
@@ -1043,18 +1045,23 @@ export function scanEdgeFade(chunks) {
       }
     }
   });
-  // One step in: half
-  const next = new Float32Array(level);
-  chunks.forEach((chunk, ci) => {
-    const I = chunk.indices;
-    const id = vids[ci];
-    for (let t = 0; t < I.length; t += 3) {
-      const a = id[I[t]];
-      const b = id[I[t + 1]];
-      const c = id[I[t + 2]];
-      if (!level[a] || !level[b] || !level[c]) for (const v of [a, b, c]) if (level[v]) next[v] = Math.min(next[v], 0.5);
-    }
-  });
+  // A few steps in, rising evenly: the scan's stepped edge melts into the filled surface behind it
+  let next = level;
+  for (let ring = 1; ring < EDGE_FADE_RINGS; ring++) {
+    const prev = next;
+    next = new Float32Array(prev);
+    const value = ring / EDGE_FADE_RINGS;
+    chunks.forEach((chunk, ci) => {
+      const I = chunk.indices;
+      const id = vids[ci];
+      for (let t = 0; t < I.length; t += 3) {
+        const a = id[I[t]];
+        const b = id[I[t + 1]];
+        const c = id[I[t + 2]];
+        if (prev[a] < 1 || prev[b] < 1 || prev[c] < 1) for (const v of [a, b, c]) if (prev[v] === 1) next[v] = value;
+      }
+    });
+  }
   // Only the room's own walls, floor and ceiling fade; furniture keeps its edges
   return vids.map((id, ci) => {
     const W = chunks[ci].wallIndices;

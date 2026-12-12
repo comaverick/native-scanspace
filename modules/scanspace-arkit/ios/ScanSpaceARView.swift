@@ -1551,6 +1551,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       guidance = Self.trackingGuidance(limitedReason: limitedReason)
     } else if latestFrameTimestamp > 0 && latestFrameTimestamp < recentTooFastUntil {
       guidance = "Slow down. Photos are skipped while you move this fast."
+    } else if cameraLock.currentClippedShare() > 0.30 {
+      guidance = "Bright window or sunlight in view. Close the curtain if you can, or keep it out of the frame."
     } else if let orbitText = orbitText {
       guidance = orbitText
     } else if let hintText = hintText {
@@ -1652,7 +1654,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         trackingStr = "unavailable"
       }
       let limitedReason = Self.limitedReason(of: frame.camera.trackingState)
-      cameraLock.update(at: now, isTracking: trackingStr == "normal")
+      cameraLock.update(at: now, isTracking: trackingStr == "normal", image: frame.capturedImage)
 
       let t = frame.camera.transform
       let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)

@@ -21,6 +21,15 @@ final class CameraExposureLock {
   private static let maxOffsetSeconds: TimeInterval = 1.0
   /// ARKit runs at 60 frames per second; a longer exposure would slow it down and blur photos.
   private static let longestExposure: Double = 1.0 / 60.0
+  /// Luma (0-255, full range) counted as blown out.
+  private static let clipLuma: UInt8 = 245
+  /// If the views before the lock were this blown out (a window, sun), lock darker than the median.
+  private static let preLockClipShare: Float = 0.10
+  /// Fixed exposure gets one stop darker when this share of the view stays blown out for `clipSeconds`, at most
+  /// `maxClipMoves` times. Photos record their exposure, so the texture step still matches them up.
+  private static let clipShareLimit: Float = 0.20
+  private static let clipSeconds: TimeInterval = 1.5
+  private static let maxClipMoves = 2
 
   private let queue = DispatchQueue(label: "com.anchorhardware.scanspace.cameralock", qos: .utility)
   private let stateLock = NSLock()
@@ -35,9 +44,16 @@ final class CameraExposureLock {
   private var firstLockedLight: Double?
   private var lockedLight: Double?
   private var offsetSince: TimeInterval?
+  private var clipSamples: [Float] = []
+  private var clipSince: TimeInterval?
+  private var clipMoves = 0
+  private var clipPeak: Float = 0
+  private var clipSum: Double = 0
+  private var clipCount = 0
 
   // Guarded by `stateLock`
   private var latestStops: Double?
+  private var latestClipShare: Float = 0
   private var isSettled = false
   private var summary: [String: Any] = ["supported": false, "locked": false]
 
@@ -57,9 +73,16 @@ final class CameraExposureLock {
       self.firstLockedLight = nil
       self.lockedLight = nil
       self.offsetSince = nil
+      self.clipSamples.removeAll()
+      self.clipSince = nil
+      self.clipMoves = 0
+      self.clipPeak = 0
+      self.clipSum = 0
+      self.clipCount = 0
       let canLock = self.device?.isExposureModeSupported(.custom) ?? false
       self.stateLock.lock()
       self.latestStops = nil
+      self.latestClipShare = 0
       self.isSettled = !canLock
       self.summary = ["supported": canLock, "locked": false, "moves": 0]
       self.stateLock.unlock()
@@ -74,13 +97,47 @@ final class CameraExposureLock {
     }
   }
 
-  /// Call for every AR frame.
-  func update(at timestamp: TimeInterval, isTracking: Bool) {
+  /// Call for every AR frame. Reads `image` a few times a second, on the calling thread.
+  func update(at timestamp: TimeInterval, isTracking: Bool, image: CVPixelBuffer) {
     guard timestamp - lastUpdateAt >= Self.sampleInterval else { return }
     lastUpdateAt = timestamp
+    let clip = Self.clippedShare(of: image)
+    stateLock.lock()
+    latestClipShare = clip
+    stateLock.unlock()
     queue.async { [weak self] in
-      self?.step(at: timestamp, isTracking: isTracking)
+      self?.step(at: timestamp, isTracking: isTracking, clip: clip)
     }
+  }
+
+  /// Share of the view that is blown out (pure white), from about 1200 luma samples.
+  static func clippedShare(of image: CVPixelBuffer) -> Float {
+    guard CVPixelBufferGetPlaneCount(image) >= 1 else { return 0 }
+    CVPixelBufferLockBaseAddress(image, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddressOfPlane(image, 0) else { return 0 }
+    let width = CVPixelBufferGetWidthOfPlane(image, 0)
+    let height = CVPixelBufferGetHeightOfPlane(image, 0)
+    let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+    guard width > 40, height > 30 else { return 0 }
+    let luma = base.assumingMemoryBound(to: UInt8.self)
+    var clipped = 0
+    var total = 0
+    for gy in 0..<30 {
+      let row = luma + ((gy * 2 + 1) * height / 60) * stride
+      for gx in 0..<40 {
+        if row[(gx * 2 + 1) * width / 80] >= clipLuma { clipped += 1 }
+        total += 1
+      }
+    }
+    return Float(clipped) / Float(total)
+  }
+
+  /// Share of the current view that is blown out.
+  func currentClippedShare() -> Float {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return latestClipShare
   }
 
   /// False for the first moments, while the camera still changes its exposure on its own.
@@ -103,7 +160,7 @@ final class CameraExposureLock {
     return summary
   }
 
-  private func step(at timestamp: TimeInterval, isTracking: Bool) {
+  private func step(at timestamp: TimeInterval, isTracking: Bool, clip: Float) {
     guard let device = device else { return }
     let light = CMTimeGetSeconds(device.exposureDuration) * Double(device.iso)
     guard light.isFinite, light > 0 else { return }
@@ -117,12 +174,50 @@ final class CameraExposureLock {
 
     guard let held = lockedLight else {
       samples.append(light)
+      clipSamples.append(clip)
       if samples.count > 120 { samples.removeFirst() }
+      if clipSamples.count > 120 { clipSamples.removeFirst() }
       guard isTracking, samples.count >= Self.minSamples, timestamp - began >= Self.minAutoSeconds else { return }
-      let median = samples.sorted()[samples.count / 2]
-      hold(median * pow(2.0, -Self.highlightStops), on: device, at: timestamp - began, isMove: false)
+      let sorted = samples.sorted()
+      // Bright window or sun in the views so far: lock nearer the darker exposures the camera chose
+      let bright = (clipSamples.max() ?? 0) > Self.preLockClipShare
+      let chosen = sorted[bright ? sorted.count * 35 / 100 : sorted.count / 2]
+      hold(chosen * pow(2.0, -Self.highlightStops), on: device, at: timestamp - began, isMove: false)
+      if bright {
+        stateLock.lock()
+        summary["lockedBright"] = true
+        stateLock.unlock()
+      }
       return
     }
+
+    clipPeak = max(clipPeak, clip)
+    clipSum += Double(clip)
+    clipCount += 1
+    // Much of the view stays blown out: one stop darker, at most twice
+    if clip > Self.clipShareLimit && clipMoves < Self.maxClipMoves {
+      let since = clipSince ?? timestamp
+      clipSince = since
+      if timestamp - since >= Self.clipSeconds {
+        clipSince = nil
+        let first = firstLockedLight ?? held
+        let darker = max(first / pow(2.0, Self.maxCorrectionStops), held * 0.5)
+        if abs(log2(darker / held)) > 0.1 {
+          clipMoves += 1
+          hold(darker, on: device, at: timestamp - began, isMove: true)
+          stateLock.lock()
+          summary["clipMoves"] = clipMoves
+          stateLock.unlock()
+          return
+        }
+      }
+    } else {
+      clipSince = nil
+    }
+    stateLock.lock()
+    summary["clipPeak"] = (Double(clipPeak) * 1000).rounded() / 1000
+    summary["clipMean"] = (clipSum / Double(max(1, clipCount)) * 1000).rounded() / 1000
+    stateLock.unlock()
 
     let offset = device.exposureTargetOffset
     guard offset.isFinite, abs(offset) > Self.maxOffsetStops else {

@@ -6,6 +6,10 @@ import { parseSCR1Bundle } from './pull-scan.mjs';
 
 /** How strongly a photo's sharpness counts when choosing which photo colours a surface. */
 const SHARPNESS_WEIGHT_POWER = 1.0;
+/** Pure-white (blown-out) spots: depth there is unreliable (glass, glare) and their colour is lost. Set
+ * SCANSPACE_CLIP_AWARE=0 to compare without. */
+const CLIP_AWARE = process.env.SCANSPACE_CLIP_AWARE !== '0';
+const CLIP_LUMA = 0.96;
 
 const MODEL_WIDTH = 518;
 const MODEL_HEIGHT = 392;
@@ -328,6 +332,22 @@ export function filterKeyframeGrid(kf) {
         }
       }
       if (hasJump) validMask[idx] = 0;
+    }
+  }
+  // Inside a blown-out patch (the spot and most of its neighbours pure white), depth is a guess: a window, glare
+  if (CLIP_AWARE && kf.rgbGrid?.length === count * 3) {
+    const white = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+      white[i] = luma(kf.rgbGrid[i * 3], kf.rgbGrid[i * 3 + 1], kf.rgbGrid[i * 3 + 2]) >= CLIP_LUMA ? 1 : 0;
+    }
+    for (let r = 1; r < rows - 1; r++) {
+      for (let c = 1; c < cols - 1; c++) {
+        const idx = r * cols + c;
+        if (!white[idx]) continue;
+        let n = 0;
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) n += white[idx + dr * cols + dc];
+        if (n >= 8) validMask[idx] = 0;
+      }
     }
   }
   return { points: curPoints, depths: curDepths, validMask };
@@ -3614,8 +3634,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
 
       let expW = kfExposureWeight[k];
       const cRGB = sampleKeyframeRGB(meta, kf.rgbGrid, clamp(prC.fxGrid, 0, meta.gridCols - 1.001), clamp(prC.fyGrid, 0, meta.gridRows - 1.001));
-      if (cRGB && luma(cRGB[0], cRGB[1], cRGB[2]) > 0.95) {
-        expW *= 0.25;
+      if (cRGB) {
+        // Nearly or fully white here: another photo of the same spot still has its colour
+        const l = luma(cRGB[0], cRGB[1], cRGB[2]);
+        if (CLIP_AWARE) expW *= l > 0.88 ? Math.max(0.06, 1 - (l - 0.88) / 0.09) : 1;
+        else if (l > 0.95) expW *= 0.25;
       }
 
       const centerDist = Math.max(Math.abs(prC.u - 0.5), Math.abs(prC.v - 0.5)) * 2.0;

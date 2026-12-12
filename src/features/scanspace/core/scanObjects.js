@@ -6,6 +6,10 @@
 
 const VOXEL = 0.06;
 const FLOOR_BAND = 0.08;
+/** Flat surfaces lower than this under a piece are floor. */
+const UNDER_FLOOR_Y = 0.035;
+/** Loose bits up to this many cells (6 cm each) from a piece go with it. */
+const ABSORB_CELLS = 2;
 const CEILING_BAND = 0.15;
 const WALL_BAND = 0.07;
 /** Pieces lower than this, or smaller, stay part of the room. */
@@ -145,8 +149,9 @@ function fitFootprint(points) {
 }
 
 /**
- * @returns {{ objects: Array, triangles: Map<string, Array<{chunk: number, triangles: Uint32Array}>> }}
- *   `objects` are ready for room.placedProducts; `triangles` maps each object's scanSourceId to its triangles.
+ * @returns {{ objects: Array, triangles: Map<string, Array<{chunk: number, triangles: Uint32Array}>>, under: Map, stats: Array }}
+ *   `objects` are ready for room.placedProducts; `triangles` maps each object's scanSourceId to its triangles and
+ *   `under` to the flat floor it stood on.
  */
 export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
   const poly = floorPolygon;
@@ -175,18 +180,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z) || y < FLOOR_BAND || y > ceilingY) continue;
       if (!insidePolygon(x, z, poly) && edgeDistance(x, z, poly) > OUTSIDE_MARGIN + 0.3) continue;
-      let isShell = false;
       const n = triangleNormal(P, a, b, c);
-      for (const w of walls) {
-        const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
-        if (along < -0.2 || along > w.len + 0.2) continue;
-        const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
-        // Behind the scanned wall, or the wall itself
-        if (d < -OUTSIDE_MARGIN && d > -0.6) isShell = true;
-        else if (d < WALL_BAND && d > -0.6 && Math.abs(n.ny) < 0.5 && Math.abs(n.nx * w.nx + n.nz * w.nz) > 0.7) isShell = true;
-        if (isShell) break;
-      }
-      if (isShell) continue;
+      if (isWallShell(walls, x, z, n)) continue;
       const key = `${Math.floor(x / VOXEL)},${Math.floor(y / VOXEL)},${Math.floor(z / VOXEL)}`;
       let cell = voxels.get(key);
       if (!cell) {
@@ -277,22 +272,112 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     });
   });
 
-  triVoxel.forEach((keys, ci) => {
-    const lists = new Map();
-    keys.forEach((cellId, t) => {
-      if (cellId < 0) return;
-      const id = labelToId.get(cells[cellId].label);
-      if (!id) return;
-      if (!lists.has(id)) lists.set(id, []);
-      lists.get(id).push(t);
-    });
-    for (const [id, list] of lists) {
-      if (!triangles.has(id)) triangles.set(id, []);
-      triangles.get(id).push({ chunk: ci, triangles: Uint32Array.from(list) });
+  // Second pass: bits of an item that were not joined to it (legs and wheels near the floor, loose scraps, edges
+  // that broke off) go with the nearest piece within 12 cm. Flat floor under a piece is kept apart, so it can be
+  // hidden once the piece moves and the plain floor shows instead.
+  const pieceOfCell = new Map();
+  kept.forEach((k, n) => {
+    for (const cell of groups[k.label].cells) pieceOfCell.set(cell.key, n);
+  });
+  const nearestPiece = (x, y, z) => {
+    const vx = Math.floor(x / VOXEL);
+    const vy = Math.floor(y / VOXEL);
+    const vz = Math.floor(z / VOXEL);
+    let best = -1;
+    let bestD = Infinity;
+    for (let dx = -ABSORB_CELLS; dx <= ABSORB_CELLS; dx++) {
+      for (let dy = -ABSORB_CELLS; dy <= ABSORB_CELLS; dy++) {
+        for (let dz = -ABSORB_CELLS; dz <= ABSORB_CELLS; dz++) {
+          const n = pieceOfCell.get(`${vx + dx},${vy + dy},${vz + dz}`);
+          const d = dx * dx + dy * dy + dz * dz;
+          if (n !== undefined && d < bestD) {
+            bestD = d;
+            best = n;
+          }
+        }
+      }
+    }
+    return best;
+  };
+  const under = new Map();
+  const stats = kept.map(() => ({ own: 0, absorbed: 0, under: 0 }));
+  const labelToPiece = new Map(kept.map((k, n) => [k.label, n]));
+  const add = (map, id, ci, t) => {
+    if (!map.has(id)) map.set(id, new Map());
+    const perChunk = map.get(id);
+    if (!perChunk.has(ci)) perChunk.set(ci, []);
+    perChunk.get(ci).push(t);
+  };
+  const pieceTris = new Map();
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const keys = triVoxel[ci];
+    for (let t = 0; t < keys.length; t++) {
+      if (keys[t] >= 0) {
+        const n = labelToPiece.get(cells[keys[t]].label);
+        if (n !== undefined) {
+          add(pieceTris, objects[n].id, ci, t);
+          stats[n].own++;
+          continue;
+        }
+      }
+      const a = I[t * 3];
+      const b = I[t * 3 + 1];
+      const c = I[t * 3 + 2];
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z) || y > ceilingY) continue;
+      const nrm = triangleNormal(P, a, b, c);
+      const isFlat = Math.abs(nrm.ny) > 0.8;
+      if (y < UNDER_FLOOR_Y && isFlat) {
+        const n = objects.findIndex(o => insideFootprint(o, x, z, 0.02));
+        if (n >= 0) {
+          add(under, objects[n].id, ci, t);
+          stats[n].under++;
+        }
+        continue;
+      }
+      if (y < FLOOR_BAND && isFlat) continue;
+      if (isWallShell(walls, x, z, nrm)) continue;
+      const n = nearestPiece(x, y, z);
+      if (n < 0 || y > objects[n].dimensions.height + 0.1) continue;
+      add(pieceTris, objects[n].id, ci, t);
+      stats[n].absorbed++;
     }
   });
+  const toParts = perChunk => [...perChunk].map(([chunk, list]) => ({ chunk, triangles: Uint32Array.from(list) }));
+  for (const o of objects) {
+    triangles.set(o.id, toParts(pieceTris.get(o.id) || new Map()));
+    if (under.has(o.id)) under.set(o.id, toParts(under.get(o.id)));
+  }
+  objects.forEach((o, n) => {
+    o.triangleCount = stats[n].own + stats[n].absorbed;
+  });
 
-  return { objects, triangles };
+  return { objects, triangles, under, stats };
+}
+
+function isWallShell(walls, x, z, n) {
+  for (const w of walls) {
+    const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+    if (along < -0.2 || along > w.len + 0.2) continue;
+    const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+    // Behind the scanned wall, or the wall itself
+    if (d < -OUTSIDE_MARGIN && d > -0.6) return true;
+    if (d < WALL_BAND && d > -0.6 && Math.abs(n.ny) < 0.5 && Math.abs(n.nx * w.nx + n.nz * w.nz) > 0.7) return true;
+  }
+  return false;
+}
+
+function insideFootprint(item, x, z, margin) {
+  const o = item.scanOrigin;
+  const c = Math.cos(o.rotation);
+  const s = Math.sin(o.rotation);
+  const u = (x - o.x) * c - (z - o.z) * s;
+  const v = (x - o.x) * s + (z - o.z) * c;
+  return Math.abs(u) <= item.dimensions.width / 2 + margin && Math.abs(v) <= item.dimensions.depth / 2 + margin;
 }
 
 function round2(v) {

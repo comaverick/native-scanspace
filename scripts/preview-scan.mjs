@@ -963,6 +963,11 @@ function renderHtml(scanId) {
       return outer;
     }
     function rebuildPieceGroup() {
+      // A piece left its spot: cut the floor it stood on again
+      if (piecesState.found && piecesState.cutKey !== undefined) {
+        const key = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it))).join();
+        if (key !== piecesState.cutKey) { piecesState.cutKey = undefined; applyPieces(); return; }
+      }
       if (piecesState.group) scene.remove(piecesState.group);
       piecesState.group = new THREE.Group();
       piecesState.items.forEach((item, n) => piecesState.group.add(buildPiece(item, n)));
@@ -979,13 +984,16 @@ function renderHtml(scanId) {
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
-      for (const parts of piecesState.found.triangles.values()) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      const leftSpots = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it)));
+      const cutParts = [...piecesState.found.triangles.values(), ...leftSpots.map(id => piecesState.found.under.get(id))];
+      for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       meshGroup.children.forEach((m, ci) => {
         const keep = [];
         hidden[ci].forEach((h, t) => { if (!h) keep.push(t); });
         m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
       });
       rebuildPieceGroup();
+      piecesState.cutKey = leftSpots.join();
       document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;
     }
     document.getElementById('btn-pieces').addEventListener('click', e => {

@@ -444,9 +444,9 @@ function buildCapturedScanMeshGroup(capturedMesh) {
 }
 
 /** Marks, for each chunk, the triangles that belong to a separate scanned object. */
-function buildScanCutout(chunks, triangles) {
+function buildScanCutout(chunks, partLists) {
   const hidden = chunks.map(() => null);
-  for (const parts of triangles.values()) {
+  for (const parts of partLists) {
     for (const part of parts) {
       const chunk = chunks[part.chunk];
       if (!chunk) continue;
@@ -1145,7 +1145,8 @@ export function RoomViewport3D({
           };
           scanObjectsRef.current = {
             source: manifest.meshUri,
-            triangles: found.triangles
+            triangles: found.triangles,
+            under: found.under
           };
           onScannedObjectsRef.current?.(found.objects, manifest.meshUri);
         } catch {
@@ -1557,7 +1558,12 @@ export function RoomViewport3D({
     if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
       const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
       const chunks = scanMeshAssetsRef.current.chunks;
-      const hidden = scanObjects ? buildScanCutout(chunks, scanObjects.triangles) : null;
+      let hidden = null;
+      if (scanObjects) {
+        // The scanned floor under a piece goes too once nothing stands there any more, so the plain floor shows
+        const leftSpots = [...scanObjects.under.keys()].filter(id => !room.placedProducts.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
+        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...leftSpots.map(id => scanObjects.under.get(id))]);
+      }
       const {
         group,
         materials,

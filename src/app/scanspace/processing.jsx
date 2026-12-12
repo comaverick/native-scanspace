@@ -22,7 +22,7 @@ function formatElapsed(ms) {
 
 /** Fills to value (0-1), sliding between updates so the bar moves smoothly. */
 function ProgressBar({ value, trackColor, fillColor }) {
-  const anim = useRef(new Animated.Value(value)).current;
+  const [anim] = useState(() => new Animated.Value(value));
   useEffect(() => {
     Animated.timing(anim, {
       toValue: value,
@@ -62,7 +62,7 @@ export default function ScanProcessingScreen() {
   const scanIdRef = useRef(cloudSync.scanId);
   const finishedRef = useRef(false);
   // The bar never moves back, even when a stage's estimate runs ahead of the worker's next report
-  const progressRef = useRef(0);
+  const [maxProgress, setMaxProgress] = useState(0);
 
   const scanMesh = reviewDraft?.scanMesh;
   const hasDraft = Boolean(reviewDraft);
@@ -75,7 +75,14 @@ export default function ScanProcessingScreen() {
 
   // Wall-clock time, because JS timers pause while the app is in the background.
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
+    const timer = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      const sync = getScanCloudSyncState();
+      if (sync.scanId !== scanIdRef.current) return;
+      const value = Math.min(estimateScanProgress(sync, t).value, 0.99);
+      setMaxProgress(p => (value > p ? value : p));
+    }, TICK_MS);
     return () => clearInterval(timer);
   }, []);
 
@@ -124,7 +131,7 @@ export default function ScanProcessingScreen() {
     const next = getScanCloudSyncState();
     const restartedAt = Date.now();
     scanIdRef.current = next.scanId;
-    progressRef.current = 0;
+    setMaxProgress(0);
     setCloudSync(next);
     setStartedAt(restartedAt);
     setNow(restartedAt);
@@ -138,9 +145,7 @@ export default function ScanProcessingScreen() {
 
   const megabytes = cloudSync.bundleBytes > 0 ? ` (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)` : '';
   const estimate = estimateScanProgress(cloudSync, now);
-  if (readyToOpen) progressRef.current = 1;
-  else if (!stopped) progressRef.current = Math.max(progressRef.current, Math.min(estimate.value, 0.99));
-  const progress = progressRef.current;
+  const progress = readyToOpen ? 1 : maxProgress;
   const stepText = !needsCloud || readyToOpen ? 'Opening your room…' : scanProgressLabel(estimate, megabytes);
 
   let problemTitle = 'This is taking longer than expected';

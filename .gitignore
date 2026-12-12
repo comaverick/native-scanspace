@@ -48,3 +48,5 @@ example
 
 # Local pulled scan captures & debug previews
 .scan-debug/
+
+__pycache__/

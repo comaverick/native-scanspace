@@ -7,7 +7,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { segmentScanObjects } from '../core/scanObjects';
+import { isMovedFromScan, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -468,7 +468,40 @@ function pickTriangles(indices, triangles) {
 }
 
 /** A piece of furniture cut out of the scan, placed where the room data says it stands now. */
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected) {
+const SCANNED_BACK_MATERIAL = new THREE.MeshStandardMaterial({
+  color: '#8f8f8f',
+  roughness: 0.95,
+  metalness: 0,
+  side: THREE.DoubleSide
+});
+SCANNED_BACK_MATERIAL.userData = {
+  shared: true
+};
+
+/** Flat grey panels on the sides the camera never saw, in the piece's scanned frame. */
+function buildScannedBackPanels(item, sides) {
+  const group = new THREE.Group();
+  group.rotation.y = item.scanOrigin.rotation;
+  const { width, height, depth } = item.dimensions;
+  for (const side of sides) {
+    const span = side.axis === 'x' ? depth : width;
+    const panel = new THREE.Mesh(new THREE.PlaneGeometry(span, height), SCANNED_BACK_MATERIAL);
+    panel.position.y = height / 2;
+    if (side.axis === 'x') {
+      panel.position.x = side.sign * (width / 2 - 0.01);
+      panel.rotation.y = Math.PI / 2;
+    } else {
+      panel.position.z = side.sign * (depth / 2 - 0.01);
+    }
+    panel.userData = {
+      selectId: item.id
+    };
+    group.add(panel);
+  }
+  return group;
+}
+
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
@@ -493,6 +526,11 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
       selectId: item.id
     };
     inner.add(mesh);
+  }
+  // At its scanned place the wall hides the open side; once moved, close it
+  if (isMovedFromScan(item)) {
+    const sides = wallFacingSides(item, polygon);
+    if (sides.length) outer.add(buildScannedBackPanels(item, sides));
   }
   if (isSelected) {
     const { width, height, depth } = item.dimensions;
@@ -827,7 +865,7 @@ function disposeObject3D(root) {
     mats.filter(Boolean).forEach(m => {
       const std = m;
       if (std.map && !std.userData?.sharedMap) std.map.dispose();
-      m.dispose();
+      if (!m.userData?.shared) m.dispose();
     });
   });
 }
@@ -1532,7 +1570,7 @@ export function RoomViewport3D({
         room.placedProducts.forEach(item => {
           const parts = item.kind === 'scanned' ? scanObjects.triangles.get(item.scanSourceId) : null;
           if (!parts) return;
-          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id);
+          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon);
           piece.renderOrder = 1;
           roomGroup.add(piece);
         });

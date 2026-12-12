@@ -9,10 +9,10 @@ const FLOOR_BAND = 0.08;
 const CEILING_BAND = 0.15;
 const WALL_BAND = 0.07;
 /** Pieces lower than this, or smaller, stay part of the room. */
-const MIN_HEIGHT = 0.15;
+const MIN_HEIGHT = 0.2;
 const MIN_BOX_VOLUME = 0.05;
 const MIN_TRIANGLES = 60;
-const MIN_SURFACE_M2 = 0.1;
+const MIN_SURFACE_M2 = 0.15;
 /** Bits that stick out further than this through a wall are dropped. */
 const OUTSIDE_MARGIN = 0.12;
 export const MAX_SCANNED_OBJECTS = 40;
@@ -240,7 +240,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     const depth = fp.depth + VOXEL;
     const height = Math.min(ceilingHeight, g.maxY + VOXEL / 2);
     if (g.maxY - g.minY + VOXEL < MIN_HEIGHT || height < MIN_HEIGHT) return;
-    if (width * depth * height < MIN_BOX_VOLUME) return;
+    if (width * depth * height < MIN_BOX_VOLUME || Math.max(width, depth) < MIN_HEIGHT) return;
     if (!insidePolygon(fp.x, fp.z, poly)) return;
     // A thin, tall, wide piece is a window or door frame
     if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return;
@@ -301,4 +301,31 @@ function round2(v) {
 
 function round3(v) {
   return Math.round(v * 1000) / 1000;
+}
+
+/**
+ * Sides of a scanned piece that stood against a wall, where the camera could not see. Each side is given in the
+ * piece's own frame (rotation scanOrigin.rotation): axis 'x' is its width, 'z' its depth, sign +1 or -1.
+ */
+export function wallFacingSides(item, polygon, maxGap = 0.25) {
+  const origin = item.scanOrigin || { x: item.position.x, z: item.position.z, rotation: item.rotation };
+  const c = Math.cos(origin.rotation);
+  const s = Math.sin(origin.rotation);
+  const { width, depth } = item.dimensions;
+  const sides = [
+    { axis: 'x', sign: 1, x: origin.x + (c * width) / 2, z: origin.z - (s * width) / 2 },
+    { axis: 'x', sign: -1, x: origin.x - (c * width) / 2, z: origin.z + (s * width) / 2 },
+    { axis: 'z', sign: 1, x: origin.x + (s * depth) / 2, z: origin.z + (c * depth) / 2 },
+    { axis: 'z', sign: -1, x: origin.x - (s * depth) / 2, z: origin.z - (c * depth) / 2 }
+  ];
+  return sides
+    .filter(side => edgeDistance(side.x, side.z, polygon) <= maxGap || !insidePolygon(side.x, side.z, polygon))
+    .map(({ axis, sign }) => ({ axis, sign }));
+}
+
+/** True once a piece no longer stands where it was scanned. */
+export function isMovedFromScan(item) {
+  const o = item.scanOrigin;
+  if (!o) return false;
+  return Math.hypot(item.position.x - o.x, item.position.z - o.z) > 0.03 || Math.abs(item.rotation - o.rotation) > 0.02;
 }

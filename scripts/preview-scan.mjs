@@ -100,6 +100,7 @@ function renderHtml(scanId) {
       <button id="btn-clamp" class="active hud-extra">Clamp</button>
       <button id="btn-reset" class="hud-extra">Reset</button>
       <button id="btn-reload" class="hud-extra">Reload Mesh</button>
+      <button id="btn-pieces" class="hud-extra" title="Cut the furniture out as pieces: drag one on the floor, R turns the picked one">Pieces</button>
       <button id="btn-hud" title="Clean HUD (H)">HUD</button>
       <span id="info" class="hud-extra">Loading ${scanId}...</span>
     </div>
@@ -131,6 +132,7 @@ function renderHtml(scanId) {
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -894,13 +896,141 @@ function renderHtml(scanId) {
           side: mode === 'first' ? THREE.DoubleSide : THREE.FrontSide
         });
         materials.push(mat);
-        meshGroup.add(new THREE.Mesh(geo, mat));
+        const chunkMesh = new THREE.Mesh(geo, mat);
+        chunkMesh.userData.allIndices = chunk.indices;
+        meshGroup.add(chunkMesh);
       }
       scene.add(meshGroup);
+      piecesState.chunks = parsed.chunks;
+      piecesState.polygon = preview.metadata?.floorPolygon || header?.polygon || [];
+      piecesState.found = null;
+      applyPieces();
       applyModeCamera();
       document.getElementById('info').textContent =
         \`\${preview.room_name} · \${parsed.chunks.length} chunks · \${Math.round(parsed.totalIndices / 3).toLocaleString()} tris\`;
     }
+
+    // Furniture pieces, cut out with the app's own code (src/features/scanspace/core/scanObjects.js)
+    const piecesState = { on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
+    const backMat = new THREE.MeshStandardMaterial({ color: '#8f8f8f', roughness: 0.95, side: THREE.DoubleSide });
+    const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
+    function pickTriangles(indices, list) {
+      const out = new Uint16Array(list.length * 3);
+      list.forEach((t, n) => { out[n * 3] = indices[t * 3]; out[n * 3 + 1] = indices[t * 3 + 1]; out[n * 3 + 2] = indices[t * 3 + 2]; });
+      return out;
+    }
+    function buildPiece(item, n) {
+      const outer = new THREE.Group();
+      outer.position.set(item.position.x, 0, item.position.z);
+      outer.rotation.y = item.rotation - item.scanOrigin.rotation;
+      outer.userData.item = item;
+      const inner = new THREE.Group();
+      inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
+      outer.add(inner);
+      for (const part of piecesState.found.triangles.get(item.scanSourceId) || []) {
+        const src = meshGroup.children[part.chunk];
+        if (!src) continue;
+        const geo = new THREE.BufferGeometry();
+        for (const name of Object.keys(src.geometry.attributes)) geo.setAttribute(name, src.geometry.attributes[name]);
+        geo.setIndex(new THREE.BufferAttribute(pickTriangles(src.userData.allIndices, part.triangles), 1));
+        const mesh = new THREE.Mesh(geo, src.material);
+        mesh.userData.piece = outer;
+        inner.add(mesh);
+      }
+      const { width, height, depth } = item.dimensions;
+      const frame = new THREE.Group();
+      frame.rotation.y = item.scanOrigin.rotation;
+      const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)),
+        new THREE.LineBasicMaterial({ color: piecesState.picked === item ? '#ffffff' : PIECE_COLORS[n % PIECE_COLORS.length] }));
+      box.position.y = height / 2;
+      frame.add(box);
+      if (isMovedFromScan(item)) {
+        for (const side of wallFacingSides(item, piecesState.polygon)) {
+          const panel = new THREE.Mesh(new THREE.PlaneGeometry(side.axis === 'x' ? depth : width, height), backMat);
+          panel.position.y = height / 2;
+          if (side.axis === 'x') { panel.position.x = side.sign * (width / 2 - 0.01); panel.rotation.y = Math.PI / 2; }
+          else panel.position.z = side.sign * (depth / 2 - 0.01);
+          panel.userData.piece = outer;
+          frame.add(panel);
+        }
+      }
+      outer.add(frame);
+      return outer;
+    }
+    function rebuildPieceGroup() {
+      if (piecesState.group) scene.remove(piecesState.group);
+      piecesState.group = new THREE.Group();
+      piecesState.items.forEach((item, n) => piecesState.group.add(buildPiece(item, n)));
+      scene.add(piecesState.group);
+    }
+    function applyPieces() {
+      if (piecesState.group) { scene.remove(piecesState.group); piecesState.group = null; }
+      for (const m of meshGroup.children) {
+        if (m.userData.allIndices) m.geometry.setIndex(new THREE.BufferAttribute(m.userData.allIndices, 1));
+      }
+      if (!piecesState.on || !piecesState.chunks.length) return;
+      if (!piecesState.found) {
+        piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight);
+        piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
+      }
+      const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
+      for (const parts of piecesState.found.triangles.values()) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      meshGroup.children.forEach((m, ci) => {
+        const keep = [];
+        hidden[ci].forEach((h, t) => { if (!h) keep.push(t); });
+        m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
+      });
+      rebuildPieceGroup();
+      document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · drag one on the floor, R turns the picked one\`;
+    }
+    document.getElementById('btn-pieces').addEventListener('click', e => {
+      piecesState.on = !piecesState.on;
+      e.currentTarget.classList.toggle('active', piecesState.on);
+      applyPieces();
+    });
+    const pieceRay = new THREE.Raycaster();
+    const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    function pointerRay(e) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pieceRay.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
+    }
+    renderer.domElement.addEventListener('pointerdown', e => {
+      if (!piecesState.on || mode === 'first' || !piecesState.group) return;
+      pointerRay(e);
+      const hit = pieceRay.intersectObjects(piecesState.group.children, true).find(h => h.object.userData.piece);
+      if (!hit) return;
+      const item = hit.object.userData.piece.userData.item;
+      const floorHit = new THREE.Vector3();
+      pieceRay.ray.intersectPlane(floorPlane, floorHit);
+      piecesState.picked = item;
+      piecesState.drag = { id: e.pointerId, dx: item.position.x - floorHit.x, dz: item.position.z - floorHit.z };
+      controls.enabled = false;
+      renderer.domElement.setPointerCapture(e.pointerId);
+      rebuildPieceGroup();
+      e.stopImmediatePropagation();
+    }, true);
+    renderer.domElement.addEventListener('pointermove', e => {
+      const d = piecesState.drag;
+      if (!d || e.pointerId !== d.id) return;
+      pointerRay(e);
+      const floorHit = new THREE.Vector3();
+      if (!pieceRay.ray.intersectPlane(floorPlane, floorHit)) return;
+      piecesState.picked.position.x = floorHit.x + d.dx;
+      piecesState.picked.position.z = floorHit.z + d.dz;
+      rebuildPieceGroup();
+    });
+    function endPieceDrag(e) {
+      if (!piecesState.drag || e.pointerId !== piecesState.drag.id) return;
+      piecesState.drag = null;
+      controls.enabled = mode !== 'first';
+    }
+    renderer.domElement.addEventListener('pointerup', endPieceDrag);
+    renderer.domElement.addEventListener('pointercancel', endPieceDrag);
+    window.addEventListener('keydown', e => {
+      if (!piecesState.on || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
+      piecesState.picked.rotation += e.shiftKey ? -Math.PI / 12 : Math.PI / 12;
+      rebuildPieceGroup();
+    });
 
     for (const m of ['orbit', 'top', 'first']) {
       document.getElementById('btn-' + m).addEventListener('click', () => {
@@ -1142,6 +1272,9 @@ async function main() {
       if (pathname.startsWith('/scan/')) {
         baseDir = scanDir;
         relPath = pathname.slice('/scan/'.length);
+      } else if (pathname === '/core/scanObjects.js') {
+        baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'core');
+        relPath = 'scanObjects.js';
       } else if (pathname.startsWith('/three/')) {
         baseDir = threeDir;
         relPath = pathname.slice('/three/'.length);

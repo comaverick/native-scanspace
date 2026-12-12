@@ -6,6 +6,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MODEL_HEIGHT = 392;
+const MODEL_WIDTH = 518;
+// Extra shape photos (raw_geo.scraw) count for less than a texture photo in the surface
+const GEO_WEIGHT = 0.7;
 
 function parseArgs(argv) {
   const args = {};
@@ -40,6 +43,92 @@ function bilinearSample(arr, offset, cols, rows, fx, fy) {
   return (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty;
 }
 
+function readSCR1Header(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < 12 || view.getUint32(0, true) !== 0x53435231) throw new Error('Not an SCR1 file');
+  const headerLen = view.getUint32(8, true);
+  return JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset + 12, headerLen).toString('utf8'));
+}
+
+/**
+ * A shape photo (no phone depth) as a keyframe-like record: the same grid and camera fields as a keyframe, with
+ * depth 1 m everywhere, so the DA3 step below scales its rays to the real depth exactly as for keyframes.
+ * `rgb` is the photo at grid size (RGB bytes), from the worker.
+ */
+function geometryKeyframe(g, rgb) {
+  const ct = g.cameraTransform;
+  const k = g.intrinsics;
+  const portrait = g.orientation === 6 || g.orientation === 8;
+  const imageWidth = Number(g.imageWidth);
+  const imageHeight = Number(g.imageHeight);
+  const fitWidth = portrait ? Math.max(120, Math.min(MODEL_WIDTH, Math.round(MODEL_HEIGHT * imageHeight / imageWidth))) : MODEL_WIDTH;
+  const padX = portrait ? Math.floor((MODEL_WIDTH - fitWidth) * 0.5) : 0;
+  const cols = portrait ? 96 : 128;
+  const rows = portrait ? 128 : 96;
+  const inv = new Array(16).fill(0);
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) inv[j * 4 + i] = ct[i * 4 + j];
+    inv[12 + i] = -(ct[i * 4] * ct[12] + ct[i * 4 + 1] * ct[13] + ct[i * 4 + 2] * ct[14]);
+  }
+  inv[15] = 1;
+  const meta = {
+    ...g,
+    imageWidth,
+    imageHeight,
+    fitWidth,
+    padX,
+    gridCols: cols,
+    gridRows: rows,
+    cameraPos: [ct[12], ct[13], ct[14]],
+    cameraFwd: [-ct[8], -ct[9], -ct[10]],
+    invCameraTransform: inv,
+    medianRelError: 0.05,
+    isGeometry: true,
+  };
+  const fx = k[0], fy = k[4], cx = k[6], cy = k[7];
+  const count = cols * rows;
+  const depths = new Float32Array(count).fill(1);
+  const worldPoints = new Float32Array(count * 3);
+  const xMin = padX + 8.0, xMax = padX + fitWidth - 8.0;
+  const yMin = 8.0, yMax = MODEL_HEIGHT - 8.0;
+  for (let r = 0; r < rows; r++) {
+    const vn = (yMin + ((r + 0.5) / rows) * (yMax - yMin)) / MODEL_HEIGHT;
+    for (let c = 0; c < cols; c++) {
+      const un = (xMin + ((c + 0.5) / cols) * (xMax - xMin) - padX) / Math.max(1, fitWidth);
+      // Upright photo position back to the sensor (the inverse of sensorToModel)
+      let su, sv;
+      if (g.orientation === 6) { su = vn * imageWidth; sv = (1 - un) * imageHeight; }
+      else if (g.orientation === 8) { su = (1 - vn) * imageWidth; sv = un * imageHeight; }
+      else if (g.orientation === 3) { su = (1 - un) * imageWidth; sv = (1 - vn) * imageHeight; }
+      else { su = un * imageWidth; sv = vn * imageHeight; }
+      // ARKit camera: x right, y up, looking down -z; 1 m in front
+      const px = (su - cx) / fx, py = (cy - sv) / fy, pz = -1;
+      const j = (r * cols + c) * 3;
+      worldPoints[j] = ct[0] * px + ct[4] * py + ct[8] * pz + ct[12];
+      worldPoints[j + 1] = ct[1] * px + ct[5] * py + ct[9] * pz + ct[13];
+      worldPoints[j + 2] = ct[2] * px + ct[6] * py + ct[10] * pz + ct[14];
+    }
+  }
+  const rgbGrid = new Float32Array(count * 3);
+  if (rgb && rgb.length >= count * 3) {
+    for (let i = 0; i < count * 3; i++) rgbGrid[i] = rgb[i] / 255;
+  } else {
+    rgbGrid.fill(0.6);
+  }
+  return { meta, depths, worldPoints, worldNormals: new Float32Array(count * 3), rgbGrid };
+}
+
+/** Per-photo depth scale the alignment gave each keyframe (aligned / before), as a median. */
+function alignmentScale(before, after) {
+  const ratios = [];
+  for (let j = 0; j < before.length; j += 7) {
+    if (before[j] > 0.3 && after[j] > 0.3) ratios.push(after[j] / before[j]);
+  }
+  if (ratios.length < 20) return 1;
+  ratios.sort((a, b) => a - b);
+  return ratios[ratios.length >> 1];
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const rawPath = args.raw;
@@ -53,7 +142,7 @@ async function main() {
 
   if (!rawPath || !depthsBinPath || !metaPath || !outMeshPath || !outManifestPath) {
     throw new Error(
-      'Usage: node reconstruct_da3_cli.mjs --raw <raw_scan.scraw> --depths-bin <depths.f32> --meta <depths_meta.json> --out-mesh <mesh_da3.bin> --out-manifest <manifest_da3.json> [--scripts-dir <dir>]'
+      'Usage: node reconstruct_da3_cli.mjs --raw <raw_scan.scraw> --depths-bin <depths.f32> --meta <depths_meta.json> --out-mesh <mesh_da3.bin> --out-manifest <manifest_da3.json> [--geo-raw <raw_geo.scraw> --geo-rgb <geo_rgb.u8>] [--scripts-dir <dir>]'
     );
   }
 
@@ -112,8 +201,24 @@ async function main() {
       fs.readFile(metaPath, 'utf8'),
     ]);
 
-    const { header, keyframes } = parseSCR1Bundle(rawBytes);
+    const { header, keyframes: textureKeyframes } = parseSCR1Bundle(rawBytes);
     const metaJson = JSON.parse(metaRaw);
+    // Shape photos follow the keyframes in the depth file; they shape the surface but are never textures
+    const geoCount = Math.max(0, Number(metaJson.geoCount) || 0);
+    let geoKeyframes = [];
+    if (geoCount > 0) {
+      if (!args['geo-raw']) throw new Error('depths_meta has shape photos but no --geo-raw was given');
+      const geoHeader = readSCR1Header(await fs.readFile(args['geo-raw']));
+      const used = Array.isArray(metaJson.geoIndices) ? metaJson.geoIndices : geoHeader.keyframes.map((_, i) => i);
+      const rgbAll = args['geo-rgb'] ? await fs.readFile(args['geo-rgb']) : null;
+      const rgbOffsets = Array.isArray(metaJson.geoRgbOffsets) ? metaJson.geoRgbOffsets : null;
+      geoKeyframes = used.slice(0, geoCount).map((gi, n) => {
+        const g = geoHeader.keyframes[gi];
+        const rgb = rgbAll && rgbOffsets ? rgbAll.subarray(rgbOffsets[n], rgbOffsets[n] + 96 * 128 * 3) : null;
+        return geometryKeyframe(g, rgb);
+      });
+    }
+    const keyframes = textureKeyframes.concat(geoKeyframes);
     const depthsF32 = new Float32Array(
       depthsBuf.buffer,
       depthsBuf.byteOffset,
@@ -123,7 +228,7 @@ async function main() {
     const offsets = Array.isArray(metaJson.offsets) ? metaJson.offsets : null;
     const dims = Array.isArray(metaJson.dims) ? metaJson.dims : null;
     if (metaJson.count !== keyframes.length) {
-      throw new Error(`Depth count (${metaJson.count}) != SCR1 keyframes (${keyframes.length})`);
+      throw new Error(`Depth count (${metaJson.count}) != SCR1 keyframes + shape photos (${keyframes.length})`);
     }
 
     for (let k = 0; k < keyframes.length; k++) {
@@ -292,10 +397,41 @@ async function main() {
     const walls = buildWallSegments(polygon);
     const maxWallY = floorY + ceilingHeight + 0.15;
 
-    const filtered = keyframes.map(filterKeyframeGrid);
-    const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);
+    const filtered = textureKeyframes.map(filterKeyframeGrid);
+    const alignedInputs = alignAllKeyframes(textureKeyframes, filtered, walls, floorY, maxWallY);
+    // Each shape photo takes the depth scale the alignment gave its nearest keyframes (DA3 saw them together)
+    const kfScales = alignedInputs.map((a, k) => alignmentScale(filtered[k].depths, a.depths));
+    const geoInputs = [];
+    for (const gkf of geoKeyframes) {
+      const g = gkf.meta;
+      const near = textureKeyframes
+        .map((kf, k) => {
+          const m = kf.meta;
+          const d = Math.hypot(g.cameraPos[0] - m.cameraPos[0], g.cameraPos[1] - m.cameraPos[1], g.cameraPos[2] - m.cameraPos[2]);
+          const dot = g.cameraFwd[0] * m.cameraFwd[0] + g.cameraFwd[1] * m.cameraFwd[1] + g.cameraFwd[2] * m.cameraFwd[2];
+          return { k, score: d + Math.acos(Math.max(-1, Math.min(1, dot))) * 0.8 };
+        })
+        .sort((a, b) => a.score - b.score)
+        .slice(0, 3)
+        .map(n => kfScales[n.k])
+        .sort((a, b) => a - b);
+      const scale = near.length ? near[near.length >> 1] : 1;
+      const f = filterKeyframeGrid(gkf);
+      const [cx0, cy0, cz0] = g.cameraPos;
+      const depths = new Float32Array(f.depths.length);
+      const points = new Float32Array(f.points.length);
+      for (let j = 0; j < depths.length; j++) {
+        depths[j] = f.depths[j] * scale;
+        points[j * 3] = cx0 + (f.points[j * 3] - cx0) * scale;
+        points[j * 3 + 1] = cy0 + (f.points[j * 3 + 1] - cy0) * scale;
+        points[j * 3 + 2] = cz0 + (f.points[j * 3 + 2] - cz0) * scale;
+      }
+      // The fine pass fits its own correction from these depths (alignFineDepth)
+      geoInputs.push({ kf: gkf, depths, points, validMask: f.validMask, weightScale: GEO_WEIGHT });
+    }
+    const tsdfInputs = geoInputs.length ? alignedInputs.concat(geoInputs) : alignedInputs;
     const fusedMesh = reconstructTSDF(
-      dropPointsAboveCeiling(alignedInputs, floorY, ceilingHeight),
+      dropPointsAboveCeiling(tsdfInputs, floorY, ceilingHeight),
       polygon,
       floorY,
       ceilingHeight,
@@ -312,6 +448,7 @@ async function main() {
       cloudModel: metaJson.model || 'DA3NESTED-GIANT-LARGE-1.1',
       stats: {
         ...out.stats,
+        geometryPhotos: geoInputs.length,
         meshBinBytes: out.binBuf.byteLength,
         elapsedMs: Date.now() - t0,
       },

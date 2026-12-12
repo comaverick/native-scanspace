@@ -759,6 +759,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var warmStart: [String: Any] = ["used": false]
   private let photoPicker = SharpestFramePicker()
   private let orbitTracker = FurnitureOrbitTracker()
+  private let geometryPhotos = GeometryPhotoRecorder()
   private var seenMaskNode: SCNNode?
   private var lightVeilNode: SCNNode?
   /// Counts as see-through, so it is drawn in the same pass as the veils and `renderingOrder` decides between them.
@@ -1229,6 +1230,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     cameraLock.start()
     photoPicker.reset()
     orbitTracker.reset()
+    geometryPhotos.reset()
 
     let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
     onTelemetry([
@@ -1531,15 +1533,23 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     default:
       orbitAllowed = false
     }
+    orbitTracker.setFloorY(snapshot.floorLocked ? snapshot.floorY : nil)
+    let phoneHigh = orbitTracker.isHigh(cameraY: latestCameraY)
     if orbitAllowed,
-       let focus = orbitTracker.focus(items: furniture, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ) {
+       let focus = orbitTracker.focus(items: furniture, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ, high: phoneHigh) {
       focusIndex = focus.index
-      let sides = "\(focus.item.seenCount) of \(focus.item.neededCount) sides"
+      let need = focus.item.neededCount
+      let sides = "chest \(focus.item.highCount) of \(need), waist \(focus.item.lowCount) of \(need) sides"
+      let height = phoneHigh ? "at chest height" : "at waist height"
       switch focus.step {
       case .left?:
-        orbitText = "Walk slowly around this item to your left, keeping it in view (\(sides))."
+        orbitText = "Walk slowly around this item to your left \(height), keeping it in view (\(sides))."
       case .right?:
-        orbitText = "Walk slowly around this item to your right, keeping it in view (\(sides))."
+        orbitText = "Walk slowly around this item to your right \(height), keeping it in view (\(sides))."
+      case .lower?:
+        orbitText = "Now lower the phone to waist height and circle this item again (\(sides))."
+      case .raise?:
+        orbitText = "Now raise the phone to chest height and circle this item again (\(sides))."
       case nil:
         orbitText = "Hold still on this item for a photo, then keep circling it (\(sides))."
       }
@@ -1718,6 +1728,16 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         )
       }
 
+      // Extra photos for the cloud's shape step (to disk, never held): not while a texture photo is being picked
+      geometryPhotos.offer(
+        frame,
+        isTracking: trackingStr == "normal" && cameraLock.isReadyForPhotos,
+        isSteady: isSteadyForKeyframe,
+        busy: photoPicker.isOpen || photoFrame != nil,
+        linearSpeed: linSpeedSample ?? 0,
+        angularSpeed: angSpeedRadSample ?? 0
+      )
+
       if trackingStr == "normal", now - lastDepthAt >= 0.22, !photoPicker.isOpen {
         let ready = depthEstimator.isReady
         let busy = depthEstimator.isBusy
@@ -1772,6 +1792,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                   let outcomes = self.reconstructor.ingestDepthBatch(batch)
                   if let kf = batch.keyframe, ["added", "replaced", "upgraded"].contains(outcomes.kfOutcome ?? "") {
                     self.orbitTracker.ingest(points: kf.worldPoints, cameraPos: kf.cameraPos)
+                  }
+                  // Depth-only views too: there are many more of them, so both rounds (waist and chest) get counted
+                  if let df = batch.depthOnlyFrame {
+                    self.orbitTracker.ingest(points: df.worldPoints, cameraPos: df.cameraPos)
                   }
                   let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
                   let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
@@ -2188,7 +2212,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         let capturedMesh = valid
           ? self.reconstructor.exportCapturedMesh(snapshot: snap, minX: minX, minZ: minZ, maxCount: 1400)
           : []
-        let scanMeshManifest = valid
+        var builtManifest = valid
           ? self.reconstructor.exportTexturedScanMesh(
               snapshot: snap,
               minX: minX,
@@ -2196,6 +2220,14 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
               polygonOverride: worldRoundedPoly
             )
           : nil
+        // The extra shape photos, packed beside raw_scan.scraw (same room coordinates)
+        if let rawUri = builtManifest?["rawCaptureUri"] as? String, let rawURL = URL(string: rawUri),
+           let geo = self.geometryPhotos.writeBundle(to: rawURL.deletingLastPathComponent(), floorY: snap.floorY, minX: minX, minZ: minZ) {
+          builtManifest?["rawGeoUri"] = geo.url.absoluteString
+          builtManifest?["rawGeoBytes"] = geo.bytes
+          builtManifest?["rawGeoCount"] = geo.count
+        }
+        let scanMeshManifest = builtManifest
         let captureDict = self.captureAudit.exportDictionary(
           finalKeyframes: snap.keyframeCount,
           finalDepthOnly: self.reconstructor.depthOnlyFrameCount,
@@ -2206,6 +2238,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
           "camera": self.cameraLock.exportDictionary(),
           "warmStart": self.warmStart,
           "photoPicker": photoPickerAudit,
+          "geometryPhotos": self.geometryPhotos.exportDictionary(),
           "furnitureOrbit": self.orbitTracker.exportDictionary(polygon: snap.polygon, floorY: snap.floorY, minX: minX, minZ: minZ)
         ]
         let auditDict = captureDict.merging(cameraDict) { _, new in new }
@@ -2331,6 +2364,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     captureAudit.reset()
     photoPicker.reset()
     orbitTracker.reset()
+    geometryPhotos.reset()
 
     cornerPoints.removeAll()
     cornerNodes.forEach { $0.removeFromParentNode() }

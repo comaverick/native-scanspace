@@ -90,6 +90,8 @@ function sanitizeScanMesh(raw) {
   const rawCaptureUri = sanitizeLocalUri(raw.rawCaptureUri);
   const rawCaptureBytes = Math.max(0, Math.round(Number(raw.rawCaptureBytes) || 0));
   const rawKeyframeCount = Math.max(0, Math.round(Number(raw.rawKeyframeCount) || 0));
+  // Extra photos for the cloud's shape step (raw_geo.scraw), beside the raw capture
+  const rawGeoUri = sanitizeLocalUri(raw.rawGeoUri);
   return {
     version: raw.version,
     meshUri,
@@ -105,7 +107,12 @@ function sanitizeScanMesh(raw) {
     ...(rawCaptureUri ? {
       rawCaptureUri,
       rawCaptureBytes,
-      rawKeyframeCount
+      rawKeyframeCount,
+      ...(rawGeoUri ? {
+        rawGeoUri,
+        rawGeoBytes: Math.max(0, Math.round(Number(raw.rawGeoBytes) || 0)),
+        rawGeoCount: Math.max(0, Math.min(1000, Math.round(Number(raw.rawGeoCount) || 0)))
+      } : {})
     } : {})
   };
 }

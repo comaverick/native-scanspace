@@ -145,6 +145,7 @@ function buildCompactManifest(room) {
     wallBaseColors: Array.isArray(sm.wallBaseColors) ? sm.wallBaseColors : [],
     rawCaptureBytes: sm.rawCaptureBytes || 0,
     rawKeyframeCount: sm.rawKeyframeCount || 0,
+    rawGeoCount: sm.rawGeoCount || 0,
     keyframes: Array.isArray(sm.keyframes)
       ? sm.keyframes.map(kf => ({
           id: kf.id,
@@ -430,7 +431,12 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       cloudModel: result.manifest.cloudModel || 'DA3NESTED-GIANT-LARGE-1.1',
       rawCaptureUri: room.scanMesh.rawCaptureUri,
       rawCaptureBytes: room.scanMesh.rawCaptureBytes,
-      rawKeyframeCount: room.scanMesh.rawKeyframeCount
+      rawKeyframeCount: room.scanMesh.rawKeyframeCount,
+      ...(room.scanMesh.rawGeoUri ? {
+        rawGeoUri: room.scanMesh.rawGeoUri,
+        rawGeoBytes: room.scanMesh.rawGeoBytes,
+        rawGeoCount: room.scanMesh.rawGeoCount
+      } : {})
     };
 
     onEnhanced?.(enhancedManifest);
@@ -518,6 +524,20 @@ export async function uploadRawScanCapture(room, options = {}) {
     const bundleObjPath = `${scanId}/raw_scan.scraw`;
     await uploadStorageBinary(bundleObjPath, rawBytes);
 
+    // The extra shape photos go beside it; the worker looks for `${scanId}/raw_geo.scraw` and does without
+    let geoBytesLen = 0;
+    if (room.scanMesh.rawGeoUri) {
+      try {
+        const geoBytes = await new File(room.scanMesh.rawGeoUri).bytes();
+        if (geoBytes && geoBytes.byteLength > 0 && geoBytes.byteLength <= MAX_UPLOAD_BYTES) {
+          await uploadStorageBinary(`${scanId}/raw_geo.scraw`, geoBytes);
+          geoBytesLen = geoBytes.byteLength;
+        }
+      } catch {
+        // The scan works without them
+      }
+    }
+
     let meshPath = null;
     let meshBytesLen = 0;
     if (room.scanMesh.meshUri) {
@@ -557,6 +577,7 @@ export async function uploadRawScanCapture(room, options = {}) {
       mesh_path: meshPath,
       mesh_bytes: meshBytesLen,
       metadata: {
+        ...(geoBytesLen > 0 ? { geometryPhotos: { path: `${scanId}/raw_geo.scraw`, bytes: geoBytesLen, count: Number(room.scanMesh.rawGeoCount) || 0 } } : {}),
         floorPolygon: Array.isArray(room.floorPolygon) ? room.floorPolygon : [],
         scanMetadata: room.scanMetadata || {},
         scanMesh: buildCompactManifest(room),

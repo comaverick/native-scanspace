@@ -2,29 +2,42 @@ import Foundation
 import simd
 
 /// Finds furniture in the photos taken so far and keeps, for each piece, which sides it has been photographed
-/// from, so the scanner can ask the person to walk slowly around a piece until every side they can reach is in a
-/// photo. Moved furniture shows the sides no photo saw as holes or smears.
+/// from, at two heights (phone at waist, about 0.8 m, and at chest, about 1.4 m), so the scanner can ask the person to
+/// circle a piece twice until every side they can reach is in a photo from both. Moved furniture shows the sides no
+/// photo saw as holes or smears, and its top and lower front need the two heights.
 ///
 /// Thread-safe: `ingest` runs on the reconstruction queue, `items` / `exportDictionary` on any thread.
 final class FurnitureOrbitTracker {
   struct Item {
     let center: SIMD2<Float>
     let size: SIMD2<Float>
-    /// Bit `b` set: photographed from the 45 degree sector `b` around the piece (0 = toward -Z, clockwise from above).
-    let seenSides: UInt8
+    /// Bit `b` set: photographed from the 45 degree sector `b` around the piece (0 = toward -Z, clockwise from above),
+    /// with the phone low (waist) or high (chest).
+    let seenLow: UInt8
+    let seenHigh: UInt8
     /// Sectors with room to stand in, at least one.
     let reachableSides: UInt8
     let photos: Int
 
+    var seenSides: UInt8 { seenLow | seenHigh }
+    var lowCount: Int { (seenLow & reachableSides).nonzeroBitCount }
+    var highCount: Int { (seenHigh & reachableSides).nonzeroBitCount }
     var seenCount: Int { (seenSides & reachableSides).nonzeroBitCount }
     var neededCount: Int { reachableSides.nonzeroBitCount }
-    var progress: Float { Float(seenCount) / Float(max(1, neededCount)) }
+    var progress: Float { Float(lowCount + highCount) / Float(max(1, 2 * neededCount)) }
     var isDone: Bool { progress >= FurnitureOrbitTracker.doneShare }
+    func band(_ high: Bool) -> UInt8 { high ? seenHigh : seenLow }
+    func isBandDone(_ high: Bool) -> Bool {
+      Float((band(high) & reachableSides).nonzeroBitCount) / Float(max(1, neededCount)) >= FurnitureOrbitTracker.doneShare
+    }
   }
 
   enum Step {
     case left
     case right
+    /// This height is done all round: circle again with the phone lower (waist) or higher (chest)
+    case lower
+    case raise
   }
 
   struct Focus {
@@ -34,6 +47,8 @@ final class FurnitureOrbitTracker {
   }
 
   static let doneShare: Float = 0.75
+  /// Camera height above the floor that splits the low (waist, ~0.8 m) and high (chest, ~1.4 m) rounds
+  static let highCameraM: Float = 1.1
   private static let cellM: Float = 0.10
   private static let sides = 8
   private static let minHeightM: Float = 0.12
@@ -55,6 +70,7 @@ final class FurnitureOrbitTracker {
     var minY: Float = .greatestFiniteMagnitude
     var maxY: Float = -.greatestFiniteMagnitude
     var sides: UInt8 = 0
+    var sidesHigh: UInt8 = 0
     var lastPhoto: Int = -1
   }
 
@@ -78,6 +94,22 @@ final class FurnitureOrbitTracker {
   private var promptsShown = 0
   private var promptSeconds: Double = 0
   private var lastPromptAt: TimeInterval = 0
+  private var floorY: Float?
+
+  /// The floor height once known; until then photos count as taken high.
+  func setFloorY(_ y: Float?) {
+    lock.lock()
+    floorY = y
+    lock.unlock()
+  }
+
+  /// Whether a phone at this height counts as the high (chest) round.
+  func isHigh(cameraY: Float) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let f = floorY else { return true }
+    return cameraY - f >= Self.highCameraM
+  }
 
   func reset() {
     lock.lock()
@@ -90,6 +122,7 @@ final class FurnitureOrbitTracker {
     promptsShown = 0
     promptSeconds = 0
     lastPromptAt = 0
+    floorY = nil
   }
 
   /// Adds one saved photo's depth points (world space; points never measured are zero).
@@ -99,6 +132,7 @@ final class FurnitureOrbitTracker {
     defer { lock.unlock() }
     let photo = photoCount
     photoCount += 1
+    let high = floorY.map { cameraPos.y - $0 >= Self.highCameraM } ?? true
     let stride = max(1, points.count / 4000)
     var i = 0
     while i < points.count {
@@ -118,7 +152,8 @@ final class FurnitureOrbitTracker {
       }
       cell.minY = min(cell.minY, y)
       cell.maxY = max(cell.maxY, y)
-      cell.sides |= UInt8(1 << Self.sector(of: toCam))
+      let bit = UInt8(1 << Self.sector(of: toCam))
+      if high { cell.sidesHigh |= bit } else { cell.sides |= bit }
       cells[key] = cell
     }
   }
@@ -162,6 +197,7 @@ final class FurnitureOrbitTracker {
       col.minY = min(col.minY, cell.minY)
       col.maxY = max(col.maxY, cell.maxY)
       col.sides |= cell.sides
+      col.sidesHigh |= cell.sidesHigh
       columns[ck] = col
     }
     var keep: [ColumnKey: Cell] = [:]
@@ -197,6 +233,7 @@ final class FurnitureOrbitTracker {
       var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
       var hi = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
       var sideCells = [Int](repeating: 0, count: Self.sides)
+      var sideCellsHigh = [Int](repeating: 0, count: Self.sides)
       var photos = 0
       for key in members {
         let c = SIMD2<Float>(Float(key.x) * Self.cellM, Float(key.z) * Self.cellM)
@@ -205,28 +242,32 @@ final class FurnitureOrbitTracker {
         let cell = keep[key]!
         photos = max(photos, cell.hits)
         for s in 0..<Self.sides where cell.sides & UInt8(1 << s) != 0 { sideCells[s] += 1 }
+        for s in 0..<Self.sides where cell.sidesHigh & UInt8(1 << s) != 0 { sideCellsHigh[s] += 1 }
       }
       let center = (lo + hi) * 0.5
       let size = hi - lo
       var seen: UInt8 = 0
+      var seenHigh: UInt8 = 0
       var reachable: UInt8 = 0
       for s in 0..<Self.sides {
         if Float(sideCells[s]) >= Float(members.count) * Self.sideCellShare { seen |= UInt8(1 << s) }
+        if Float(sideCellsHigh[s]) >= Float(members.count) * Self.sideCellShare { seenHigh |= UInt8(1 << s) }
         // Where someone would stand on this side: just past the piece's edge in that direction
         let dir = Self.sectorDir(s)
         let reach = abs(dir.x) * size.x * 0.5 + abs(dir.y) * size.y * 0.5 + 0.6
         let stand = center + dir * reach
         if Self.inside(stand, polygon) && Self.edgeDistance(stand, polygon) > 0.2 { reachable |= UInt8(1 << s) }
       }
-      if reachable == 0 { reachable = seen == 0 ? 1 : seen }
-      items.append(Item(center: center, size: size, seenSides: seen, reachableSides: reachable, photos: photos))
+      if reachable == 0 { reachable = (seen | seenHigh) == 0 ? 1 : (seen | seenHigh) }
+      items.append(Item(center: center, size: size, seenLow: seen, seenHigh: seenHigh, reachableSides: reachable, photos: photos))
     }
     items.sort { $0.size.x * $0.size.y > $1.size.x * $1.size.y }
     return Array(items.prefix(Self.maxItems))
   }
 
-  /// The unfinished piece the camera is looking at, and which way to step to reach a side not photographed yet.
-  func focus(items: [Item], cameraPos: SIMD2<Float>, cameraDir: SIMD2<Float>) -> Focus? {
+  /// The unfinished piece the camera is looking at, and which way to step to reach a side not photographed yet at
+  /// the phone's current height. When this height is done all round, the step asks for the other height.
+  func focus(items: [Item], cameraPos: SIMD2<Float>, cameraDir: SIMD2<Float>, high: Bool = true) -> Focus? {
     let dirLen = simd_length(cameraDir)
     guard dirLen > 1e-3 else { return nil }
     let fwd = cameraDir / dirLen
@@ -244,8 +285,12 @@ final class FurnitureOrbitTracker {
     let item = items[pick.index]
     let fromItem = cameraPos - item.center
     let here = Self.sector(of: fromItem)
+    if item.isBandDone(high) {
+      return Focus(index: pick.index, item: item, step: high ? .lower : .raise)
+    }
+    let seenHere = item.band(high)
     var nearest: Int? = nil
-    for s in 0..<Self.sides where item.reachableSides & UInt8(1 << s) != 0 && item.seenSides & UInt8(1 << s) == 0 {
+    for s in 0..<Self.sides where item.reachableSides & UInt8(1 << s) != 0 && seenHere & UInt8(1 << s) == 0 {
       var d = s - here
       while d > Self.sides / 2 { d -= Self.sides }
       while d < -Self.sides / 2 { d += Self.sides }
@@ -296,6 +341,8 @@ final class FurnitureOrbitTracker {
       "w": Double((item.size.x * 100).rounded() / 100),
       "d": Double((item.size.y * 100).rounded() / 100),
       "sides": item.seenCount,
+      "sidesLow": item.lowCount,
+      "sidesHigh": item.highCount,
       "sidesNeeded": item.neededCount,
       "photos": item.photos,
       "done": item.isDone

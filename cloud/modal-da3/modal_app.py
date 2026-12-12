@@ -30,6 +30,10 @@ SCR1_MAGIC = 0x53435231
 DA3_CONFIGS = [(1008, 8, 4), (1008, 6, 3), (756, 8, 4), (504, 12, 6), (504, 8, 4), (364, 12, 6), (336, 8, 4)]
 # Depth samples per photo, as a multiple of the phone's depth grid in each direction
 DEPTH_GRID_SCALE = 4
+# Extra shape photos (`{scanId}/raw_geo.scraw`, from new phone builds): at most this many, each in one DA3 call of
+# GEO_CHUNK photos in capture order. They shape the surface; textures stay with the keyframes.
+GEO_MAX_PHOTOS = 240
+GEO_CHUNK = 8
 
 
 def photo_sharpness(path) -> float:
@@ -48,8 +52,10 @@ def photo_sharpness(path) -> float:
     return energy(blocks(2)) / max(energy(blocks(8)), 1e-6)
 
 
-def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
-    """Parse an SCR1 raw_scan.scraw container into upright/rotated images + OpenCV w2c/K."""
+def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str, prefix: str = "kf", keep: list | None = None) -> dict:
+    """Parse an SCR1 raw_scan.scraw container into upright/rotated images + OpenCV w2c/K.
+
+    Also reads raw_geo.scraw (shape photos: no depth grid) with prefix "geo"; `keep` picks which of its photos."""
     if len(raw_bytes) < 12:
         raise ValueError(f"SCR1 container truncated ({len(raw_bytes)} bytes)")
     magic, version, header_len = struct.unpack("<III", raw_bytes[:12])
@@ -88,7 +94,9 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
     names: list[str] = []
     sharpness: list[float] = []
 
-    for idx, kf in enumerate(kfs):
+    picked = keep if keep is not None else range(len(kfs))
+    for idx in picked:
+        kf = kfs[idx]
         j_off = int(kf.get("jpegOffset") or 0)
         j_len = int(kf.get("jpegLength") or 0)
         if j_len <= 0:
@@ -99,7 +107,7 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
         if j_end > len(raw_bytes):
             raise ValueError(f"Keyframe {idx} JPEG bounds exceed file size")
 
-        name = f"kf_{idx:03d}.jpg"
+        name = f"{prefix}_{idx:03d}.jpg"
         up_path = img_dir / name
         up_path.write_bytes(raw_bytes[j_start:j_end])
 
@@ -150,7 +158,11 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
 
         names.append(name)
         sharpness.append(photo_sharpness(up_path))
-        grid_dims.append((int(kf["gridCols"]), int(kf["gridRows"])))
+        if "gridCols" in kf:
+            grid_dims.append((int(kf["gridCols"]), int(kf["gridRows"])))
+        else:
+            # The grid the mesh step gives a shape photo: 96 x 128 upright portrait, 128 x 96 landscape
+            grid_dims.append((96, 128) if h_up >= w_up else (128, 96))
 
         if w_up > h_up:
             with Image.open(up_path) as im:
@@ -181,7 +193,55 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
         "grid_dims": grid_dims,
         "names": names,
         "sharpness": sharpness,
+        "indices": list(picked),
     }
+
+
+def parse_geometry_photos(geo_bytes: bytes, work_dir: str) -> dict | None:
+    """The shape photos of raw_geo.scraw, at most GEO_MAX_PHOTOS spread evenly, plus each at grid size as RGB bytes
+    (geo_rgb.u8) for the mesh step's colours. None when the file is not usable."""
+    try:
+        _, _, header_len = struct.unpack("<III", geo_bytes[:12])
+        header = json.loads(geo_bytes[12 : 12 + header_len].decode("utf-8"))
+        n = len(header.get("keyframes") or [])
+        if n == 0:
+            return None
+        keep = list(range(n)) if n <= GEO_MAX_PHOTOS else [i * n // GEO_MAX_PHOTOS for i in range(GEO_MAX_PHOTOS)]
+        geo = parse_scr1_for_da3(geo_bytes, work_dir, prefix="geo", keep=keep)
+    except Exception as exc:  # A bad extra file never fails the scan
+        print(f"[geo] skipped: {exc}", flush=True)
+        return None
+    rgb_path = os.path.join(work_dir, "geo_rgb.u8")
+    offsets = []
+    cursor = 0
+    with open(rgb_path, "wb") as f:
+        for name, (cols, rows) in zip(geo["names"], geo["grid_dims"]):
+            with Image.open(Path(work_dir) / "imgs" / name) as im:
+                data = np.asarray(im.convert("RGB").resize((cols, rows), Image.BILINEAR), dtype=np.uint8).tobytes()
+            f.write(data)
+            offsets.append(cursor)
+            cursor += len(data)
+    geo["rgb_path"] = rgb_path
+    geo["rgb_offsets"] = offsets
+    return geo
+
+
+def combine_photos(parsed: dict, geo: dict | None) -> dict:
+    """Keyframes then shape photos, as one list for DA3, and the DA3 calls: keyframes as before (overlapping runs),
+    shape photos in runs of GEO_CHUNK in capture order."""
+    n_kf = len(parsed["names"])
+    out = dict(parsed)
+    out["n_kf"] = n_kf
+    out["geo_spans"] = []
+    if not geo:
+        return out
+    for key in ("img_paths", "rotated_flags", "grid_dims", "names", "sharpness"):
+        out[key] = list(parsed[key]) + list(geo[key])
+    out["extrinsics"] = np.concatenate([parsed["extrinsics"], geo["extrinsics"]], axis=0)
+    out["intrinsics"] = np.concatenate([parsed["intrinsics"], geo["intrinsics"]], axis=0)
+    n_all = len(out["names"])
+    out["geo_spans"] = [(s, min(n_all, s + GEO_CHUNK)) for s in range(n_kf, n_all, GEO_CHUNK)]
+    return out
 
 
 class ProgressReporter:
@@ -401,7 +461,8 @@ if modal is not None:
         image=image,
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
-        timeout=600,
+        # 900 s: with 240 shape photos DA3 alone takes about 6 minutes
+        timeout=900,
         scaledown_window=30,
         max_containers=1,
     )
@@ -436,20 +497,26 @@ if modal is not None:
             rotated_flags = parsed["rotated_flags"]
             grid_dims = parsed["grid_dims"]
             n_frames = len(img_paths)
+            # Without shape photos: every photo is a keyframe and there are no extra calls
+            n_kf = parsed.get("n_kf", n_frames)
+            geo_spans = parsed.get("geo_spans", [])
 
             for attempt, (res, chunk_sz, step) in enumerate(DA3_CONFIGS):
                 try:
-                    starts = list(range(0, max(1, n_frames - chunk_sz + 1), step))
-                    if starts[-1] + chunk_sz < n_frames:
-                        starts.append(max(0, n_frames - chunk_sz))
+                    starts = list(range(0, max(1, n_kf - chunk_sz + 1), step))
+                    if starts[-1] + chunk_sz < n_kf:
+                        starts.append(max(0, n_kf - chunk_sz))
+                    spans = [(s, min(n_kf, s + chunk_sz)) for s in starts]
+                    # Smaller runs when the GPU ran out of memory on bigger ones
+                    for gs, ge in geo_spans:
+                        spans += [(s, min(ge, s + chunk_sz)) for s in range(gs, ge, chunk_sz)]
 
                     depth_sum = [None] * n_frames
                     w_sum = [None] * n_frames
                     if on_chunk:
-                        on_chunk(0, len(starts), attempt)
+                        on_chunk(0, len(spans), attempt)
 
-                    for chunk_no, s in enumerate(starts, start=1):
-                        e = min(n_frames, s + chunk_sz)
+                    for chunk_no, (s, e) in enumerate(spans, start=1):
                         with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                             pred = self.model.inference(
                                 image=img_paths[s:e],
@@ -488,7 +555,7 @@ if modal is not None:
                         del pred
                         torch.cuda.empty_cache()
                         if on_chunk:
-                            on_chunk(chunk_no, len(starts), attempt)
+                            on_chunk(chunk_no, len(spans), attempt)
 
                     flat_parts = []
                     offsets = []
@@ -542,6 +609,19 @@ if modal is not None:
 
                 progress.report("prepare")
                 parsed = parse_scr1_for_da3(raw_bytes, work_dir)
+                # Shape photos from new phone builds, beside the raw scan. Optional: older scans have none.
+                geo = None
+                geo_path = None
+                if body.get("geometryPhotos", True) is not False:
+                    geo_resp = requests.get(
+                        f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}/raw_geo.scraw", headers=headers, timeout=90
+                    )
+                    if geo_resp.status_code == 200 and len(geo_resp.content) > 12:
+                        geo_path = os.path.join(work_dir, "raw_geo.scraw")
+                        with open(geo_path, "wb") as f:
+                            f.write(geo_resp.content)
+                        geo = parse_geometry_photos(geo_resp.content, work_dir)
+                parsed = combine_photos(parsed, geo)
                 t_da3 = time.time()
                 # Opt-in for tests: depthScale 4 keeps DA3 depth at 4x the phone grid (384x512) instead of 2x
                 grid_scale = 4 if body.get("depthScale") == 4 else DEPTH_GRID_SCALE
@@ -559,6 +639,9 @@ if modal is not None:
                             "count": len(parsed["names"]),
                             "names": parsed["names"],
                             "sharpness": parsed["sharpness"],
+                            "geoCount": len(geo["names"]) if geo else 0,
+                            "geoIndices": geo["indices"] if geo else [],
+                            "geoRgbOffsets": geo["rgb_offsets"] if geo else [],
                             "offsets": offsets,
                             "dims": dims_out,
                             "model": used_model,
@@ -585,10 +668,11 @@ if modal is not None:
                         out_manifest_path,
                         "--scripts-dir",
                         "/opt/scanspace/scripts",
-                    ],
+                    ]
+                    + (["--geo-raw", geo_path, "--geo-rgb", geo["rgb_path"]] if geo else []),
                     capture_output=True,
                     text=True,
-                    timeout=360,
+                    timeout=480,
                     # Opt-in for tests: fineFactor 4 runs the furniture pass at 1.25 cm
                     env={**os.environ, "SCANSPACE_FINE_FACTOR": "4" if body.get("fineFactor") == 4 else "2"},
                 )

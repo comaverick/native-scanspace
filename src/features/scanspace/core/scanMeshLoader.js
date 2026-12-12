@@ -2,7 +2,7 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
-import { trimScanShards } from './scanObjects';
+import { trimCeilingFringe, trimScanShards } from './scanObjects';
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
 
@@ -69,6 +69,17 @@ export async function loadScanMeshAssets(manifest) {
     // The cloud mesh's torn fringe along holes and its loose bits; before pieces are found, which number triangles
     if (manifest.cloudEnhanced) trimScanShards(parsed.chunks);
 
+    // Filled walls, floor and ceiling from the cloud stand behind the scan; its saw-tooth under the ceiling can go
+    const planes = Array.isArray(manifest.filledSurfaces?.planes) ? manifest.filledSurfaces.planes : [];
+    const filledSurfaces = [];
+    for (const p of planes) {
+      if (!p?.textureUri) continue;
+      const texture = await loadKeyframeTexture(p.textureUri, Math.round(p.w * 200), Math.round(p.h * 200));
+      if (texture) filledSurfaces.push({ ...p, texture });
+    }
+    const wallPlane = filledSurfaces.find(p => p.kind === 'wall');
+    if (wallPlane) trimCeilingFringe(parsed.chunks, wallPlane.h);
+
     const loadedChunks = [];
     for (const chunk of parsed.chunks) {
       const texture = await loadKeyframeTexture(chunk.textureUri, chunk.width, chunk.height);
@@ -86,10 +97,12 @@ export async function loadScanMeshAssets(manifest) {
       totalIndices: parsed.totalIndices,
       centroid: parsed.centroid,
       chunks: loadedChunks,
+      filledSurfaces,
       dispose() {
         for (const c of loadedChunks) {
           c.texture?.dispose();
         }
+        for (const p of filledSurfaces) p.texture?.dispose();
       }
     };
   } catch {

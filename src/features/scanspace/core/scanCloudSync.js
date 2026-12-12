@@ -279,6 +279,24 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       throw new Error('No keyframe textures resolved for DA3 mesh.');
     }
 
+    // Filled walls, floor and ceiling for behind the scan; without them the app keeps its plain backing
+    let filledSurfaces;
+    const filled = result.manifest.filledSurfaces;
+    if (filled?.folder && Array.isArray(filled.planes) && filled.planes.length) {
+      try {
+        const planes = [];
+        for (const p of filled.planes) {
+          const bytes = await downloadStorageBinary(`${filled.folder}/${p.file}`);
+          const textureUri = `${scanDir}/da3_fill_${p.name}.jpg`;
+          await new File(textureUri).write(bytes);
+          planes.push({ ...p, textureUri });
+        }
+        filledSurfaces = { planes };
+      } catch {
+        filledSurfaces = undefined;
+      }
+    }
+
     const enhancedManifest = {
       version: result.manifest.version || 2,
       meshUri: da3MeshUri,
@@ -287,6 +305,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       wallBaseColors: result.manifest.wallBaseColors || room.scanMesh.wallBaseColors || [],
       keyframes: mappedKeyframes,
       cloudEnhanced: true,
+      ...(filledSurfaces ? { filledSurfaces } : {}),
       cloudModel: result.manifest.cloudModel || 'DA3NESTED-GIANT-LARGE-1.1',
       rawCaptureUri: room.scanMesh.rawCaptureUri,
       rawCaptureBytes: room.scanMesh.rawCaptureBytes,

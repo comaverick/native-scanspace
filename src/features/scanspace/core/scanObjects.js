@@ -46,6 +46,8 @@ const STACK_GAP_CELLS = 2;
 /** Once a piece moves, everything within this of its box goes too, and the wall behind it where it stood within
  * SHADOW_WALL_GAP of a wall. */
 const MOVED_MARGIN = 0.06;
+/** Bits lying on top of a piece often sit a little above its box: cleared this far up. */
+const MOVED_TOP_MARGIN = 0.15;
 const SHADOW_WALL_GAP = 0.35;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
@@ -614,7 +616,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z)) continue;
       const n = objects.findIndex((o, k) => {
-        if (y > o.dimensions.height + MOVED_MARGIN) return false;
+        if (y > o.dimensions.height + MOVED_TOP_MARGIN) return false;
         if (insideFootprint(o, x, z, MOVED_MARGIN)) return true;
         return shadows[k].some(({ w, u0, u1 }) => {
           const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;

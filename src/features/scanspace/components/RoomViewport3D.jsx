@@ -7,7 +7,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { isMovedFromScan, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
+import { isMovedFromScan, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -17,6 +17,8 @@ attribute float aPaintMask;
 attribute float aWallIndex;
 attribute float aWallLuma;
 attribute vec3 aVertGain;
+attribute float aFade;
+varying float vFade;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
@@ -32,6 +34,7 @@ void main() {
   vWorldY = position.y;
   vNormalY = normal.y;
   vVertGain = aVertGain;
+  vFade = aFade;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
 }
 `;
@@ -43,6 +46,8 @@ uniform sampler2D uWallPalette;
 uniform float uShowPaint;
 uniform float uReplaceFloor;
 uniform float uMaxY;
+uniform float uFeather;
+varying float vFade;
 varying vec2 vUv;
 varying float vPaintMask;
 varying float vWallIndex;
@@ -76,7 +81,8 @@ void main() {
       outCol = mix(tex, shadedPaint, blend);
     }
   }
-  gl_FragColor = vec4(outCol, 1.0);
+  // With filled room surfaces behind, the scanned walls/floor/ceiling fade out where they stop
+  gl_FragColor = vec4(outCol, uFeather > 0.5 ? smoothstep(0.0, 1.0, vFade) : 1.0);
 }
 `;
 
@@ -564,6 +570,19 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   const group = new THREE.Group();
   const materials = [];
   const geometries = [];
+  const feather = !!assets.filledSurfaces?.length;
+  const shownIndices = assets.chunks.map((chunk, ci) => {
+    const cut = hidden?.[ci];
+    if (!cut) return chunk.indices;
+    const kept = [];
+    cut.forEach((isHidden, t) => {
+      if (!isHidden) kept.push(t);
+    });
+    return pickTriangles(chunk.indices, kept);
+  });
+  const fades = feather
+    ? scanEdgeFade(assets.chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shownIndices[ci], wallIndices: chunk.wallIndices })))
+    : null;
   for (const [ci, chunk] of assets.chunks.entries()) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
@@ -572,17 +591,11 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
     geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
+    geo.setAttribute('aFade', new THREE.BufferAttribute(fades ? fades[ci] : new Float32Array(chunk.positions.length / 3).fill(1), 1));
     geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
     geo.computeVertexNormals();
     geo.userData.allIndices = chunk.indices;
-    const cut = hidden?.[ci];
-    if (cut) {
-      const kept = [];
-      cut.forEach((isHidden, t) => {
-        if (!isHidden) kept.push(t);
-      });
-      geo.setIndex(new THREE.BufferAttribute(pickTriangles(chunk.indices, kept), 1));
-    }
+    if (hidden?.[ci]) geo.setIndex(new THREE.BufferAttribute(shownIndices[ci], 1));
     geometries.push(geo);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
@@ -600,10 +613,14 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
         },
         uMaxY: {
           value: maxY
+        },
+        uFeather: {
+          value: feather ? 1.0 : 0.0
         }
       },
       vertexShader: SCAN_VERTEX_SHADER,
       fragmentShader: SCAN_FRAGMENT_SHADER,
+      transparent: feather,
       side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
     });
     materials.push(mat);
@@ -620,6 +637,60 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     materials,
     geometries
   };
+}
+
+/** Filled room surfaces (from the cloud) as flat textured walls, floor and ceiling just behind the scan. */
+function addFilledSurfaces(group, planes, room, mode, floorCustomized) {
+  const wallIds = room.walls.map(w => w.id);
+  planes.forEach(p => {
+    if (!p.texture) return;
+    // Shown as the photo's own values, like the scan itself, so the two match at the seam
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: p.texture } },
+      vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'precision highp float; uniform sampler2D uMap; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0); }',
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+    const geo = new THREE.BufferGeometry();
+    let selectId;
+    if (p.kind === 'wall') {
+      const [ax, az] = p.a;
+      const [bx, bz] = p.b;
+      const len = Math.hypot(bx - ax, bz - az) || 1;
+      const dx = (bx - ax) / len;
+      const dz = (bz - az) / len;
+      // Just behind where the scanned wall really is, so the scan stays in front
+      const back = p.offset - 0.03;
+      const ox = -dz * p.inward * back;
+      const oz = dx * p.inward * back;
+      const h = room.ceilingHeight;
+      geo.setAttribute('position', new THREE.Float32BufferAttribute([
+        ax + ox, 0, az + oz, bx + ox, 0, bz + oz, bx + ox, h, bz + oz, ax + ox, h, az + oz], 3));
+      // Textures load with flipY off: v runs down the photo
+      const top = 1 - Math.min(1, h / p.h);
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, top, 0, top], 2));
+      geo.setIndex([0, 1, 2, 0, 2, 3]);
+      selectId = wallIds[Number(p.name.slice(4))];
+    } else {
+      if (p.kind === 'floor' && floorCustomized) return;
+      if (p.kind === 'ceiling' && mode !== 'first') return;
+      const [mnx, mnz] = p.min;
+      const [mxx, mxz] = p.max;
+      const y = p.kind === 'floor' ? 0 : room.ceilingHeight;
+      const pts = p.polygon;
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap(([x, z]) => [x, y, z]), 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(pts.flatMap(([x, z]) => [(x - mnx) / (mxx - mnx), 1 - (mxz - z) / (mxz - mnz)]), 2));
+      const idx = [];
+      for (let i = 1; i < pts.length - 1; i++) idx.push(0, i, i + 1);
+      geo.setIndex(idx);
+      if (p.kind === 'floor') selectId = 'floor';
+    }
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.renderOrder = -10;
+    mesh.userData = { isBackingShell: true, ...(selectId ? { selectId } : {}) };
+    group.add(mesh);
+  });
 }
 
 function buildWarmBackingWallResolver(walls) {
@@ -1391,8 +1462,12 @@ export function RoomViewport3D({
       backingPoly.forEach((p, idx) => idx === 0 ? backingShape.moveTo(p.x, -p.z) : backingShape.lineTo(p.x, -p.z));
       backingShape.closePath();
       const backingFloorGeo = backingPoly === room.floorPolygon ? floorGeo : new THREE.ShapeGeometry(backingShape);
+      // The cloud's filled walls, floor and ceiling stand in for the plain backing, so holes and the spots moved
+      // pieces leave show the room
+      const filled = scanMeshAssetsRef.current?.filledSurfaces;
+      if (filled?.length) addFilledSurfaces(roomGroup, filled, room, mode, floorCustomized);
 
-      if (!floorCustomized) {
+      if (!floorCustomized && !filled?.length) {
         const backFloorColor = new THREE.Color(room.floorMaterial.color || '#cbc0ae');
         const floorLum = 0.2126 * backFloorColor.r + 0.7152 * backFloorColor.g + 0.0722 * backFloorColor.b;
         if (floorLum < 0.58) {
@@ -1421,7 +1496,7 @@ export function RoomViewport3D({
       const polySign = signedArea(backingPoly) >= 0 ? 1 : -1;
       const useInsetWalls = backingPoly.length === room.walls.length;
       const backWallCutH = mode === 'first' ? null : Math.max(1.5, room.ceilingHeight - 0.18);
-      room.walls.forEach((wall, idx) => {
+      if (!filled?.length) room.walls.forEach((wall, idx) => {
         const wStart = useInsetWalls ? backingPoly[idx] : wall.start;
         const wEnd = useInsetWalls ? backingPoly[(idx + 1) % backingPoly.length] : wall.end;
         const wHeight = backWallCutH !== null ? Math.min(wall.height, backWallCutH) : wall.height;
@@ -1453,7 +1528,7 @@ export function RoomViewport3D({
         roomGroup.add(backWall);
       });
 
-      if (mode === 'first') {
+      if (mode === 'first' && !filled?.some(p => p.kind === 'ceiling')) {
         const backCeilGeo = backingFloorGeo.clone();
         if (backCeilGeo.index) {
           const idx = backCeilGeo.index;

@@ -235,13 +235,19 @@ if modal is not None:
             str(REPO_ROOT / "cloud" / "modal-da3" / "reconstruct_da3_cli.mjs"),
             "/opt/scanspace/reconstruct_da3_cli.mjs",
         )
+        # Filled room surfaces: the app's own piece finder, then the fill
+        .run_commands("mkdir -p /opt/scanspace/core && echo '{\"type\":\"module\"}' > /opt/scanspace/core/package.json")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
     )
 
     @app.cls(
         image=image,
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
-        timeout=300,
+        timeout=600,  # mesh ~2 min + filled surfaces ~2-3 min
         scaledown_window=30,
         max_containers=1,
     )
@@ -341,6 +347,47 @@ if modal is not None:
                     torch.cuda.empty_cache()
 
             raise RuntimeError("Depth Anything 3 ran out of GPU VRAM on all chunk sizes")
+
+        def _filled_surfaces(self, scan_id, raw_bytes, work_dir, mesh_path, manifest_path, manifest, supabase_url, headers):
+            import requests
+
+            if "/opt/scanspace" not in sys.path:
+                sys.path.insert(0, "/opt/scanspace")
+            import holefill
+
+            _, _, header_len = struct.unpack("<III", raw_bytes[:12])
+            header = json.loads(raw_bytes[12:12 + header_len].decode("utf-8"))
+            min_x, min_z = float(header.get("minX") or 0.0), float(header.get("minZ") or 0.0)
+            polygon = [[float(p[0]) - min_x, float(p[1]) - min_z] for p in header.get("polygon") or []]
+            ceiling = float(header.get("ceilingHeight") or 2.5)
+            if len(polygon) < 3:
+                raise ValueError("no room outline in the capture")
+            pieces_path = os.path.join(work_dir, "pieces.json")
+            proc = subprocess.run(
+                ["node", "/opt/scanspace/scan_pieces_cli.mjs", "--mesh", mesh_path, "--manifest", manifest_path,
+                 "--polygon", json.dumps(polygon), "--ceiling", str(ceiling), "--core-dir", "/opt/scanspace/core",
+                 "--out", pieces_path],
+                capture_output=True, text=True, timeout=120,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"pieces: {proc.stderr[-300:]}")
+            with open(mesh_path, "rb") as f:
+                mesh_bytes = f.read()
+            with open(pieces_path, "r", encoding="utf-8") as f:
+                pieces = json.load(f)
+            img_dir = Path(work_dir) / "imgs"
+            files, planes = holefill.build(mesh_bytes, manifest, lambda k: str(img_dir / f"kf_{k:03d}.jpg"), pieces, polygon, ceiling)
+            folder = f"{scan_id}/holefill"
+            for name, data in list(files.items()) + [("planes.json", json.dumps(planes).encode("utf-8"))]:
+                up = requests.post(
+                    f"{supabase_url}/storage/v1/object/scan-captures/{folder}/{name}",
+                    headers={**headers, "Content-Type": "application/json" if name.endswith(".json") else "image/jpeg", "x-upsert": "true"},
+                    data=data,
+                    timeout=60,
+                )
+                if not up.ok:
+                    raise RuntimeError(f"upload {name} ({up.status_code})")
+            return {"folder": folder, "planes": planes}
 
         @modal.fastapi_endpoint(method="POST")
         def enhance_scan(self, body: dict):
@@ -463,6 +510,20 @@ if modal is not None:
                             data=f.read(),
                             timeout=30,
                         )
+
+                # Filled walls, floor and ceiling for behind the scan. Never fails the scan: on error the app keeps its
+                # plain backing. Opt out with body.filledSurfaces = false.
+                filled_ms = 0
+                if body.get("filledSurfaces", True) is not False:
+                    t_fill = time.time()
+                    try:
+                        manifest["filledSurfaces"] = self._filled_surfaces(
+                            scan_id, raw_bytes, work_dir, out_mesh_path, out_manifest_path, manifest, supabase_url, headers
+                        )
+                    except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
+                        manifest["filledSurfacesError"] = str(exc)[-400:]
+                    filled_ms = int((time.time() - t_fill) * 1000)
+                    manifest.setdefault("stats", {})["filledMs"] = filled_ms
 
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",

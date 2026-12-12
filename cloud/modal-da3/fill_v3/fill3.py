@@ -124,9 +124,30 @@ for pl in planes:
     glare=dilate(img.min(-1)>235,30) if n!='floor' else np.zeros(knownE.shape,bool)
     src=erode(knownE,8)&~busy&~glare
     # too little plain surface to copy from: colour only, no copied texture (never repeat a window around)
-    q=shiftfill(hp,src,~knownE) if src.sum()>=0.05*max(1,(~knownE&ins).sum()) and src.sum()>=3000 else np.zeros_like(hp)
+    enough=lambda m:m.sum()>=0.05*max(1,(~knownE&ins).sum()) and m.sum()>=3000
+    if enough(src):
+        q=shiftfill(hp,src,~knownE)
+    elif n.startswith('wall'):
+        # too little plain wall here: copy texture from the walls on either side instead
+        i=int(n[4:]);nw=sum(1 for p in planes if p['name'].startswith('wall'));parts=[];masks=[]
+        for j in (i-1,i+1):
+            m_=f'wall{j%nw}';S2=np.asarray(Image.open(f'{HF}/{m_}.png').convert('RGB')).astype(float);k2=~(np.asarray(Image.open(f'{HF}/{m_}_hole.png'))>0)
+            hp2=np.clip(S2/(blur(S2,32)+8.0),0.6,1.5)-1.0;en2=blur(np.abs(hp2).mean(-1,keepdims=True),8)[...,0]
+            ok2=erode(k2,8)&~dilate(S2.min(-1)>235,30)
+            if ok2.any():ok2&=~dilate(en2>np.percentile(en2[ok2],80),12)
+            parts.append(hp2);masks.append(ok2)
+        ext=np.concatenate([parts[0],hp,parts[1]],1);em=np.concatenate([masks[0],np.zeros_like(knownE),masks[1]],1)
+        todo_e=np.concatenate([np.zeros_like(masks[0]),~knownE,np.zeros_like(masks[1])],1)
+        W0=parts[0].shape[1]
+        q=shiftfill(ext,em,todo_e)[:,W0:W0+hp.shape[1]] if em.sum()>=3000 else np.zeros_like(hp)
+    else:
+        q=np.zeros_like(hp)
     q=q*0+np.asarray(q)
     # copied texture fades the further it gets from real surface, so repeats far out stay faint
+    if n=='floor':
+        # blown-out sunlight is not floor colour: keep the fill no brighter than most of the real floor
+        lum_low=low.mean(-1,keepdims=True);cap=np.percentile(img[knownE].mean(-1),70)
+        low=low*np.minimum(1.0,cap/np.maximum(lum_low,1))
     near=np.clip(blur(knownE[...,None].astype(float),40)[...,0]*3.0,0,1)[...,None]
     fill=low*(1.0+q*(0.3+0.5*near))
     out=np.where(knownE[...,None],img,fill)

@@ -1326,7 +1326,9 @@ function triangleAreaAt(indices, vertices, t) {
 }
 
 // Finer detail for furniture, used by the cloud worker only. Needs `input.kf.fineDepth`.
-const FINE_VOXEL_SIZE = VOXEL_SIZE / 2;
+/** How many fine cells fit along one `VOXEL_SIZE` cell in the fine pass: 2 gives 2.5 cm, 4 gives 1.25 cm. */
+const FINE_FACTOR = Number(process.env.SCANSPACE_FINE_FACTOR) === 4 ? 4 : 2;
+const FINE_VOXEL_SIZE = VOXEL_SIZE / FINE_FACTOR;
 const FINE_TRUNC_POS = 0.08;
 const FINE_TRUNC_NEG = 0.10;
 // Within the first distance of a wall, the floor or the ceiling nothing changes; from the second on it is all fine.
@@ -1422,8 +1424,15 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
   for (const [block, bx, by, bz] of blockEntries) {
     for (let i = 0; i < BLOCK_VOXELS; i++) {
       if (block.weight[i] < 0.18 || Math.abs(block.tsdf[i]) > 0.7) continue;
-      const lx = i & 7, ly = (i >> 3) & 7, lz = i >> 6;
-      addBlock(bx * 2 + (lx >> 2), by * 2 + (ly >> 2), bz * 2 + (lz >> 2));
+      const gx = bx * BLOCK_DIM + (i & 7), gy = by * BLOCK_DIM + ((i >> 3) & 7), gz = bz * BLOCK_DIM + (i >> 6);
+      // The fine blocks this coarse cell reaches into
+      for (let fbx = Math.floor((gx * FINE_FACTOR) / BLOCK_DIM); fbx <= Math.floor((gx * FINE_FACTOR + FINE_FACTOR - 1) / BLOCK_DIM); fbx++) {
+        for (let fby = Math.floor((gy * FINE_FACTOR) / BLOCK_DIM); fby <= Math.floor((gy * FINE_FACTOR + FINE_FACTOR - 1) / BLOCK_DIM); fby++) {
+          for (let fbz = Math.floor((gz * FINE_FACTOR) / BLOCK_DIM); fbz <= Math.floor((gz * FINE_FACTOR + FINE_FACTOR - 1) / BLOCK_DIM); fbz++) {
+            addBlock(fbx, fby, fbz);
+          }
+        }
+      }
     }
   }
 
@@ -1471,19 +1480,20 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
       if (share[i] > 0) anyFine = true;
 
       // Coarse value between the eight nearest coarse voxels; the nearest one decides if the spot counts as seen
-      const nearest = sampleCoarse(gx >> 1, gy >> 1, gz >> 1);
+      const nearest = sampleCoarse(Math.floor(gx / FINE_FACTOR), Math.floor(gy / FINE_FACTOR), Math.floor(gz / FINE_FACTOR));
       if (!nearest || nearest.weight < 0.18) continue;
-      const ox = gx & 1 ? 1 : -1, oy = gy & 1 ? 1 : -1, oz = gz & 1 ? 1 : -1;
+      const cx0 = (gx + 0.5) / FINE_FACTOR - 0.5, cy0 = (gy + 0.5) / FINE_FACTOR - 0.5, cz0 = (gz + 0.5) / FINE_FACTOR - 0.5;
+      const ix = Math.floor(cx0), iy = Math.floor(cy0), iz = Math.floor(cz0);
+      const tx = cx0 - ix, ty = cy0 - iy, tz = cz0 - iz;
       let t = 0, w = 0;
       for (let s = 0; s < 8; s++) {
-        const near = s === 0
-          ? nearest
-          : sampleCoarse((gx >> 1) + (s & 1 ? ox : 0), (gy >> 1) + (s & 2 ? oy : 0), (gz >> 1) + (s & 4 ? oz : 0));
+        const near = sampleCoarse(ix + (s & 1), iy + ((s >> 1) & 1), iz + ((s >> 2) & 1));
         if (!near || near.weight < 0.18) continue;
-        const part = (s & 1 ? 0.25 : 0.75) * (s & 2 ? 0.25 : 0.75) * (s & 4 ? 0.25 : 0.75);
+        const part = (s & 1 ? tx : 1 - tx) * (s & 2 ? ty : 1 - ty) * (s & 4 ? tz : 1 - tz);
         t += near.tsdf * part;
         w += part;
       }
+      if (w <= 0) continue;
       block.tsdf[i] = t / w;
       block.weight[i] = nearest.weight;
       block.colorR[i] = nearest.rgb[0];

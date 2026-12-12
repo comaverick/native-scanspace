@@ -1149,9 +1149,12 @@ function renderHtml(scanId) {
             }
             return best < 0 ? -1 : A.labels[best];
           };
+          // ids carry the piece's centre in cm, which can drift a little between builds: fall back to its number
+          const byNum = new Map([...piecesState.found.triangles.keys()].map(id => [id.split('-').slice(0, 2).join('-'), id]));
+          A.pieces = A.pieces.map(id => piecesState.found.triangles.has(id) ? id : (byNum.get(id.split('-').slice(0, 2).join('-')) || id));
           const lists = A.pieces.map(id => piecesState.found.triangles.get(id));
           if (lists.every(Boolean)) {
-            const out = [new Map(), new Map()];
+            const out = A.pieces.map(() => new Map());
             lists.forEach((parts, own) => {
               for (const part of parts) {
                 const ch = piecesState.chunks[part.chunk];

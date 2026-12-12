@@ -17,6 +17,14 @@ const MIN_HEIGHT = 0.2;
 const MIN_BOX_VOLUME = 0.05;
 const MIN_TRIANGLES = 60;
 const MIN_SURFACE_M2 = 0.15;
+/** A piece taller than this with less surface than FIXTURE_MAX_FILL m² per m³ of its box is mostly fixtures: a pipe, a window frame. */
+const FIXTURE_HEIGHT = 1.8;
+const FIXTURE_MAX_FILL = 0.8;
+/** Columns of cells this close to a wall that rise at least FIXTURE_COLUMN_M are fixtures (pipes, frame sides). */
+const FIXTURE_WALL_M = 0.45;
+const FIXTURE_COLUMN_M = 1.5;
+/** What is left of a fixture piece counts only if it stands on the floor. */
+const FIXTURE_REST_MAX_BOTTOM = 0.4;
 /** Bits that stick out further than this through a wall are dropped. */
 const OUTSIDE_MARGIN = 0.12;
 export const MAX_SCANNED_OBJECTS = 40;
@@ -227,8 +235,74 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     for (const id of keys) if (id >= 0) groups[cells[id].label].tris++;
   });
 
+  const fixtureCells = new Set();
+  // A sparse, tall piece is a pipe or window frame joined to whatever stands near it: drop the cells that rise along a
+  // wall and look again at what is left.
+  const splitFixture = g => {
+    const columns = new Map();
+    for (const cell of g.cells) {
+      const [cx, cy, cz] = cell.key.split(',').map(Number);
+      const key = `${cx},${cz}`;
+      let col = columns.get(key);
+      if (!col) {
+        col = { minY: cy, maxY: cy, cells: [], x: (cx + 0.5) * VOXEL, z: (cz + 0.5) * VOXEL };
+        columns.set(key, col);
+      }
+      col.minY = Math.min(col.minY, cy);
+      col.maxY = Math.max(col.maxY, cy);
+      col.cells.push(cell);
+    }
+    const rest = [];
+    for (const col of columns.values()) {
+      const fixture = (col.maxY - col.minY + 1) * VOXEL >= FIXTURE_COLUMN_M && edgeDistance(col.x, col.z, poly) < FIXTURE_WALL_M;
+      for (const cell of col.cells) {
+        if (fixture) {
+          fixtureCells.add(cell.id);
+          cell.label = -2;
+        } else {
+          cell.label = -1;
+          rest.push(cell);
+        }
+      }
+    }
+    const restKeys = new Map(rest.map(c => [c.key, c]));
+    const parts = [];
+    for (const start of rest) {
+      if (start.label >= 0) continue;
+      const label = groups.length;
+      const part = { cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: true };
+      groups.push(part);
+      start.label = label;
+      const stack = [start];
+      while (stack.length) {
+        const cur = stack.pop();
+        part.cells.push(cur);
+        part.area += cur.area;
+        part.minY = Math.min(part.minY, cur.y);
+        part.maxY = Math.max(part.maxY, cur.y);
+        const [cx, cy, cz] = cur.key.split(',').map(Number);
+        for (const [dx, dy, dz] of FACE_NEIGHBOURS) {
+          const n = restKeys.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (n && n.label < 0) {
+            n.label = label;
+            stack.push(n);
+          }
+        }
+      }
+      parts.push(label);
+    }
+    triVoxel.forEach(keys => {
+      for (const id of keys) {
+        if (id >= 0 && cells[id].label >= 0 && groups[cells[id].label].fromFixture && parts.includes(cells[id].label)) {
+          groups[cells[id].label].tris++;
+        }
+      }
+    });
+    return parts;
+  };
+
   const kept = [];
-  groups.forEach((g, label) => {
+  const consider = (g, label) => {
     if (g.tris < MIN_TRIANGLES || g.area < MIN_SURFACE_M2) return;
     const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
     const width = fp.width + VOXEL;
@@ -239,8 +313,15 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     if (!insidePolygon(fp.x, fp.z, poly)) return;
     // A thin, tall, wide piece is a window or door frame
     if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return;
+    if (g.fromFixture && g.minY > FIXTURE_REST_MAX_BOTTOM) return;
+    if (!g.fromFixture && height > FIXTURE_HEIGHT && g.area < FIXTURE_MAX_FILL * width * depth * height) {
+      for (const part of splitFixture(g)) consider(groups[part], part);
+      return;
+    }
     kept.push({ label, fp, width, depth, height, tris: g.tris });
-  });
+  };
+  const firstGroups = groups.length;
+  for (let label = 0; label < firstGroups; label++) consider(groups[label], label);
   kept.sort((p, q) => q.tris - p.tris);
   kept.length = Math.min(kept.length, MAX_SCANNED_OBJECTS);
   // Ids from the position, so the same mesh always gives the same ids
@@ -315,6 +396,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     const keys = triVoxel[ci];
     for (let t = 0; t < keys.length; t++) {
       if (keys[t] >= 0) {
+        if (fixtureCells.has(keys[t])) continue;
         const n = labelToPiece.get(cells[keys[t]].label);
         if (n !== undefined) {
           add(pieceTris, objects[n].id, ci, t);

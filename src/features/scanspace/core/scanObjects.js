@@ -873,6 +873,55 @@ export function wallFacingSides(item, polygon, maxGap = 0.25) {
 }
 
 /** True once a piece no longer stands where it was scanned. */
+const BACK_TO_WALL_REACH = 1.0;
+const BACK_TO_WALL_GAP = 0.01;
+
+/**
+ * A scanned piece was only seen from the room side: the sides it had against a wall were never scanned. Wherever it
+ * is moved, it turns so its main unseen side faces the nearest wall again, and if it is within reach of that wall it
+ * goes flush against it. Pieces that stood free (no side against a wall) are returned unchanged.
+ * @returns {{ position: {x:number,y:number,z:number}, rotation: number }}
+ */
+export function keepBackToWall(item, polygon) {
+  const unchanged = { position: item.position, rotation: item.rotation };
+  if (!item.scanOrigin || !Array.isArray(polygon) || polygon.length < 3) return unchanged;
+  const sides = wallFacingSides(item, polygon);
+  if (!sides.length) return unchanged;
+  // the longest unseen side is the back
+  const back = sides.reduce((best, side) => {
+    const len = side.axis === 'x' ? item.dimensions.depth : item.dimensions.width;
+    return len > best.len ? { side, len } : best;
+  }, { side: sides[0], len: -1 }).side;
+  const { x, z } = item.position;
+  let best = null;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i];
+    const b = polygon[(i + 1) % polygon.length];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const L2 = dx * dx + dz * dz || 1;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / L2));
+    const fx = a.x + t * dx;
+    const fz = a.z + t * dz;
+    const d = Math.hypot(x - fx, z - fz);
+    if (!best || d < best.d) best = { d, fx, fz, dx, dz, L: Math.sqrt(L2) };
+  }
+  // outward normal of that wall: the side of it away from the room
+  let nx = best.dz / best.L;
+  let nz = -best.dx / best.L;
+  const mid = { x: best.fx - nx * 0.05, z: best.fz - nz * 0.05 };
+  if (!insidePolygon(mid.x, mid.z, polygon)) { nx = -nx; nz = -nz; }
+  const sg = back.sign;
+  // local +x points along (cos r, -sin r) in the world, local +z along (sin r, cos r)
+  const rotation = back.axis === 'x' ? Math.atan2(-sg * nz, sg * nx) : Math.atan2(sg * nx, sg * nz);
+  const half = back.axis === 'x' ? item.dimensions.width / 2 : item.dimensions.depth / 2;
+  if (best.d > BACK_TO_WALL_REACH + half) return { position: item.position, rotation };
+  return {
+    position: { ...item.position, x: best.fx - nx * (half + BACK_TO_WALL_GAP), z: best.fz - nz * (half + BACK_TO_WALL_GAP) },
+    rotation
+  };
+}
+
 export function isMovedFromScan(item) {
   const o = item.scanOrigin;
   if (!o) return false;

@@ -12,10 +12,19 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
+import { isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
 import { computeReservedStockMap, useReservationsStore } from '@/store/reservationsStore';
+
+/** A scanned piece's unseen back stays towards a wall wherever it is moved (it has no real back to show yet). */
+function settleScannedPiece(room, target) {
+  if (target.kind !== 'scanned' || !target.scanOrigin || !isMovedFromScan(target)) return;
+  const next = keepBackToWall(target, room.floorPolygon);
+  target.position = next.position;
+  target.rotation = next.rotation;
+}
 
 export default function RoomEditorScreen() {
   const insets = useSafeAreaInsets();
@@ -168,7 +177,10 @@ export default function RoomEditorScreen() {
   function handleMoveObject(id, position) {
     safeEdit(r => {
       const target = r.placedProducts.find(o => o.id === id);
-      if (target) target.position = position;
+      if (target) {
+        target.position = position;
+        settleScannedPiece(r, target);
+      }
     });
   }
   function handleCalculate(addToCart = false) {
@@ -682,7 +694,10 @@ export default function RoomEditorScreen() {
                     <View style={styles.stepperBtns}>
                       <Pressable onPress={() => safeEdit(r => {
                   const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) target.rotation -= Math.PI / 12;
+                  if (target) {
+                    target.rotation -= Math.PI / 12;
+                    settleScannedPiece(r, target);
+                  }
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>
@@ -690,7 +705,10 @@ export default function RoomEditorScreen() {
                       </Pressable>
                       <Pressable onPress={() => safeEdit(r => {
                   const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) target.rotation += Math.PI / 12;
+                  if (target) {
+                    target.rotation += Math.PI / 12;
+                    settleScannedPiece(r, target);
+                  }
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>

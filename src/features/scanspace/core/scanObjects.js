@@ -71,6 +71,14 @@ const STEP_CELLS = 2;
 const STEP_MIN_SIDE = 0.34;
 const STEP_MIN_SHARE = 0.15;
 const STEP_FLOOR_Y = 0.3;
+// Photo outlines (optional): a piece holding two outlined objects, each with this share of its cells and this width,
+// is cut along them
+const PHOTO_MIN_SHARE = 0.2;
+// Share of a part's cells that may touch another part
+const PHOTO_MAX_SEAM = 0.5;
+const PHOTO_MIN_SIDE = 0.3;
+const PHOTO_MIN_CELLS = 20;
+const PHOTO_REACH = 0.04;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 function insidePolygon(x, z, poly) {
@@ -204,8 +212,35 @@ function fitFootprint(points) {
  *   `objects` are ready for room.placedProducts; `triangles` maps each object's scanSourceId to its triangles and
  *   `under` to the flat floor it stood on.
  */
-export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
+function photoLookup(photoLabels) {
+  if (!photoLabels?.points?.length) return null;
+  const cell = PHOTO_REACH;
+  const grid = new Map();
+  photoLabels.points.forEach((p, i) => {
+    if (photoLabels.labels[i] < 0) return;
+    const k = `${Math.floor(p[0] / cell)},${Math.floor(p[1] / cell)},${Math.floor(p[2] / cell)}`;
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(i);
+  });
+  return (x, y, z) => {
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell), cz = Math.floor(z / cell);
+    let best = -1, bd = cell * cell;
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+      for (const i of grid.get(`${cx + a},${cy + b},${cz + c}`) || []) {
+        const p = photoLabels.points[i];
+        const d = (p[0] - x) ** 2 + (p[1] - y) ** 2 + (p[2] - z) ** 2;
+        if (d < bd) { bd = d; best = photoLabels.labels[i]; }
+      }
+    }
+    return best;
+  };
+}
+
+/** `photoLabels` ({ points: [[x, y, z]], labels: [n] }, optional) names the outlined object of mesh points as photos
+ * see them; pieces that hold two big ones are cut between them. */
+export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLabels = null) {
   const poly = floorPolygon;
+  const photoAt = photoLookup(photoLabels);
   const ceilingY = ceilingHeight - CEILING_BAND;
   const walls = fitWalls(chunks, poly);
   const voxels = new Map();
@@ -241,6 +276,13 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       }
       cell.area += n.area;
       keys[t / 3] = cell.id;
+      if (photoAt) {
+        const l = photoAt(x, y, z);
+        if (l >= 0) {
+          if (!cell.photo) cell.photo = new Map();
+          cell.photo.set(l, (cell.photo.get(l) || 0) + n.area);
+        }
+      }
     }
     triVoxel.push(keys);
   });
@@ -568,6 +610,88 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     return parts;
   };
 
+  // Two outlined objects in one piece, each big enough: every cell goes to the object most of it shows, cells without one
+  // to the nearest object through the piece
+  const splitByPhoto = g => {
+    if (!photoAt) return null;
+    const own = new Map();
+    const count = new Map();
+    for (const c of g.cells) {
+      if (!c.photo) continue;
+      let best = -1, bw = 0, sum = 0;
+      for (const [l, w] of c.photo) { sum += w; if (w > bw) { bw = w; best = l; } }
+      if (bw < 0.5 * sum) continue;
+      own.set(c, best);
+      count.set(best, (count.get(best) || 0) + 1);
+    }
+    const big = [...count].filter(([l, n]) => {
+      if (n < PHOTO_MIN_CELLS || n < PHOTO_MIN_SHARE * g.cells.length) return false;
+      const fp = fitFootprint(g.cells.filter(c => own.get(c) === l).map(c => [c.x, c.z]));
+      return Math.max(fp.width, fp.depth) + VOXEL >= PHOTO_MIN_SIDE;
+    }).map(([l]) => l);
+    // One outlined object stands out and the rest of the piece is many smaller ones (a desk under its laptop and screen):
+    // the rest together is the second object
+    if (big.length === 1) {
+      const rest = g.cells.filter(c => own.has(c) && own.get(c) !== big[0]);
+      if (rest.length >= PHOTO_MIN_CELLS && rest.length >= PHOTO_MIN_SHARE * g.cells.length) {
+        const fp = fitFootprint(rest.map(c => [c.x, c.z]));
+        if (Math.max(fp.width, fp.depth) + VOXEL >= PHOTO_MIN_SIDE) {
+          for (const c of rest) own.set(c, -100);
+          big.push(-100);
+        }
+      }
+    }
+    if (big.length < 2) return null;
+    const owner = new Map();
+    let front = [];
+    for (const c of g.cells) if (big.includes(own.get(c))) { owner.set(c, big.indexOf(own.get(c))); front.push(c); }
+    const inGroup = new Map(g.cells.map(c => [c.key, c]));
+    while (front.length) {
+      const next = [];
+      for (const c of front) {
+        const [cx, cy, cz] = c.key.split(',').map(Number);
+        for (const [dx, dy, dz] of NEIGHBOURS_26) {
+          const n = inGroup.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (n && !owner.has(n)) { owner.set(n, owner.get(c)); next.push(n); }
+        }
+      }
+      front = next;
+    }
+    // Parts must touch only along a seam: a piece cut into interleaved halves is one thing seen badly
+    const size = big.map(() => 0);
+    const seam = big.map(() => 0);
+    for (const c of g.cells) {
+      const o = owner.get(c) ?? 0;
+      size[o]++;
+      const [cx, cy, cz] = c.key.split(',').map(Number);
+      for (const [dx, dy, dz] of FACE_NEIGHBOURS) {
+        const n = inGroup.get(`${cx + dx},${cy + dy},${cz + dz}`);
+        if (n && (owner.get(n) ?? 0) !== o) { seam[o]++; break; }
+      }
+    }
+    if (seam.some((s, i) => s > PHOTO_MAX_SEAM * size[i])) return null;
+    const parts = big.map(() => {
+      const label = groups.length;
+      groups.push({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: g.fromFixture, fromSplit: true, fromStep: true, fromPhoto: true });
+      return label;
+    });
+    for (const c of g.cells) {
+      const label = parts[owner.get(c) ?? 0];
+      const part = groups[label];
+      c.label = label;
+      part.cells.push(c);
+      part.area += c.area;
+      part.minY = Math.min(part.minY, c.y);
+      part.maxY = Math.max(part.maxY, c.y);
+    }
+    triVoxel.forEach(keys => {
+      for (const id of keys) {
+        if (id >= 0 && parts.includes(cells[id].label)) groups[cells[id].label].tris++;
+      }
+    });
+    return parts;
+  };
+
   const kept = [];
   const consider = (g, label) => {
     if (g.tris < MIN_TRIANGLES || g.area < MIN_SURFACE_M2) return;
@@ -589,6 +713,14 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     }
     if (!g.fromStep) {
       const parts = (!g.fromSplit && splitNecks(g)) || splitSteps(g);
+      if (parts) {
+        for (const part of parts) consider(groups[part], part);
+        return;
+      }
+    }
+    // after the shape cuts, so photos only cut what shape could not
+    if (!g.fromPhoto) {
+      const parts = splitByPhoto(g);
       if (parts) {
         for (const part of parts) consider(groups[part], part);
         return;

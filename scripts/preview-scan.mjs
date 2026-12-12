@@ -994,6 +994,9 @@ function renderHtml(scanId) {
       // photo outlines (SAM 2 test) hand triangles from one piece to another: rebuilt/assign.json
       const ra = await fetch('/scan/rebuilt/assign.json').catch(() => null);
       if (ra && ra.ok && new URLSearchParams(location.search).get('assign') !== '0') piecesState.assign = await ra.json();
+      // object labels from photo outlines: segmentScanObjects cuts pieces that hold two outlined objects. ?photo=0 turns off
+      const rp = await fetch('/scan/rebuilt/photo_labels.json').catch(() => null);
+      if (rp && rp.ok && new URLSearchParams(location.search).get('photo') !== '0') piecesState.photoLabels = await rp.json();
       if (new URLSearchParams(location.search).get('rebuilt') !== '1') return;  // AI-rebuilt pieces paused: ?rebuilt=1 shows them
       const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
       if (!r || !r.ok) return;
@@ -1131,7 +1134,7 @@ function renderHtml(scanId) {
       }
       if (!piecesState.on || !piecesState.chunks.length) return;
       if (!piecesState.found) {
-        piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight);
+        piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight, piecesState.photoLabels || null);
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
         // photo-outline labels by position: each triangle of the two pieces goes to the piece of the nearest labelled point
         const A = piecesState.assign;

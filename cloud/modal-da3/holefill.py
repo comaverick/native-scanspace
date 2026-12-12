@@ -68,8 +68,21 @@ def dilate(m, r):
     return np.asarray(Image.fromarray((m * 255).astype("u1")).filter(ImageFilter.MaxFilter(2 * r + 1))) > 0
 
 
-def shift_fill(tex, src, todo, rounds=40):
-    """Copy big shifted pieces of `tex` from `src` pixels into `todo` pixels: few, large seams."""
+def shift_fill(tex, src, todo, rounds=20, passes=4):
+    """Copy big shifted pieces of `tex` from `src` pixels into `todo` pixels: few, large seams. When the plain source
+    is small next to the hole, later passes copy from what was already filled too, so big holes get texture all over."""
+    out, left, src = tex.copy(), todo.copy(), src.copy()
+    for _ in range(passes):
+        out, done = _shift_pass(out, src, left, rounds)
+        left &= ~done
+        src |= done
+        if left.sum() < 200:
+            break
+    out[left] = 0
+    return out
+
+
+def _shift_pass(tex, src, todo, rounds):
     H, W, _ = tex.shape
     out = tex.copy()
     left = todo.copy()
@@ -93,8 +106,17 @@ def shift_fill(tex, src, todo, rounds=40):
             break
         out[ys[g], xs[g]] = tex[sy[g], sx[g]]
         left[ys[g], xs[g]] = False
-    out[left] = 0
-    return out
+    return out, todo & ~left
+
+
+def colour_ok(img, known):
+    """Known pixels fit to set the fill's colour: not strongly coloured things (clothes, a red cable, a green sheet)
+    that a plain wall or floor does not have, nor their halo."""
+    if known.sum() < 100:
+        return known
+    sat = img.max(-1) - img.min(-1)
+    odd = sat > np.percentile(sat[known], 85) + 20
+    return known & ~dilate(odd & known, 10)
 
 
 def texture_of(img):
@@ -388,27 +410,37 @@ class Room:
                 ck = erode(s["ctx_known"], 2) & ~knownE
                 cimg[ck] = s["ctx"][ck]
                 csrc |= ck
-            lowsrc = csrc & ~dilate(cimg.min(-1) > GLARE, 6)
+            lowsrc = colour_ok(cimg, csrc) & ~dilate(cimg.min(-1) > GLARE, 6)
             if lowsrc.sum() < 1000:
                 lowsrc = csrc
             if s["kind"] == "wall":
                 i = walls.index(s)
                 E = 120
                 prev, nxt = walls[(i - 1) % nw], walls[(i + 1) % nw]
-                pk = erode(prev["known_real"], 2) & ~dilate(prev["img_real"].min(-1) > GLARE, 6)
-                nk = erode(nxt["known_real"], 2) & ~dilate(nxt["img_real"].min(-1) > GLARE, 6)
+                pk = colour_ok(prev["img_real"], erode(prev["known_real"], 2)) & ~dilate(prev["img_real"].min(-1) > GLARE, 6)
+                nk = colour_ok(nxt["img_real"], erode(nxt["known_real"], 2)) & ~dilate(nxt["img_real"].min(-1) > GLARE, 6)
                 ext = np.concatenate([prev["img_real"][:, -E:], cimg, nxt["img_real"][:, :E]], 1)
                 em = np.concatenate([pk[:, -E:], lowsrc, nk[:, :E]], 1)
-                low = blur(push_pull(ext, em), 32)[:, E:-E]
+                pp = push_pull(ext, em)
+                low, wide = blur(pp, 32)[:, E:-E], blur(pp, 128)[:, E:-E]
             else:
-                low = blur(push_pull(cimg, lowsrc), 32)
+                pp = push_pull(cimg, lowsrc)
+                low, wide = blur(pp, 32), blur(pp, 128)
+            # deep inside a big hole the colour is a broad average, not blurred silhouettes of what stood at its edge
+            deep = np.clip(blur(knownE[..., None].astype(float), 60)[..., 0] * 4.0, 0, 1)[..., None]
+            low = low * deep + wide * (1 - deep)
 
             tex = texture_of(img)
-            src = plain_source(img, knownE, tex, glare_too=s["kind"] != "floor")
-            need = max(1, int((~knownE & inside).sum()))
+            # Photos projected from afar are real but soft: they get grain too, copied from the scan's own sharp texture
+            k0 = erode(s["known"] & inside, 2) & knownE
+            soft = knownE & ~k0
+            src = plain_source(img, k0, tex, glare_too=s["kind"] != "floor")
+            need = max(1, int((~k0 & inside).sum()))
             enough = lambda m: m.sum() >= 0.05 * need and m.sum() >= 3000
+            if not enough(src):
+                src = plain_source(img, knownE, tex, glare_too=s["kind"] != "floor")
             if enough(src):
-                q = shift_fill(tex, src, ~knownE)
+                q = shift_fill(tex, src, ~k0)
             elif s["kind"] == "wall":
                 prev, nxt = walls[(i - 1) % nw], walls[(i + 1) % nw]
                 parts, masks = [], []
@@ -418,7 +450,7 @@ class Room:
                     masks.append(plain_source(o["img_real"], erode(o["known_real"], 2), t2))
                 ext = np.concatenate([parts[0], tex, parts[1]], 1)
                 em = np.concatenate([masks[0], np.zeros_like(knownE), masks[1]], 1)
-                te = np.concatenate([np.zeros_like(masks[0]), ~knownE, np.zeros_like(masks[1])], 1)
+                te = np.concatenate([np.zeros_like(masks[0]), ~k0, np.zeros_like(masks[1])], 1)
                 W0 = parts[0].shape[1]
                 q = shift_fill(ext, em, te)[:, W0:W0 + tex.shape[1]] if em.sum() >= 3000 else np.zeros_like(tex)
             else:
@@ -429,10 +461,13 @@ class Room:
                 low = low * np.minimum(1.0, cap / np.maximum(low.mean(-1, keepdims=True), 1))
             # copied texture fades further from real surface, so repeats far out stay faint
             near = np.clip(blur(knownE[..., None].astype(float), 40)[..., 0] * 3.0, 0, 1)[..., None]
-            fill = low * (1.0 + q * (0.3 + 0.5 * near))
+            # (walls keep more of it: a plain wall with no grain at all looks painted on)
+            far_amp = 0.3 if s["kind"] == "floor" else 0.55
+            fill = low * (1.0 + q * (far_amp + (0.8 - far_amp) * near))
             a = np.asarray(Image.fromarray((todo * 255).astype("u1")).filter(ImageFilter.BoxBlur(3))).astype(float) / 255
             a = np.where(todo, 1.0, a)[..., None]
             final = img * (1 - a) + fill * a
+            final[soft] *= 1.0 + 0.45 * q[soft]
             final[~inside] = fill[~inside]
             s["real_share"] = float((knownE & inside).sum() / max(1, inside.sum()))
             out[name] = final.clip(0, 255).astype(np.uint8)

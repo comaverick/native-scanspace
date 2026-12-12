@@ -6,7 +6,7 @@ import { DeviceMotion } from 'expo-sensors';
 import * as Haptics from 'expo-haptics';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Circle, Line, Polygon, Text as SvgText } from 'react-native-svg';
+import Svg, { Circle, Line, Polygon, Rect, Text as SvgText } from 'react-native-svg';
 import { getNativeARCapabilities, getNativeScanSpaceARView, startWarmTracking, stopWarmTracking } from '@/modules/scanspace-arkit';
 import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
@@ -384,6 +384,7 @@ export default function IPhoneScannerScreen() {
       const headX = camPt.mx + (camPose.dirX || 0) * headLen;
       const headY = camPt.my + (camPose.dirZ || -1) * headLen;
       const scannedCount = nativeTelemetry?.wallCount || 0;
+      const furnitureItems = nativeTelemetry?.furnitureItems || [];
 
       return <View style={styles.miniMap}>
           <Svg width={mapSize} height={mapSize}>
@@ -403,6 +404,11 @@ export default function IPhoneScannerScreen() {
                     {idx + 1}
                   </SvgText>
                 </React.Fragment>;
+          })}
+            {furnitureItems.map((item, idx) => {
+            const p = toMap(item.x - item.w / 2, item.z - item.d / 2);
+            const focused = idx === nativeTelemetry?.furnitureFocus;
+            return <Rect key={`f-${idx}`} x={p.mx} y={p.my} width={Math.max(3, item.w * scale)} height={Math.max(3, item.d * scale)} rx={2} fill={item.done ? 'rgba(74,222,128,0.55)' : 'rgba(251,191,36,0.55)'} stroke={focused ? '#ffffff' : 'none'} strokeWidth={focused ? 1.5 : 0} />;
           })}
             <Line x1={camPt.mx} y1={camPt.my} x2={headX} y2={headY} stroke="#38bdf8" strokeWidth={2} strokeLinecap="round" />
             <Circle cx={camPt.mx} cy={camPt.my} r={4} fill="#38bdf8" stroke="#ffffff" strokeWidth={1.2} />
@@ -679,6 +685,8 @@ export default function IPhoneScannerScreen() {
   const activeCornerCount = engineMode === 'native-arkit' ? nativeTelemetry?.cornerCount || 0 : corners.length;
   const activeWallCount = nativeTelemetry?.wallCount || 0;
   const activeKeyframes = nativeTelemetry?.keyframeCount || 0;
+  const furniture = nativeTelemetry?.furnitureItems || [];
+  const focusedItem = furniture[nativeTelemetry?.furnitureFocus ?? -1];
   const targetValid = engineMode === 'simulator' || (engineMode === 'native-arkit' ? Boolean(nativeTelemetry?.floorLocked) : phase === 'corners' ? floorReading.valid : ceilingReading.valid);
   return <View style={styles.cameraScreen}>
       {engineMode === 'native-arkit' && NativeARView ? <NativeARView ref={nativeARRef} style={StyleSheet.absoluteFill} scanMode={nativeScanChoice} {...(SCAN_DEBUG_RECORDING ? { debugRecording: true } : null)} active phase={phase === 'ceiling' ? 'ceiling' : 'corners'} onTelemetry={e => setNativeTelemetry(e.nativeEvent)} onRoomCaptured={e => handleNativeRoomCaptured(e.nativeEvent)} onError={e => {
@@ -782,6 +790,20 @@ export default function IPhoneScannerScreen() {
             <Text style={styles.hudMetaText}>
               {nativeTelemetry?.depthEngine === 'neural-depth' ? 'Neural Depth ✓' : 'SLAM Cloud'} · {nativeTelemetry?.floorLocked ? 'Floor ✓' : 'Floor …'} · {activeWallCount}/{Math.max(activeCornerCount, activeWallCount)} walls · {activeKeyframes} {activeKeyframes === 1 ? 'view' : 'views'} · {nativeTelemetry?.coverage || 0}%
             </Text>
+          </View>
+        )}
+
+        {isAutoScanLive && furniture.length > 0 && (
+          <View style={styles.hudMetaBar}>
+            <Text style={styles.hudMetaText}>
+              Furniture {furniture.filter(item => item.done).length}/{furniture.length} circled
+              {focusedItem ? ` · this item ${focusedItem.sides}/${focusedItem.sidesNeeded} sides` : ''}
+            </Text>
+            {focusedItem && (
+              <View style={styles.orbitTrack}>
+                <View style={[styles.orbitFill, { width: `${Math.round(100 * Math.min(1, focusedItem.sides / Math.max(1, focusedItem.sidesNeeded)))}%` }]} />
+              </View>
+            )}
           </View>
         )}
 
@@ -1226,6 +1248,18 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between'
+  },
+  orbitTrack: {
+    width: 64,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: 'rgba(255,255,255,0.2)',
+    overflow: 'hidden'
+  },
+  orbitFill: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#4ade80'
   },
   hudMetaText: {
     color: 'rgba(255,255,255,0.88)',

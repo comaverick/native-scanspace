@@ -758,6 +758,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private let cameraLock = CameraExposureLock()
   private var warmStart: [String: Any] = ["used": false]
   private let photoPicker = SharpestFramePicker()
+  private let orbitTracker = FurnitureOrbitTracker()
   private var seenMaskNode: SCNNode?
   private var lightVeilNode: SCNNode?
   /// Counts as see-through, so it is drawn in the same pass as the veils and `renderingOrder` decides between them.
@@ -1227,6 +1228,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.session.run(config, options: warm == nil ? [.resetTracking, .removeExistingAnchors] : [])
     cameraLock.start()
     photoPicker.reset()
+    orbitTracker.reset()
 
     let depthEngine = NeuralDepthEstimator.isModelBundled() ? "neural-depth" : "slam-cloud"
     onTelemetry([
@@ -1516,11 +1518,41 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       break
     }
 
+    // Furniture: once the walls are mostly done, ask for a slow walk around each piece until its sides are photographed
+    let furniture = snapshot.floorLocked
+      ? orbitTracker.items(polygon: snapshot.polygon, floorY: snapshot.floorY, now: latestFrameTimestamp)
+      : []
+    var orbitText: String? = nil
+    var focusIndex = -1
+    let orbitAllowed: Bool
+    switch hint {
+    case .none, .some(.alreadySeen), .some(.missingDirection):
+      orbitAllowed = snapshot.scannedWallCount >= 2 && snapshot.keyframeCount >= 8
+    default:
+      orbitAllowed = false
+    }
+    if orbitAllowed,
+       let focus = orbitTracker.focus(items: furniture, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ) {
+      focusIndex = focus.index
+      let sides = "\(focus.item.seenCount) of \(focus.item.neededCount) sides"
+      switch focus.step {
+      case .left?:
+        orbitText = "Walk slowly around this item to your left, keeping it in view (\(sides))."
+      case .right?:
+        orbitText = "Walk slowly around this item to your right, keeping it in view (\(sides))."
+      case nil:
+        orbitText = "Hold still on this item for a photo, then keep circling it (\(sides))."
+      }
+    }
+    orbitTracker.notePrompt(shown: orbitText != nil && trackingStr == "normal", at: latestFrameTimestamp)
+
     let guidance: String
     if trackingStr != "normal" {
       guidance = Self.trackingGuidance(limitedReason: limitedReason)
     } else if latestFrameTimestamp > 0 && latestFrameTimestamp < recentTooFastUntil {
       guidance = "Slow down. Photos are skipped while you move this fast."
+    } else if let orbitText = orbitText {
+      guidance = orbitText
     } else if let hintText = hintText {
       guidance = hintText
     } else if !snapshot.floorLocked {
@@ -1558,6 +1590,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "corners": mappedCorners,
       "wallsInferred": snapshot.wallsInferred,
       "cameraPose": cameraPose,
+      "furnitureItems": furniture.map { FurnitureOrbitTracker.itemDictionary($0, minX: minX, minZ: minZ) },
+      "furnitureFocus": focusIndex,
       "guidance": guidance
     ])
   }
@@ -1734,6 +1768,9 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
                     return
                   }
                   let outcomes = self.reconstructor.ingestDepthBatch(batch)
+                  if let kf = batch.keyframe, ["added", "replaced", "upgraded"].contains(outcomes.kfOutcome ?? "") {
+                    self.orbitTracker.ingest(points: kf.worldPoints, cameraPos: kf.cameraPos)
+                  }
                   let nextNeedKf = self.reconstructor.shouldCaptureKeyframe(cameraTransform: packet.cameraTransform)
                   let nextNeedDepth = self.reconstructor.shouldCaptureDepthFrame(cameraTransform: packet.cameraTransform)
                   self.captureAudit.recordBatchResult(
@@ -2166,7 +2203,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
         let cameraDict: [String: Any] = [
           "camera": self.cameraLock.exportDictionary(),
           "warmStart": self.warmStart,
-          "photoPicker": photoPickerAudit
+          "photoPicker": photoPickerAudit,
+          "furnitureOrbit": self.orbitTracker.exportDictionary(polygon: snap.polygon, floorY: snap.floorY, minX: minX, minZ: minZ)
         ]
         let auditDict = captureDict.merging(cameraDict) { _, new in new }
 
@@ -2290,6 +2328,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     depthEstimator.resetSessionFlag()
     captureAudit.reset()
     photoPicker.reset()
+    orbitTracker.reset()
 
     cornerPoints.removeAll()
     cornerNodes.forEach { $0.removeFromParentNode() }

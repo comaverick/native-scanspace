@@ -1,0 +1,322 @@
+import Foundation
+import simd
+
+/// Finds furniture in the photos taken so far and keeps, for each piece, which sides it has been photographed
+/// from, so the scanner can ask the person to walk slowly around a piece until every side they can reach is in a
+/// photo. Moved furniture shows the sides no photo saw as holes or smears.
+///
+/// Thread-safe: `ingest` runs on the reconstruction queue, `items` / `exportDictionary` on any thread.
+final class FurnitureOrbitTracker {
+  struct Item {
+    let center: SIMD2<Float>
+    let size: SIMD2<Float>
+    /// Bit `b` set: photographed from the 45 degree sector `b` around the piece (0 = toward -Z, clockwise from above).
+    let seenSides: UInt8
+    /// Sectors with room to stand in, at least one.
+    let reachableSides: UInt8
+    let photos: Int
+
+    var seenCount: Int { (seenSides & reachableSides).nonzeroBitCount }
+    var neededCount: Int { reachableSides.nonzeroBitCount }
+    var progress: Float { Float(seenCount) / Float(max(1, neededCount)) }
+    var isDone: Bool { progress >= FurnitureOrbitTracker.doneShare }
+  }
+
+  enum Step {
+    case left
+    case right
+  }
+
+  struct Focus {
+    let index: Int
+    let item: Item
+    let step: Step?
+  }
+
+  static let doneShare: Float = 0.75
+  private static let cellM: Float = 0.10
+  private static let sides = 8
+  private static let minHeightM: Float = 0.12
+  private static let maxHeightM: Float = 1.9
+  /// Points this close to a wall are the wall, or a piece flat against it.
+  private static let wallMarginM: Float = 0.35
+  private static let minHits = 3
+  private static let minCells = 5
+  private static let maxItems = 12
+  private static let maxCells = 60_000
+  /// A side counts once this share of the piece's cells was photographed from it.
+  private static let sideCellShare: Float = 0.25
+  private static let recomputeSec: TimeInterval = 1.0
+
+  private struct Cell {
+    var hits: Int = 0
+    var minY: Float = .greatestFiniteMagnitude
+    var maxY: Float = -.greatestFiniteMagnitude
+    var sides: UInt8 = 0
+    var lastPhoto: Int = -1
+  }
+
+  private struct ColumnKey: Hashable {
+    let x: Int32
+    let z: Int32
+  }
+
+  private struct CellKey: Hashable {
+    let x: Int32
+    let y: Int32
+    let z: Int32
+  }
+
+  private let lock = NSLock()
+  private var cells: [CellKey: Cell] = [:]
+  private var photoCount = 0
+  private var cachedItems: [Item] = []
+  private var cachedAt: TimeInterval = 0
+  private var cachedPhotoCount = -1
+  private var promptsShown = 0
+  private var promptSeconds: Double = 0
+  private var lastPromptAt: TimeInterval = 0
+
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    cells.removeAll(keepingCapacity: true)
+    photoCount = 0
+    cachedItems = []
+    cachedAt = 0
+    cachedPhotoCount = -1
+    promptsShown = 0
+    promptSeconds = 0
+    lastPromptAt = 0
+  }
+
+  /// Adds one saved photo's depth points (world space; points never measured are zero).
+  func ingest(points: [SIMD3<Float>], cameraPos: SIMD3<Float>) {
+    guard !points.isEmpty else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    let photo = photoCount
+    photoCount += 1
+    let stride = max(1, points.count / 4000)
+    var i = 0
+    while i < points.count {
+      let p = points[i]
+      i += stride
+      guard p.x.isFinite, p.y.isFinite, p.z.isFinite, p != .zero else { continue }
+      let y = p.y
+      let toCam = SIMD2<Float>(cameraPos.x - p.x, cameraPos.z - p.z)
+      let dist = simd_length(toCam)
+      guard dist > 0.3, dist < 4.0 else { continue }
+      let key = CellKey(x: Int32(floor(p.x / Self.cellM)), y: Int32(floor(p.y / Self.cellM)), z: Int32(floor(p.z / Self.cellM)))
+      if cells[key] == nil && cells.count >= Self.maxCells { continue }
+      var cell = cells[key] ?? Cell()
+      if cell.lastPhoto != photo {
+        cell.hits += 1
+        cell.lastPhoto = photo
+      }
+      cell.minY = min(cell.minY, y)
+      cell.maxY = max(cell.maxY, y)
+      cell.sides |= UInt8(1 << Self.sector(of: toCam))
+      cells[key] = cell
+    }
+  }
+
+  /// Sector of a direction in the XZ plane: 0 toward -Z, then clockwise seen from above.
+  private static func sector(of dir: SIMD2<Float>) -> Int {
+    var a = atan2(dir.x, -dir.y) / (2 * .pi)
+    if a < 0 { a += 1 }
+    return min(sides - 1, Int(floor(a * Float(sides) + 0.5)) % sides)
+  }
+
+  private static func sectorDir(_ s: Int) -> SIMD2<Float> {
+    let a = Float(s) / Float(sides) * 2 * .pi
+    return SIMD2<Float>(sin(a), -cos(a))
+  }
+
+  /// Furniture pieces found so far, biggest first. Recomputed at most once a second.
+  func items(polygon: [SIMD2<Float>], floorY: Float, now: TimeInterval) -> [Item] {
+    lock.lock()
+    defer { lock.unlock() }
+    if cachedPhotoCount == photoCount || now - cachedAt < Self.recomputeSec {
+      if cachedPhotoCount >= 0 { return cachedItems }
+    }
+    cachedItems = computeItems(polygon: polygon, floorY: floorY)
+    cachedAt = now
+    cachedPhotoCount = photoCount
+    return cachedItems
+  }
+
+  /// Caller holds `lock`.
+  private func computeItems(polygon: [SIMD2<Float>], floorY: Float) -> [Item] {
+    guard polygon.count >= 3 else { return [] }
+    // Columns from the cells between just above the floor and head height
+    var columns: [ColumnKey: Cell] = [:]
+    for (key, cell) in cells {
+      let h = cell.minY - floorY
+      guard h > Self.minHeightM, cell.maxY - floorY < Self.maxHeightM else { continue }
+      let ck = ColumnKey(x: key.x, z: key.z)
+      var col = columns[ck] ?? Cell()
+      col.hits = max(col.hits, cell.hits)
+      col.minY = min(col.minY, cell.minY)
+      col.maxY = max(col.maxY, cell.maxY)
+      col.sides |= cell.sides
+      columns[ck] = col
+    }
+    var keep: [ColumnKey: Cell] = [:]
+    for (key, cell) in columns where cell.hits >= Self.minHits && cell.maxY - cell.minY > 0.08 || cell.hits >= Self.minHits * 2 {
+      let c = SIMD2<Float>((Float(key.x) + 0.5) * Self.cellM, (Float(key.z) + 0.5) * Self.cellM)
+      guard Self.inside(c, polygon), Self.edgeDistance(c, polygon) > Self.wallMarginM else { continue }
+      keep[key] = cell
+    }
+
+    var label: [ColumnKey: Int] = [:]
+    var groups: [[ColumnKey]] = []
+    for start in keep.keys where label[start] == nil {
+      var members: [ColumnKey] = []
+      var stack = [start]
+      label[start] = groups.count
+      while let cur = stack.popLast() {
+        members.append(cur)
+        for dx in -1...1 {
+          for dz in -1...1 where dx != 0 || dz != 0 {
+            let n = ColumnKey(x: cur.x + Int32(dx), z: cur.z + Int32(dz))
+            if keep[n] != nil && label[n] == nil {
+              label[n] = groups.count
+              stack.append(n)
+            }
+          }
+        }
+      }
+      groups.append(members)
+    }
+
+    var items: [Item] = []
+    for members in groups where members.count >= Self.minCells {
+      var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
+      var hi = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+      var sideCells = [Int](repeating: 0, count: Self.sides)
+      var photos = 0
+      for key in members {
+        let c = SIMD2<Float>(Float(key.x) * Self.cellM, Float(key.z) * Self.cellM)
+        lo = simd_min(lo, c)
+        hi = simd_max(hi, c + Self.cellM)
+        let cell = keep[key]!
+        photos = max(photos, cell.hits)
+        for s in 0..<Self.sides where cell.sides & UInt8(1 << s) != 0 { sideCells[s] += 1 }
+      }
+      let center = (lo + hi) * 0.5
+      let size = hi - lo
+      var seen: UInt8 = 0
+      var reachable: UInt8 = 0
+      let reach = max(size.x, size.y) * 0.5 + 0.6
+      for s in 0..<Self.sides {
+        if Float(sideCells[s]) >= Float(members.count) * Self.sideCellShare { seen |= UInt8(1 << s) }
+        let stand = center + Self.sectorDir(s) * reach
+        if Self.inside(stand, polygon) && Self.edgeDistance(stand, polygon) > 0.2 { reachable |= UInt8(1 << s) }
+      }
+      if reachable == 0 { reachable = seen == 0 ? 1 : seen }
+      items.append(Item(center: center, size: size, seenSides: seen, reachableSides: reachable, photos: photos))
+    }
+    items.sort { $0.size.x * $0.size.y > $1.size.x * $1.size.y }
+    return Array(items.prefix(Self.maxItems))
+  }
+
+  /// The unfinished piece the camera is looking at, and which way to step to reach a side not photographed yet.
+  func focus(items: [Item], cameraPos: SIMD2<Float>, cameraDir: SIMD2<Float>) -> Focus? {
+    let dirLen = simd_length(cameraDir)
+    guard dirLen > 1e-3 else { return nil }
+    let fwd = cameraDir / dirLen
+    var best: (index: Int, score: Float)? = nil
+    for (i, item) in items.enumerated() where !item.isDone {
+      let toItem = item.center - cameraPos
+      let dist = simd_length(toItem)
+      guard dist > 0.3, dist < 3.5 else { continue }
+      let cosA = simd_dot(toItem / dist, fwd)
+      guard cosA > cos(Float.pi / 6) else { continue }
+      let score = cosA - dist * 0.1
+      if best == nil || score > best!.score { best = (i, score) }
+    }
+    guard let pick = best else { return nil }
+    let item = items[pick.index]
+    let fromItem = cameraPos - item.center
+    let here = Self.sector(of: fromItem)
+    var nearest: Int? = nil
+    for s in 0..<Self.sides where item.reachableSides & UInt8(1 << s) != 0 && item.seenSides & UInt8(1 << s) == 0 {
+      var d = s - here
+      while d > Self.sides / 2 { d -= Self.sides }
+      while d < -Self.sides / 2 { d += Self.sides }
+      if nearest == nil || abs(d) < abs(nearest!) { nearest = d }
+    }
+    var step: Step? = nil
+    if let d = nearest, d != 0 {
+      // Sectors go clockwise seen from above; facing the piece, clockwise around it is a step to the left.
+      step = d > 0 ? .left : .right
+    }
+    return Focus(index: pick.index, item: item, step: step)
+  }
+
+  func notePrompt(shown: Bool, at timestamp: TimeInterval) {
+    lock.lock()
+    defer { lock.unlock() }
+    if shown {
+      if lastPromptAt > 0 {
+        promptSeconds += min(1.0, max(0, timestamp - lastPromptAt))
+      } else {
+        promptsShown += 1
+      }
+      lastPromptAt = timestamp
+    } else {
+      lastPromptAt = 0
+    }
+  }
+
+  /// For the scan audit: every piece with its sides, in room coordinates shifted by `minX` / `minZ`.
+  func exportDictionary(polygon: [SIMD2<Float>], floorY: Float, minX: Float, minZ: Float) -> [String: Any] {
+    lock.lock()
+    let found = computeItems(polygon: polygon, floorY: floorY)
+    let shown = promptsShown
+    let seconds = promptSeconds
+    lock.unlock()
+    return [
+      "items": found.map { Self.itemDictionary($0, minX: minX, minZ: minZ) },
+      "done": found.filter(\.isDone).count,
+      "promptsShown": shown,
+      "promptSeconds": (seconds * 10).rounded() / 10
+    ]
+  }
+
+  static func itemDictionary(_ item: Item, minX: Float, minZ: Float) -> [String: Any] {
+    [
+      "x": Double(((item.center.x - minX) * 100).rounded() / 100),
+      "z": Double(((item.center.y - minZ) * 100).rounded() / 100),
+      "w": Double((item.size.x * 100).rounded() / 100),
+      "d": Double((item.size.y * 100).rounded() / 100),
+      "sides": item.seenCount,
+      "sidesNeeded": item.neededCount,
+      "photos": item.photos,
+      "done": item.isDone
+    ]
+  }
+
+  private static func inside(_ p: SIMD2<Float>, _ poly: [SIMD2<Float>]) -> Bool {
+    var c = false
+    var j = poly.count - 1
+    for i in 0..<poly.count {
+      let a = poly[i], b = poly[j]
+      if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { c.toggle() }
+      j = i
+    }
+    return c
+  }
+
+  private static func edgeDistance(_ p: SIMD2<Float>, _ poly: [SIMD2<Float>]) -> Float {
+    var best = Float.greatestFiniteMagnitude
+    for i in 0..<poly.count {
+      let a = poly[i], b = poly[(i + 1) % poly.count]
+      let ab = b - a
+      let t = max(0, min(1, simd_dot(p - a, ab) / max(1e-6, simd_length_squared(ab))))
+      best = min(best, simd_length(p - (a + ab * t)))
+    }
+    return best
+  }
+}

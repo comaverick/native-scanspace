@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { useKeepAwake } from 'expo-keep-awake';
 import { Ionicons } from '@expo/vector-icons';
@@ -8,13 +8,39 @@ import { Radii, Spacing } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { normalizeRoom } from '@/features/scanspace/core/domain';
 import { enhanceScanWithCloudDA3, getScanCloudSyncState, subscribeScanCloudSync, uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
+import { estimateScanProgress, scanProgressLabel } from '@/features/scanspace/core/scanProgress';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 
-const TIMEOUT_MS = 6 * 60 * 1000;
+// The worker itself stops at 10 minutes; a typical scan takes about 5
+const TIMEOUT_MS = 10 * 60 * 1000;
+const TICK_MS = 500;
 
 function formatElapsed(ms) {
   const total = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+/** Fills to value (0-1), sliding between updates so the bar moves smoothly. */
+function ProgressBar({ value, trackColor, fillColor }) {
+  const anim = useRef(new Animated.Value(value)).current;
+  useEffect(() => {
+    Animated.timing(anim, {
+      toValue: value,
+      duration: TICK_MS + 200,
+      easing: Easing.linear,
+      useNativeDriver: false
+    }).start();
+  }, [anim, value]);
+  const percent = Math.round(value * 100);
+  return <View
+      accessibilityRole="progressbar"
+      accessibilityValue={{ min: 0, max: 100, now: percent }}
+      style={[styles.track, { backgroundColor: trackColor }]}>
+      <Animated.View style={[styles.fill, {
+      backgroundColor: fillColor,
+      width: anim.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'], extrapolate: 'clamp' })
+    }]} />
+    </View>;
 }
 
 /** Mounted only while waiting, so auto-lock returns to normal on errors and when leaving. */
@@ -35,6 +61,8 @@ export default function ScanProcessingScreen() {
   // The sync state is shared by every scan, so events from an earlier, skipped scan are ignored.
   const scanIdRef = useRef(cloudSync.scanId);
   const finishedRef = useRef(false);
+  // The bar never moves back, even when a stage's estimate runs ahead of the worker's next report
+  const progressRef = useRef(0);
 
   const scanMesh = reviewDraft?.scanMesh;
   const hasDraft = Boolean(reviewDraft);
@@ -47,7 +75,7 @@ export default function ScanProcessingScreen() {
 
   // Wall-clock time, because JS timers pause while the app is in the background.
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
     return () => clearInterval(timer);
   }, []);
 
@@ -96,6 +124,7 @@ export default function ScanProcessingScreen() {
     const next = getScanCloudSyncState();
     const restartedAt = Date.now();
     scanIdRef.current = next.scanId;
+    progressRef.current = 0;
     setCloudSync(next);
     setStartedAt(restartedAt);
     setNow(restartedAt);
@@ -107,13 +136,12 @@ export default function ScanProcessingScreen() {
   const timedOut = elapsedMs >= TIMEOUT_MS;
   const stopped = !readyToOpen && (uploadFailed || enhanceFailed || timedOut);
 
-  const isUploading = cloudSync.status === 'uploading';
   const megabytes = cloudSync.bundleBytes > 0 ? ` (${(cloudSync.bundleBytes / (1024 * 1024)).toFixed(1)} MB)` : '';
-  const stepText = !needsCloud || readyToOpen
-    ? 'Opening your room…'
-    : isUploading
-      ? `Uploading scan…${megabytes}`
-      : 'Building high-quality 3D room (DA3)…';
+  const estimate = estimateScanProgress(cloudSync, now);
+  if (readyToOpen) progressRef.current = 1;
+  else if (!stopped) progressRef.current = Math.max(progressRef.current, Math.min(estimate.value, 0.99));
+  const progress = progressRef.current;
+  const stepText = !needsCloud || readyToOpen ? 'Opening your room…' : scanProgressLabel(estimate, megabytes);
 
   let problemTitle = 'This is taking longer than expected';
   let problemText = 'DA3 has not finished after 6 minutes. You can try again or open the phone scan now.';
@@ -154,15 +182,18 @@ export default function ScanProcessingScreen() {
           </View>
         </View> : <>
           <View style={styles.center}>
-            <ActivityIndicator size="large" color={colors.accent} />
-            <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
             {needsCloud && !readyToOpen ? <>
                 <KeepScreenAwake />
-                <Text style={[styles.elapsed, { color: colors.ink }]}>{formatElapsed(elapsedMs)}</Text>
+                <Text style={[styles.percent, { color: colors.ink }]}>{Math.round(progress * 100)}%</Text>
+                <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
+                <ProgressBar value={progress} trackColor={colors.line} fillColor={colors.accent} />
                 <Text style={[styles.body, { color: colors.muted }]}>
-                  This takes about 3 minutes. Keep the app open.
+                  {formatElapsed(elapsedMs)} elapsed · about 5 minutes in all. Keep the app open.
                 </Text>
-              </> : null}
+              </> : <>
+                <ActivityIndicator size="large" color={colors.accent} />
+                <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
+              </>}
           </View>
           {needsCloud && !readyToOpen ? <Pressable accessibilityRole="button" onPress={openEditor} hitSlop={8} style={styles.skip}>
               <Text style={[styles.skipText, { color: colors.muted }]}>Skip, use phone scan</Text>
@@ -195,11 +226,21 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     textAlign: 'center'
   },
-  elapsed: {
-    fontSize: 28,
-    lineHeight: 33,
+  percent: {
+    fontSize: 34,
+    lineHeight: 40,
     fontWeight: '700',
     fontVariant: ['tabular-nums']
+  },
+  track: {
+    alignSelf: 'stretch',
+    height: 8,
+    borderRadius: Radii.pill,
+    overflow: 'hidden'
+  },
+  fill: {
+    height: '100%',
+    borderRadius: Radii.pill
   },
   body: {
     fontSize: 14,

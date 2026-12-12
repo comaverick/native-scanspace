@@ -184,6 +184,53 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
     }
 
 
+class ProgressReporter:
+    """Writes {scanId}/progress.json, which the phone reads to show a real progress bar. The uploads run on one
+    background thread and only the latest report is sent, so they never slow the scan, and a failed upload is ignored."""
+
+    def __init__(self, supabase_url: str, headers: dict, scan_id: str, progress_id: str):
+        import threading
+
+        self.url = f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}/progress.json"
+        self.headers = {**headers, "Content-Type": "application/json", "x-upsert": "true", "cache-control": "no-cache"}
+        self.progress_id = progress_id
+        self.t0 = time.time()
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.pending = None
+        self.closed = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def report(self, stage: str, done: int = 0, total: int = 0, attempt: int = 0) -> None:
+        body = {"progressId": self.progress_id, "stage": stage, "done": int(done), "total": int(total),
+                "attempt": int(attempt), "elapsedMs": int((time.time() - self.t0) * 1000)}
+        with self.lock:
+            self.pending = body
+        self.wake.set()
+
+    def close(self) -> None:
+        self.closed = True
+        self.wake.set()
+        self.thread.join(timeout=5)
+
+    def _run(self) -> None:
+        import requests
+
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            with self.lock:
+                body, self.pending = self.pending, None
+            if body is not None:
+                try:
+                    requests.post(self.url, headers=self.headers, data=json.dumps(body).encode("utf-8"), timeout=10)
+                except Exception:  # noqa: BLE001 - progress is best effort
+                    pass
+            if self.closed:
+                return
+
+
 # The filled room surfaces are made by a CPU-only job after the mesh, so the GPU stops billing and the app gets the
 # room first (about +$0.005 a scan). Set False to skip them.
 FILLED_SURFACES = False  # paused: the filled walls looked unlike the scan
@@ -335,7 +382,7 @@ if modal is not None:
             self.model = DepthAnything3.from_pretrained(self.model_id).to("cuda").eval()
             hf_volume.commit()
 
-        def _infer_chunked_depths(self, parsed: dict, grid_scale: int = DEPTH_GRID_SCALE) -> tuple[np.ndarray, list[int], list[list[int]], str]:
+        def _infer_chunked_depths(self, parsed: dict, grid_scale: int = DEPTH_GRID_SCALE, on_chunk=None) -> tuple[np.ndarray, list[int], list[list[int]], str]:
             torch = self.torch
             img_paths = parsed["img_paths"]
             extrinsics = parsed["extrinsics"]
@@ -344,7 +391,7 @@ if modal is not None:
             grid_dims = parsed["grid_dims"]
             n_frames = len(img_paths)
 
-            for res, chunk_sz, step in DA3_CONFIGS:
+            for attempt, (res, chunk_sz, step) in enumerate(DA3_CONFIGS):
                 try:
                     starts = list(range(0, max(1, n_frames - chunk_sz + 1), step))
                     if starts[-1] + chunk_sz < n_frames:
@@ -352,8 +399,10 @@ if modal is not None:
 
                     depth_sum = [None] * n_frames
                     w_sum = [None] * n_frames
+                    if on_chunk:
+                        on_chunk(0, len(starts), attempt)
 
-                    for s in starts:
+                    for chunk_no, s in enumerate(starts, start=1):
                         e = min(n_frames, s + chunk_sz)
                         with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                             pred = self.model.inference(
@@ -392,6 +441,8 @@ if modal is not None:
                                 w_sum[idx] += c_rs
                         del pred
                         torch.cuda.empty_cache()
+                        if on_chunk:
+                            on_chunk(chunk_no, len(starts), attempt)
 
                     flat_parts = []
                     offsets = []
@@ -428,7 +479,9 @@ if modal is not None:
             }
 
             work_dir = tempfile.mkdtemp(prefix=f"da3_{scan_id[:8]}_")
+            progress = ProgressReporter(supabase_url, headers, scan_id, str(body.get("progressId") or ""))
             try:
+                progress.report("download")
                 dl_url = f"{supabase_url}/storage/v1/object/scan-captures/{bundle_path}"
                 dl_resp = requests.get(dl_url, headers=headers, timeout=90)
                 if dl_resp.status_code != 200:
@@ -441,11 +494,14 @@ if modal is not None:
                 with open(raw_path, "wb") as f:
                     f.write(raw_bytes)
 
+                progress.report("prepare")
                 parsed = parse_scr1_for_da3(raw_bytes, work_dir)
                 t_da3 = time.time()
                 # Opt-in for tests: depthScale 4 keeps DA3 depth at 4x the phone grid (384x512) instead of 2x
                 grid_scale = 4 if body.get("depthScale") == 4 else DEPTH_GRID_SCALE
-                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(parsed, grid_scale)
+                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(
+                    parsed, grid_scale, on_chunk=lambda done, total, attempt: progress.report("depth", done, total, attempt)
+                )
                 da3_ms = int((time.time() - t_da3) * 1000)
 
                 depths_bin_path = os.path.join(work_dir, "depths.f32")
@@ -466,6 +522,7 @@ if modal is not None:
 
                 out_mesh_path = os.path.join(work_dir, "mesh_da3.bin")
                 out_manifest_path = os.path.join(work_dir, "manifest_da3.json")
+                progress.report("mesh")
                 proc = subprocess.run(
                     [
                         "node",
@@ -502,6 +559,7 @@ if modal is not None:
 
                 mesh_obj_path = f"{scan_id}/mesh_da3.bin"
                 manifest_obj_path = f"{scan_id}/manifest_da3.json"
+                progress.report("save")
 
                 up_mesh = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{mesh_obj_path}",
@@ -562,6 +620,7 @@ if modal is not None:
                     "stats": manifest.get("stats", {}),
                 }
             finally:
+                progress.close()
                 shutil.rmtree(work_dir, ignore_errors=True)
 
     # numpy work is mostly one core: 2 cores and ~2-3 min is about $0.005 a scan

@@ -82,8 +82,22 @@ let cloudSyncState = {
   scanId: '',
   bundlePath: '',
   bundleBytes: 0,
-  error: ''
+  error: '',
+  // Progress for the loading screen (see scanProgress.js). Phone phases: upload, queued, finish, done. Worker
+  // phases come from {scanId}/progress.json: download, prepare, depth, mesh, save.
+  phase: '',
+  phaseStartedAt: 0,
+  phaseDone: 0,
+  phaseTotal: 0,
+  phaseDoneAt: 0,
+  cloudStartedAt: 0,
+  workerProgress: false
 };
+
+function phasePatch(phase, extra = {}) {
+  const now = Date.now();
+  return { phase, phaseStartedAt: now, phaseDone: 0, phaseTotal: 0, phaseDoneAt: now, ...extra };
+}
 
 const listeners = new Set();
 
@@ -191,6 +205,56 @@ async function downloadFilledSurfaces(folder, planes, scanDir) {
   return { planes: out };
 }
 
+const PROGRESS_POLL_MS = 2500;
+
+/**
+ * Reads the worker's {scanId}/progress.json while the DA3 call runs, and moves the sync state's phase along.
+ * Reports from an earlier call for the same scan carry another progressId and are ignored. Returns a stop function.
+ */
+function watchWorkerProgress(scanId, progressId) {
+  let stopped = false;
+  let lastKey = '';
+  let lastDone = -1;
+  void (async () => {
+    while (!stopped) {
+      await new Promise(resolve => setTimeout(resolve, PROGRESS_POLL_MS));
+      if (stopped) break;
+      let report;
+      try {
+        const resp = await fetch(`${SUPABASE_URL}/storage/v1/object/scan-captures/${scanId}/progress.json`, {
+          headers: {
+            apikey: SUPABASE_PUBLISHABLE_KEY,
+            Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+            'Cache-Control': 'no-cache'
+          },
+          cache: 'no-store'
+        });
+        if (!resp.ok) continue;
+        report = await resp.json();
+      } catch {
+        continue;
+      }
+      if (stopped || cloudSyncState.scanId !== scanId || cloudSyncState.status !== 'enhancing') continue;
+      if (report?.progressId !== progressId || typeof report.stage !== 'string') continue;
+      const done = Number(report.done) || 0;
+      const total = Number(report.total) || 0;
+      // A depth retry after running out of GPU memory starts its chunks again with a new attempt number
+      const key = `${report.stage}:${Number(report.attempt) || 0}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        lastDone = done;
+        emitCloudSyncState(phasePatch(report.stage, { phaseDone: done, phaseTotal: total, workerProgress: true }));
+      } else if (done !== lastDone) {
+        lastDone = done;
+        emitCloudSyncState({ phaseDone: done, phaseTotal: total, phaseDoneAt: Date.now() });
+      }
+    }
+  })();
+  return () => {
+    stopped = true;
+  };
+}
+
 const FILLED_POLL_MS = 20000;
 const FILLED_WAIT_MS = 8 * 60 * 1000;
 
@@ -225,28 +289,38 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     status: 'enhancing',
     scanId,
     bundlePath,
-    error: ''
+    error: '',
+    ...phasePatch('queued', { cloudStartedAt: Date.now(), workerProgress: false })
   });
 
+  const progressId = randomUuid();
+  const stopWatching = watchWorkerProgress(scanId, progressId);
   try {
-    const resp = await fetch(DA3_CLOUD_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        scanId,
-        bundlePath,
-        supabaseUrl: SUPABASE_URL,
-        supabaseKey: SUPABASE_PUBLISHABLE_KEY
-      })
-    });
-    if (!resp.ok) {
-      const detail = await resp.text().catch(() => '');
-      throw new Error(`DA3 worker HTTP ${resp.status}: ${detail.slice(0, 160)}`);
+    let result;
+    try {
+      const resp = await fetch(DA3_CLOUD_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scanId,
+          bundlePath,
+          progressId,
+          supabaseUrl: SUPABASE_URL,
+          supabaseKey: SUPABASE_PUBLISHABLE_KEY
+        })
+      });
+      if (!resp.ok) {
+        const detail = await resp.text().catch(() => '');
+        throw new Error(`DA3 worker HTTP ${resp.status}: ${detail.slice(0, 160)}`);
+      }
+      result = await resp.json();
+    } finally {
+      stopWatching();
     }
-    const result = await resp.json();
     if (!result?.ok || !result?.meshPath || !Array.isArray(result?.manifest?.keyframes)) {
       throw new Error(result?.error || 'DA3 cloud worker did not return a valid mesh.');
     }
+    emitCloudSyncState(phasePatch('finish'));
 
     const meshBytes = await downloadStorageBinary(result.meshPath);
     const localMeshUri = String(room.scanMesh.meshUri);
@@ -343,7 +417,8 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       status: 'enhanced',
       scanId,
       bundlePath,
-      error: ''
+      error: '',
+      ...phasePatch('done')
     });
     return enhancedManifest;
   } catch (err) {
@@ -387,7 +462,8 @@ export async function uploadRawScanCapture(room, options = {}) {
     scanId,
     bundlePath,
     bundleBytes: Number(room.scanMesh.rawCaptureBytes) || 0,
-    error: ''
+    error: '',
+    ...phasePatch('upload', { workerProgress: false })
   });
 
   try {

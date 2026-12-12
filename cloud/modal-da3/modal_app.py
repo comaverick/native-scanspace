@@ -32,6 +32,22 @@ DA3_CONFIGS = [(504, 12, 6), (504, 8, 4), (364, 12, 6), (336, 8, 4)]
 DEPTH_GRID_SCALE = 2
 
 
+def photo_sharpness(path) -> float:
+    """How much fine detail a photo keeps compared with its coarse detail. Motion blur removes the fine steps first,
+    so this drops for smeared photos whatever the photo shows. Higher is sharper."""
+    with Image.open(path) as im:
+        g = np.asarray(im.convert("L"), dtype=np.float32)
+
+    def blocks(k):
+        h, w = g.shape
+        return g[: h - h % k, : w - w % k].reshape(h // k, k, w // k, k).mean(axis=(1, 3))
+
+    def energy(b):
+        return float(((b[:, 1:] - b[:, :-1]) ** 2).mean() + ((b[1:, :] - b[:-1, :]) ** 2).mean())
+
+    return energy(blocks(2)) / max(energy(blocks(8)), 1e-6)
+
+
 def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
     """Parse an SCR1 raw_scan.scraw container into upright/rotated images + OpenCV w2c/K."""
     if len(raw_bytes) < 12:
@@ -70,6 +86,7 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
     rotated_flags: list[bool] = []
     grid_dims: list[tuple[int, int]] = []
     names: list[str] = []
+    sharpness: list[float] = []
 
     for idx, kf in enumerate(kfs):
         j_off = int(kf.get("jpegOffset") or 0)
@@ -132,6 +149,7 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
         w2c_up[:3, 3] = r_cv @ w2c_sens[:3, 3]
 
         names.append(name)
+        sharpness.append(photo_sharpness(up_path))
         grid_dims.append((int(kf["gridCols"]), int(kf["gridRows"])))
 
         if w_up > h_up:
@@ -162,6 +180,7 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
         "rotated_flags": rotated_flags,
         "grid_dims": grid_dims,
         "names": names,
+        "sharpness": sharpness,
     }
 
 
@@ -368,6 +387,7 @@ if modal is not None:
                         {
                             "count": len(parsed["names"]),
                             "names": parsed["names"],
+                            "sharpness": parsed["sharpness"],
                             "offsets": offsets,
                             "dims": dims_out,
                             "model": used_model,
@@ -420,6 +440,25 @@ if modal is not None:
                 )
                 if not up_mesh.ok:
                     return {"ok": False, "error": f"Failed to upload {mesh_obj_path} ({up_mesh.status_code})"}
+
+                # Opt-in, for testing changes to the mesh step without the GPU: DA3 depth as gzip float16 (~10-15 MB)
+                if body.get("saveDepths") is True:
+                    import gzip
+
+                    depth_obj_path = f"{scan_id}/da3_depths.f16.gz"
+                    requests.post(
+                        f"{supabase_url}/storage/v1/object/scan-captures/{depth_obj_path}",
+                        headers={**headers, "Content-Type": "application/gzip", "x-upsert": "true"},
+                        data=gzip.compress(depths_flat.astype("<f2").tobytes(), compresslevel=6),
+                        timeout=90,
+                    )
+                    with open(meta_path, "rb") as f:
+                        requests.post(
+                            f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}/da3_depths_meta.json",
+                            headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
+                            data=f.read(),
+                            timeout=30,
+                        )
 
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",

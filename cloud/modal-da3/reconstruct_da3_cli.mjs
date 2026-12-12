@@ -129,6 +129,9 @@ async function main() {
     for (let k = 0; k < keyframes.length; k++) {
       const kf = keyframes[k];
       const meta = kf.meta;
+      if (Array.isArray(metaJson.sharpness) && Number.isFinite(metaJson.sharpness[k])) {
+        meta.sharpness = metaJson.sharpness[k];
+      }
       const cols = meta.gridCols;
       const rows = meta.gridRows;
       const fitW = meta.fitWidth;

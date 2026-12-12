@@ -4,6 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSCR1Bundle } from './pull-scan.mjs';
 
+/** How strongly a photo's sharpness counts when choosing which photo colours a surface. */
+const SHARPNESS_WEIGHT_POWER = 1.0;
+
 const MODEL_WIDTH = 518;
 const MODEL_HEIGHT = 392;
 
@@ -3526,6 +3529,18 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       kfExposureWeight[k] = eq;
     }
   }
+  // Smeared photos lose to sharp ones that see the same surface. meta.sharpness is measured on the full photo
+  // (cloud worker, or sharpness.json beside a local scan); photos without it are left as they are.
+  const sharpValues = alignedInputs.map(input => Number(input.kf.meta?.sharpness)).filter(v => Number.isFinite(v) && v > 0);
+  if (sharpValues.length >= 3) {
+    const medianSharp = [...sharpValues].sort((a, b) => a - b)[Math.floor(sharpValues.length / 2)];
+    for (let k = 0; k < kCount; k++) {
+      const s = Number(alignedInputs[k].kf.meta?.sharpness);
+      if (Number.isFinite(s) && s > 0) {
+        kfExposureWeight[k] *= clamp(Math.pow(s / medianSharp, SHARPNESS_WEIGHT_POWER), 0.35, 1.25);
+      }
+    }
+  }
 
   // How well a photo fits a surface point: 1 when its own depth agrees, lower when it does not or an object edge is near
   const edgeMasks = alignedInputs.map(depthEdgeMask);
@@ -4440,6 +4455,13 @@ async function main() {
   const minZ = Number(header.minZ) || 0;
   const walls = buildWallSegments(polygon);
   const maxWallY = floorY + ceilingHeight + 0.15;
+
+  try {
+    const sharpness = JSON.parse(await fs.readFile(path.join(dir, 'sharpness.json'), 'utf8'));
+    keyframes.forEach((kf, k) => {
+      if (Number.isFinite(sharpness[k])) kf.meta.sharpness = sharpness[k];
+    });
+  } catch {}
 
   const filtered = keyframes.map(filterKeyframeGrid);
   const alignedInputs = alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY);

@@ -132,7 +132,7 @@ function renderHtml(scanId) {
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, scanEdgeFade } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -918,8 +918,9 @@ function renderHtml(scanId) {
       // Torn fringe and loose bits off first, as the app does
       if (new URLSearchParams(location.search).get('trim') !== '0') trimScanShards(parsed.chunks);
       centroid = parsed.centroid;
-      const fades = scanEdgeFade(parsed.chunks);
       const filledSurfaces = new URLSearchParams(location.search).get('filled') !== '0' && (await fetch('/scan/holefill/planes.json')).ok;
+      if (filledSurfaces) trimCeilingFringe(parsed.chunks, ceilingHeight);
+      const fades = scanEdgeFade(parsed.chunks);
       piecesState.feather = filledSurfaces;
       rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, parsed.chunks);
 
@@ -1050,6 +1051,7 @@ function renderHtml(scanId) {
     }
     // For checks from the browser console: window.scanPieces.items[n].position, then window.scanPieces.rebuild()
     window.scanPieces = piecesState;
+    window.scanWalk = fpState;
     piecesState.rebuild = () => rebuildPieceGroup();
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again

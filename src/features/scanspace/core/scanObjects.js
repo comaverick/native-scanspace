@@ -37,6 +37,12 @@ const NECK_NEIGHBOURS = 12;
 const NECK_MIN_SHARE = 0.12;
 const NECK_MIN_CELLS = 24;
 const NECK_SMOOTH_PASSES = 3;
+/** Two parts sharing this share of their floor columns are one stacked piece, unless STACK_GAP_CELLS of empty
+ * height run across all those columns. */
+const STACK_SHARE = 0.35;
+/** Wall bits this close under the ceiling are dropped when filled surfaces stand behind the scan. */
+const CEILING_FRINGE_M = 0.12;
+const STACK_GAP_CELLS = 2;
 /** Once a piece moves, everything within this of its box goes too, and the wall behind it where it stood within
  * SHADOW_WALL_GAP of a wall. */
 const MOVED_MARGIN = 0.06;
@@ -369,6 +375,38 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       }
       if (!moves.length) break;
       for (const [c, o] of moves) owner.set(c, o);
+    }
+    // Parts stacked over the same floor are one tall piece (a shelf: its sides run the whole height), unless an
+    // empty band of height runs right across everything they share
+    const columnsOf = n => {
+      const cols = new Map();
+      for (const c of g.cells) {
+        if (owner.get(c) !== n) continue;
+        const [cx, cy, cz] = c.key.split(',').map(Number);
+        const k = `${cx},${cz}`;
+        if (!cols.has(k)) cols.set(k, new Set());
+        cols.get(k).add(cy);
+      }
+      return cols;
+    };
+    const partCols = big.map((_, n) => columnsOf(n));
+    for (let i = 0; i < partCols.length; i++) {
+      for (let j = i + 1; j < partCols.length; j++) {
+        const levels = new Set();
+        let shared = 0;
+        for (const [k, ys] of partCols[i]) {
+          const other = partCols[j].get(k);
+          if (!other) continue;
+          shared++;
+          for (const y of ys) levels.add(y);
+          for (const y of other) levels.add(y);
+        }
+        if (shared <= STACK_SHARE * Math.min(partCols[i].size, partCols[j].size)) continue;
+        const ys = [...levels].sort((x, y) => x - y);
+        let gap = 0;
+        for (let q = 1; q < ys.length; q++) gap = Math.max(gap, ys[q] - ys[q - 1] - 1);
+        if (gap < STACK_GAP_CELLS) return null;
+      }
     }
     const parts = big.map(() => {
       const label = groups.length;
@@ -751,6 +789,45 @@ export function trimScanShards(chunks) {
     }
     chunk.indices = new chunk.indices.constructor(keep);
   });
+  return removed;
+}
+
+/**
+ * Where walls meet the ceiling the scan ends in a saw-tooth of wall and ceiling bits. With filled room surfaces behind
+ * the scan, take off the room's own wall triangles in the top CEILING_FRINGE_M and ceiling bits hanging lower than
+ * that; the filled wall and ceiling show there instead. Furniture is left alone.
+ * @returns {number} triangles removed
+ */
+export function trimCeilingFringe(chunks, ceilingHeight) {
+  const top = ceilingHeight - CEILING_FRINGE_M;
+  let removed = 0;
+  for (const chunk of chunks) {
+    const P = chunk.positions;
+    const W = chunk.wallIndices;
+    const I = chunk.indices;
+    const keep = [];
+    for (let t = 0; t < I.length; t += 3) {
+      const a = I[t];
+      const b = I[t + 1];
+      const c = I[t + 2];
+      const room = [a, b, c].every(v => {
+        const w = W ? Math.round(W[v]) : 0;
+        return w >= 0 || w === -2;
+      });
+      if (room) {
+        const n = triangleNormal(P, a, b, c);
+        const ys = [P[a * 3 + 1], P[b * 3 + 1], P[c * 3 + 1]];
+        const flat = Math.abs(n.ny) > 0.7;
+        const nearCeiling = (ys[0] + ys[1] + ys[2]) / 3 > ceilingHeight - 0.4;
+        if ((!flat && Math.max(...ys) > top) || (flat && nearCeiling && Math.min(...ys) < top)) {
+          removed++;
+          continue;
+        }
+      }
+      keep.push(a, b, c);
+    }
+    chunk.indices = new I.constructor(keep);
+  }
   return removed;
 }
 

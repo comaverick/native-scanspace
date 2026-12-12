@@ -416,6 +416,8 @@ if modal is not None:
             "setattr(u, 'export', f); from depth_anything_3.api import DepthAnything3; print('DA3_IMPORT_OK')\""
         )
         .env({"HF_HOME": "/models/hf-cache", "TORCH_HOME": "/models/hf-cache"})
+        # Build steps before any local file (Modal adds local files at container start)
+        .run_commands("mkdir -p /opt/scanspace/core && echo '{\"type\":\"module\"}' > /opt/scanspace/core/package.json")
         .add_local_file(
             str(REPO_ROOT / "scripts" / "pull-scan.mjs"),
             "/opt/scanspace/scripts/pull-scan.mjs",
@@ -429,7 +431,6 @@ if modal is not None:
             "/opt/scanspace/reconstruct_da3_cli.mjs",
         )
         # Filled room surfaces: the app's own piece finder, then the fill
-        .run_commands("mkdir -p /opt/scanspace/core && echo '{\"type\":\"module\"}' > /opt/scanspace/core/package.json")
         .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
         .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")

@@ -944,6 +944,11 @@ function renderHtml(scanId) {
         new THREE.LineBasicMaterial({ color: piecesState.picked === item ? '#ffffff' : PIECE_COLORS[n % PIECE_COLORS.length] }));
       box.position.y = height / 2;
       frame.add(box);
+      // An invisible box, so pressing anywhere inside the outline grabs the piece
+      const grab = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), new THREE.MeshBasicMaterial({ visible: false }));
+      grab.position.y = height / 2;
+      grab.userData.piece = outer;
+      frame.add(grab);
       if (isMovedFromScan(item)) {
         for (const side of wallFacingSides(item, piecesState.polygon)) {
           const panel = new THREE.Mesh(new THREE.PlaneGeometry(side.axis === 'x' ? depth : width, height), backMat);
@@ -981,7 +986,7 @@ function renderHtml(scanId) {
         m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
       });
       rebuildPieceGroup();
-      document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · drag one on the floor, R turns the picked one\`;
+      document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;
     }
     document.getElementById('btn-pieces').addEventListener('click', e => {
       piecesState.on = !piecesState.on;
@@ -995,7 +1000,7 @@ function renderHtml(scanId) {
       pieceRay.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
     }
     renderer.domElement.addEventListener('pointerdown', e => {
-      if (!piecesState.on || mode === 'first' || !piecesState.group) return;
+      if (!piecesState.on || !piecesState.group) return;
       pointerRay(e);
       const hit = pieceRay.intersectObjects(piecesState.group.children, true).find(h => h.object.userData.piece);
       if (!hit) return;

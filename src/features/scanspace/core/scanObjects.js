@@ -64,6 +64,13 @@ const ISLAND_MAX_TRIS = 600;
 const ISLAND_REACH = 0.25;
 const ISLAND_ABOVE = 0.5;
 const ISLAND_SHARE = 0.8;
+// Two things standing side by side (a tall shelf beside a low rack, a chair beside a desk, drawers behind low bags)
+// show as flat top heights with a sharp step between them seen from above: split there when both sides are big
+// enough to stand on their own, so thin parts of one thing (a chair's backrest) stay with it
+const STEP_CELLS = 2;
+const STEP_MIN_SIDE = 0.34;
+const STEP_MIN_SHARE = 0.15;
+const STEP_FLOOR_Y = 0.3;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 function insidePolygon(x, z, poly) {
@@ -446,6 +453,121 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
     return parts;
   };
 
+  const splitSteps = g => {
+    const cols = new Map();
+    for (const c of g.cells) {
+      const [cx, cy, cz] = c.key.split(',').map(Number);
+      const k = `${cx},${cz}`;
+      let col = cols.get(k);
+      if (!col) { col = { cx, cz, top: cy, cells: [], region: -1 }; cols.set(k, col); }
+      col.top = Math.max(col.top, cy);
+      col.cells.push(c);
+    }
+    // a column's top is the median of itself and its neighbours, so one stray high bit does not make a step
+    for (const col of cols.values()) {
+      const tops = [];
+      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const n = cols.get(`${col.cx + dx},${col.cz + dz}`);
+        if (n) tops.push(n.top);
+      }
+      tops.sort((x, y) => x - y);
+      col.level = tops[tops.length >> 1];
+    }
+    // regions grow from the most common top heights, each keeping within a step of where it started (a slope of
+    // small steps does not chain one height into the next)
+    const count = new Map();
+    for (const col of cols.values()) count.set(col.level, (count.get(col.level) || 0) + 1);
+    const order = [...cols.values()].sort((p, q) => count.get(q.level) - count.get(p.level) || q.level - p.level);
+    const regions = [];
+    for (const start of order) {
+      if (start.region >= 0) continue;
+      const members = [start];
+      start.region = regions.length;
+      for (let i = 0; i < members.length; i++) {
+        const m = members[i];
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const n = cols.get(`${m.cx + dx},${m.cz + dz}`);
+          if (n && n.region < 0 && Math.abs(n.level - start.level) <= STEP_CELLS) { n.region = regions.length; members.push(n); }
+        }
+      }
+      regions.push(members);
+    }
+    if (regions.length < 2) return null;
+    const total = cols.size;
+    const big = [];
+    regions.forEach((members, r) => {
+      if (members.length < STEP_MIN_SHARE * total) return;
+      const fp = fitFootprint(members.map(m => [(m.cx + 0.5) * VOXEL, (m.cz + 0.5) * VOXEL]));
+      if (Math.min(fp.width, fp.depth) + VOXEL < STEP_MIN_SIDE) return;
+      // it has to stand on the floor by itself
+      if (!members.some(m => m.cells.some(c => c.y < STEP_FLOOR_Y))) return;
+      big.push(r);
+    });
+    if (big.length < 2) return null;
+    // the rest of the columns go to the big region they touch most, step by step outwards
+    const owner = new Map();
+    let frontier = [];
+    big.forEach((r, n) => regions[r].forEach(m => { owner.set(m, n); frontier.push(m); }));
+    while (frontier.length) {
+      const next = [];
+      for (const m of frontier) {
+        for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) {
+          const n = cols.get(`${m.cx + dx},${m.cz + dz}`);
+          if (n && !owner.has(n)) { owner.set(n, owner.get(m)); next.push(n); }
+        }
+      }
+      frontier = next;
+    }
+    // Columns blur things that lean on each other (bags against a drawer front): in 3D, each part grows out from the
+    // cells in the middle of its own columns, and every cell goes to the part that reaches it first
+    const cellOwner = new Map();
+    let front3 = [];
+    for (const col of cols.values()) {
+      const o = owner.get(col);
+      let inner = true;
+      for (let dx = -1; dx <= 1 && inner; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const n = cols.get(`${col.cx + dx},${col.cz + dz}`);
+        if (!n || owner.get(n) !== o) { inner = false; break; }
+      }
+      if (!inner) continue;
+      for (const c of col.cells) { cellOwner.set(c, o); front3.push(c); }
+    }
+    const inGroup = new Map(g.cells.map(c => [c.key, c]));
+    while (front3.length) {
+      const next = [];
+      for (const c of front3) {
+        const [cx, cy, cz] = c.key.split(',').map(Number);
+        for (const [dx, dy, dz] of NEIGHBOURS_26) {
+          const n = inGroup.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (n && !cellOwner.has(n)) { cellOwner.set(n, cellOwner.get(c)); next.push(n); }
+        }
+      }
+      front3 = next;
+    }
+    const parts = big.map(() => {
+      const label = groups.length;
+      groups.push({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: g.fromFixture, fromSplit: true, fromStep: true });
+      return label;
+    });
+    for (const col of cols.values()) {
+      for (const c of col.cells) {
+        const label = parts[cellOwner.get(c) ?? owner.get(col) ?? 0];
+        const part = groups[label];
+        c.label = label;
+        part.cells.push(c);
+        part.area += c.area;
+        part.minY = Math.min(part.minY, c.y);
+        part.maxY = Math.max(part.maxY, c.y);
+      }
+    }
+    triVoxel.forEach(keys => {
+      for (const id of keys) {
+        if (id >= 0 && parts.includes(cells[id].label)) groups[cells[id].label].tris++;
+      }
+    });
+    return parts;
+  };
+
   const kept = [];
   const consider = (g, label) => {
     if (g.tris < MIN_TRIANGLES || g.area < MIN_SURFACE_M2) return;
@@ -465,8 +587,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
       for (const part of splitFixture(g)) consider(groups[part], part);
       return;
     }
-    if (!g.fromSplit) {
-      const parts = splitNecks(g);
+    if (!g.fromStep) {
+      const parts = (!g.fromSplit && splitNecks(g)) || splitSteps(g);
       if (parts) {
         for (const part of parts) consider(groups[part], part);
         return;

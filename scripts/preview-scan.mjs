@@ -132,7 +132,8 @@ function renderHtml(scanId) {
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade } from '/core/scanObjects.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -981,12 +982,63 @@ function renderHtml(scanId) {
     }
 
     // Furniture pieces, cut out with the app's own code (src/features/scanspace/core/scanObjects.js)
-    const piecesState = { backs: true, on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
+    const piecesState = { rebuilt: {}, backs: true, on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
     const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
     function pickTriangles(indices, list) {
       const out = new Uint16Array(list.length * 3);
       list.forEach((t, n) => { out[n * 3] = indices[t * 3]; out[n * 3 + 1] = indices[t * 3 + 1]; out[n * 3 + 2] = indices[t * 3 + 2]; });
       return out;
+    }
+    // Rebuilt pieces (image-to-3D test): rebuilt/pieces.json beside the scan lists a .glb per piece id
+    (async () => {
+      if (new URLSearchParams(location.search).get('rebuilt') === '0') return;
+      const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
+      if (!r || !r.ok) return;
+      const list = await r.json();
+      const loader = new GLTFLoader();
+      for (const e of list) {
+        loader.load('/scan/rebuilt/' + e.file, gltf => {
+          piecesState.rebuilt[e.id] = { ...e, scene: gltf.scene };
+          if (piecesState.group) rebuildPieceGroup();
+        });
+      }
+    })();
+    // The rebuilt model, turned so the side the photo saw faces where the camera stood, sized into the piece's box
+    function rebuiltModel(item) {
+      const e = piecesState.rebuilt[item.scanSourceId];
+      if (!e) return null;
+      const o = item.scanOrigin;
+      const model = e.scene.clone(true);
+      model.traverse(m => {
+        if (!m.isMesh) return;
+        // plain unlit texture, like the scan itself (the export marks it metallic, which renders black without an environment)
+        const map = m.material.map;
+        if (map) map.colorSpace = THREE.SRGBColorSpace;
+        m.material = new THREE.MeshBasicMaterial({ map, side: THREE.DoubleSide });
+      });
+      // the model's +z is the side the photo saw; in the piece's own frame, snap that to the quarter turn nearest the camera
+      const camYaw = Math.atan2(e.camera[0] - o.x, e.camera[2] - o.z) + (e.yawOffset || 0);
+      const rel = Math.round((camYaw - o.rotation) / (Math.PI / 2)) * (Math.PI / 2);
+      const turn = new THREE.Group();
+      turn.rotation.y = rel;
+      turn.add(model);
+      const holder = new THREE.Group();
+      holder.add(turn);
+      holder.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(holder);
+      const size = box.getSize(new THREE.Vector3());
+      const centre = box.getCenter(new THREE.Vector3());
+      turn.position.set(-centre.x, -box.min.y, -centre.z);
+      const { width, height, depth } = item.dimensions;
+      // height is the most reliable measure; the other two may stretch at most 25% away from it
+      const sy = height / size.y;
+      const clampTo = v => Math.min(sy * 1.25, Math.max(sy * 0.8, v));
+      const frame = new THREE.Group();
+      frame.rotation.y = o.rotation;
+      frame.scale.set(clampTo(width / size.x), sy, clampTo(depth / size.z));
+      frame.add(holder);
+      frame.position.set(o.x, 0, o.z);
+      return frame;
     }
     function buildPiece(item, n) {
       const outer = new THREE.Group();
@@ -996,7 +1048,12 @@ function renderHtml(scanId) {
       const inner = new THREE.Group();
       inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
       outer.add(inner);
-      for (const part of piecesState.found.triangles.get(item.scanSourceId) || []) {
+      const rebuilt = isMovedFromScan(item) ? rebuiltModel(item) : null;
+      if (rebuilt) {
+        rebuilt.traverse(m => { m.userData.piece = outer; });
+        inner.add(rebuilt);
+      }
+      for (const part of rebuilt ? [] : piecesState.found.triangles.get(item.scanSourceId) || []) {
         const src = meshGroup.children[part.chunk];
         if (!src) continue;
         const geo = new THREE.BufferGeometry();
@@ -1019,7 +1076,7 @@ function renderHtml(scanId) {
       grab.userData.piece = outer;
       frame.add(grab);
       // Moved away from its wall: close the unseen side with a thin, flattened copy of the piece (same as the app)
-      if (isMovedFromScan(item) && piecesState.backs) {
+      if (isMovedFromScan(item) && piecesState.backs && !rebuilt) {
         const o = item.scanOrigin, c = Math.cos(o.rotation), sn = Math.sin(o.rotation);
         for (const side of wallFacingSides(item, piecesState.polygon)) {
           const plane = side.sign * ((side.axis === 'x' ? width : depth) / 2 - 0.005);
@@ -1137,9 +1194,20 @@ function renderHtml(scanId) {
       piecesState.picked.position.z = floorHit.z + d.dz;
       rebuildPieceGroup();
     });
+    // Safety net while pieces have no real backs: a moved piece keeps its unseen side towards a wall
+    function backToWall(item) {
+      if (!item || !isMovedFromScan(item)) { rebuildPieceGroup(); return; }
+      const next = keepBackToWall(item, piecesState.polygon);
+      item.position.x = next.position.x;
+      item.position.z = next.position.z;
+      item.rotation = next.rotation;
+      rebuildPieceGroup();
+    }
+    window.scanBackToWall = backToWall;
     function endPieceDrag(e) {
       if (!piecesState.drag || e.pointerId !== piecesState.drag.id) return;
       piecesState.drag = null;
+      backToWall(piecesState.picked);
       controls.enabled = mode !== 'first';
     }
     renderer.domElement.addEventListener('pointerup', endPieceDrag);
@@ -1147,7 +1215,7 @@ function renderHtml(scanId) {
     window.addEventListener('keydown', e => {
       if (!piecesState.on || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
       piecesState.picked.rotation += e.shiftKey ? -Math.PI / 12 : Math.PI / 12;
-      rebuildPieceGroup();
+      backToWall(piecesState.picked);
     });
 
     for (const m of ['orbit', 'top', 'first']) {

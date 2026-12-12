@@ -132,7 +132,7 @@ function renderHtml(scanId) {
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -755,6 +755,60 @@ function renderHtml(scanId) {
 
       backingGroup.visible = showBacking;
       scene.add(backingGroup);
+      addFilledSurfaces(backingGroup, roomCeilH);
+    }
+
+    // Filled surfaces (holefill/planes.json beside the scan, from the hole-filling test): each wall, the floor and the
+    // ceiling as one photo with its holes filled, in place of the plain backing colours. ?filled=0 turns them off.
+    async function addFilledSurfaces(group, roomCeilH) {
+      if (new URLSearchParams(location.search).get('filled') === '0') return;
+      let planes;
+      try {
+        const r = await fetch('/scan/holefill/planes.json');
+        if (!r.ok) return;
+        planes = await r.json();
+      } catch { return; }
+      const loader = new THREE.TextureLoader();
+      const mat = name => {
+        const tex = loader.load('/scan/holefill/' + name + '_final.jpg');
+        tex.colorSpace = THREE.SRGBColorSpace;
+        return new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, depthWrite: false });
+      };
+      for (const m of backingWallMeshes) m.visible = false;
+      for (const p of planes) {
+        if (p.name.startsWith('wall')) {
+          const [ax, az] = p.a, [bx, bz] = p.b;
+          const len = Math.hypot(bx - ax, bz - az), dx = (bx - ax) / len, dz = (bz - az) / len;
+          const geo = new THREE.BufferGeometry();
+          // Just behind where the scanned wall really is, so the scan stays in front
+          const back = p.offset - 0.03;
+          const nx = -dz * p.inward, nz = dx * p.inward;
+          const ox = nx * back, oz = nz * back;
+          geo.setAttribute('position', new THREE.Float32BufferAttribute([
+            ax + ox, 0, az + oz, bx + ox, 0, bz + oz, bx + ox, roomCeilH, bz + oz, ax + ox, roomCeilH, az + oz], 3));
+          geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, roomCeilH / p.h, 0, roomCeilH / p.h], 2));
+          geo.setIndex([0, 1, 2, 0, 2, 3]);
+          const mesh = new THREE.Mesh(geo, mat(p.name));
+          mesh.renderOrder = -10;
+          group.add(mesh);
+        } else {
+          const [mnx, mnz] = p.min, [mxx, mxz] = p.max;
+          const y = p.name === 'floor' ? 0.0 : roomCeilH;
+          const geo = new THREE.BufferGeometry();
+          // The room's outline, as a fan (it is convex enough), mapped onto the photo of the whole outline's box
+          const pts = p.polygon;
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap(([x, z]) => [x, y, z]), 3));
+          geo.setAttribute('uv', new THREE.Float32BufferAttribute(pts.flatMap(([x, z]) => [(x - mnx) / (mxx - mnx), (mxz - z) / (mxz - mnz)]), 2));
+          const idx = [];
+          for (let i = 1; i < pts.length - 1; i++) idx.push(0, i, i + 1);
+          geo.setIndex(idx);
+          const mesh = new THREE.Mesh(geo, mat(p.name));
+          mesh.renderOrder = -10;
+          if (p.name === 'ceiling') { mesh.visible = mode === 'first'; backingCeilMesh && (backingCeilMesh.visible = false); }
+          else for (const c of group.children) if (c.geometry?.type === 'ShapeGeometry' && c !== backingCeilMesh) c.visible = false;
+          group.add(mesh);
+        }
+      }
     }
 
     function eyeRange() {
@@ -854,6 +908,8 @@ function renderHtml(scanId) {
       }
       const bytes = new Uint8Array(await binResp.arrayBuffer());
       const parsed = parseSCM1(bytes, manifest);
+      // Torn fringe and loose bits off first, as the app does
+      if (new URLSearchParams(location.search).get('trim') !== '0') trimScanShards(parsed.chunks);
       centroid = parsed.centroid;
       rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, parsed.chunks);
 

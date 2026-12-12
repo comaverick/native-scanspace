@@ -36,6 +36,7 @@ export const MAX_SCANNED_OBJECTS = 40;
 const NECK_NEIGHBOURS = 12;
 const NECK_MIN_SHARE = 0.12;
 const NECK_MIN_CELLS = 24;
+const NECK_SMOOTH_PASSES = 3;
 /** Where a piece stood, the wall and floor are filled with a copy of the scan right beside it. */
 const PATCH_WALL_GAP = 0.35;
 const PATCH_LIFT = 0.004;
@@ -353,6 +354,21 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight) {
         }
       }
       frontier = next;
+    }
+    // Bits that ended up with one part but are mostly held by the other go over to it
+    for (let pass = 0; pass < NECK_SMOOTH_PASSES; pass++) {
+      const moves = [];
+      for (const c of g.cells) {
+        const votes = new Map();
+        for (const n of near(c)) votes.set(owner.get(n), (votes.get(owner.get(n)) || 0) + 1);
+        const mine = votes.get(owner.get(c)) || 0;
+        let best = owner.get(c);
+        let bestVotes = mine;
+        for (const [o, v] of votes) if (v > bestVotes) { best = o; bestVotes = v; }
+        if (best !== owner.get(c) && bestVotes >= mine + 3) moves.push([c, best]);
+      }
+      if (!moves.length) break;
+      for (const [c, o] of moves) owner.set(c, o);
     }
     const parts = big.map(() => {
       const label = groups.length;
@@ -713,4 +729,89 @@ export function isMovedFromScan(item) {
   const o = item.scanOrigin;
   if (!o) return false;
   return Math.hypot(item.position.x - o.x, item.position.z - o.z) > 0.03 || Math.abs(item.rotation - o.rotation) > 0.02;
+}
+
+/** A triangle this long for its area (longest edge squared over twice the area) is a sliver. */
+const SHARD_ASPECT = 10;
+const SHARD_PASSES = 3;
+/** Loose bits smaller than this many triangles and this area are dropped. */
+const SHARD_ISLAND_TRIS = 40;
+const SHARD_ISLAND_M2 = 0.02;
+
+/**
+ * Takes the torn fringe off the scan: slivers along the edge of a hole (peeled a few layers deep) and small loose
+ * bits floating on their own. Changes `chunk.indices` in place, so call it before anything numbers the triangles.
+ * @returns {number} triangles removed
+ */
+export function trimScanShards(chunks) {
+  const ids = new Map();
+  const vid = (P, v) => {
+    const key = `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
+    let id = ids.get(key);
+    if (id === undefined) { id = ids.size; ids.set(key, id); }
+    return id;
+  };
+  const tris = [];
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      const a = I[t * 3];
+      const b = I[t * 3 + 1];
+      const c = I[t * 3 + 2];
+      const e = [[a, b], [b, c], [c, a]].map(([p, q]) => (P[p * 3] - P[q * 3]) ** 2 + (P[p * 3 + 1] - P[q * 3 + 1]) ** 2 + (P[p * 3 + 2] - P[q * 3 + 2]) ** 2);
+      const area = triangleNormal(P, a, b, c).area;
+      const v = [vid(P, a), vid(P, b), vid(P, c)];
+      tris.push({ ci, t, v, area, sliver: Math.max(...e) / Math.max(1e-10, 2 * area) > SHARD_ASPECT, gone: false });
+    }
+  });
+  const edgeKey = (p, q) => (p < q ? p * 4194304 + q : q * 4194304 + p);
+  const edgeCount = new Map();
+  const edgesOf = tri => [edgeKey(tri.v[0], tri.v[1]), edgeKey(tri.v[1], tri.v[2]), edgeKey(tri.v[2], tri.v[0])];
+  for (const tri of tris) for (const k of edgesOf(tri)) edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+  // Slivers on a hole's edge, a few layers in
+  for (let pass = 0; pass < SHARD_PASSES; pass++) {
+    const peel = tris.filter(tri => !tri.gone && tri.sliver && edgesOf(tri).some(k => edgeCount.get(k) === 1));
+    for (const tri of peel) {
+      tri.gone = true;
+      for (const k of edgesOf(tri)) edgeCount.set(k, edgeCount.get(k) - 1);
+    }
+  }
+  // Loose bits
+  const parent = new Int32Array(tris.length).map((_, i) => i);
+  const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const firstOnEdge = new Map();
+  tris.forEach((tri, i) => {
+    if (tri.gone) return;
+    for (const k of edgesOf(tri)) {
+      const j = firstOnEdge.get(k);
+      if (j === undefined) firstOnEdge.set(k, i);
+      else parent[find(i)] = find(j);
+    }
+  });
+  const size = new Map();
+  tris.forEach((tri, i) => {
+    if (tri.gone) return;
+    const r = find(i);
+    const s = size.get(r) || { n: 0, area: 0 };
+    s.n++;
+    s.area += tri.area;
+    size.set(r, s);
+  });
+  tris.forEach((tri, i) => {
+    if (tri.gone) return;
+    const s = size.get(find(i));
+    if (s.n < SHARD_ISLAND_TRIS && s.area < SHARD_ISLAND_M2) tri.gone = true;
+  });
+  let removed = 0;
+  chunks.forEach((chunk, ci) => {
+    const keep = [];
+    for (const tri of tris) {
+      if (tri.ci !== ci) continue;
+      if (tri.gone) { removed++; continue; }
+      keep.push(chunk.indices[tri.t * 3], chunk.indices[tri.t * 3 + 1], chunk.indices[tri.t * 3 + 2]);
+    }
+    chunk.indices = new chunk.indices.constructor(keep);
+  });
+  return removed;
 }

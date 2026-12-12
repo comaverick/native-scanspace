@@ -2,6 +2,7 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
+import { trimScanShards } from './scanObjects';
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
 
@@ -65,6 +66,8 @@ export async function loadScanMeshAssets(manifest) {
 
     const parsed = parseScanMeshBinary(bytes, manifest);
     if (!parsed.chunks.length) return null;
+    // The cloud mesh's torn fringe along holes and its loose bits; before pieces are found, which number triangles
+    if (manifest.cloudEnhanced) trimScanShards(parsed.chunks);
 
     const loadedChunks = [];
     for (const chunk of parsed.chunks) {

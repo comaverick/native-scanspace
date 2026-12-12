@@ -2,6 +2,9 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
+
+// Hole-filled walls/floor are paused: they repainted whole walls unlike the scan. The data still arrives; flip to show it.
+const SHOW_FILLED_SURFACES = false;
 import { trimCeilingFringe, trimScanShards } from './scanObjects';
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
@@ -70,7 +73,7 @@ export async function loadScanMeshAssets(manifest) {
     if (manifest.cloudEnhanced) trimScanShards(parsed.chunks);
 
     // Filled walls, floor and ceiling from the cloud stand behind the scan; its saw-tooth under the ceiling can go
-    const planes = Array.isArray(manifest.filledSurfaces?.planes) ? manifest.filledSurfaces.planes : [];
+    const planes = SHOW_FILLED_SURFACES && Array.isArray(manifest.filledSurfaces?.planes) ? manifest.filledSurfaces.planes : [];
     const filledSurfaces = [];
     for (const p of planes) {
       if (!p?.textureUri) continue;

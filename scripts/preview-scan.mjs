@@ -769,7 +769,7 @@ function renderHtml(scanId) {
     // Filled surfaces (holefill/planes.json beside the scan, from the hole-filling test): each wall, the floor and the
     // ceiling as one photo with its holes filled, in place of the plain backing colours. ?filled=0 turns them off.
     async function addFilledSurfaces(group, roomCeilH) {
-      if (new URLSearchParams(location.search).get('filled') === '0') return;
+      if (new URLSearchParams(location.search).get('filled') !== '1') return;  // hole fill paused: ?filled=1 shows it
       let planes;
       try {
         const r = await fetch('/scan/holefill/planes.json');
@@ -919,7 +919,7 @@ function renderHtml(scanId) {
       // Torn fringe and loose bits off first, as the app does
       if (new URLSearchParams(location.search).get('trim') !== '0') trimScanShards(parsed.chunks);
       centroid = parsed.centroid;
-      const filledSurfaces = new URLSearchParams(location.search).get('filled') !== '0' && (await fetch('/scan/holefill/planes.json')).ok;
+      const filledSurfaces = new URLSearchParams(location.search).get('filled') === '1' && (await fetch('/scan/holefill/planes.json')).ok;
       if (filledSurfaces) trimCeilingFringe(parsed.chunks, ceilingHeight);
       const fades = scanEdgeFade(parsed.chunks);
       piecesState.feather = filledSurfaces;
@@ -994,7 +994,7 @@ function renderHtml(scanId) {
       // photo outlines (SAM 2 test) hand triangles from one piece to another: rebuilt/assign.json
       const ra = await fetch('/scan/rebuilt/assign.json').catch(() => null);
       if (ra && ra.ok && new URLSearchParams(location.search).get('assign') !== '0') piecesState.assign = await ra.json();
-      if (new URLSearchParams(location.search).get('rebuilt') === '0') return;
+      if (new URLSearchParams(location.search).get('rebuilt') !== '1') return;  // AI-rebuilt pieces paused: ?rebuilt=1 shows them
       const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
       if (!r || !r.ok) return;
       const list = await r.json();

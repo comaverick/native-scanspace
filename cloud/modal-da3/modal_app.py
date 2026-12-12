@@ -27,9 +27,9 @@ DEFAULT_SUPABASE_KEY = "sb_publishable_RSPxWy-wgaC8XfRjxJAYPg_FxTB1WJU"
 DEFAULT_MODEL_ID = "depth-anything/DA3NESTED-GIANT-LARGE-1.1"
 SCR1_MAGIC = 0x53435231
 # (longest image side, photos per chunk, step between chunks). The next one is used when the GPU runs out of memory.
-DA3_CONFIGS = [(504, 12, 6), (504, 8, 4), (364, 12, 6), (336, 8, 4)]
+DA3_CONFIGS = [(1008, 8, 4), (1008, 6, 3), (756, 8, 4), (504, 12, 6), (504, 8, 4), (364, 12, 6), (336, 8, 4)]
 # Depth samples per photo, as a multiple of the phone's depth grid in each direction
-DEPTH_GRID_SCALE = 2
+DEPTH_GRID_SCALE = 4
 
 
 def photo_sharpness(path) -> float:
@@ -186,7 +186,7 @@ def parse_scr1_for_da3(raw_bytes: bytes, work_dir: str) -> dict:
 
 # The filled room surfaces are made by a CPU-only job after the mesh, so the GPU stops billing and the app gets the
 # room first (about +$0.005 a scan). Set False to skip them.
-FILLED_SURFACES = True
+FILLED_SURFACES = False  # paused: the filled walls looked unlike the scan
 
 
 def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
@@ -308,7 +308,7 @@ if modal is not None:
         image=image,
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
-        timeout=300,
+        timeout=600,
         scaledown_window=30,
         max_containers=1,
     )
@@ -485,7 +485,7 @@ if modal is not None:
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=180,
+                    timeout=360,
                     # Opt-in for tests: fineFactor 4 runs the furniture pass at 1.25 cm
                     env={**os.environ, "SCANSPACE_FINE_FACTOR": "4" if body.get("fineFactor") == 4 else "2"},
                 )

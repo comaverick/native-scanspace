@@ -268,7 +268,7 @@ if modal is not None:
             self.model = DepthAnything3.from_pretrained(self.model_id).to("cuda").eval()
             hf_volume.commit()
 
-        def _infer_chunked_depths(self, parsed: dict) -> tuple[np.ndarray, list[int], list[list[int]], str]:
+        def _infer_chunked_depths(self, parsed: dict, grid_scale: int = DEPTH_GRID_SCALE) -> tuple[np.ndarray, list[int], list[list[int]], str]:
             torch = self.torch
             img_paths = parsed["img_paths"]
             extrinsics = parsed["extrinsics"]
@@ -305,7 +305,7 @@ if modal is not None:
                             if rotated_flags[idx]:
                                 d = np.rot90(d, k=1)
                                 c = np.rot90(c, k=1)
-                            tw, th = (n * DEPTH_GRID_SCALE for n in grid_dims[idx])
+                            tw, th = (n * grid_scale for n in grid_dims[idx])
                             # NEAREST: a mean across an object's edge floats in the air between object and wall
                             d_rs = np.array(
                                 Image.fromarray(d, mode="F").resize((tw, th), Image.NEAREST),
@@ -333,7 +333,7 @@ if modal is not None:
                     for i in range(n_frames):
                         merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
                         offsets.append(cursor)
-                        dims_out.append([n * DEPTH_GRID_SCALE for n in grid_dims[i]])
+                        dims_out.append([n * grid_scale for n in grid_dims[i]])
                         flat_parts.append(merged)
                         cursor += merged.size
                     return np.concatenate(flat_parts), offsets, dims_out, f"{self.model_id}@res{res}_chunk{chunk_sz}"
@@ -376,7 +376,9 @@ if modal is not None:
 
                 parsed = parse_scr1_for_da3(raw_bytes, work_dir)
                 t_da3 = time.time()
-                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(parsed)
+                # Opt-in for tests: depthScale 4 keeps DA3 depth at 4x the phone grid (384x512) instead of 2x
+                grid_scale = 4 if body.get("depthScale") == 4 else DEPTH_GRID_SCALE
+                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(parsed, grid_scale)
                 da3_ms = int((time.time() - t_da3) * 1000)
 
                 depths_bin_path = os.path.join(work_dir, "depths.f32")
@@ -417,6 +419,8 @@ if modal is not None:
                     capture_output=True,
                     text=True,
                     timeout=180,
+                    # Opt-in for tests: fineFactor 4 runs the furniture pass at 1.25 cm
+                    env={**os.environ, "SCANSPACE_FINE_FACTOR": "4" if body.get("fineFactor") == 4 else "2"},
                 )
                 if proc.returncode != 0:
                     return {

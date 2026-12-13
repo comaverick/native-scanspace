@@ -307,32 +307,17 @@ def coarse_fill(img, cov, R):
     return np.clip(res, 0, 1)
 
 def grain(img, cov, R):
-    """The fine texture of the surface (paint, plaster, wood grain, tile speckle) without its light: the difference
-    between the surface and its blur, taken from the biggest fully scanned square of it and laid over R mirrored, so
-    a big patch is not a flat painted area."""
-    H, W = R.shape
-    dt = ndimage.distance_transform_edt(cov & ~ndimage.binary_dilation(R, iterations=8))
-    r = int(min(dt.max(), 48))
-    out = np.zeros(img.shape)
-    if r < 8: return out
-    # of the places a whole tile fits, the plainest one: no switch, stain or mark to repeat across the patch
-    ys, xs = np.where(dt >= r)
-    pick = np.random.default_rng(0).choice(len(ys), size=min(40, len(ys)), replace=False)
-    best = None
-    for q in pick:
-        cy, cx = ys[q], xs[q]
-        tile = img[cy - r:cy + r, cx - r:cx + r]
-        if tile.shape[:2] != (2 * r, 2 * r): continue
-        hp = tile - ndimage.gaussian_filter(tile, (6, 6, 0))
-        e = float(np.percentile(np.abs(hp), 99.5))
-        if best is None or e < best[0]: best = (e, hp)
-    if best is None: return out
-    hp = best[1]
-    # only fine grain: anything strong enough to read as a mark is left out
-    hp = np.where(np.abs(hp) > 0.05, 0, hp)
-    t = np.concatenate([hp, hp[:, ::-1]], 1); t = np.concatenate([t, t[::-1]], 0)
-    reps = (-(-H // t.shape[0]), -(-W // t.shape[1]), 1)
-    return np.tile(t, reps)[:H, :W]
+    """The fine texture of the surface (paint, plaster, speckle) without its light, so a big patch is not a flat
+    painted area: fine noise as strong and as coarse as the surface's own, measured on its scanned part. Noise, not a
+    copied tile: a copy repeats whatever mark was in it across the patch."""
+    hp = img - ndimage.gaussian_filter(img, (6, 6, 0))
+    m = cov & ~ndimage.binary_dilation(R, iterations=8)
+    if m.sum() < 400: return np.zeros(img.shape)
+    sd = np.clip(np.percentile(np.abs(hp[m]), 50, axis=0) * 0.6, 0, 0.015)
+    rng = np.random.default_rng(int(R.sum()) % 9973)
+    n = ndimage.gaussian_filter(rng.standard_normal(R.shape), 0.8)
+    n /= n.std() + 1e-9
+    return n[..., None] * sd[None, None] 
 
 def surface_depth(known, R):
     """Offset of the patch from the flat plane at each pixel of R: the scanned surface's own offset at R's edge,

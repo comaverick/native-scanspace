@@ -1235,7 +1235,7 @@ function renderHtml(scanId) {
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
       const leftSpots = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it)));
-      const cutParts = [...piecesState.found.triangles.values(), ...leftSpots.map(id => piecesState.found.under.get(id))];
+      const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id))];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       meshGroup.children.forEach((m, ci) => {
         const keep = [];

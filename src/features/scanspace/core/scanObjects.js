@@ -85,7 +85,14 @@ const GRAZING_COS = 0.15;
 const ISLAND_CELL = 0.04;
 // A clump of fewer triangles than this, not touching the rest of its piece (cells of SPECK_CELL), is a speck
 const SPECK_CELL = 0.03;
-const SPECK_MAX_TRIS = 30;
+/** A piece's triangles lying wholly this far above its top are not part of it. */
+const ABOVE_PIECE_MARGIN = 0.12;
+/** A flat upright sheet of a piece within WALL_SHEET_GAP m of a wall, parallel to it, of at least WALL_SHEET_AREA m²
+ * and WALL_SHEET_SPAN m tall, is the room's (a door leaf, a curtain, the wall bulging). */
+const WALL_SHEET_GAP = 0.45;
+const WALL_SHEET_AREA = 0.25;
+const WALL_SHEET_SPAN = 1.3;
+const SPECK_MAX_TRIS = 120;
 const SPECK_MAX_SHARE = 0.05;
 // Passes of peeling ragged edge teeth off a piece, and the most of its triangles that may go that way
 const RAGGED_PASSES = 3;
@@ -1145,13 +1152,18 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
   });
   attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
-  const sheets = dropStretchedSheets(chunks, objects, pieceTris, under, add);
-  const specks = dropPieceSpecks(chunks, objects, pieceTris, under, add);
-  const spikes = trimRaggedEdges(chunks, objects, pieceTris, under, add);
+  // Loose bits of a piece (slivers, specks, ragged teeth, scraps above it) are confetti: hidden even with the piece in
+  // place, so the room shows the piece clean. They are not wall or floor, so nothing else needs them.
+  const loose = new Map();
+  const above = dropAbovePiece(chunks, objects, pieceTris, loose, add);
+  const wallSheets = dropWallSheets(chunks, objects, walls, pieceTris);
+  const sheets = dropStretchedSheets(chunks, objects, pieceTris, loose, add);
+  const specks = dropPieceSpecks(chunks, objects, pieceTris, loose, add);
+  const spikes = trimRaggedEdges(chunks, objects, pieceTris, loose, add);
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
   const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
-  for (const map of [pieceTris, under]) {
+  for (const map of [pieceTris, under, loose]) {
     for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) takenTri[ci][t] = 1;
   }
   const shadows = objects.map(o => {
@@ -1218,6 +1230,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   for (const o of objects) {
     triangles.set(o.id, toParts(pieceTris.get(o.id) || new Map()));
     if (under.has(o.id)) under.set(o.id, toParts(under.get(o.id)));
+    if (loose.has(o.id)) loose.set(o.id, toParts(loose.get(o.id)));
   }
   objects.forEach((o, n) => {
     o.triangleCount = stats[n].own + stats[n].absorbed;
@@ -1232,7 +1245,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       return { x: round2(fp.x), z: round2(fp.z), width: round2(fp.width + VOXEL), depth: round2(fp.depth + VOXEL), height: round2(g.maxY + VOXEL / 2), tris: g.tris, reason: r.reason };
     })
     .sort((p, q) => q.tris - p.tris);
-  return { objects, triangles, under, stats, specks, sheets, spikes, leftovers };
+  return { objects, triangles, under, loose, stats, specks, sheets, spikes, above, wallSheets, leftovers };
 }
 
 /** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */
@@ -1287,6 +1300,77 @@ export function chunkCameraCentre(chunk) {
   const c = solveLinear([[p[0], p[1], p[2]], [p[4], p[5], p[6]], [p[8], p[9], p[10]]], [-p[3], -p[7], -1], 3);
   if (!c || !c.every(Number.isFinite)) return null;
   return { x: c[0] / sc + mu[0], y: c[1] / sc + mu[1], z: c[2] / sc + mu[2] };
+}
+
+/** A tall flat sheet of a piece standing close to a wall and parallel to it (a door leaf, a curtain, a bulge of the
+ * wall itself): it is the room's, not the piece's. Left in the room as it was. Returns how many triangles went. */
+function dropWallSheets(chunks, objects, walls, pieceTris) {
+  let dropped = 0;
+  for (const o of objects) {
+    const perChunk = pieceTris.get(o.id);
+    if (!perChunk) continue;
+    // sheets: wall index and 4 cm offset band -> triangles, area, height span
+    const bins = new Map();
+    for (const [ci, list] of perChunk) {
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      for (const t of list) {
+        const a = I[t * 3], b = I[t * 3 + 1], c = I[t * 3 + 2];
+        const n = triangleNormal(P, a, b, c);
+        if (Math.abs(n.ny) > 0.3) continue;
+        const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+        const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+        const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+        walls.forEach((w, wi) => {
+          if (Math.abs(n.nx * w.nx + n.nz * w.nz) < 0.9) return;
+          const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+          if (d < -0.1 || d > WALL_SHEET_GAP) return;
+          const key = `${wi},${Math.floor(d / 0.04)}`;
+          let bin = bins.get(key);
+          if (!bin) bins.set(key, bin = { tris: [], area: 0, lo: Infinity, hi: -Infinity });
+          bin.tris.push([ci, t]); bin.area += n.area; bin.lo = Math.min(bin.lo, y); bin.hi = Math.max(bin.hi, y);
+        });
+      }
+    }
+    const drop = new Set();
+    for (const [key, bin] of bins) {
+      // a band and its neighbours together: a sheet a few cm thick
+      const [wi, k] = key.split(',').map(Number);
+      const near = [k - 1, k, k + 1].map(j => bins.get(`${wi},${j}`)).filter(Boolean);
+      const area = near.reduce((s, q) => s + q.area, 0);
+      const span = Math.max(...near.map(q => q.hi)) - Math.min(...near.map(q => q.lo));
+      if (area >= WALL_SHEET_AREA && span >= WALL_SHEET_SPAN) for (const q of bin.tris) drop.add(q[0] + ':' + q[1]);
+    }
+    if (!drop.size) continue;
+    for (const [ci, list] of perChunk) {
+      const keep = list.filter(t => !drop.has(ci + ':' + t));
+      dropped += list.length - keep.length;
+      perChunk.set(ci, keep);
+    }
+  }
+  return dropped;
+}
+
+/** Bits joined to a piece from above its own top (a curtain hem, a cable over a low bin): not part of it.
+ * Returns how many triangles went. */
+function dropAbovePiece(chunks, objects, pieceTris, loose, add) {
+  let dropped = 0;
+  for (const o of objects) {
+    const perChunk = pieceTris.get(o.id);
+    if (!perChunk) continue;
+    const top = o.dimensions.height + ABOVE_PIECE_MARGIN;
+    for (const [ci, list] of perChunk) {
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      const keep = [];
+      for (const t of list) {
+        const y = Math.min(P[I[t * 3] * 3 + 1], P[I[t * 3 + 1] * 3 + 1], P[I[t * 3 + 2] * 3 + 1]);
+        if (y > top) { add(loose, o.id, ci, t); dropped++; } else keep.push(t);
+      }
+      perChunk.set(ci, keep);
+    }
+  }
+  return dropped;
 }
 
 function dropStretchedSheets(chunks, objects, pieceTris, under, add) {

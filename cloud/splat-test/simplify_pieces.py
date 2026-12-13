@@ -216,7 +216,9 @@ for piece in info['pieces']:
     ys = np.arange(shape[1])[None, :, None]
     # Open furniture (a desk or a shelf with space under or through part of it) keeps the shape the scan saw,
     # thickened so thin parts (legs, a top, a shelf) survive the smoothing
-    open_frame = not legs and raised > 0.3
+    # tall things on legs are racks and shelves: open, not a solid body (a bed or a table is low)
+    open_frame = (not legs and raised > 0.3) or (legs and d['height'] > 1.0)
+    if open_frame: legs = False
     if open_frame:
         occ = ndimage.binary_closing(occ, structure=np.ones((3, 3, 3), bool)) | occ
         occ = ndimage.binary_dilation(occ, structure=np.ones((3, 3, 3), bool)) & ndimage.binary_dilation(has, iterations=1)[:, None, :]
@@ -277,7 +279,24 @@ for piece in info['pieces']:
     luma = C @ np.array([0.3, 0.59, 0.11])
     lit = luma > 0.15 if (luma > 0.15).mean() > 0.3 else np.ones(len(C), bool)
     main = C[lit & (key == np.bincount(key[lit], minlength=216).argmax())].mean(0)
-    col[:] = main
+    # Unseen sides: furniture is mostly symmetric, so the side facing away takes the colours of the mirrored point
+    # on the side that was scanned (a little darker, as a back in shade); where nothing mirrors, the main colour,
+    # shaded darker towards the floor, so the back is not one flat fill
+    tree_m = cKDTree(L)
+    h_top = max(float(verts[:, 1].max()), 0.1)
+    shade = (0.7 + 0.25 * np.clip(verts[:, 1] / h_top, 0, 1))[:, None]
+    col[:] = main * shade
+    best_d = np.full(len(verts), np.inf)
+    # (a flat-sided box keeps its shaded main colour: mirroring brings its dark inside onto the outside)
+    for mx, mz in (() if box is not None else ((-1, 1), (1, -1), (-1, -1))):
+        q = verts * np.array([mx, 1, mz])
+        dd, ii = tree_m.query(q, k=8, distance_upper_bound=0.06)
+        ok = np.isfinite(dd[:, 0]) & (dd[:, 0] < best_d)
+        if not ok.any(): continue
+        ii = np.where(ii < len(L), ii, 0); w = np.isfinite(dd).astype(float)
+        mcol = (C[ii] * w[..., None]).sum(1) / np.maximum(w.sum(1, keepdims=True), 1)
+        col[ok] = mcol[ok] * 0.85
+        best_d[ok] = dd[ok, 0]
     f = f"{piece['id']}.glb"
     if cams:
         # local -> room frame

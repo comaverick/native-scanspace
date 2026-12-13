@@ -1266,7 +1266,8 @@ export function RoomViewport3D({
           scanObjectsRef.current = {
             source,
             triangles: found.triangles,
-            under: found.under
+            under: found.under,
+            loose: found.loose
           };
           onScannedObjectsRef.current?.(found.objects, source);
         } catch {
@@ -1686,7 +1687,7 @@ export function RoomViewport3D({
       if (scanObjects) {
         // The scanned floor under a piece goes too once nothing stands there any more, so the plain floor shows
         const leftSpots = [...scanObjects.under.keys()].filter(id => !room.placedProducts.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
-        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...leftSpots.map(id => scanObjects.under.get(id))]);
+        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id))]);
       }
       const {
         group,

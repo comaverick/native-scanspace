@@ -295,6 +295,7 @@ function renderHtml(scanId) {
     let mode = 'orbit';
     let wireframe = false;
     let showBacking = true;
+    let noBacking = false;  // hole patches loaded: the plain backing is gone, not just hidden
     let clampWalk = true;
     let hudMinimal = false;
     let walkPoly = [];
@@ -762,7 +763,7 @@ function renderHtml(scanId) {
       backingGroup.add(backingCeilMesh);
 
       backingGroup.visible = showBacking;
-      scene.add(backingGroup);
+      if (!noBacking) scene.add(backingGroup);
       addFilledSurfaces(backingGroup, roomCeilH);
     }
 
@@ -969,9 +970,11 @@ function renderHtml(scanId) {
         materials.push(mat);
         const chunkMesh = new THREE.Mesh(geo, mat);
         chunkMesh.userData.allIndices = chunk.indices;
+        chunkMesh.userData.holeFill = file === 'hole_fill.jpg';
         meshGroup.add(chunkMesh);
       }
       scene.add(meshGroup);
+      loadHolePatches();
       piecesState.chunks = parsed.chunks;
       piecesState.polygon = preview.metadata?.floorPolygon || header?.polygon || [];
       piecesState.found = null;
@@ -1022,6 +1025,15 @@ function renderHtml(scanId) {
         if (map) map.colorSpace = THREE.SRGBColorSpace;
         m.material = new THREE.MeshBasicMaterial({ map, vertexColors: !map && !!m.geometry.attributes.color, side: THREE.DoubleSide });
       });
+      // Simplified pieces (cloud/splat-test/simplify_pieces.py) are already in the piece's own frame at true size:
+      // placed as they are, so a piece keeps exactly its size and spot when it is picked up
+      if (e.frame === 'piece') {
+        const frame = new THREE.Group();
+        frame.rotation.y = o.rotation;
+        frame.position.set(o.x, 0, o.z);
+        frame.add(model);
+        return frame;
+      }
       // the model's +z is the side the photo saw; in the piece's own frame, snap that to the quarter turn nearest the camera
       const camYaw = Math.atan2(e.camera[0] - o.x, e.camera[2] - o.z) + (e.yawOffset || 0);
       const rel = Math.round((camYaw - o.rotation) / (Math.PI / 2)) * (Math.PI / 2);
@@ -1125,6 +1137,37 @@ function renderHtml(scanId) {
       return outer;
     }
     // For checks from the browser console: window.scanPieces.items[n].position, then window.scanPieces.rebuild()
+    // Hole patches (test): holefill/patches.glb beside the scan, from cloud/holefill/patch_holes.py. Flat patches on
+    // the room's own floor, walls and ceiling: "hole__*" always shown, "piece__<id>__*" only once that piece has moved.
+    // With them on, the plain backing and the old hole fill are not drawn. ?holes=0 turns them off.
+    let holesGroup = null;
+    function loadHolePatches() {
+      if (holesGroup) { scene.remove(holesGroup); holesGroup = null; }
+      if (new URLSearchParams(location.search).get('holes') === '0') return;
+      new GLTFLoader().load('/scan/holefill/patches.glb?t=' + Date.now(), gltf => {
+        holesGroup = gltf.scene;
+        holesGroup.traverse(m => {
+          if (!m.isMesh) return;
+          m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.DoubleSide });
+          m.userData.isBackingShell = true;
+        });
+        scene.add(holesGroup);
+        showBacking = false;
+        noBacking = true;
+        scene.remove(backingGroup);
+        document.getElementById('btn-backing').classList.toggle('active', false);
+        for (const m of meshGroup.children) if (m.userData.holeFill) m.visible = false;
+        updateHolePatches();
+      }, undefined, () => {});
+    }
+    function updateHolePatches() {
+      if (!holesGroup) return;
+      const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it)).map(it => it.scanSourceId));
+      for (const node of holesGroup.children) {
+        const [kind, id] = node.name.split('__');
+        node.visible = kind === 'hole' || (kind === 'piece' && moved.has(id));
+      }
+    }
     window.scanPieces = piecesState;
     window.scanWalk = fpState;
     piecesState.rebuild = () => rebuildPieceGroup();
@@ -1440,6 +1483,7 @@ function renderHtml(scanId) {
     // one frame on demand, so scripted screenshots work while the tab is in the background
     window.scanFrame = () => frame();
     function frame() {
+      updateHolePatches();
       const nowMs = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (nowMs - fpState.lastMs) / 1000));
       fpState.lastMs = nowMs;

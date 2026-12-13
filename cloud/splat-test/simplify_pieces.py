@@ -259,6 +259,12 @@ for piece in info['pieces']:
         verts = (verts - 1) * CELL + lo
         verts[:, 1] = np.maximum(verts[:, 1], 0)
         faces = faces[:, ::-1]
+    # Keep exactly the size the piece has in the room: the shaping (closing, blur, thickening) must not make it
+    # bigger, so anything past the scanned surface's own extent is pulled back onto it
+    ext_lo = np.percentile(L, 0.5, axis=0); ext_hi = np.percentile(L, 99.5, axis=0); ext_lo[1] = 0
+    grow = (verts.max(0) - verts.min(0)) - (ext_hi - ext_lo)
+    verts = np.clip(verts, ext_lo, ext_hi)
+    print('  trimmed growth (m)', np.round(np.maximum(grow, 0), 2))
     tree = cKDTree(L)
     dist, nn = tree.query(verts, k=16, distance_upper_bound=0.2)
     w = np.where(np.isfinite(dist), 1.0 / (dist + 0.01), 0)
@@ -285,6 +291,6 @@ for piece in info['pieces']:
         print('  photo-textured share', round(float(seen), 2), 'photos used', sum('jpeg' in p for p in parts), 'size MB', round((out / f).stat().st_size / 1e6, 1))
     else:
         glb(out / f, [{'pos': verts, 'idx': faces, 'col': col}])
-    entries.append({'id': piece['id'], 'file': f, 'camera': [o['x'] + np.sin(th), 1.0, o['z'] + np.cos(th)]})
+    entries.append({'id': piece['id'], 'file': f, 'frame': 'piece', 'camera': [o['x'] + np.sin(th), 1.0, o['z'] + np.cos(th)]})  # frame: already in the piece's own frame, true size
     print(piece['id'], 'box' if box is not None else 'legs' if legs else 'open' if open_frame else 'solid', round(float(raised), 2), len(verts), 'verts', len(faces), 'faces', flush=True)
 (out / 'pieces.json').write_text(json.dumps(entries))

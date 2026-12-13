@@ -506,6 +506,159 @@ export function flattenFlatFaces(mesh) {
   return { ...mesh, vertices: out, normals: N };
 }
 
+/**
+ * Line every photo's depth up with the room the keyframes build (point-to-plane ICP, rigid). Shape photos only got a
+ * depth scale from their nearest keyframes, so their copy of a surface could sit a few cm off the keyframes' copy:
+ * the TSDF then keeps both, and the second shows as flecks and torn sheets on cabinets and shelves.
+ * Moves each photo's points and its pose (meta) together so texturing projects through the same corrected camera.
+ */
+const ICP_MAX_DIST = 0.08;
+const ICP_HUBER = 0.015;
+const ICP_MAX_SHIFT = 0.08;
+const ICP_MAX_ROT = (3 * Math.PI) / 180;
+function solve6(A, b) {
+  // Gaussian elimination with partial pivoting on a 6x6 system
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < 6; c++) {
+    let piv = c;
+    for (let r = c + 1; r < 6; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    if (Math.abs(M[piv][c]) < 1e-12) return null;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = 0; r < 6; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k < 7; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((row, i) => row[6] / row[i]);
+}
+function rotationFromVector(wx, wy, wz) {
+  const th = Math.hypot(wx, wy, wz);
+  if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const kx = wx / th, ky = wy / th, kz = wz / th, c = Math.cos(th), s = Math.sin(th), v = 1 - c;
+  // row-major
+  return [
+    c + kx * kx * v, kx * ky * v - kz * s, kx * kz * v + ky * s,
+    ky * kx * v + kz * s, c + ky * ky * v, ky * kz * v - kx * s,
+    kz * kx * v - ky * s, kz * ky * v + kx * s, c + kz * kz * v,
+  ];
+}
+function applyRigidToInput(input, R, c, t) {
+  const tf = (arr, isNormal) => {
+    if (!arr) return;
+    for (let i = 0; i + 2 < arr.length; i += 3) {
+      const x = isNormal ? arr[i] : arr[i] - c[0], y = isNormal ? arr[i + 1] : arr[i + 1] - c[1], z = isNormal ? arr[i + 2] : arr[i + 2] - c[2];
+      if (!Number.isFinite(x + y + z)) continue;
+      const nx = R[0] * x + R[1] * y + R[2] * z, ny = R[3] * x + R[4] * y + R[5] * z, nz = R[6] * x + R[7] * y + R[8] * z;
+      if (isNormal) { arr[i] = nx; arr[i + 1] = ny; arr[i + 2] = nz; } else { arr[i] = nx + c[0] + t[0]; arr[i + 1] = ny + c[1] + t[1]; arr[i + 2] = nz + c[2] + t[2]; }
+    }
+  };
+  tf(input.points, false);
+  if (input.kf.worldPoints && input.kf.worldPoints !== input.points) tf(input.kf.worldPoints, false);
+  if (input.kf.worldNormals) tf(input.kf.worldNormals, true);
+  const m = input.kf.meta;
+  // camera-to-world M (column-major) becomes A*M, A(x) = R(x - c) + c + t
+  const M = m.cameraTransform;
+  const out = M.slice();
+  for (let col = 0; col < 4; col++) {
+    const x = M[col * 4], y = M[col * 4 + 1], z = M[col * 4 + 2];
+    const w = M[col * 4 + 3];
+    const ox = col === 3 ? x - c[0] : x, oy = col === 3 ? y - c[1] : y, oz = col === 3 ? z - c[2] : z;
+    out[col * 4] = R[0] * ox + R[1] * oy + R[2] * oz + (col === 3 ? c[0] + t[0] : 0);
+    out[col * 4 + 1] = R[3] * ox + R[4] * oy + R[5] * oz + (col === 3 ? c[1] + t[1] : 0);
+    out[col * 4 + 2] = R[6] * ox + R[7] * oy + R[8] * oz + (col === 3 ? c[2] + t[2] : 0);
+    out[col * 4 + 3] = w;
+  }
+  const inv = out.slice();
+  // rigid inverse: R^T, -R^T p
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) inv[j * 4 + i] = out[i * 4 + j];
+  for (let i = 0; i < 3; i++) inv[12 + i] = -(inv[i] * out[12] + inv[4 + i] * out[13] + inv[8 + i] * out[14]);
+  inv[3] = 0; inv[7] = 0; inv[11] = 0; inv[15] = 1;
+  m.cameraTransform = Array.isArray(M) ? Array.from(out) : out;
+  m.invCameraTransform = Array.isArray(M) ? Array.from(inv) : inv;
+  m.cameraPos = [out[12], out[13], out[14]];
+  const f = m.cameraFwd;
+  m.cameraFwd = [R[0] * f[0] + R[1] * f[1] + R[2] * f[2], R[3] * f[0] + R[4] * f[1] + R[5] * f[2], R[6] * f[0] + R[7] * f[1] + R[8] * f[2]];
+}
+function alignInputsToMesh(inputs, ref, label) {
+  const V = ref.vertices, N = ref.normals;
+  const cell = ICP_MAX_DIST;
+  const grid = new Map();
+  for (let i = 0; i < V.length / 3; i++) {
+    const k = `${Math.floor(V[i * 3] / cell)},${Math.floor(V[i * 3 + 1] / cell)},${Math.floor(V[i * 3 + 2] / cell)}`;
+    let l = grid.get(k);
+    if (!l) grid.set(k, (l = []));
+    l.push(i);
+  }
+  const nearest = (x, y, z) => {
+    const gx = Math.floor(x / cell), gy = Math.floor(y / cell), gz = Math.floor(z / cell);
+    let best = -1, bd = ICP_MAX_DIST * ICP_MAX_DIST;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const l = grid.get(`${gx + dx},${gy + dy},${gz + dz}`);
+      if (!l) continue;
+      for (const j of l) {
+        const ex = V[j * 3] - x, ey = V[j * 3 + 1] - y, ez = V[j * 3 + 2] - z;
+        const d = ex * ex + ey * ey + ez * ez;
+        if (d < bd) { bd = d; best = j; }
+      }
+    }
+    return best;
+  };
+  let moved = 0, skipped = 0, before = 0, after = 0, counted = 0;
+  for (const input of inputs) {
+    const P = input.points;
+    const count = P.length / 3;
+    const step = Math.max(1, Math.floor(count / 3000));
+    const c = input.kf.meta.cameraPos.slice();
+    let R = [1, 0, 0, 0, 1, 0, 0, 0, 1], t = [0, 0, 0];
+    let firstRes = null, lastRes = null, ok = true;
+    for (let it = 0; it < 8; it++) {
+      const A = Array.from({ length: 6 }, () => new Array(6).fill(0));
+      const b = new Array(6).fill(0);
+      let sum = 0, n = 0;
+      for (let i = 0; i < count; i += step) {
+        const x0 = P[i * 3] - c[0], y0 = P[i * 3 + 1] - c[1], z0 = P[i * 3 + 2] - c[2];
+        if (!Number.isFinite(x0 + y0 + z0)) continue;
+        const px = R[0] * x0 + R[1] * y0 + R[2] * z0 + c[0] + t[0];
+        const py = R[3] * x0 + R[4] * y0 + R[5] * z0 + c[1] + t[1];
+        const pz = R[6] * x0 + R[7] * y0 + R[8] * z0 + c[2] + t[2];
+        const j = nearest(px, py, pz);
+        if (j < 0) continue;
+        const nx = N[j * 3], ny = N[j * 3 + 1], nz = N[j * 3 + 2];
+        const r = nx * (px - V[j * 3]) + ny * (py - V[j * 3 + 1]) + nz * (pz - V[j * 3 + 2]);
+        const w = Math.abs(r) <= ICP_HUBER ? 1 : ICP_HUBER / Math.abs(r);
+        // d r / d(omega) = (p - c) x n, d r / d t = n (rotation about the camera)
+        const qx = px - c[0], qy = py - c[1], qz = pz - c[2];
+        const J = [qy * nz - qz * ny, qz * nx - qx * nz, qx * ny - qy * nx, nx, ny, nz];
+        for (let a = 0; a < 6; a++) {
+          b[a] -= w * J[a] * r;
+          for (let bb = 0; bb < 6; bb++) A[a][bb] += w * J[a] * J[bb];
+        }
+        sum += Math.abs(r); n++;
+      }
+      if (n < 200) { ok = false; break; }
+      const res = sum / n;
+      if (firstRes === null) firstRes = res;
+      lastRes = res;
+      for (let a = 0; a < 6; a++) A[a][a] += 1e-3 * n;
+      const x = solve6(A, b);
+      if (!x) { ok = false; break; }
+      const dR = rotationFromVector(x[0], x[1], x[2]);
+      const nR = new Array(9);
+      for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) nR[i * 3 + j] = dR[i * 3] * R[j] + dR[i * 3 + 1] * R[3 + j] + dR[i * 3 + 2] * R[6 + j];
+      R = nR;
+      t = [dR[0] * t[0] + dR[1] * t[1] + dR[2] * t[2] + x[3], dR[3] * t[0] + dR[4] * t[1] + dR[5] * t[2] + x[4], dR[6] * t[0] + dR[7] * t[1] + dR[8] * t[2] + x[5]];
+      if (Math.hypot(x[0], x[1], x[2]) < 1e-5 && Math.hypot(x[3], x[4], x[5]) < 1e-4) break;
+    }
+    const angle = Math.acos(Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2)));
+    if (!ok || Math.hypot(...t) > ICP_MAX_SHIFT || angle > ICP_MAX_ROT || lastRes >= firstRes) { skipped++; continue; }
+    applyRigidToInput(input, R, c, t);
+    moved++;
+    before += firstRes; after += lastRes; counted++;
+  }
+  console.error(`[align ${label}] ${moved} moved, ${skipped} kept; mean surface gap ${(1000 * before / Math.max(1, counted)).toFixed(1)} -> ${(1000 * after / Math.max(1, counted)).toFixed(1)} mm`);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const rawPath = args.raw;
@@ -808,6 +961,13 @@ async function main() {
       }
       // The fine pass fits its own correction from these depths (alignFineDepth)
       geoInputs.push({ kf: gkf, depths, points, validMask: f.validMask, weightScale: GEO_WEIGHT });
+    }
+    if (process.env.SCANSPACE_ICP === '1') {
+      const ref = reconstructTSDF(dropPointsAboveCeiling(alignedInputs, floorY, ceilingHeight), polygon, floorY, ceilingHeight);
+      if (ref) {
+        alignInputsToMesh(geoInputs, ref, 'shape photos');
+        if (process.env.SCANSPACE_ICP_KF === '1') alignInputsToMesh(alignedInputs, ref, 'keyframes');
+      }
     }
     const tsdfInputs = geoInputs.length ? alignedInputs.concat(geoInputs) : alignedInputs;
     let fusedMesh = reconstructTSDF(

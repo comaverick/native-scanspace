@@ -1356,6 +1356,10 @@ const FINE_ZONE_START_M = 0.08;
 const FINE_ZONE_FULL_M = 0.12;
 const FINE_MIN_WEIGHT = 0.25;
 const FINE_HIDDEN_PHOTOS = 3;
+// A fine surface needs this many photos whose depth puts it within FINE_SUPPORT_M; one photo alone (a shard) keeps
+// the coarse surface there instead (0 turns it off)
+const FINE_MIN_VIEWS = Number(process.env.SCANSPACE_FINE_MIN_VIEWS ?? 0);
+const FINE_SUPPORT_M = 0.03;
 // Relative depth step between four neighbouring fine samples above which they are a depth edge (0 turns it off)
 const FINE_FLY_JUMP = Number(process.env.SCANSPACE_FINE_FLY_JUMP ?? 0.06);
 
@@ -1493,8 +1497,9 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
   const sumT = new Float32Array(BLOCK_VOXELS);
   const sumW = new Float32Array(BLOCK_VOXELS);
   const hiddenIn = new Uint8Array(BLOCK_VOXELS);
+  const support = new Uint8Array(BLOCK_VOXELS);
   for (const [block, bx, by, bz] of fineBlocks.values()) {
-    share.fill(0); sumT.fill(0); sumW.fill(0); hiddenIn.fill(0);
+    share.fill(0); sumT.fill(0); sumW.fill(0); hiddenIn.fill(0); support.fill(0);
     let anyFine = false;
     for (let i = 0; i < BLOCK_VOXELS; i++) {
       const gx = bx * BLOCK_DIM + (i & 7), gy = by * BLOCK_DIM + ((i >> 3) & 7), gz = bz * BLOCK_DIM + (i >> 6);
@@ -1561,6 +1566,7 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
         const tx = gx - c0, ty = gy - r0;
         const seen = (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
         const sdf = seen - zCam;
+        if (Math.abs(sdf) < FINE_SUPPORT_M && support[i] < 255) support[i]++;
         if (sdf < -FINE_TRUNC_NEG) {
           hiddenIn[i]++;
           continue;
@@ -1583,6 +1589,7 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
         continue;
       }
       const distance = sumT[i] / sumW[i];
+      if (FINE_MIN_VIEWS > 0 && support[i] < FINE_MIN_VIEWS && Math.abs(distance) < FINE_SUPPORT_M) continue;
       const t = distance >= 0 ? distance / TRUNC_POS : distance / TRUNC_NEG;
       if (block.weight[i] > 0) {
         block.tsdf[i] += (t - block.tsdf[i]) * share[i];

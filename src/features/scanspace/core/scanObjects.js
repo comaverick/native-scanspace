@@ -13,6 +13,13 @@ const UNDER_FLOOR_Y = 0.035;
 const FRINGE_MARGIN = 0.03;
 const ABSORB_CELLS = 2;
 const CEILING_BAND = 0.15;
+/** Near a wall, nothing this close under the ceiling is furniture: curtain rails, window frame tops, pipes. A wardrobe
+ * stays (it is cut there, at most). 194c0d84 had pieces reaching 2.56 m of a 2.68 m room. */
+const WALL_TOP_BAND = 0.35;
+const WALL_TOP_NEAR_M = 0.5;
+/** A piece against a wall that runs along most of it (a window bench, a built-in counter) is part of the room. */
+const BUILT_IN_SPAN = 0.8;
+const BUILT_IN_GAP_M = 0.2;
 const WALL_BAND = 0.07;
 /** Pieces lower than this, or smaller, stay part of the room. */
 const MIN_HEIGHT = 0.2;
@@ -107,6 +114,26 @@ function insidePolygon(x, z, poly) {
     if ((a.z > z) !== (b.z > z) && x < ((b.x - a.x) * (z - a.z)) / (b.z - a.z) + a.x) isIn = !isIn;
   }
   return isIn;
+}
+
+/** Whether a footprint stands against one wall and runs along most of its length (window bench, built-in counter). */
+function spansWall(fp, width, depth, poly) {
+  const long = Math.max(width, depth);
+  const short = Math.min(width, depth);
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const len = Math.hypot(b.x - a.x, b.z - a.z);
+    if (len < 0.5 || long < BUILT_IN_SPAN * len) continue;
+    // Its long side runs along this wall (width lies along (cos a, -sin a), depth across it)
+    const lx = width >= depth ? Math.cos(fp.rotation) : Math.sin(fp.rotation);
+    const lz = width >= depth ? -Math.sin(fp.rotation) : Math.cos(fp.rotation);
+    if (Math.abs((lx * (b.x - a.x) + lz * (b.z - a.z)) / len) < 0.85) continue;
+    const t = Math.max(0, Math.min(1, ((fp.x - a.x) * (b.x - a.x) + (fp.z - a.z) * (b.z - a.z)) / (len * len)));
+    const d = Math.hypot(fp.x - a.x - t * (b.x - a.x), fp.z - a.z - t * (b.z - a.z));
+    if (d - short / 2 < BUILT_IN_GAP_M) return true;
+  }
+  return false;
 }
 
 function edgeDistance(x, z, poly) {
@@ -283,6 +310,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z) || y < FLOOR_BAND || y > ceilingY) continue;
+      if (y > ceilingHeight - WALL_TOP_BAND && edgeDistance(x, z, poly) < WALL_TOP_NEAR_M) continue;
       if (!insidePolygon(x, z, poly) && edgeDistance(x, z, poly) > OUTSIDE_MARGIN + 0.3) continue;
       const n = triangleNormal(P, a, b, c);
       if (isWallShell(walls, x, z, n)) continue;
@@ -789,6 +817,18 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
         for (const part of parts) consider(groups[part], part);
         return;
       }
+    }
+    // After the cuts, so a bin beside a window bench still comes out on its own
+    if (spansWall(fp, width, depth, poly)) {
+      // Take the frame and wall-side columns off first: what stands in front (a bin by a window bench) is still a piece
+      if (!g.fromFixture) {
+        const parts = splitFixture(g);
+        if (parts.length) {
+          for (const part of parts) consider(groups[part], part);
+          return;
+        }
+      }
+      return reject('built in along a wall');
     }
     kept.push({ label, fp, width, depth, height, tris: g.tris });
   };

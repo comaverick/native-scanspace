@@ -130,7 +130,7 @@ def photo_parts(vr, faces, fallback_col):
         fx, fy, cx, cy = c['K']
         u = fx * X[:, 0] / np.maximum(d, 1e-3) + cx; v = fy * X[:, 1] / np.maximum(d, 1e-3) + cy
         view = ctr - c['pos']; dist = np.linalg.norm(view, axis=1); cosang = -(nrm * view).sum(1) / (dist + 1e-9)
-        ok = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2) & (cosang > 0.35)
+        ok = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2) & (cosang > 0.45)
         zb = c['zb']
         zi = np.clip((v / ZS).astype(int), 0, zb.shape[0] - 1); zj = np.clip((u / ZS).astype(int), 0, zb.shape[1] - 1)
         ok &= d < zb[zi, zj] + 0.10
@@ -159,6 +159,26 @@ def photo_parts(vr, faces, fallback_col):
         parts.append({'vid': vid, 'idx': inv.reshape(-1, 3), 'col': fallback_col[vid]})
     return parts, (best >= 0).mean()
 
+def box_mesh(lo3, hi3, step=0.04):
+    """A box split into STEP-sized squares, so each part of a side can take its own photo. Faces point outward."""
+    verts, faces = [], []
+    for axis in range(3):
+        a1, a2 = [k for k in range(3) if k != axis]
+        n1 = max(1, int(np.ceil((hi3[a1] - lo3[a1]) / step))); n2 = max(1, int(np.ceil((hi3[a2] - lo3[a2]) / step)))
+        g1, g2 = np.meshgrid(np.linspace(lo3[a1], hi3[a1], n1 + 1), np.linspace(lo3[a2], hi3[a2], n2 + 1), indexing='ij')
+        for side, val in ((0, lo3[axis]), (1, hi3[axis])):
+            if axis == 1 and side == 0: continue  # nothing under it
+            v = np.zeros((g1.size, 3)); v[:, axis] = val; v[:, a1] = g1.ravel(); v[:, a2] = g2.ravel()
+            base = sum(len(x) for x in verts)
+            idx = np.arange(g1.size).reshape(g1.shape) + base
+            q = np.stack([idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]], -1).reshape(-1, 4)
+            tri = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+            t0 = v[tri[0] - base]
+            nz = np.cross(t0[1] - t0[0], t0[2] - t0[0])[axis]
+            if (nz > 0) != (side == 1): tri = tri[:, ::-1]  # outward
+            verts.append(v); faces.append(tri)
+    return np.concatenate(verts), np.concatenate(faces)
+
 entries = []
 for piece in info['pieces']:
     o, d = piece['scanOrigin'], piece['dimensions']
@@ -178,40 +198,69 @@ for piece in info['pieces']:
     gap = max(1, int(0.12 / CELL))
     occ = ndimage.binary_closing(occ, structure=np.ones((1, gap, 1), bool)) | occ
     has = occ.any(1)
+    # Thin, tall bits (a pole, a curtain strip, a pipe) are not part of the furniture: the footprint loses anything
+    # narrower than THIN cm
+    thin = max(2, int(round(0.08 / CELL)))
+    core = ndimage.binary_opening(has, structure=np.ones((thin, thin), bool))
+    if core.sum() > 0.3 * has.sum(): has = core
     lowest = np.where(has, occ.argmax(1), 0)
+    top = np.where(has, shape[1] - 1 - occ[:, ::-1, :].argmax(1), 0)
     # on legs (table, desk, bed frame with space under): most columns start well above the floor
     raised = (lowest[has] * CELL + lo[1] > 0.3).mean() if has.any() else 0
     legs = raised > 0.55
+    # small holes in the footprint get the height around them
+    foot = ndimage.binary_closing(has, structure=np.ones((5, 5), bool), iterations=2) | has
+    foot = ndimage.binary_fill_holes(foot)
+    filled_top = ndimage.grey_closing(np.where(has, top, 0), size=(5, 5))
+    top = np.where(has, top, filled_top)
+    ys = np.arange(shape[1])[None, :, None]
     if not legs:
-        top = np.where(has, shape[1] - 1 - occ[:, ::-1, :].argmax(1), 0)
-        # small holes in the footprint get the height around them
-        foot = ndimage.binary_closing(has, structure=np.ones((5, 5), bool), iterations=2) | has
-        foot = ndimage.binary_fill_holes(foot)
-        filled_top = ndimage.grey_closing(np.where(has, top, 0), size=(5, 5))
-        top = np.where(has, top, filled_top)
-        ys = np.arange(shape[1])[None, :, None]
         occ = foot[:, None, :] & (ys >= floor_k) & (ys <= top[:, None, :])
     else:
-        occ = ndimage.binary_closing(occ, structure=np.ones((3, 3, 3), bool), iterations=2) | occ
+        # A body held up on legs: solid from the body's own underside (seen or not) to its top; below that only
+        # what the scan saw (the legs), so a bed or a table top is never a thin sheet that the blur wipes out
+        body_k = int(np.percentile(lowest[has], 30))
+        bottom = np.minimum(body_k, top - 3)
+        body = foot[:, None, :] & (ys >= bottom[:, None, :]) & (ys <= top[:, None, :])
+        legs_occ = ndimage.binary_dilation(occ, structure=np.ones((3, 3, 3), bool)) & (ys < body_k) & foot[:, None, :]
+        occ = body | legs_occ
+    # Box-shaped furniture (a cabinet, a shoe rack, a bin) becomes a box with flat sides
+    box = None
+    if foot.any():
+        ii, kk = np.where(foot)
+        tops = top[foot]
+        fill = foot.sum() / ((np.ptp(ii) + 1) * (np.ptp(kk) + 1))
+        flat_top = np.abs(tops - np.median(tops)).mean() * CELL < 0.1
+        if fill > 0.8 and flat_top and not legs:
+            box = (np.array([ii.min(), floor_k, kk.min()]) * CELL + lo, (np.array([ii.max() + 1, np.percentile(tops, 90) + 1, kk.max() + 1])) * CELL + lo)
     # drop loose bits
     lab, n = ndimage.label(occ)
     if n > 1:
         sizes = ndimage.sum(occ, lab, range(1, n + 1))
         occ = np.isin(lab, 1 + np.where(sizes >= max(50, sizes.max() * 0.05))[0])
-    field = ndimage.gaussian_filter(occ.astype(np.float32), 1.0)
-    field = np.pad(field, 1)
-    verts, faces, _, _ = marching_cubes(field, 0.5)
-    verts = (verts - 1) * CELL + lo
-    verts[:, 1] = np.maximum(verts[:, 1], 0)
+    if box is not None:
+        verts, faces = box_mesh(*box)
+    else:
+        field = ndimage.gaussian_filter(occ.astype(np.float32), 1.0)
+        field = np.pad(field, 1)
+        verts, faces, _, _ = marching_cubes(field, 0.5)
+        verts = (verts - 1) * CELL + lo
+        verts[:, 1] = np.maximum(verts[:, 1], 0)
+        faces = faces[:, ::-1]
     tree = cKDTree(L)
     dist, nn = tree.query(verts, k=16, distance_upper_bound=0.2)
     w = np.where(np.isfinite(dist), 1.0 / (dist + 0.01), 0)
     w = np.where(dist <= np.minimum(dist[:, :1] * 1.6 + 0.01, 0.2), w, 0)
     nn = np.where(nn < len(L), nn, 0)
     col = (C[nn] * w[..., None]).sum(1) / np.maximum(w.sum(1, keepdims=True), 1e-9)
-    col[w.sum(1) == 0] = C.mean(0)
+    # Sides no photo sees get the piece's own main colour, not colours dragged across from the nearest seen bit
+    q = np.clip((C * 6).astype(int), 0, 5); key = q[:, 0] * 36 + q[:, 1] * 6 + q[:, 2]
+    # (shadows are not its colour: the darkest bins count only when the piece is mostly dark)
+    luma = C @ np.array([0.3, 0.59, 0.11])
+    lit = luma > 0.15 if (luma > 0.15).mean() > 0.3 else np.ones(len(C), bool)
+    main = C[lit & (key == np.bincount(key[lit], minlength=216).argmax())].mean(0)
+    col[:] = main
     f = f"{piece['id']}.glb"
-    faces = faces[:, ::-1]
     if cams:
         # local -> room frame
         vr = np.stack([verts[:, 0] * np.cos(th) + verts[:, 2] * np.sin(th) + o['x'], verts[:, 1], -verts[:, 0] * np.sin(th) + verts[:, 2] * np.cos(th) + o['z']], 1)
@@ -225,5 +274,5 @@ for piece in info['pieces']:
     else:
         glb(out / f, [{'pos': verts, 'idx': faces, 'col': col}])
     entries.append({'id': piece['id'], 'file': f, 'camera': [o['x'] + np.sin(th), 1.0, o['z'] + np.cos(th)]})
-    print(piece['id'], 'legs' if legs else 'solid', round(float(raised), 2), len(verts), 'verts', len(faces), 'faces', flush=True)
+    print(piece['id'], 'box' if box is not None else 'legs' if legs else 'solid', round(float(raised), 2), len(verts), 'verts', len(faces), 'faces', flush=True)
 (out / 'pieces.json').write_text(json.dumps(entries))

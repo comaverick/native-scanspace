@@ -15,17 +15,15 @@ const polygon = preview.metadata?.floorPolygon || header?.polygon || [];
 const labels = process.argv[4] ? JSON.parse(fs.readFileSync(process.argv[4], 'utf8')) : null;
 const found = segmentScanObjects(parsed.chunks, polygon, ceilingHeight, labels);
 const out = found.objects.map(o => {
-  const parts = [...(found.triangles.get(o.id) || []), ...(found.under.get(o.id) || [])];
-  return {
-    id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions,
-    // triangles as [chunk index, local vertex a, b, c]
-    tris: parts.flatMap(p => Array.from(p.triangles, t => {
-      const I = parsed.chunks[p.chunk].indices;
-      return [p.chunk, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]];
-    })),
-  };
+  // triangles as [chunk index, local vertex a, b, c]
+  const flat = parts => parts.flatMap(p => Array.from(p.triangles, t => {
+    const I = parsed.chunks[p.chunk].indices;
+    return [p.chunk, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]];
+  }));
+  // own: the piece itself; under: what is hidden with it when it moves (floor under it, bits of wall behind it)
+  return { id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions, tris: flat(found.triangles.get(o.id) || []), underTris: flat(found.under.get(o.id) || []) };
 });
 fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
-console.log(out.map(o => `${o.id} ${o.tris.length} tris ${JSON.stringify(o.dimensions)}`).join('\n'));
+console.log(out.map(o => `${o.id} ${o.tris.length} tris (+${o.underTris.length} under) ${JSON.stringify(o.dimensions)}`).join('\n'));
 if (process.env.UNDER) for (const o of found.objects) { const n = k => (found[k].get(o.id) || []).reduce((s, p) => s + p.triangles.length, 0); console.log('UNDER', o.id, 'own', n('triangles'), 'under', n('under')); }
 if (process.env.LEFTOVERS) console.log('leftovers', JSON.stringify(found.leftovers.filter(l => l.tris > 300)));

@@ -1020,7 +1020,7 @@ function renderHtml(scanId) {
         // plain unlit texture, like the scan itself (the export marks it metallic, which renders black without an environment)
         const map = m.material.map;
         if (map) map.colorSpace = THREE.SRGBColorSpace;
-        m.material = new THREE.MeshBasicMaterial({ map, side: THREE.DoubleSide });
+        m.material = new THREE.MeshBasicMaterial({ map, vertexColors: !map && !!m.geometry.attributes.color, side: THREE.DoubleSide });
       });
       // the model's +z is the side the photo saw; in the piece's own frame, snap that to the quarter turn nearest the camera
       const camYaw = Math.atan2(e.camera[0] - o.x, e.camera[2] - o.z) + (e.yawOffset || 0);

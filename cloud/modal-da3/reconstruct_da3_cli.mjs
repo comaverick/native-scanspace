@@ -236,6 +236,140 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
   };
 }
 
+function writePly(file, mesh) {
+  const nv = mesh.vertices.length / 3, nf = mesh.indices.length / 3;
+  const head = `ply\nformat binary_little_endian 1.0\nelement vertex ${nv}\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face ${nf}\nproperty list uchar int vertex_indices\nend_header\n`;
+  const vb = Buffer.alloc(nv * 27), fb = Buffer.alloc(nf * 13);
+  for (let v = 0; v < nv; v++) {
+    const o = v * 27;
+    for (let k = 0; k < 3; k++) {
+      vb.writeFloatLE(mesh.vertices[v * 3 + k], o + k * 4);
+      vb.writeFloatLE(mesh.normals[v * 3 + k], o + 12 + k * 4);
+      vb.writeUInt8(Math.max(0, Math.min(255, Math.round(mesh.colors[v * 3 + k] * 255))), o + 24 + k);
+    }
+  }
+  for (let f = 0; f < nf; f++) {
+    fb.writeUInt8(3, f * 13);
+    for (let k = 0; k < 3; k++) fb.writeInt32LE(mesh.indices[f * 3 + k], f * 13 + 1 + k * 4);
+  }
+  return fs.writeFile(file, Buffer.concat([Buffer.from(head, 'ascii'), vb, fb]));
+}
+
+async function readPly(file) {
+  const buf = await fs.readFile(file);
+  const end = buf.indexOf('end_header\n') + 'end_header\n'.length;
+  const lines = buf.subarray(0, end).toString('ascii').split('\n');
+  const SIZE = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
+  const read = (type, o) => {
+    switch (type) {
+      case 'char': case 'int8': return buf.readInt8(o);
+      case 'uchar': case 'uint8': return buf.readUInt8(o);
+      case 'short': case 'int16': return buf.readInt16LE(o);
+      case 'ushort': case 'uint16': return buf.readUInt16LE(o);
+      case 'int': case 'int32': return buf.readInt32LE(o);
+      case 'uint': case 'uint32': return buf.readUInt32LE(o);
+      case 'float': case 'float32': return buf.readFloatLE(o);
+      default: return buf.readDoubleLE(o);
+    }
+  };
+  const elements = [];
+  for (const line of lines) {
+    const w = line.trim().split(/\s+/);
+    if (w[0] === 'element') elements.push({ name: w[1], count: Number(w[2]), props: [] });
+    else if (w[0] === 'property') elements[elements.length - 1].props.push(w[1] === 'list' ? { list: true, countType: w[2], type: w[3], name: w[4] } : { type: w[1], name: w[2] });
+  }
+  let o = end;
+  const out = {};
+  for (const el of elements) {
+    if (el.name === 'vertex') {
+      const vertices = new Float32Array(el.count * 3), normals = new Float32Array(el.count * 3), colors = new Float32Array(el.count * 3).fill(0.6);
+      for (let i = 0; i < el.count; i++) {
+        for (const pr of el.props) {
+          const val = read(pr.type, o);
+          o += SIZE[pr.type];
+          const k = { x: 0, y: 1, z: 2 }[pr.name];
+          if (k !== undefined) vertices[i * 3 + k] = val;
+          const kn = { nx: 0, ny: 1, nz: 2 }[pr.name];
+          if (kn !== undefined) normals[i * 3 + kn] = val;
+          const kc = { red: 0, green: 1, blue: 2 }[pr.name];
+          if (kc !== undefined) colors[i * 3 + kc] = pr.type.includes('char') || pr.type.includes('int8') ? val / 255 : val;
+        }
+      }
+      Object.assign(out, { vertices, normals, colors });
+    } else if (el.name === 'face') {
+      const indices = new Uint32Array(el.count * 3);
+      for (let i = 0; i < el.count; i++) {
+        for (const pr of el.props) {
+          if (!pr.list) { o += SIZE[pr.type]; continue; }
+          const n = read(pr.countType, o);
+          o += SIZE[pr.countType];
+          for (let k = 0; k < n; k++) {
+            const val = read(pr.type, o);
+            o += SIZE[pr.type];
+            if (k < 3) indices[i * 3 + k] = val;
+          }
+        }
+      }
+      out.indices = indices;
+    }
+  }
+  return out;
+}
+
+/**
+ * Furniture pieces rebuilt as smooth closed surfaces (piece_poisson.py, run as SCANSPACE_POISSON_CMD): the pieces are
+ * found with the app's own code on the fused mesh, the Python step replaces each piece's triangles. Any failure keeps
+ * the mesh as it was.
+ */
+async function rebuildPiecesSmooth(fusedMesh, { polygon, floorY, ceilingHeight, minX, minZ, coreDir, cmd }) {
+  const { segmentScanObjects } = await import(pathToFileURL(path.join(coreDir, 'scanObjects.js')).href);
+  const nv = fusedMesh.vertices.length / 3;
+  const positions = new Float32Array(nv * 3);
+  for (let v = 0; v < nv; v++) {
+    positions[v * 3] = fusedMesh.vertices[v * 3] - minX;
+    positions[v * 3 + 1] = fusedMesh.vertices[v * 3 + 1] - floorY;
+    positions[v * 3 + 2] = fusedMesh.vertices[v * 3 + 2] - minZ;
+  }
+  const chunk = { positions, indices: fusedMesh.indices, wallIndices: new Float32Array(nv).fill(-1) };
+  const poly = polygon.map(([x, z]) => ({ x: x - minX, z: z - minZ }));
+  const found = segmentScanObjects([chunk], poly, ceilingHeight);
+  let area2 = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % polygon.length];
+    area2 += a[0] * b[1] - b[0] * a[1];
+  }
+  const walls = polygon.map((a, i) => {
+    const b = polygon[(i + 1) % polygon.length];
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const dx = (b[0] - a[0]) / len, dz = (b[1] - a[1]) / len;
+    return area2 >= 0 ? [a[0], a[1], -dz, dx] : [a[0], a[1], dz, -dx];
+  });
+  const pieces = found.objects.map(o => ({
+    tris: (found.triangles.get(o.id) || []).flatMap(part => Array.from(part.triangles)),
+    x: o.scanOrigin.x + minX,
+    z: o.scanOrigin.z + minZ,
+    rotation: o.scanOrigin.rotation,
+    width: o.dimensions.width,
+    depth: o.dimensions.depth,
+    height: o.dimensions.height,
+  }));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'scanspace_poisson_'));
+  try {
+    const inPly = path.join(dir, 'in.ply'), outPly = path.join(dir, 'out.ply'), spec = path.join(dir, 'pieces.json');
+    await writePly(inPly, fusedMesh);
+    await fs.writeFile(spec, JSON.stringify({ floorY, walls, pieces }));
+    const { execFileSync } = await import('node:child_process');
+    const [exe, ...pre] = cmd.split(' ').filter(Boolean);
+    const summary = execFileSync(exe, [...pre, inPly, spec, outPly], { encoding: 'utf8', timeout: 240000, maxBuffer: 1 << 24 });
+    const rebuilt = await readPly(outPly);
+    if (!rebuilt.indices?.length) throw new Error('empty rebuild');
+    console.error('[poisson]', summary.trim().split('\n').pop());
+    return { ...fusedMesh, ...rebuilt };
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const rawPath = args.raw;
@@ -540,7 +674,7 @@ async function main() {
       geoInputs.push({ kf: gkf, depths, points, validMask: f.validMask, weightScale: GEO_WEIGHT });
     }
     const tsdfInputs = geoInputs.length ? alignedInputs.concat(geoInputs) : alignedInputs;
-    const fusedMesh = reconstructTSDF(
+    let fusedMesh = reconstructTSDF(
       dropPointsAboveCeiling(tsdfInputs, floorY, ceilingHeight),
       polygon,
       floorY,
@@ -549,6 +683,15 @@ async function main() {
     );
     if (!fusedMesh) {
       throw new Error('DA3 TSDF reconstruction returned null');
+    }
+    if (process.env.SCANSPACE_POISSON_CMD && args['core-dir']) {
+      try {
+        fusedMesh = await rebuildPiecesSmooth(fusedMesh, {
+          polygon, floorY, ceilingHeight, minX, minZ, coreDir: args['core-dir'], cmd: process.env.SCANSPACE_POISSON_CMD,
+        });
+      } catch (err) {
+        console.error(`[poisson] skipped: ${err instanceof Error ? err.message : err}`);
+      }
     }
 
     // Shape photos with a colour grid can also texture, at a lower weight (only those, so the app has their JPEGs)

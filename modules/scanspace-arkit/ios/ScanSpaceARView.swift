@@ -732,6 +732,16 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   /// front has close photos from two directions, or a minute has passed
   private var closeTargetCenter: SIMD2<Float>?
   private var closeTargetSince: TimeInterval = 0
+  // Furniture prompts stay light: each piece is asked about for at most promptPerPieceS, the waist round once, and all
+  // furniture prompts together for at most promptTotalS. Finish is never held back by them.
+  private static let promptPerPieceS: TimeInterval = 15
+  private static let promptTotalS: TimeInterval = 60
+  private static let waistBannerS: TimeInterval = 12
+  private var promptTimeByPiece: [SIMD2<Float>: TimeInterval] = [:]
+  private var promptTotalTime: TimeInterval = 0
+  private var promptLastTick: TimeInterval = 0
+  private var waistBannerShownAt: TimeInterval = 0
+  private var closeAskedCenters: [SIMD2<Float>] = []
 
   // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
   private let depthEstimator = NeuralDepthEstimator.shared
@@ -979,6 +989,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     recentTooFastUntil = 0
     waistRoundWanted = false
     closeTargetCenter = nil
+    promptTimeByPiece = [:]
+    promptTotalTime = 0
+    promptLastTick = 0
+    waistBannerShownAt = 0
+    closeAskedCenters = []
     lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
     captureAudit.reset()
@@ -1155,6 +1170,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     recentTooFastUntil = 0
     waistRoundWanted = false
     closeTargetCenter = nil
+    promptTimeByPiece = [:]
+    promptTotalTime = 0
+    promptLastTick = 0
+    waistBannerShownAt = 0
+    closeAskedCenters = []
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
@@ -1546,8 +1566,22 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
     orbitTracker.setFloorY(snapshot.floorLocked ? snapshot.floorY : nil)
     let phoneHigh = orbitTracker.isHigh(cameraY: latestCameraY)
-    if orbitAllowed,
-       let focus = orbitTracker.focus(items: furniture, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ, high: phoneHigh) {
+    let promptDt = promptLastTick > 0 ? min(1.0, max(0, latestFrameTimestamp - promptLastTick)) : 0
+    promptLastTick = latestFrameTimestamp
+    let promptBudgetLeft = promptTotalTime < Self.promptTotalS
+    // Pieces already asked about long enough are left alone (matched by centre within 0.5 m)
+    let pieceKey: (SIMD2<Float>) -> SIMD2<Float> = { c in
+      self.promptTimeByPiece.keys.first { simd_distance($0, c) < 0.5 } ?? c
+    }
+    let pieceUsedUp: (SIMD2<Float>) -> Bool = { c in
+      (self.promptTimeByPiece[pieceKey(c)] ?? 0) >= Self.promptPerPieceS
+    }
+    if orbitAllowed, promptBudgetLeft,
+       let focus = orbitTracker.focus(items: furniture, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ, high: phoneHigh),
+       !pieceUsedUp(focus.item.center) {
+      let key = pieceKey(focus.item.center)
+      promptTimeByPiece[key, default: 0] += promptDt
+      promptTotalTime += promptDt
       focusIndex = focus.index
       let need = focus.item.neededCount
       let sides = "chest \(focus.item.highCount) of \(need), waist \(focus.item.lowCount) of \(need) sides"
@@ -1564,13 +1598,16 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       case nil:
         orbitText = "Hold still on this item for a photo, then keep circling it (\(sides))."
       }
-      if focus.step == .lower && !waistRoundWanted {
+      if focus.step == .lower && !waistRoundWanted && waistBannerShownAt == 0 {
         waistRoundWanted = true
+        waistBannerShownAt = latestFrameTimestamp
         DispatchQueue.main.async { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
       }
     }
     // The waist round stays asked for, whatever the camera looks at, until the phone is down at waist height
     if !phoneHigh { waistRoundWanted = false }
+    // Asked once, for a few seconds: a scan that skips it still finishes as usual
+    if waistRoundWanted && latestFrameTimestamp - waistBannerShownAt > Self.waistBannerS { waistRoundWanted = false }
     let showWaistBanner = waistRoundWanted && phoneHigh && snapshot.floorLocked
     if showWaistBanner {
       orbitText = "Lower the phone to waist height (about hip level) and circle the furniture again."
@@ -1579,9 +1616,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     let tall = snapshot.floorLocked && snapshot.scannedWallCount >= 2 && snapshot.keyframeCount >= 8
       ? orbitTracker.tallItems(polygon: snapshot.polygon, floorY: snapshot.floorY, now: latestFrameTimestamp)
       : []
-    if closeTargetCenter == nil, orbitAllowed, orbitText == nil,
-       let i = orbitTracker.closeFocus(tall: tall, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ) {
+    if closeTargetCenter == nil, orbitAllowed, orbitText == nil, promptTotalTime < Self.promptTotalS,
+       let i = orbitTracker.closeFocus(tall: tall, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ),
+       !closeAskedCenters.contains(where: { simd_distance($0, tall[i].center) < 0.6 }) {
       closeTargetCenter = tall[i].center
+      closeAskedCenters.append(tall[i].center)
       closeTargetSince = latestFrameTimestamp
       orbitTracker.noteClosePrompt()
       DispatchQueue.main.async { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
@@ -1589,8 +1628,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     var closeTarget: FurnitureOrbitTracker.TallItem? = nil
     if let c = closeTargetCenter {
       let match = tall.min { simd_distance($0.center, c) < simd_distance($1.center, c) }
-      if let m = match, simd_distance(m.center, c) < 0.6, !m.isDone, latestFrameTimestamp - closeTargetSince < 60 {
+      if let m = match, simd_distance(m.center, c) < 0.6, !m.isDone, latestFrameTimestamp - closeTargetSince < Self.promptPerPieceS,
+         promptTotalTime < Self.promptTotalS {
         closeTarget = m
+        promptTotalTime += promptDt
       } else {
         closeTargetCenter = nil
       }
@@ -2410,6 +2451,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     recentTooFastUntil = 0
     waistRoundWanted = false
     closeTargetCenter = nil
+    promptTimeByPiece = [:]
+    promptTotalTime = 0
+    promptLastTick = 0
+    waistBannerShownAt = 0
+    closeAskedCenters = []
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()

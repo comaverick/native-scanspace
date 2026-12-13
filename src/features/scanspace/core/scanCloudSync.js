@@ -82,6 +82,8 @@ let cloudSyncState = {
   scanId: '',
   bundlePath: '',
   bundleBytes: 0,
+  geoPhotoCount: 0,
+  keyframeCount: 0,
   error: '',
   // Progress for the loading screen (see scanProgress.js). Phone phases: upload, queued, finish, done. Worker
   // phases come from {scanId}/progress.json: download, prepare, depth, mesh, save.
@@ -567,6 +569,9 @@ export async function uploadRawScanCapture(room, options = {}) {
     scanId,
     bundlePath,
     bundleBytes: Number(room.scanMesh.rawCaptureBytes) || 0,
+    // Shape photos: they add upload bytes, DA3 runs and mesh time, so the bar weighs its steps by them
+    geoPhotoCount: Number(room.scanMesh.rawGeoCount) || 0,
+    keyframeCount: Number(room.scanMesh.rawKeyframeCount) || 0,
     error: '',
     ...phasePatch('upload', { workerProgress: false })
   });

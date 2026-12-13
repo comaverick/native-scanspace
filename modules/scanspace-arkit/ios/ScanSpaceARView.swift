@@ -1195,9 +1195,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.scene.rootNode.addChildNode(maskNode)
     scannedMaskNode = maskNode
 
-    // Drawn in this order: finished mask, light veil, seen mask, strong veil. So finished areas are clear, seen ones
-    // are light blue, and the rest gets both veils.
-    let lightVeil = Self.makeVeilNode(alpha: 0.22, renderingOrder: -8)
+    // Drawn in this order: finished mask, veil, seen mask, second veil. Finished areas are clear and everything else
+    // gets one dark blue: seen-once areas look the same as unseen ones until they are finished. The second veil is kept
+    // (fully clear) so the seen/unseen split still exists for telemetry and a later change.
+    let lightVeil = Self.makeVeilNode(alpha: 0.5, renderingOrder: -8)
     sceneView.pointOfView?.addChildNode(lightVeil)
     lightVeilNode = lightVeil
 
@@ -1207,7 +1208,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     sceneView.scene.rootNode.addChildNode(seenNode)
     seenMaskNode = seenNode
 
-    let strongVeil = Self.makeVeilNode(alpha: 0.44, renderingOrder: 0)
+    let strongVeil = Self.makeVeilNode(alpha: 0.0, renderingOrder: 0)
     sceneView.pointOfView?.addChildNode(strongVeil)
     unscannedVeilNode = strongVeil
 

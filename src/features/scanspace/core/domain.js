@@ -102,6 +102,7 @@ function sanitizeScanMesh(raw) {
     ...(raw.cloudEnhanced === true ? {
       cloudEnhanced: true,
       cloudModel: sanitizeText(raw.cloudModel, 80),
+      ...(typeof raw.cloudScanId === 'string' && /^[0-9a-f-]{36}$/i.test(raw.cloudScanId) ? { cloudScanId: raw.cloudScanId } : {}),
       ...(sanitizeLocalUri(raw.photoLabelsUri) ? { photoLabelsUri: sanitizeLocalUri(raw.photoLabelsUri) } : {})
     } : {}),
     ...(rawCaptureUri ? {

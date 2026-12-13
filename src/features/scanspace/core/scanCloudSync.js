@@ -308,7 +308,7 @@ async function waitForPhotoLabels(objectPath, scanDir) {
  * an uploaded `raw_scan.scraw` capture into higher-accuracy `mesh_da3.bin` geometry
  * and swaps the upgraded assets seamlessly into local device storage + store state.
  */
-export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnhanced }) {
+export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnhanced, finishedResult = null }) {
   if (!DA3_CLOUD_URL || Platform.OS === 'web' || !scanId || !bundlePath || !room?.scanMesh?.meshUri) {
     return null;
   }
@@ -322,10 +322,10 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
   });
 
   const progressId = randomUuid();
-  const stopWatching = watchWorkerProgress(scanId, progressId);
+  const stopWatching = finishedResult ? () => {} : watchWorkerProgress(scanId, progressId);
   try {
-    let result;
-    try {
+    let result = finishedResult;
+    if (!result) try {
       const resp = await fetch(DA3_CLOUD_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -449,6 +449,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       wallBaseColors: result.manifest.wallBaseColors || room.scanMesh.wallBaseColors || [],
       keyframes: mappedKeyframes,
       cloudEnhanced: true,
+      cloudScanId: scanId,
       ...(filledSurfaces ? { filledSurfaces } : {}),
       // Walls and ceiling as the cloud mesh shows them; the store applies them to the room, then drops this
       ...(result.manifest.roomFit ? { roomFit: result.manifest.roomFit } : {}),
@@ -498,6 +499,41 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       bundlePath,
       error: message
     });
+    return null;
+  }
+}
+
+/**
+ * A scan whose cloud result finished while the app was closed (phone off, app quit while waiting): finds its upload
+ * (by the saved cloud id, or else the newest upload of exactly the same capture size) and, when the cloud mesh is
+ * there, applies it as if the app had waited. Does nothing for a scan already enhanced or never uploaded.
+ */
+export async function pickUpFinishedCloudResult(room, onEnhanced) {
+  const sm = room?.scanMesh;
+  if (Platform.OS === 'web' || !sm?.rawCaptureUri || !sm.meshUri || sm.cloudEnhanced) return null;
+  const headers = { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}` };
+  try {
+    let scanId = sm.cloudScanId || '';
+    if (!scanId) {
+      const bytes = Number(sm.rawCaptureBytes) || 0;
+      if (!bytes) return null;
+      const resp = await fetch(`${SUPABASE_URL}/rest/v1/scan_captures?select=id&bundle_bytes=eq.${bytes}&order=created_at.desc&limit=1`, { headers });
+      if (!resp.ok) return null;
+      scanId = (await resp.json())?.[0]?.id || '';
+      if (!scanId) return null;
+    }
+    const mresp = await fetch(`${SUPABASE_URL}/storage/v1/object/scan-captures/${scanId}/manifest_da3.json`, { headers });
+    if (!mresp.ok) return null;
+    const manifest = await mresp.json();
+    if (!Array.isArray(manifest?.keyframes)) return null;
+    return enhanceScanWithCloudDA3({
+      scanId,
+      bundlePath: `${scanId}/raw_scan.scraw`,
+      room,
+      onEnhanced,
+      finishedResult: { ok: true, meshPath: `${scanId}/mesh_da3.bin`, manifest }
+    });
+  } catch {
     return null;
   }
 }

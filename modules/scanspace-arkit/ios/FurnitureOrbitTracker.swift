@@ -65,8 +65,9 @@ final class FurnitureOrbitTracker {
   /// A side counts once this share of the piece's cells was photographed from it.
   private static let sideCellShare: Float = 0.25
   private static let recomputeSec: TimeInterval = 1.0
-  /// Camera this close (in the floor plane) to a point counts as a close photo of it: about an arm's length plus a step
-  static let closeM: Float = 1.2
+  /// Camera this close (straight-line, in 3D) to a point counts as a close photo of it: about an arm's length. 1.2 m in
+  /// the floor plane was met everywhere in a 2.2 m wide room (scan 194c0d84), so the step never asked.
+  static let closeM: Float = 0.7
   /// Tall pieces: top at least this high, standing within this distance of a wall
   private static let tallMinTopM: Float = 0.9
   private static let tallWallM: Float = 0.75
@@ -187,7 +188,7 @@ final class FurnitureOrbitTracker {
       cell.maxY = max(cell.maxY, y)
       let bit = UInt8(1 << Self.sector(of: toCam))
       if high { cell.sidesHigh |= bit } else { cell.sides |= bit }
-      if dist < Self.closeM { cell.closeSides |= bit }
+      if simd_distance(p, cameraPos) < Self.closeM { cell.closeSides |= bit }
       cells[key] = cell
     }
   }

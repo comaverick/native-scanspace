@@ -10,6 +10,7 @@ import { Radii, Spacing } from '@/constants/theme';
 import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
+import { pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
@@ -26,6 +27,8 @@ function settleScannedPiece(room, target) {
   target.rotation = next.rotation;
 }
 
+const cloudPickupTried = new Set();
+
 export default function RoomEditorScreen() {
   const insets = useSafeAreaInsets();
   const {
@@ -34,6 +37,17 @@ export default function RoomEditorScreen() {
   } = useShopTheme();
   const hudGlassTint = isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)';
   const room = useScanSpaceStore(s => s.room);
+  // A cloud result that finished while the app was closed is collected when the room opens (once per scan per run)
+  const rawCaptureUri = room?.scanMesh?.rawCaptureUri;
+  const cloudEnhanced = room?.scanMesh?.cloudEnhanced === true;
+  useEffect(() => {
+    if (!rawCaptureUri || cloudEnhanced || cloudPickupTried.has(rawCaptureUri)) return;
+    cloudPickupTried.add(rawCaptureUri);
+    const current = useScanSpaceStore.getState().room;
+    void pickUpFinishedCloudResult(current, enhanced => {
+      useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, enhanced);
+    });
+  }, [rawCaptureUri, cloudEnhanced]);
   const original = useScanSpaceStore(s => s.original);
   const history = useScanSpaceStore(s => s.history);
   const future = useScanSpaceStore(s => s.future);

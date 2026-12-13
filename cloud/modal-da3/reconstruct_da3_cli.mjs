@@ -151,7 +151,10 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
   const sign = area2 >= 0 ? 1 : -1;
   const V = mesh.vertices, N = mesh.normals;
   const vCount = V.length / 3;
-  const BIN = 0.01, REACH = 0.35, NB = Math.round((2 * REACH) / BIN) + 1;
+  const BIN = 0.01, REACH = 0.35;
+  // A wall the phone only guessed can sit far outside the room (194c0d84: 1.2 m): with nothing near it, look up to
+  // GUESS_REACH further in for the real wall
+  const GUESS_REACH = 1.6;
   const lines = [];
   const wallShifts = [];
   for (let i = 0; i < n; i++) {
@@ -160,37 +163,47 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
     const len = Math.hypot(dx, dz);
     const dirX = dx / len, dirZ = dz / len;
     const inX = sign >= 0 ? -dirZ : dirZ, inZ = sign >= 0 ? dirX : -dirX;
-    const hist = new Float32Array(NB);
-    let votes = 0;
-    for (let v = 0; v < vCount; v++) {
-      const o = v * 3;
-      const y = V[o + 1];
-      if (y < floorY + 0.4 || y > floorY + ceilingHeight - 0.25) continue;
-      if (N[o] * inX + N[o + 2] * inZ < 0.85) continue; // faces into the room, like this wall
-      const rx = V[o] - a[0], rz = V[o + 2] - a[1];
-      const along = rx * dirX + rz * dirZ;
-      if (along < 0.25 || along > len - 0.25) continue; // away from the corners
-      const d = rx * inX + rz * inZ; // + is into the room
-      if (d < -REACH || d > REACH) continue;
-      hist[Math.round((d + REACH) / BIN)] += 1;
-      votes++;
-    }
-    // Smoothed peak; the wall is the outermost strong band (furniture fronts stand further in)
-    const sm = new Float32Array(NB);
-    for (let j = 0; j < NB; j++) {
-      let acc = 0;
-      for (let t = -2; t <= 2; t++) acc += hist[Math.min(NB - 1, Math.max(0, j + t))] * (3 - Math.abs(t));
-      sm[j] = acc / 9;
-    }
-    let peak = 0;
-    for (let j = 1; j < NB; j++) if (sm[j] > sm[peak]) peak = j;
-    let pick = peak;
-    for (let j = 0; j < peak; j++) {
-      if (sm[j] >= 0.6 * sm[peak] && (j === 0 || sm[j] >= sm[j - 1]) && (j === NB - 1 || sm[j] >= sm[j + 1])) { pick = j; break; }
-    }
     const minVotes = Math.max(150, len * 120);
-    const shift = votes >= minVotes ? pick * BIN - REACH : 0;
-    wallShifts.push({ wall: i, shiftM: Math.round(shift * 1000) / 1000, votes });
+    const search = (lo, hi) => {
+      const NB = Math.round((hi - lo) / BIN) + 1;
+      const hist = new Float32Array(NB);
+      let votes = 0;
+      for (let v = 0; v < vCount; v++) {
+        const o = v * 3;
+        const y = V[o + 1];
+        if (y < floorY + 0.4 || y > floorY + ceilingHeight - 0.25) continue;
+        if (N[o] * inX + N[o + 2] * inZ < 0.85) continue; // faces into the room, like this wall
+        const rx = V[o] - a[0], rz = V[o + 2] - a[1];
+        const along = rx * dirX + rz * dirZ;
+        if (along < 0.25 || along > len - 0.25) continue; // away from the corners
+        const d = rx * inX + rz * inZ; // + is into the room
+        if (d < lo || d > hi) continue;
+        hist[Math.round((d - lo) / BIN)] += 1;
+        votes++;
+      }
+      // Smoothed peak; the wall is the outermost strong band (furniture fronts stand further in)
+      const sm = new Float32Array(NB);
+      for (let j = 0; j < NB; j++) {
+        let acc = 0;
+        for (let t = -2; t <= 2; t++) acc += hist[Math.min(NB - 1, Math.max(0, j + t))] * (3 - Math.abs(t));
+        sm[j] = acc / 9;
+      }
+      let peak = 0;
+      for (let j = 1; j < NB; j++) if (sm[j] > sm[peak]) peak = j;
+      let pick = peak;
+      for (let j = 0; j < peak; j++) {
+        if (sm[j] >= 0.6 * sm[peak] && (j === 0 || sm[j] >= sm[j - 1]) && (j === NB - 1 || sm[j] >= sm[j + 1])) { pick = j; break; }
+      }
+      return { votes, shift: lo + pick * BIN };
+    };
+    let found = search(-REACH, REACH);
+    let guessed = false;
+    if (found.votes < minVotes) {
+      const far = search(-REACH, GUESS_REACH);
+      if (far.votes >= minVotes) { found = far; guessed = true; }
+    }
+    const shift = found.votes >= minVotes ? found.shift : 0;
+    wallShifts.push({ wall: i, shiftM: Math.round(shift * 1000) / 1000, votes: found.votes, ...(guessed ? { searchedFar: true } : {}) });
     lines.push({ px: a[0] + inX * shift, pz: a[1] + inZ * shift, dirX, dirZ });
   }
   const fitted = [];

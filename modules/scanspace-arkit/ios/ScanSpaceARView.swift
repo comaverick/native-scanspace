@@ -1598,7 +1598,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     let showCloseBanner = closeTarget != nil && !showWaistBanner
     if showCloseBanner, let t = closeTarget {
       let distM = simd_distance(t.center, snapshot.cameraPosXZ)
-      orbitText = distM > FurnitureOrbitTracker.closeM + 0.3
+      orbitText = distM > FurnitureOrbitTracker.closeM + 0.4
         ? "Step in close to this tall piece (about an arm's length) and aim into each shelf."
         : "Now aim into each shelf, then step to one side and look along it (\(Int((t.closeShare * 100).rounded()))% done)."
     }

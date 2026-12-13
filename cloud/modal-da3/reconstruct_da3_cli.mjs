@@ -384,6 +384,128 @@ async function rebuildPiecesSmooth(fusedMesh, { polygon, floorY, ceilingHeight, 
   }
 }
 
+/**
+ * Snap shards back onto flat surfaces. A vertex whose neighbourhood (FLAT_R) is mostly one plane (FLAT_SHARE of the
+ * points within FLAT_TOL of it) moves onto that plane; at corners and on clutter no plane holds most points, so edges
+ * and real bumps stay. Fixes the flecks on cabinet sides, shelf boards and doors from noisy depth.
+ */
+const FLAT_R = Number(process.env.SCANSPACE_FLAT_R ?? 0.07);
+const FLAT_TOL = Number(process.env.SCANSPACE_FLAT_TOL ?? 0.012);
+const FLAT_SHARE = Number(process.env.SCANSPACE_FLAT_SHARE ?? 0.7);
+const FLAT_MAX_MOVE = 0.08;
+function smallestEigenvector(c) {
+  // Jacobi on a symmetric 3x3 [xx, xy, xz, yy, yz, zz]
+  const a = [[c[0], c[1], c[2]], [c[1], c[3], c[4]], [c[2], c[4], c[5]]];
+  const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 12; sweep++) {
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      if (Math.abs(a[p][q]) < 1e-15) continue;
+      const th = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const cs = 1 / Math.sqrt(t * t + 1), sn = t * cs;
+      for (let k = 0; k < 3; k++) {
+        const akp = a[k][p], akq = a[k][q];
+        a[k][p] = cs * akp - sn * akq; a[k][q] = sn * akp + cs * akq;
+      }
+      for (let k = 0; k < 3; k++) {
+        const apk = a[p][k], aqk = a[q][k];
+        a[p][k] = cs * apk - sn * aqk; a[q][k] = sn * apk + cs * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = v[k][p], vkq = v[k][q];
+        v[k][p] = cs * vkp - sn * vkq; v[k][q] = sn * vkp + cs * vkq;
+      }
+    }
+  }
+  let m = 0;
+  for (let i = 1; i < 3; i++) if (a[i][i] < a[m][m]) m = i;
+  return [v[0][m], v[1][m], v[2][m]];
+}
+export function flattenFlatFaces(mesh) {
+  const V = mesh.vertices;
+  const n = V.length / 3;
+  const cell = FLAT_R;
+  const grid = new Map();
+  const key = (x, y, z) => `${Math.floor(x / cell)},${Math.floor(y / cell)},${Math.floor(z / cell)}`;
+  for (let i = 0; i < n; i++) {
+    const k = key(V[i * 3], V[i * 3 + 1], V[i * 3 + 2]);
+    let list = grid.get(k);
+    if (!list) grid.set(k, (list = []));
+    list.push(i);
+  }
+  const out = new Float32Array(V);
+  const nb = [];
+  let moved = 0;
+  for (let i = 0; i < n; i++) {
+    const x = V[i * 3], y = V[i * 3 + 1], z = V[i * 3 + 2];
+    const gx = Math.floor(x / cell), gy = Math.floor(y / cell), gz = Math.floor(z / cell);
+    nb.length = 0;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const list = grid.get(`${gx + dx},${gy + dy},${gz + dz}`);
+      if (!list) continue;
+      for (const j of list) {
+        const ex = V[j * 3] - x, ey = V[j * 3 + 1] - y, ez = V[j * 3 + 2] - z;
+        if (ex * ex + ey * ey + ez * ez <= FLAT_R * FLAT_R) nb.push(j);
+      }
+    }
+    if (nb.length < 12) continue;
+    // Robust plane: weighted PCA, reweighted by distance to the last plane
+    let w = null, cx = 0, cy = 0, cz = 0, nrm = null;
+    for (let it = 0; it < 3; it++) {
+      let sw = 0; cx = 0; cy = 0; cz = 0;
+      for (let k = 0; k < nb.length; k++) {
+        const wk = w ? w[k] : 1, j = nb[k];
+        sw += wk; cx += wk * V[j * 3]; cy += wk * V[j * 3 + 1]; cz += wk * V[j * 3 + 2];
+      }
+      cx /= sw; cy /= sw; cz /= sw;
+      const c = [0, 0, 0, 0, 0, 0];
+      for (let k = 0; k < nb.length; k++) {
+        const wk = w ? w[k] : 1, j = nb[k];
+        const ex = V[j * 3] - cx, ey = V[j * 3 + 1] - cy, ez = V[j * 3 + 2] - cz;
+        c[0] += wk * ex * ex; c[1] += wk * ex * ey; c[2] += wk * ex * ez; c[3] += wk * ey * ey; c[4] += wk * ey * ez; c[5] += wk * ez * ez;
+      }
+      nrm = smallestEigenvector(c);
+      w = new Float32Array(nb.length);
+      for (let k = 0; k < nb.length; k++) {
+        const j = nb[k];
+        const d = (V[j * 3] - cx) * nrm[0] + (V[j * 3 + 1] - cy) * nrm[1] + (V[j * 3 + 2] - cz) * nrm[2];
+        const r = d / FLAT_TOL;
+        w[k] = 1 / (1 + r * r * r * r);
+      }
+    }
+    let inl = 0;
+    for (let k = 0; k < nb.length; k++) {
+      const j = nb[k];
+      const d = (V[j * 3] - cx) * nrm[0] + (V[j * 3 + 1] - cy) * nrm[1] + (V[j * 3 + 2] - cz) * nrm[2];
+      if (Math.abs(d) <= FLAT_TOL) inl++;
+    }
+    if (inl < FLAT_SHARE * nb.length) continue;
+    const d = (x - cx) * nrm[0] + (y - cy) * nrm[1] + (z - cz) * nrm[2];
+    if (Math.abs(d) > FLAT_MAX_MOVE) continue;
+    out[i * 3] = x - d * nrm[0]; out[i * 3 + 1] = y - d * nrm[1]; out[i * 3 + 2] = z - d * nrm[2];
+    if (Math.abs(d) > FLAT_TOL) moved++;
+  }
+  // Normals again, area-weighted, keeping each vertex's old side
+  const I = mesh.indices;
+  const N = new Float32Array(V.length);
+  for (let t = 0; t < I.length; t += 3) {
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    const ux = out[b] - out[a], uy = out[b + 1] - out[a + 1], uz = out[b + 2] - out[a + 2];
+    const vx = out[c] - out[a], vy = out[c + 1] - out[a + 1], vz = out[c + 2] - out[a + 2];
+    const fx = uy * vz - uz * vy, fy = uz * vx - ux * vz, fz = ux * vy - uy * vx;
+    for (const q of [a, b, c]) { N[q] += fx; N[q + 1] += fy; N[q + 2] += fz; }
+  }
+  const old = mesh.normals;
+  for (let i = 0; i < n; i++) {
+    let nx = N[i * 3], ny = N[i * 3 + 1], nz = N[i * 3 + 2];
+    const l = Math.hypot(nx, ny, nz);
+    if (l < 1e-12) { nx = old[i * 3]; ny = old[i * 3 + 1]; nz = old[i * 3 + 2]; } else { nx /= l; ny /= l; nz /= l; }
+    N[i * 3] = nx; N[i * 3 + 1] = ny; N[i * 3 + 2] = nz;
+  }
+  console.error(`[flatten] ${moved} shard vertices snapped of ${n}`);
+  return { ...mesh, vertices: out, normals: N };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const rawPath = args.raw;
@@ -698,6 +820,7 @@ async function main() {
     if (!fusedMesh) {
       throw new Error('DA3 TSDF reconstruction returned null');
     }
+    if (process.env.SCANSPACE_FLATTEN === '1') fusedMesh = flattenFlatFaces(fusedMesh);
     if (process.env.SCANSPACE_POISSON_CMD && args['core-dir']) {
       try {
         fusedMesh = await rebuildPiecesSmooth(fusedMesh, {

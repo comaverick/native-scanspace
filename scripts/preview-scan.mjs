@@ -1146,6 +1146,7 @@ function renderHtml(scanId) {
       if (new URLSearchParams(location.search).get('holes') === '0') return;
       new GLTFLoader().load('/scan/holefill/patches.glb?t=' + Date.now(), gltf => {
         holesGroup = gltf.scene;
+        window.scanHoles = holesGroup;
         holesGroup.traverse(m => {
           if (!m.isMesh) return;
           // front side only: from outside the room (dollhouse view) a patch is not drawn, like the scanned wall around it

@@ -27,6 +27,7 @@ CELL = 2             # mesh cell, in pixels
 ON_PLANE = 0.06      # a scanned triangle this close to a plane (and facing along it) is that surface
 BIG_HOLE = 0.4       # m²: a gap bigger than this is coloured at a coarser step (smooth colour of the surface around it)
 COARSE = 4           # that coarser step, in pixels
+PHOTO_MIN_AREA = 0.01  # m²: photo colour is used in solid areas at least this big, never as scattered pixels
 DOOR = (0.6, 1.5, 1.7)  # a wall gap from the floor up, this wide (m) and at least this tall, mostly open: a doorway, left open
 FRONT = (0.08, 0.7)  # something standing this far in front of a wall or floor gap hides it: not filled unless a photo saw it
 SINK = 0.004         # patches sit this far behind the surface, so the scan wins wherever both are
@@ -254,7 +255,39 @@ def trust_photo(pc_col, img, cov, R):
     pl = luma(np.nan_to_num(pc_col))
     # the patch as a whole: photos far from the surface around it are not of this surface
     if abs(float(np.median(pl[seen])) - float(luma(ref))) > 2.5 * spread: return np.zeros_like(seen)
-    return seen & (np.abs(pl - luma(ref)) < 3 * spread)
+    ok = seen & (np.abs(pl - luma(ref)) < 2 * spread)
+    # photo colour only in solid areas: single pixels or thin bits mixed with carried-in colour read as specks
+    M = np.zeros(R.shape, bool); M[R] = ok
+    M = ndimage.binary_opening(M, iterations=3)
+    lab, n = ndimage.label(M)
+    if n:
+        sizes = ndimage.sum(M, lab, np.arange(1, n + 1))
+        M = np.isin(lab, 1 + np.where(sizes * PX * PX >= PHOTO_MIN_AREA)[0])
+    return M[R]
+
+def photo_fill(pc_col, keep, img, cov, R):
+    """The photo colours of R's kept pixels, cleaned of specks and glare (median), at the exposure and white balance
+    of the surface around the hole (one gain per patch), so a photo taken brighter does not leave a bright spot."""
+    ring = ndimage.binary_dilation(R, iterations=6) & cov & ~R
+    pc = np.nan_to_num(pc_col)
+    full = np.zeros(R.shape + (3,)); full[R] = pc
+    for ch in range(3): full[..., ch] = ndimage.median_filter(full[..., ch], size=5)
+    pc = full[R]
+    if keep.any() and ring.sum() >= 20:
+        ref = np.median(img[ring], axis=0); got = np.median(pc[keep], axis=0)
+        pc = pc * np.clip(ref / np.maximum(got, 1e-3), 0.6, 1.2)
+    return np.clip(pc, 0, 1)
+
+def no_glare(pc, keep, img, cov, R):
+    """After the exposure match, pixels still far brighter or darker than the surface around (glare on a shiny wall,
+    a shadow the patch should not keep) drop back to the carried-in colour."""
+    ring = ndimage.binary_dilation(R, iterations=6) & cov & ~R
+    if ring.sum() < 20: return keep
+    luma = lambda c: c @ np.array([0.299, 0.587, 0.114])
+    l = luma(img[ring]); lo, hi = np.percentile(l, 5), np.percentile(l, 95)
+    pad = max(0.04, 0.25 * (hi - lo))
+    lp = luma(pc)
+    return keep & (lp > lo - pad) & (lp < hi + pad)
 
 def coarse_fill(img, cov, R):
     """A big gap: the smooth colour of the surface around it, solved at a coarser step (a full-size solve over a wall
@@ -270,8 +303,57 @@ def coarse_fill(img, cov, R):
     sol = harmonic(Rc, known)
     up = np.repeat(np.repeat(sol, c, 0), c, 1)[:H, :W]
     up = ndimage.uniform_filter(up, (c * 2 + 1, c * 2 + 1, 1))
-    res = img.copy(); res[R] = up[R]
-    return res
+    res = img.copy(); res[R] = up[R] + grain(img, cov, R)[R]
+    return np.clip(res, 0, 1)
+
+def grain(img, cov, R):
+    """The fine texture of the surface (paint, plaster, wood grain, tile speckle) without its light: the difference
+    between the surface and its blur, taken from the biggest fully scanned square of it and laid over R mirrored, so
+    a big patch is not a flat painted area."""
+    H, W = R.shape
+    dt = ndimage.distance_transform_edt(cov & ~ndimage.binary_dilation(R, iterations=8))
+    r = int(min(dt.max(), 48))
+    out = np.zeros(img.shape)
+    if r < 8: return out
+    # of the places a whole tile fits, the plainest one: no switch, stain or mark to repeat across the patch
+    ys, xs = np.where(dt >= r)
+    pick = np.random.default_rng(0).choice(len(ys), size=min(40, len(ys)), replace=False)
+    best = None
+    for q in pick:
+        cy, cx = ys[q], xs[q]
+        tile = img[cy - r:cy + r, cx - r:cx + r]
+        if tile.shape[:2] != (2 * r, 2 * r): continue
+        hp = tile - ndimage.gaussian_filter(tile, (6, 6, 0))
+        e = float(np.percentile(np.abs(hp), 99.5))
+        if best is None or e < best[0]: best = (e, hp)
+    if best is None: return out
+    hp = best[1]
+    # only fine grain: anything strong enough to read as a mark is left out
+    hp = np.where(np.abs(hp) > 0.05, 0, hp)
+    t = np.concatenate([hp, hp[:, ::-1]], 1); t = np.concatenate([t, t[::-1]], 0)
+    reps = (-(-H // t.shape[0]), -(-W // t.shape[1]), 1)
+    return np.tile(t, reps)[:H, :W]
+
+def surface_depth(known, R):
+    """Offset of the patch from the flat plane at each pixel of R: the scanned surface's own offset at R's edge,
+    flowing smoothly across (so the patch meets the scan at its level all round, no step or gap)."""
+    Rb = ndimage.binary_dilation(R, iterations=2)
+    k = np.where(Rb & ~R, known, np.nan)
+    # just the band around the hole: median-cleaned so stray triangles do not pull the patch out
+    if np.isnan(k).all(): return np.zeros(R.shape)
+    med = np.nanmedian(k)
+    k = np.where(np.abs(k - med) > 0.03, med, k)
+    full = np.full(R.shape + (1,), np.nan); full[..., 0] = np.where(Rb & ~R, k, np.nan)
+    ys, xs = np.where(Rb); y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    c = COARSE
+    sub = full[y0:y1:c, x0:x1:c]; Rs = R[y0:y1:c, x0:x1:c] | np.isnan(sub[..., 0])
+    sub = np.where(Rs[..., None], np.nan, sub)
+    if (~Rs).sum() == 0: return np.full(R.shape, med)
+    sol = harmonic(Rs, sub)[..., 0]
+    sol = np.where(Rs, sol, sub[..., 0])
+    up = np.repeat(np.repeat(sol, c, 0), c, 1)[:y1 - y0, :x1 - x0]
+    out = np.full(R.shape, med); out[y0:y1, x0:x1] = ndimage.uniform_filter(up, c)
+    return out
 
 def seam_match(fill, img, cov, R):
     """Shift the patch's colours so they meet the surface at its edge without a step (smooth correction)."""
@@ -306,6 +388,10 @@ for P in planes:
     acc = np.zeros((Hp, Wp, 3)); cnt = np.zeros((Hp, Wp))
     good = ~np.isnan(col[:, 0])
     np.add.at(acc, (pv[good], pu[good]), col[good]); np.add.at(cnt, (pv[good], pu[good]), 1)
+    # how far the scanned surface stands off the flat plane, per pixel: patches follow it, so they meet its edge level
+    dacc = np.zeros((Hp, Wp)); dcnt = np.zeros((Hp, Wp))
+    np.add.at(dacc, (pv, pu), (X[okp] - P['origin']) @ P['n']); np.add.at(dcnt, (pv, pu), 1)
+    depth_known = np.where(dcnt > 0, dacc / np.maximum(dcnt, 1), np.nan)
     cov_all = np.zeros((Hp, Wp), bool); cov_all[pv, pu] = True
     cov_all = ndimage.binary_closing(cov_all, iterations=1) | cov_all
     img = np.where(cnt[..., None] > 0, acc / np.maximum(cnt, 1)[..., None], np.nan)
@@ -344,13 +430,17 @@ for P in planes:
             if ys.min() * PX < 0.1 and DOOR[0] <= wd <= DOOR[1] and ht >= DOOR[2] and R.sum() > 0.6 * (np.ptp(xs) + 1) * (ys.max() + 1): continue
         Pts = P3[R]
         pc_col = photo_colours(Pts, P['n'], bare=False)
+        # a big gap is a part of the room no photo looked at squarely (glare, grazing views): photos there read as
+        # bright smears, so it takes the surface's own light and grain instead
+        if a_m2 > BIG_HOLE: pc_col[:] = np.nan
         seen = ~np.isnan(pc_col[:, 0])
         hidden = (R & front_staying).sum() / R.sum()
         seen = trust_photo(pc_col, img, cov_all, R)
-        fill = carry_in(img, cov_all, R) if a_m2 <= BIG_HOLE else coarse_fill(img, cov_all, R)
-        fill[R] = np.where(seen[:, None], pc_col, fill[R])
+        fill = carry_in(img, cov_all, R) if (a_m2 <= BIG_HOLE or P['kind'] == 'floor') else coarse_fill(img, cov_all, R)
+        pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
+        fill[R] = np.where(seen[:, None], pf, fill[R])
         fill = seam_match(fill, img, cov_all, R)
-        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean())})
+        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean()), 'depth': surface_depth(depth_known, R)})
     # 2) the spot each piece leaves
     for n, pid in enumerate(piece_ids):
         mine = pc == n
@@ -376,11 +466,13 @@ for P in planes:
         Pts = P3[R]
         # a photo counts only if it saw the spot past the piece (the piece in the depth test): otherwise it shows the piece
         pc_col = photo_colours(Pts, P['n'], bare=False)
+        if R.sum() * PX * PX > BIG_HOLE: pc_col[:] = np.nan
         seen = trust_photo(pc_col, img, surf, R)
-        fill = carry_in(img, surf, R) if R.sum() * PX * PX <= BIG_HOLE else coarse_fill(img, surf, R)
-        fill[R] = np.where(seen[:, None], pc_col, fill[R])
+        fill = carry_in(img, surf, R) if (R.sum() * PX * PX <= BIG_HOLE or P['kind'] == 'floor') else coarse_fill(img, surf, R)
+        pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
+        fill[R] = np.where(seen[:, None], pf, fill[R])
         fill = seam_match(fill, img, surf, R)
-        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean())})
+        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean()), 'depth': surface_depth(np.where(surf, depth_known, np.nan), R)})
     print(P['kind'], 'done', len(patches), 'patches so far', round(time.time() - t0, 1), 's', flush=True)
 
 # ---- GLB: one mesh per patch, cells of CELL px, textured with the patch's crop ----
@@ -430,7 +522,8 @@ for p in patches:
         for a, b in ((0, 0), (1, 0), (0, 1), (1, 1)): corners.add((yy + a, xx + b))
     corners = np.array(sorted(corners)); vid[corners[:, 0], corners[:, 1]] = np.arange(len(corners))
     gu = (x0 + corners[:, 1]) * CELL * PX; gv = (y0 + corners[:, 0]) * CELL * PX
-    pos = P['origin'][None] + gu[:, None] * P['u'] + gv[:, None] * P['v'] - P['n'] * SINK
+    dep = p['depth']; dy = np.clip((gv / PX).astype(int), 0, dep.shape[0] - 1); dx = np.clip((gu / PX).astype(int), 0, dep.shape[1] - 1)
+    pos = P['origin'][None] + gu[:, None] * P['u'] + gv[:, None] * P['v'] + P['n'] * (dep[dy, dx] - SINK)[:, None]
     uv = np.stack([(gu / PX - px0) / (px1 - px0), (gv / PX - py0) / (py1 - py0)], 1)
     q = np.stack([vid[cy - y0, cx - x0], vid[cy - y0, cx - x0 + 1], vid[cy - y0 + 1, cx - x0 + 1], vid[cy - y0 + 1, cx - x0]], 1)
     idx = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])

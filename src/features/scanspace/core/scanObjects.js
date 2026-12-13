@@ -64,6 +64,9 @@ const ISLAND_CELL = 0.04;
 const SPECK_CELL = 0.03;
 const SPECK_MAX_TRIS = 30;
 const SPECK_MAX_SHARE = 0.05;
+// Passes of peeling ragged edge teeth off a piece, and the most of its triangles that may go that way
+const RAGGED_PASSES = 3;
+const RAGGED_MAX_SHARE = 0.12;
 const ISLAND_MAX_TRIS = 600;
 const ISLAND_REACH = 0.25;
 const ISLAND_ABOVE = 0.5;
@@ -957,6 +960,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
   const sheets = dropStretchedSheets(chunks, objects, pieceTris, under, add);
   const specks = dropPieceSpecks(chunks, objects, pieceTris, under, add);
+  const spikes = trimRaggedEdges(chunks, objects, pieceTris, under, add);
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
   const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
@@ -1030,7 +1034,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       return { x: round2(fp.x), z: round2(fp.z), width: round2(fp.width + VOXEL), depth: round2(fp.depth + VOXEL), height: round2(g.maxY + VOXEL / 2), tris: g.tris, reason: r.reason };
     })
     .sort((p, q) => q.tris - p.tris);
-  return { objects, triangles, under, stats, specks, sheets, leftovers };
+  return { objects, triangles, under, stats, specks, sheets, spikes, leftovers };
 }
 
 /** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */
@@ -1167,6 +1171,60 @@ function dropPieceSpecks(chunks, objects, pieceTris, under, add) {
       keepBy.get(ci).push(t);
     });
     for (const ci of perChunk.keys()) perChunk.set(ci, keepBy.get(ci) || []);
+  }
+  return dropped;
+}
+
+/** The ragged edge of a piece's surface: teeth of triangles that touch the rest of it by one edge or less (two or three
+ * of their edges are open). Peeled off in a few passes, so the edge runs smoother; they stay behind, hidden. Vertices
+ * are matched by position, since a surface continues across chunks (photos). Returns how many triangles went. */
+function trimRaggedEdges(chunks, objects, pieceTris, under, add) {
+  let dropped = 0;
+  const vkey = (P, v) => `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
+  for (const o of objects) {
+    const perChunk = pieceTris.get(o.id);
+    if (!perChunk) continue;
+    const tris = [];
+    for (const [ci, list] of perChunk) {
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      for (const t of list) tris.push({ ci, t, k: [vkey(P, I[t * 3]), vkey(P, I[t * 3 + 1]), vkey(P, I[t * 3 + 2])], alive: true });
+    }
+    if (tris.length < 200) continue;
+    const ekey = (a, b) => (a < b ? a + '|' + b : b + '|' + a);
+    const edgeCount = new Map();
+    for (const tr of tris) for (let e = 0; e < 3; e++) {
+      const k = ekey(tr.k[e], tr.k[(e + 1) % 3]);
+      edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+    }
+    let removed = 0;
+    for (let pass = 0; pass < RAGGED_PASSES; pass++) {
+      const peel = [];
+      for (const tr of tris) {
+        if (!tr.alive) continue;
+        let open = 0;
+        for (let e = 0; e < 3; e++) if (edgeCount.get(ekey(tr.k[e], tr.k[(e + 1) % 3])) === 1) open++;
+        if (open >= 2) peel.push(tr);
+      }
+      if (!peel.length || removed + peel.length > RAGGED_MAX_SHARE * tris.length) break;
+      for (const tr of peel) {
+        tr.alive = false;
+        removed++;
+        for (let e = 0; e < 3; e++) {
+          const k = ekey(tr.k[e], tr.k[(e + 1) % 3]);
+          edgeCount.set(k, edgeCount.get(k) - 1);
+        }
+      }
+    }
+    if (!removed) continue;
+    const keepBy = new Map();
+    for (const tr of tris) {
+      if (!tr.alive) { add(under, o.id, tr.ci, tr.t); continue; }
+      if (!keepBy.has(tr.ci)) keepBy.set(tr.ci, []);
+      keepBy.get(tr.ci).push(tr.t);
+    }
+    for (const ci of perChunk.keys()) perChunk.set(ci, keepBy.get(ci) || []);
+    dropped += removed;
   }
   return dropped;
 }

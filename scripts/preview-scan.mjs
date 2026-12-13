@@ -133,7 +133,7 @@ function renderHtml(scanId) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1081,6 +1081,18 @@ function renderHtml(scanId) {
       grab.position.y = height / 2;
       grab.userData.piece = outer;
       frame.add(grab);
+      // Moved: a soft shadow on the floor under it (same as the app)
+      if (isMovedFromScan(item)) {
+        const tex = new THREE.DataTexture(contactShadowPixels(64, width, depth), 64, 64, THREE.RGBAFormat);
+        tex.minFilter = tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        const shadow = new THREE.Mesh(new THREE.PlaneGeometry(width + 2 * CONTACT_SHADOW_MARGIN, depth + 2 * CONTACT_SHADOW_MARGIN),
+          new THREE.MeshBasicMaterial({ color: '#000000', alphaMap: tex, transparent: true, depthWrite: false }));
+        shadow.rotation.x = -Math.PI / 2;
+        shadow.position.y = 0.006;
+        shadow.renderOrder = 2;
+        frame.add(shadow);
+      }
       // Moved away from its wall: close the unseen side with a thin, flattened copy of the piece (same as the app)
       if (isMovedFromScan(item) && piecesState.backs && !rebuilt) {
         const o = item.scanOrigin, c = Math.cos(o.rotation), sn = Math.sin(o.rotation);

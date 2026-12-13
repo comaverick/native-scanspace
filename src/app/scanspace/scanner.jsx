@@ -67,6 +67,7 @@ export default function IPhoneScannerScreen() {
   const smoothYawRef = useRef(0);
   const canUseNativeAR = Boolean(NativeARView && nativeCaps.nativeModuleAvailable && nativeCaps.arkitSupported);
   const waistBanner = nativeTelemetry?.orbitBanner === 'lower';
+  const closerBanner = nativeTelemetry?.orbitBanner === 'closer';
   useEffect(() => {
     let active = true;
     void detectIPhoneScanCapabilities().then(caps => {
@@ -779,6 +780,10 @@ export default function IPhoneScannerScreen() {
         {waistBanner && <View style={styles.waistBanner} pointerEvents="none">
             <MaterialCommunityIcons name="arrow-down-bold" size={30} color="#fff" />
             <Text style={styles.waistBannerText}>Lower the phone to waist height and circle the furniture again</Text>
+          </View>}
+        {closerBanner && <View style={styles.waistBanner} pointerEvents="none">
+            <MaterialCommunityIcons name="bookshelf" size={30} color="#fff" />
+            <Text style={styles.waistBannerText}>Step in close to the tall shelf and aim into each shelf, then at its sides</Text>
           </View>}
       </View>
 

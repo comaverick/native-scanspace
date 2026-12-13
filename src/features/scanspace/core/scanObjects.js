@@ -1319,6 +1319,30 @@ function isWallShell(walls, x, z, n) {
   return false;
 }
 
+/** Soft contact shadow under a moved piece: RGBA pixels (shadow strength in every channel, for an alphaMap) of an n x n texture covering the piece's
+ * footprint plus `margin` on each side. Darkest under the piece, fading to nothing at the margin, so the plain floor a
+ * piece is moved onto doesn't look like it floats, and the torn bottom edge reads as shadow. */
+export const CONTACT_SHADOW_MARGIN = 0.14;
+export function contactShadowPixels(n, width, depth, margin = CONTACT_SHADOW_MARGIN, strength = 0.65) {
+  const px = new Uint8Array(n * n * 4);
+  const W = width / 2 + margin;
+  const D = depth / 2 + margin;
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      const u = ((i + 0.5) / n * 2 - 1) * W;
+      const v = ((j + 0.5) / n * 2 - 1) * D;
+      const dx = Math.max(0, Math.abs(u) - width / 2);
+      const dz = Math.max(0, Math.abs(v) - depth / 2);
+      const t = Math.min(1, Math.hypot(dx, dz) / margin);
+      const fade = 1 - t * t * (3 - 2 * t);
+      const a = Math.round(255 * strength * fade);
+      const o = (j * n + i) * 4;
+      px[o] = px[o + 1] = px[o + 2] = px[o + 3] = a;
+    }
+  }
+  return px;
+}
+
 function insideFootprint(item, x, z, margin) {
   const o = item.scanOrigin;
   const c = Math.cos(o.rotation);

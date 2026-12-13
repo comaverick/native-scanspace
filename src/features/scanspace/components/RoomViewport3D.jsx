@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { isMovedFromScan, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
+import { CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -524,6 +524,23 @@ function buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMateri
   return group;
 }
 
+/** Soft shadow on the floor under a moved scanned piece (in its group, so it follows the piece). */
+function buildContactShadow(item) {
+  const { width, depth } = item.dimensions;
+  const tex = new THREE.DataTexture(contactShadowPixels(64, width, depth), 64, 64, THREE.RGBAFormat);
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  const mat = new THREE.MeshBasicMaterial({ color: '#000000', alphaMap: tex, transparent: true, depthWrite: false });
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(width + 2 * CONTACT_SHADOW_MARGIN, depth + 2 * CONTACT_SHADOW_MARGIN), mat);
+  plane.rotation.order = 'YXZ';
+  plane.rotation.set(-Math.PI / 2, item.scanOrigin.rotation, 0);
+  plane.position.y = 0.006;
+  plane.renderOrder = 2;
+  return plane;
+}
+
 function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
@@ -554,6 +571,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   if (isMovedFromScan(item)) {
     const sides = wallFacingSides(item, polygon);
     if (sides.length) inner.add(buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials));
+    outer.add(buildContactShadow(item));
   }
   if (isSelected) {
     const { width, height, depth } = item.dimensions;

@@ -728,6 +728,10 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var latestCameraY: Float = 0.0
   /// Set once a piece's chest round is done; stays until the phone goes down to waist height
   private var waistRoundWanted = false
+  /// A tall piece against a wall (shelf, cabinet) still wanting close photos: asked once, the banner stays until its
+  /// front has close photos from two directions, or a minute has passed
+  private var closeTargetCenter: SIMD2<Float>?
+  private var closeTargetSince: TimeInterval = 0
 
   // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
   private let depthEstimator = NeuralDepthEstimator.shared
@@ -974,6 +978,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
     waistRoundWanted = false
+    closeTargetCenter = nil
     lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
     captureAudit.reset()
@@ -1149,6 +1154,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
     waistRoundWanted = false
+    closeTargetCenter = nil
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
@@ -1569,6 +1575,33 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     if showWaistBanner {
       orbitText = "Lower the phone to waist height (about hip level) and circle the furniture again."
     }
+    // Tall pieces against a wall: the walk-around never circles them, so ask for a close look into the shelves
+    let tall = snapshot.floorLocked && snapshot.scannedWallCount >= 2 && snapshot.keyframeCount >= 8
+      ? orbitTracker.tallItems(polygon: snapshot.polygon, floorY: snapshot.floorY, now: latestFrameTimestamp)
+      : []
+    if closeTargetCenter == nil, orbitAllowed, orbitText == nil,
+       let i = orbitTracker.closeFocus(tall: tall, cameraPos: snapshot.cameraPosXZ, cameraDir: snapshot.cameraDirXZ) {
+      closeTargetCenter = tall[i].center
+      closeTargetSince = latestFrameTimestamp
+      orbitTracker.noteClosePrompt()
+      DispatchQueue.main.async { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+    }
+    var closeTarget: FurnitureOrbitTracker.TallItem? = nil
+    if let c = closeTargetCenter {
+      let match = tall.min { simd_distance($0.center, c) < simd_distance($1.center, c) }
+      if let m = match, simd_distance(m.center, c) < 0.6, !m.isDone, latestFrameTimestamp - closeTargetSince < 60 {
+        closeTarget = m
+      } else {
+        closeTargetCenter = nil
+      }
+    }
+    let showCloseBanner = closeTarget != nil && !showWaistBanner
+    if showCloseBanner, let t = closeTarget {
+      let distM = simd_distance(t.center, snapshot.cameraPosXZ)
+      orbitText = distM > FurnitureOrbitTracker.closeM + 0.3
+        ? "Step in close to this tall piece (about an arm's length) and aim into each shelf."
+        : "Now aim into each shelf, then step to one side and look along it (\(Int((t.closeShare * 100).rounded()))% done)."
+    }
     orbitTracker.notePrompt(shown: orbitText != nil && trackingStr == "normal", at: latestFrameTimestamp)
 
     let guidance: String
@@ -1619,7 +1652,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "cameraPose": cameraPose,
       "furnitureItems": furniture.map { FurnitureOrbitTracker.itemDictionary($0, minX: minX, minZ: minZ) },
       "furnitureFocus": focusIndex,
-      "orbitBanner": showWaistBanner ? "lower" : "",
+      "orbitBanner": showWaistBanner ? "lower" : (showCloseBanner ? "closer" : ""),
+      "tallItems": tall.map { FurnitureOrbitTracker.tallDictionary($0, minX: minX, minZ: minZ) },
       "guidance": guidance
     ])
   }
@@ -2375,6 +2409,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
     waistRoundWanted = false
+    closeTargetCenter = nil
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()

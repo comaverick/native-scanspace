@@ -164,7 +164,7 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
     const dirX = dx / len, dirZ = dz / len;
     const inX = sign >= 0 ? -dirZ : dirZ, inZ = sign >= 0 ? dirX : -dirX;
     const minVotes = Math.max(150, len * 120);
-    const search = (lo, hi) => {
+    const search = (lo, hi, strongShare = 0.6) => {
       const NB = Math.round((hi - lo) / BIN) + 1;
       const hist = new Float32Array(NB);
       let votes = 0;
@@ -192,14 +192,15 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
       for (let j = 1; j < NB; j++) if (sm[j] > sm[peak]) peak = j;
       let pick = peak;
       for (let j = 0; j < peak; j++) {
-        if (sm[j] >= 0.6 * sm[peak] && (j === 0 || sm[j] >= sm[j - 1]) && (j === NB - 1 || sm[j] >= sm[j + 1])) { pick = j; break; }
+        if (sm[j] >= strongShare * sm[peak] && (j === 0 || sm[j] >= sm[j - 1]) && (j === NB - 1 || sm[j] >= sm[j + 1])) { pick = j; break; }
       }
       return { votes, shift: lo + pick * BIN };
     };
     let found = search(-REACH, REACH);
     let guessed = false;
     if (found.votes < minVotes) {
-      const far = search(-REACH, GUESS_REACH);
+      // Far from the guess, stray depth spills are nearly as dense as the wall: only a band close to the strongest counts
+      const far = search(-REACH, GUESS_REACH, 0.85);
       if (far.votes >= minVotes) { found = far; guessed = true; }
     }
     const shift = found.votes >= minVotes ? found.shift : 0;

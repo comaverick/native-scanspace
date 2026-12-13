@@ -362,10 +362,13 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     await new File(da3MeshUri).write(meshBytes);
 
     const neededKfIndices = new Set();
+    const neededGeoIndices = new Set();
     let needsHoleFill = false;
     for (const kf of result.manifest.keyframes) {
       if (Number.isInteger(kf.rawKfIndex) && kf.rawKfIndex >= 0) {
         neededKfIndices.add(kf.rawKfIndex);
+      } else if (Number.isInteger(kf.rawGeoIndex) && kf.rawGeoIndex >= 0) {
+        neededGeoIndices.add(kf.rawGeoIndex);
       } else if (kf.textureFile === 'hole_fill.jpg') {
         needsHoleFill = true;
       }
@@ -382,8 +385,25 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       }
     }
 
+    // Fill-in textures from the extra shape photos (raw_geo.scraw, same container)
+    const localGeoUris = new Map();
+    if (neededGeoIndices.size > 0 && room.scanMesh.rawGeoUri) {
+      try {
+        const geoBytes = await new File(room.scanMesh.rawGeoUri).bytes();
+        const extracted = extractJpegsFromSCR1(geoBytes, neededGeoIndices);
+        for (const [geoIdx, jpegBytes] of extracted.entries()) {
+          const texUri = `${scanDir}/da3_geo_${geoIdx}.jpg`;
+          await new File(texUri).write(jpegBytes);
+          localGeoUris.set(geoIdx, texUri);
+        }
+      } catch {
+        // Without the file those few surfaces fall back to the plain fill below
+      }
+    }
+
     let holeFillUri = '';
-    if (needsHoleFill) {
+    const missingGeo = [...neededGeoIndices].some(i => !localGeoUris.has(i));
+    if (needsHoleFill || missingGeo) {
       holeFillUri = `${scanDir}/da3_hole_fill.jpg`;
       await new File(holeFillUri).write(base64ToUint8Array(HOLE_FILL_JPEG_B64));
     }
@@ -392,7 +412,9 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       .map(kf => {
         const textureUri = Number.isInteger(kf.rawKfIndex) && kf.rawKfIndex >= 0
           ? localKfUris.get(kf.rawKfIndex)
-          : holeFillUri;
+          : Number.isInteger(kf.rawGeoIndex) && kf.rawGeoIndex >= 0
+            ? localGeoUris.get(kf.rawGeoIndex) || holeFillUri
+            : holeFillUri;
         if (!textureUri) return null;
         return {
           id: kf.id,
@@ -428,6 +450,8 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       keyframes: mappedKeyframes,
       cloudEnhanced: true,
       ...(filledSurfaces ? { filledSurfaces } : {}),
+      // Walls and ceiling as the cloud mesh shows them; the store applies them to the room, then drops this
+      ...(result.manifest.roomFit ? { roomFit: result.manifest.roomFit } : {}),
       cloudModel: result.manifest.cloudModel || 'DA3NESTED-GIANT-LARGE-1.1',
       rawCaptureUri: room.scanMesh.rawCaptureUri,
       rawCaptureBytes: room.scanMesh.rawCaptureBytes,

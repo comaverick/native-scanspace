@@ -226,6 +226,31 @@ function persistDraft(room) {
   }
 }
 
+/** The cloud mesh's walls and ceiling, only where the room still has the scan's own values (never over a user's edit). */
+function applyRoomFit(room, fit) {
+  if (!fit || typeof fit !== 'object') return room;
+  const same = (p, q) => Array.isArray(p) && Array.isArray(q) && p.length === q.length
+    && p.every((a, i) => Math.abs(a.x - q[i].x) <= 0.01 && Math.abs(a.z - q[i].z) <= 0.01);
+  const fitted = clone(room);
+  let changed = false;
+  if (Array.isArray(fit.floorPolygon) && same(room.floorPolygon, fit.fromFloorPolygon)) {
+    fitted.floorPolygon = fit.floorPolygon.map(p => ({ x: Number(p.x), z: Number(p.z) }));
+    changed = true;
+  }
+  const ceil = Number(fit.ceilingHeight);
+  if (Number.isFinite(ceil) && Math.abs(Number(room.ceilingHeight ?? 2.7) - Number(fit.fromCeilingHeight)) <= 0.011) {
+    fitted.ceilingHeight = ceil;
+    changed = true;
+  }
+  if (!changed) return room;
+  try {
+    normalizeRoom(fitted);
+    return fitted;
+  } catch {
+    return room; // e.g. a door that would no longer fit its shorter wall
+  }
+}
+
 export const useScanSpaceStore = create((set, get) => ({
   hydrated: false,
   draft: null,
@@ -272,12 +297,14 @@ export const useScanSpaceStore = create((set, get) => ({
     const state = get();
     const patchRoom = candidate => {
       if (!candidate || candidate.scanMesh?.rawCaptureUri !== rawCaptureUri) return candidate;
-      const next = clone(candidate);
-      next.scanMesh = enhancedScanMesh;
+      const { roomFit, ...scanMesh } = enhancedScanMesh;
+      let next = clone(candidate);
+      next.scanMesh = scanMesh;
       if (enhancedScanMesh.cloudModel && next.scanMetadata) {
         const baseInfo = String(next.scanMetadata.deviceInfo || 'Apple ARKit').replace(/\s*\+\s*Cloud DA3.*$/, '');
         next.scanMetadata.deviceInfo = `${baseInfo} + Cloud DA3`;
       }
+      next = applyRoomFit(next, roomFit);
       return normalizeRoom(next);
     };
 

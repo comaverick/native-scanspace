@@ -298,6 +298,17 @@ async function main() {
     await fs.writeFile(path.join(outDir, `kf_${kf.index}.jpg`), kf.jpegBytes);
   }
 
+  // Extra shape photos: the cloud mesh can take fill-in textures from them (geo_N.jpg, as the manifest names them)
+  if (await downloadOptional(row.id, 'raw_geo.scraw', outDir)) {
+    const geo = await fs.readFile(path.join(outDir, 'raw_geo.scraw'));
+    const headerLen = geo.readUInt32LE(8);
+    const geoHeader = JSON.parse(geo.subarray(12, 12 + headerLen).toString('utf8'));
+    const base = 12 + headerLen;
+    for (const [i, g] of (geoHeader.keyframes || []).entries()) {
+      if (g.jpegLength > 0) await fs.writeFile(path.join(outDir, `geo_${i}.jpg`), geo.subarray(base + g.jpegOffset, base + g.jpegOffset + g.jpegLength));
+    }
+  }
+
   const previewMeta = {
     id: row.id,
     room_name: row.room_name,

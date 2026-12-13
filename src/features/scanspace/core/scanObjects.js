@@ -60,6 +60,10 @@ const STRETCH_MIN_EDGE = 0.06;
 // ...and faces seen almost edge-on from the photo they came from (over ~81 degrees): depth smeared across them
 const GRAZING_COS = 0.15;
 const ISLAND_CELL = 0.04;
+// A clump of fewer triangles than this, not touching the rest of its piece (cells of SPECK_CELL), is a speck
+const SPECK_CELL = 0.03;
+const SPECK_MAX_TRIS = 30;
+const SPECK_MAX_SHARE = 0.05;
 const ISLAND_MAX_TRIS = 600;
 const ISLAND_REACH = 0.25;
 const ISLAND_ABOVE = 0.5;
@@ -82,6 +86,15 @@ const PHOTO_MIN_SIDE = 0.3;
 const PHOTO_MIN_CELLS = 20;
 const PHOTO_REACH = 0.04;
 const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+// Two pieces on nearly the same floor patch and of similar footprint are one pile cut in two (e.g. its low and high
+// part): they merge back. A small thing on a big one (a box on a desk) stays apart: its footprint is much smaller.
+const MERGE_OVERLAP = 0.6;
+// A group with most of its surface under one photo outline may be this much smaller than a shape-only piece
+const OUTLINED_SHARE = 0.6;
+const OUTLINED_SIZE_FACTOR = 0.5;
+// Rejected groups with at least this many triangles are reported as left behind
+const LEFTOVER_MIN_TRIS = 40;
+const MERGE_SIZE_RATIO = 0.5;
 
 function insidePolygon(x, z, poly) {
   let isIn = false;
@@ -725,20 +738,36 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   };
 
   const kept = [];
+  const rejected = [];
+  const outlinedShare = g => {
+    const votes = new Map();
+    let total = 0;
+    for (const c of g.cells) {
+      total += c.area;
+      if (c.photo) for (const [l, a] of c.photo) votes.set(l, (votes.get(l) || 0) + a);
+    }
+    return total > 0 && votes.size ? Math.max(...votes.values()) / total : 0;
+  };
   const consider = (g, label) => {
-    if (g.tris < MIN_TRIANGLES || g.area < MIN_SURFACE_M2) return;
+    const reject = reason => {
+      if (g.tris >= LEFTOVER_MIN_TRIS) rejected.push({ label, reason });
+    };
+    // One object outlined in the photos (most of its surface under one outline) may be smaller than a shape-only piece
+    const outlined = photoAt && outlinedShare(g) >= OUTLINED_SHARE;
+    const small = outlined ? OUTLINED_SIZE_FACTOR : 1;
+    if (g.tris < MIN_TRIANGLES * small || g.area < MIN_SURFACE_M2 * small) return reject('too little surface');
     const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
     const width = fp.width + VOXEL;
     const depth = fp.depth + VOXEL;
     const height = Math.min(ceilingHeight, g.maxY + VOXEL / 2);
-    if (g.maxY - g.minY + VOXEL < MIN_HEIGHT || height < MIN_HEIGHT) return;
-    if (width * depth * height < MIN_BOX_VOLUME || Math.max(width, depth) < MIN_HEIGHT) return;
-    if (!insidePolygon(fp.x, fp.z, poly)) return;
+    if (g.maxY - g.minY + VOXEL < MIN_HEIGHT * small || height < MIN_HEIGHT) return reject('too low');
+    if (width * depth * height < MIN_BOX_VOLUME * small || Math.max(width, depth) < MIN_HEIGHT) return reject('too small');
+    if (!insidePolygon(fp.x, fp.z, poly)) return reject('outside the room');
     // A thin, tall, wide piece is a window or door frame
-    if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return;
+    if (Math.min(width, depth) < 0.32 && Math.max(width, depth) > 1.0 && height > 1.8) return reject('frame-like');
     // A long, thin strip is a curtain, a board or a bit of wall, not something to move
-    if (Math.min(width, depth) < 0.25 && Math.max(width, depth) > 4 * Math.min(width, depth)) return;
-    if (g.fromFixture && g.minY > FIXTURE_REST_MAX_BOTTOM) return;
+    if (Math.min(width, depth) < 0.25 && Math.max(width, depth) > 4 * Math.min(width, depth)) return reject('thin strip');
+    if (g.fromFixture && g.minY > FIXTURE_REST_MAX_BOTTOM) return reject('fixture rest off the floor');
     if (!g.fromFixture && height > FIXTURE_HEIGHT && g.area < FIXTURE_MAX_FILL * width * depth * height) {
       for (const part of splitFixture(g)) consider(groups[part], part);
       return;
@@ -762,6 +791,47 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   };
   const firstGroups = groups.length;
   for (let label = 0; label < firstGroups; label++) consider(groups[label], label);
+  const footprintCols = g => new Set(g.cells.map(c => Math.round(c.x / VOXEL) + ',' + Math.round(c.z / VOXEL)));
+  for (let merged = true; merged;) {
+    merged = false;
+    const colSets = kept.map(k => footprintCols(groups[k.label]));
+    for (let a = 0; a < kept.length && !merged; a++) {
+      for (let b = a + 1; b < kept.length && !merged; b++) {
+        const [small, big] = colSets[a].size <= colSets[b].size ? [colSets[a], colSets[b]] : [colSets[b], colSets[a]];
+        if (small.size < MERGE_SIZE_RATIO * big.size) continue;
+        // Only surfaces fill cells, so a column next to one of the other piece's counts as shared
+        let shared = 0;
+        for (const c of small) {
+          const [cx, cz] = c.split(',').map(Number);
+          let near = false;
+          for (let dx = -1; dx <= 1 && !near; dx++) for (let dz = -1; dz <= 1 && !near; dz++) near = big.has((cx + dx) + ',' + (cz + dz));
+          if (near) shared++;
+        }
+        if (shared < MERGE_OVERLAP * small.size) continue;
+        const ga = groups[kept[a].label];
+        const gb = groups[kept[b].label];
+        const label = groups.length;
+        const g = {
+          cells: ga.cells.concat(gb.cells),
+          tris: ga.tris + gb.tris,
+          area: ga.area + gb.area,
+          minY: Math.min(ga.minY, gb.minY),
+          maxY: Math.max(ga.maxY, gb.maxY),
+          fromFixture: ga.fromFixture && gb.fromFixture,
+          fromSplit: true,
+          fromStep: true,
+          fromPhoto: true,
+          fromMerge: true
+        };
+        groups.push(g);
+        for (const c of g.cells) c.label = label;
+        const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
+        kept[a] = { label, fp, width: fp.width + VOXEL, depth: fp.depth + VOXEL, height: Math.min(ceilingHeight, g.maxY + VOXEL / 2), tris: g.tris };
+        kept.splice(b, 1);
+        merged = true;
+      }
+    }
+  }
   kept.sort((p, q) => q.tris - p.tris);
   kept.length = Math.min(kept.length, MAX_SCANNED_OBJECTS);
   // Ids from the position, so the same mesh always gives the same ids
@@ -886,6 +956,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   });
   attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
   dropStretchedSheets(chunks, objects, pieceTris, under, add);
+  const specks = dropPieceSpecks(chunks, objects, pieceTris, under, add);
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
   const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
@@ -918,6 +989,14 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z)) continue;
+      // The room's own wall stays where it is (only what stood against it moves); the plain fill would show instead
+      const W = chunk.wallIndices;
+      if (W) {
+        let wallVotes = 0;
+        for (const v of [a, b, c]) if (Math.round(W[v]) >= 0) wallVotes++;
+        if (wallVotes >= 2) continue;
+      }
+      if (y >= FLOOR_BAND && isWallShell(walls, x, z, triangleNormal(P, a, b, c))) continue;
       const n = objects.findIndex((o, k) => {
         if (y > o.dimensions.height + (o.dimensions.height > MOVED_WALL_TALL ? MOVED_WALL_TOP_MARGIN : MOVED_TOP_MARGIN)) return false;
         if (y < o.dimensions.height + MOVED_TOP_MARGIN && insideFootprint(o, x, z, MOVED_MARGIN)) return true;
@@ -942,7 +1021,16 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     o.triangleCount = stats[n].own + stats[n].absorbed;
   });
 
-  return { objects, triangles, under, stats };
+  // What the room still holds that looked like it could be furniture but became no piece, for reports
+  const leftovers = rejected
+    .filter(r => !kept.some(k => k.label === r.label) && groups[r.label].cells.every(c => c.label === r.label))
+    .map(r => {
+      const g = groups[r.label];
+      const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
+      return { x: round2(fp.x), z: round2(fp.z), width: round2(fp.width + VOXEL), depth: round2(fp.depth + VOXEL), height: round2(g.maxY + VOXEL / 2), tris: g.tris, reason: r.reason };
+    })
+    .sort((p, q) => q.tris - p.tris);
+  return { objects, triangles, under, stats, specks, leftovers };
 }
 
 /** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */
@@ -1029,6 +1117,56 @@ function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
       perChunk.set(ci, keep);
     }
   }
+}
+
+/** Loose specks of a piece (clumps of a few triangles not joined to the rest of it): spikes and torn scraps that float
+ * around it once it moves. They stay behind, hidden with the floor under it. Returns how many triangles went. */
+function dropPieceSpecks(chunks, objects, pieceTris, under, add) {
+  let dropped = 0;
+  for (const o of objects) {
+    const perChunk = pieceTris.get(o.id);
+    if (!perChunk) continue;
+    const cellOf = new Map();
+    const items = [];
+    for (const [ci, list] of perChunk) {
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      for (const t of list) {
+        const a = I[t * 3], b = I[t * 3 + 1], c = I[t * 3 + 2];
+        const key = `${Math.floor((P[a * 3] + P[b * 3] + P[c * 3]) / 3 / SPECK_CELL)},${Math.floor((P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3 / SPECK_CELL)},${Math.floor((P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3 / SPECK_CELL)}`;
+        if (!cellOf.has(key)) cellOf.set(key, []);
+        cellOf.get(key).push(items.length);
+        items.push([ci, t]);
+      }
+    }
+    const seen = new Set();
+    const drop = new Set();
+    for (const start of cellOf.keys()) {
+      if (seen.has(start)) continue;
+      seen.add(start);
+      const stack = [start];
+      const comp = [];
+      while (stack.length) {
+        const key = stack.pop();
+        comp.push(...cellOf.get(key));
+        const [i, j, k] = key.split(',').map(Number);
+        for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) for (let dk = -1; dk <= 1; dk++) {
+          const nk = `${i + di},${j + dj},${k + dk}`;
+          if (!seen.has(nk) && cellOf.has(nk)) { seen.add(nk); stack.push(nk); }
+        }
+      }
+      if (comp.length < SPECK_MAX_TRIS && comp.length < SPECK_MAX_SHARE * items.length) for (const q of comp) drop.add(q);
+    }
+    if (!drop.size) continue;
+    const keepBy = new Map();
+    items.forEach(([ci, t], q) => {
+      if (drop.has(q)) { add(under, o.id, ci, t); dropped++; return; }
+      if (!keepBy.has(ci)) keepBy.set(ci, []);
+      keepBy.get(ci).push(t);
+    });
+    for (const ci of perChunk.keys()) perChunk.set(ci, keepBy.get(ci) || []);
+  }
+  return dropped;
 }
 
 /** Furniture bits no piece took, in small connected clumps: a clump lying (nearly) all within reach of one piece joins

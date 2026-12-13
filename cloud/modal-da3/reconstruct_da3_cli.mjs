@@ -9,6 +9,8 @@ const MODEL_HEIGHT = 392;
 const MODEL_WIDTH = 518;
 // Extra shape photos (raw_geo.scraw) count for less than a texture photo in the surface
 const GEO_WEIGHT = 0.7;
+// As textures they only fill what the texture photos see badly or not at all (the grey patches); 0 turns that off
+const GEO_TEXTURE_WEIGHT = Number(process.env.SCANSPACE_GEO_TEXTURE_WEIGHT ?? 0.3);
 
 function parseArgs(argv) {
   const args = {};
@@ -83,6 +85,9 @@ function geometryKeyframe(g, rgb) {
     cameraFwd: [-ct[8], -ct[9], -ct[10]],
     invCameraTransform: inv,
     medianRelError: 0.05,
+    // Its JPEG is the upright photo, the same region as the model's unpadded width (as keyframes)
+    uvIsUnpadded: true,
+    cropX0: 0,
     isGeometry: true,
   };
   const fx = k[0], fy = k[4], cx = k[6], cy = k[7];
@@ -127,6 +132,108 @@ function alignmentScale(before, after) {
   if (ratios.length < 20) return 1;
   ratios.sort((a, b) => a - b);
   return ratios[ratios.length >> 1];
+}
+
+/**
+ * The room outline and ceiling as the cloud mesh shows them. Each wall moves to the mesh's own wall surface (the
+ * strongest band of room-facing vertical surface near the phone's wall line); the ceiling comes from the mesh's
+ * downward-facing surface near the top. A wall or the ceiling without clear evidence keeps the phone's value.
+ * Returns null when nothing changed by at least 1 cm.
+ */
+function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
+  const n = polygon.length;
+  if (n < 3 || n > 16) return null;
+  let area2 = 0;
+  for (let i = 0; i < n; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % n];
+    area2 += a[0] * b[1] - b[0] * a[1];
+  }
+  const sign = area2 >= 0 ? 1 : -1;
+  const V = mesh.vertices, N = mesh.normals;
+  const vCount = V.length / 3;
+  const BIN = 0.01, REACH = 0.35, NB = Math.round((2 * REACH) / BIN) + 1;
+  const lines = [];
+  const wallShifts = [];
+  for (let i = 0; i < n; i++) {
+    const a = polygon[i], b = polygon[(i + 1) % n];
+    const dx = b[0] - a[0], dz = b[1] - a[1];
+    const len = Math.hypot(dx, dz);
+    const dirX = dx / len, dirZ = dz / len;
+    const inX = sign >= 0 ? -dirZ : dirZ, inZ = sign >= 0 ? dirX : -dirX;
+    const hist = new Float32Array(NB);
+    let votes = 0;
+    for (let v = 0; v < vCount; v++) {
+      const o = v * 3;
+      const y = V[o + 1];
+      if (y < floorY + 0.4 || y > floorY + ceilingHeight - 0.25) continue;
+      if (N[o] * inX + N[o + 2] * inZ < 0.85) continue; // faces into the room, like this wall
+      const rx = V[o] - a[0], rz = V[o + 2] - a[1];
+      const along = rx * dirX + rz * dirZ;
+      if (along < 0.25 || along > len - 0.25) continue; // away from the corners
+      const d = rx * inX + rz * inZ; // + is into the room
+      if (d < -REACH || d > REACH) continue;
+      hist[Math.round((d + REACH) / BIN)] += 1;
+      votes++;
+    }
+    // Smoothed peak; the wall is the outermost strong band (furniture fronts stand further in)
+    const sm = new Float32Array(NB);
+    for (let j = 0; j < NB; j++) {
+      let acc = 0;
+      for (let t = -2; t <= 2; t++) acc += hist[Math.min(NB - 1, Math.max(0, j + t))] * (3 - Math.abs(t));
+      sm[j] = acc / 9;
+    }
+    let peak = 0;
+    for (let j = 1; j < NB; j++) if (sm[j] > sm[peak]) peak = j;
+    let pick = peak;
+    for (let j = 0; j < peak; j++) {
+      if (sm[j] >= 0.6 * sm[peak] && (j === 0 || sm[j] >= sm[j - 1]) && (j === NB - 1 || sm[j] >= sm[j + 1])) { pick = j; break; }
+    }
+    const minVotes = Math.max(150, len * 120);
+    const shift = votes >= minVotes ? pick * BIN - REACH : 0;
+    wallShifts.push({ wall: i, shiftM: Math.round(shift * 1000) / 1000, votes });
+    lines.push({ px: a[0] + inX * shift, pz: a[1] + inZ * shift, dirX, dirZ });
+  }
+  const fitted = [];
+  for (let i = 0; i < n; i++) {
+    const l1 = lines[(i + n - 1) % n], l2 = lines[i];
+    const det = l1.dirX * l2.dirZ - l1.dirZ * l2.dirX;
+    if (Math.abs(det) < 0.2) { fitted.push([l2.px, l2.pz]); continue; } // nearly parallel: keep this wall's own point
+    const t = ((l2.px - l1.px) * l2.dirZ - (l2.pz - l1.pz) * l2.dirX) / det;
+    fitted.push([l1.px + l1.dirX * t, l1.pz + l1.dirZ * t]);
+  }
+  // Ceiling: downward-facing depth points at least 1.9 m up, before anything above the phone's ceiling was dropped
+  // (the mesh itself stops at the phone's value)
+  const ys = [];
+  for (const input of depthInputs || []) {
+    const P = input.points, Nk = input.kf.worldNormals, M = input.validMask;
+    for (let j = 0; j < M.length; j++) {
+      if (!M[j] || Nk[j * 3 + 1] > -0.85) continue;
+      const y = P[j * 3 + 1] - floorY;
+      if (y >= 1.9 && y <= 4.0) ys.push(y);
+    }
+  }
+  let ceiling = ceilingHeight;
+  let ceilingVotes = ys.length;
+  if (ys.length >= 400) {
+    const hist = new Map();
+    for (const y of ys) { const k = Math.round(y / 0.02); hist.set(k, (hist.get(k) || 0) + 1); }
+    let best = 0, bestK = 0;
+    for (const [k, c] of hist) {
+      const c3 = c + (hist.get(k - 1) || 0) + (hist.get(k + 1) || 0);
+      if (c3 > best) { best = c3; bestK = k; }
+    }
+    if (best >= 250) ceiling = bestK * 0.02;
+  }
+  const moved = fitted.some((p, i) => Math.hypot(p[0] - polygon[i][0], p[1] - polygon[i][1]) >= 0.01);
+  if (!moved && Math.abs(ceiling - ceilingHeight) < 0.01) return null;
+  return {
+    polygon: fitted.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]),
+    ceilingHeight: Math.round(ceiling * 100) / 100,
+    fromPolygon: polygon.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]),
+    fromCeilingHeight: ceilingHeight,
+    wallShifts,
+    ceilingVotes,
+  };
 }
 
 async function main() {
@@ -215,7 +322,10 @@ async function main() {
       geoKeyframes = used.slice(0, geoCount).map((gi, n) => {
         const g = geoHeader.keyframes[gi];
         const rgb = rgbAll && rgbOffsets ? rgbAll.subarray(rgbOffsets[n], rgbOffsets[n] + 96 * 128 * 3) : null;
-        return geometryKeyframe(g, rgb);
+        const gkf = geometryKeyframe(g, rgb);
+        gkf.textureFile = `geo_${gi}.jpg`;
+        gkf.rawGeoIndex = gi;
+        return gkf;
       });
     }
     const keyframes = textureKeyframes.concat(geoKeyframes);
@@ -441,14 +551,46 @@ async function main() {
       throw new Error('DA3 TSDF reconstruction returned null');
     }
 
-    const out = buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHeight, minX, minZ);
+    // Shape photos with a colour grid can also texture, at a lower weight (only those, so the app has their JPEGs)
+    const geoTextureInputs = GEO_TEXTURE_WEIGHT > 0
+      ? geoInputs
+        .filter(gi => gi.kf.rgbGrid && gi.kf.meta.texWidth > 0)
+        .map(gi => ({ kf: gi.kf, depths: gi.depths, points: gi.points, validMask: gi.validMask, textureWeight: GEO_TEXTURE_WEIGHT }))
+      : [];
+    const textureInputs = geoTextureInputs.length ? alignedInputs.concat(geoTextureInputs) : alignedInputs;
+    const out = buildTexturedSCM1V2(fusedMesh, textureInputs, walls, floorY, ceilingHeight, minX, minZ);
+    // A chunk textured by a shape photo names it in raw_geo.scraw (rawGeoIndex) instead of raw_scan.scraw
+    let geoTexturedTris = 0;
+    for (const chunk of out.manifest.keyframes || []) {
+      const k = chunk.rawKfIndex;
+      if (Number.isInteger(k) && k >= alignedInputs.length) {
+        chunk.rawGeoIndex = textureInputs[k].kf.rawGeoIndex;
+        chunk.rawKfIndex = -1;
+        geoTexturedTris += Math.round((chunk.indexCount || 0) / 3);
+      }
+    }
+    // The room as the mesh shows it (walls and ceiling), in the app's room coordinates (minus minX/minZ)
+    let roomFit = null;
+    try {
+      const fit = fitRoomToMesh(fusedMesh, polygon, floorY, ceilingHeight, alignedInputs);
+      if (fit) {
+        const local = pts => pts.map(p => ({ x: Math.round((p[0] - minX) * 1000) / 1000, z: Math.round((p[1] - minZ) * 1000) / 1000 }));
+        roomFit = { ...fit, floorPolygon: local(fit.polygon), fromFloorPolygon: local(fit.fromPolygon) };
+        delete roomFit.polygon;
+        delete roomFit.fromPolygon;
+      }
+    } catch (err) {
+      console.error(`[room fit] skipped: ${err instanceof Error ? err.message : err}`);
+    }
     const finalManifest = {
       ...out.manifest,
+      ...(roomFit ? { roomFit } : {}),
       cloudEnhanced: true,
       cloudModel: metaJson.model || 'DA3NESTED-GIANT-LARGE-1.1',
       stats: {
         ...out.stats,
         geometryPhotos: geoInputs.length,
+        geoTexturedTris,
         meshBinBytes: out.binBuf.byteLength,
         elapsedMs: Date.now() - t0,
       },

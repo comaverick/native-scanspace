@@ -1356,6 +1356,8 @@ const FINE_ZONE_START_M = 0.08;
 const FINE_ZONE_FULL_M = 0.12;
 const FINE_MIN_WEIGHT = 0.25;
 const FINE_HIDDEN_PHOTOS = 3;
+// Relative depth step between four neighbouring fine samples above which they are a depth edge (0 turns it off)
+const FINE_FLY_JUMP = Number(process.env.SCANSPACE_FINE_FLY_JUMP ?? 0.06);
 
 /**
  * The fine depth of one photo, moved by the same correction that alignment gave the coarse depth:
@@ -1550,6 +1552,12 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
         const z00 = depth.depths[i00], z10 = depth.depths[i00 + 1];
         const z01 = depth.depths[i00 + depth.cols], z11 = depth.depths[i00 + depth.cols + 1];
         if (!(z00 > 0 && z10 > 0 && z01 > 0 && z11 > 0)) continue;
+        // Across an object's edge (or a surface seen nearly edge-on) the mean of the four is a point floating in the
+        // air between front and back: the spikes and torn sheets around furniture. Such samples are left out.
+        if (FINE_FLY_JUMP > 0) {
+          const zLo = Math.min(z00, z10, z01, z11);
+          if (Math.max(z00, z10, z01, z11) - zLo > FINE_FLY_JUMP * zLo) continue;
+        }
         const tx = gx - c0, ty = gy - r0;
         const seen = (z00 * (1 - tx) + z10 * tx) * (1 - ty) + (z01 * (1 - tx) + z11 * tx) * ty;
         const sdf = seen - zCam;
@@ -3561,7 +3569,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
   }
   // Smeared photos lose to sharp ones that see the same surface. meta.sharpness is measured on the full photo
   // (cloud worker, or sharpness.json beside a local scan); photos without it are left as they are.
-  const sharpValues = alignedInputs.map(input => Number(input.kf.meta?.sharpness)).filter(v => Number.isFinite(v) && v > 0);
+  // The median is over the main photos only, so extra fill-in photos (textureWeight) do not shift their weights
+  const sharpValues = alignedInputs
+    .filter(input => input.textureWeight === undefined)
+    .map(input => Number(input.kf.meta?.sharpness))
+    .filter(v => Number.isFinite(v) && v > 0);
   if (sharpValues.length >= 3) {
     const medianSharp = [...sharpValues].sort((a, b) => a - b)[Math.floor(sharpValues.length / 2)];
     for (let k = 0; k < kCount; k++) {
@@ -3570,6 +3582,11 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         kfExposureWeight[k] *= clamp(Math.pow(s / medianSharp, SHARPNESS_WEIGHT_POWER), 0.35, 1.25);
       }
     }
+  }
+  // Fill-in photos (input.textureWeight < 1) win a surface only where the main photos see it badly or not at all
+  for (let k = 0; k < kCount; k++) {
+    const w = alignedInputs[k].textureWeight;
+    if (Number.isFinite(w)) kfExposureWeight[k] *= w;
   }
 
   // How well a photo fits a surface point: 1 when its own depth agrees, lower when it does not or an object edge is near
@@ -4121,7 +4138,7 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
         if (triAligned < chunkIndices.length) chunkIndices.length = triAligned;
         packedChunks.push({
           kfIdx: k,
-          textureFile: `kf_${k}.jpg`,
+          textureFile: kf.textureFile || `kf_${k}.jpg`,
           texWidth: meta.texWidth,
           texHeight: meta.texHeight,
           colorGain: gain,

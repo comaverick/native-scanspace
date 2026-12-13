@@ -20,7 +20,18 @@ const WALL_TOP_NEAR_M = 0.5;
 /** A piece against a wall that runs along most of it (a window bench, a built-in counter) is part of the room. */
 const BUILT_IN_SPAN = 0.8;
 const BUILT_IN_GAP_M = 0.2;
+// ...or reaches within BUILT_IN_TOP_GAP of the ceiling and runs along this share of a wall
+const BUILT_IN_TOP_GAP = 0.3;
+const BUILT_IN_TALL_SPAN = 0.6;
 const WALL_BAND = 0.07;
+// A wall off the room outline (built-in closet, recess): upright plane with this much area, reaching within
+// STANDING_TOP_GAP of the ceiling and covering this share of the room height, in 20 cm columns; triangles within
+// STANDING_BAND of the wall seen up high there are wall (a scanned wall bulges by a few cm low down, behind furniture)
+const STANDING_MIN_AREA = 0.6;
+const STANDING_TOP_GAP = 0.2;
+const STANDING_MIN_COVER = 0.45;
+const STANDING_COLUMN = 0.2;
+const STANDING_BAND = 0.15;
 /** Pieces lower than this, or smaller, stay part of the room. */
 const MIN_HEIGHT = 0.2;
 const MIN_BOX_VOLUME = 0.05;
@@ -28,6 +39,9 @@ const MIN_TRIANGLES = 60;
 const MIN_SURFACE_M2 = 0.15;
 /** A piece taller than this with less surface than FIXTURE_MAX_FILL m² per m³ of its box is mostly fixtures: a pipe, a window frame. */
 const FIXTURE_HEIGHT = 1.8;
+/** ...and one whose tall columns by a wall are fewer than this share of its columns has a pipe or frame joined to it. */
+const RISER_MAX_SHARE = 0.3;
+const RISER_MAX_COLUMNS = 14;
 const FIXTURE_MAX_FILL = 1.0;
 /** Columns of cells this close to a wall that rise at least FIXTURE_COLUMN_M are fixtures (pipes, frame sides). */
 const FIXTURE_WALL_M = 0.75;
@@ -59,6 +73,8 @@ const MOVED_TOP_MARGIN = 0.15;
 const MOVED_WALL_TOP_MARGIN = 0.6;
 const MOVED_WALL_TALL = 1.2;
 const SHADOW_WALL_GAP = 0.35;
+/** What stands within this many cells of a piece's own surface (sideways) is hidden with it when it moves. */
+const NEAR_PIECE_CELLS = 2;
 // Small loose bits (a shoe, a chair leg, a scrap on top of a shelf) close to one piece move with it
 // Long thin triangles a piece's scan stretches between its front and what was behind it: fine from where it was
 // scanned, torn sheets once it is moved and seen from the side. They stay behind, hidden.
@@ -99,6 +115,11 @@ const FACE_NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]
 // Two pieces on nearly the same floor patch and of similar footprint are one pile cut in two (e.g. its low and high
 // part): they merge back. A small thing on a big one (a box on a desk) stays apart: its footprint is much smaller.
 const MERGE_OVERLAP = 0.6;
+/** Side by side pieces join when their shared faces are this share of the smaller one's cells... */
+const JOIN_TOUCH_SHARE = 0.15;
+/** ...the lower is at least this share of the taller's height, and together they span at most JOIN_MAX_SIDE m. */
+const JOIN_HEIGHT_RATIO = 0.65;
+const JOIN_MAX_SIDE = 2.4;
 // A group with most of its surface under one photo outline may be this much smaller than a shape-only piece
 const OUTLINED_SHARE = 0.6;
 const OUTLINED_SIZE_FACTOR = 0.5;
@@ -117,14 +138,14 @@ function insidePolygon(x, z, poly) {
 }
 
 /** Whether a footprint stands against one wall and runs along most of its length (window bench, built-in counter). */
-function spansWall(fp, width, depth, poly) {
+function spansWall(fp, width, depth, poly, span = BUILT_IN_SPAN) {
   const long = Math.max(width, depth);
   const short = Math.min(width, depth);
   for (let i = 0; i < poly.length; i++) {
     const a = poly[i];
     const b = poly[(i + 1) % poly.length];
     const len = Math.hypot(b.x - a.x, b.z - a.z);
-    if (len < 0.5 || long < BUILT_IN_SPAN * len) continue;
+    if (len < 0.5 || long < span * len) continue;
     // Its long side runs along this wall (width lies along (cos a, -sin a), depth across it)
     const lx = width >= depth ? Math.cos(fp.rotation) : Math.sin(fp.rotation);
     const lz = width >= depth ? -Math.sin(fp.rotation) : Math.cos(fp.rotation);
@@ -215,6 +236,91 @@ function fitWalls(chunks, poly) {
   return walls;
 }
 
+/**
+ * Walls the room outline does not know about: a closet or bathroom built into a corner, a recess, a wall that bulges
+ * off the outline. Any upright flat surface that runs from low down up to the ceiling is wall, wherever it stands, and
+ * never part of a piece. Returns, per chunk, a flag per triangle.
+ */
+function findStandingWalls(chunks, ceilingHeight) {
+  const flags = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  const tris = [];
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      const a = I[t * 3], b = I[t * 3 + 1], c = I[t * 3 + 2];
+      const n = triangleNormal(P, a, b, c);
+      if (Math.abs(n.ny) > 0.3 || !(n.area > 0)) continue;
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z)) continue;
+      // direction folded to half a turn, so both sides of a wall vote for the same plane
+      let ang = Math.atan2(n.nz, n.nx);
+      if (ang < 0) ang += Math.PI;
+      if (ang >= Math.PI) ang -= Math.PI;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      tris.push({ ci, t, x, y, z, ang, off: x * ca + z * sa, area: n.area });
+    }
+  });
+  const ANG_BINS = 60; // 3 degrees
+  const OFF_BIN = 0.04;
+  const votes = new Map();
+  for (const q of tris) {
+    const key = `${Math.floor(q.ang / Math.PI * ANG_BINS) % ANG_BINS},${Math.floor(q.off / OFF_BIN)}`;
+    votes.set(key, (votes.get(key) || 0) + q.area);
+  }
+  const peaks = [...votes].filter(([key, v]) => {
+    if (v < STANDING_MIN_AREA) return false;
+    const [ai, oi] = key.split(',').map(Number);
+    for (let da = -1; da <= 1; da++) for (let d0 = -2; d0 <= 2; d0++) {
+      if (!da && !d0) continue;
+      if ((votes.get(`${(ai + da + ANG_BINS) % ANG_BINS},${oi + d0}`) || 0) > v) return false;
+    }
+    return true;
+  });
+  const top = ceilingHeight - STANDING_TOP_GAP;
+  for (const [key] of peaks) {
+    const [ai, oi] = key.split(',').map(Number);
+    const ang = (ai + 0.5) / ANG_BINS * Math.PI;
+    const off = (oi + 0.5) * OFF_BIN;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const inliers = tris.filter(q => {
+      let da = Math.abs(q.ang - ang);
+      da = Math.min(da, Math.PI - da);
+      return da < 0.35 && Math.abs(q.off - off) < 0.25;
+    });
+    // columns 20 cm wide along the plane: a column that reaches the ceiling and covers enough height is wall
+    const cols = new Map();
+    for (const q of inliers) {
+      const u = Math.floor((-q.x * sa + q.z * ca) / STANDING_COLUMN);
+      let col = cols.get(u);
+      if (!col) cols.set(u, col = { maxY: -Infinity, bands: new Set(), offs: [], topOffs: [] });
+      col.maxY = Math.max(col.maxY, q.y);
+      col.bands.add(Math.floor(q.y / 0.1));
+      col.offs.push(q.off);
+      // up high, above the furniture, the column shows the wall itself
+      if (q.y > ceilingHeight * 0.6) col.topOffs.push(q.off);
+    }
+    const isWall = u => {
+      const col = cols.get(u);
+      return col && col.maxY > top && col.bands.size * 0.1 > STANDING_MIN_COVER * ceilingHeight;
+    };
+    const median = u => {
+      const col = cols.get(u);
+      const o = (col.topOffs.length >= 3 ? col.topOffs : col.offs).slice().sort((p, q) => p - q);
+      return o[o.length >> 1];
+    };
+    for (const q of inliers) {
+      const u = Math.floor((-q.x * sa + q.z * ca) / STANDING_COLUMN);
+      const near = [u, u - 1, u + 1].find(isWall);
+      if (near === undefined) continue;
+      if (Math.abs(q.off - median(near)) < STANDING_BAND) flags[q.ci][q.t] = 1;
+    }
+  }
+  return flags;
+}
+
 /** Smallest rectangle around the points, turned in 2 degree steps. */
 function fitFootprint(points) {
   let best = null;
@@ -288,6 +394,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   const photoAt = photoLookup(photoLabels);
   const ceilingY = ceilingHeight - CEILING_BAND;
   const walls = fitWalls(chunks, poly);
+  walls.standing = findStandingWalls(chunks, ceilingHeight);
   const voxels = new Map();
   const triVoxel = [];
 
@@ -313,7 +420,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       if (y > ceilingHeight - WALL_TOP_BAND && edgeDistance(x, z, poly) < WALL_TOP_NEAR_M) continue;
       if (!insidePolygon(x, z, poly) && edgeDistance(x, z, poly) > OUTSIDE_MARGIN + 0.3) continue;
       const n = triangleNormal(P, a, b, c);
-      if (isWallShell(walls, x, z, n)) continue;
+      if (isWallShell(walls, x, z, n, ci, t / 3)) continue;
       const key = `${Math.floor(x / VOXEL)},${Math.floor(y / VOXEL)},${Math.floor(z / VOXEL)}`;
       let cell = voxels.get(key);
       if (!cell) {
@@ -748,7 +855,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
     const parts = big.map(() => {
       const label = groups.length;
-      groups.push({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: g.fromFixture, fromSplit: true, fromStep: true, fromPhoto: true });
+      groups.push({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity, fromFixture: g.fromFixture, fromSplit: true, fromStep: true, fromPhoto: true, photoPart: true });
       return label;
     });
     for (const c of g.cells) {
@@ -799,6 +906,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     // A long, thin strip is a curtain, a board or a bit of wall, not something to move
     if (Math.min(width, depth) < 0.25 && Math.max(width, depth) > 4 * Math.min(width, depth)) return reject('thin strip');
     if (g.fromFixture && g.minY > FIXTURE_REST_MAX_BOTTOM) return reject('fixture rest off the floor');
+    // A pole or pipe on its own
+    if (Math.max(width, depth) < 0.3 && Math.min(width, depth) < 0.12 && height > 1.0) return reject('pole or pipe');
     if (!g.fromFixture && height > FIXTURE_HEIGHT && g.area < FIXTURE_MAX_FILL * width * depth * height) {
       for (const part of splitFixture(g)) consider(groups[part], part);
       return;
@@ -810,16 +919,39 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
         return;
       }
     }
-    // after the shape cuts, so photos only cut what shape could not
-    if (!g.fromPhoto) {
+    // Up to the ceiling along most of a wall: a window bay or a built-in cupboard
+    const builtIn = spansWall(fp, width, depth, poly) || (height > ceilingHeight - BUILT_IN_TOP_GAP && spansWall(fp, width, depth, poly, BUILT_IN_TALL_SPAN));
+    // after the shape cuts, so photos only cut what shape could not; not a built-in (photos see a window bay as
+    // frame + bench, and the bench would come out as a piece)
+    if (!g.fromPhoto && !builtIn) {
       const parts = splitByPhoto(g);
       if (parts) {
         for (const part of parts) consider(groups[part], part);
         return;
       }
     }
+    // A tall pipe or frame along the wall joined to a low piece: a few tall columns by the wall over a lower bulk
+    if (!g.fromFixture && height > FIXTURE_HEIGHT) {
+      const cols = new Map();
+      for (const cell of g.cells) {
+        const [cx, cy, cz] = cell.key.split(',').map(Number);
+        const k = `${cx},${cz}`;
+        const col = cols.get(k) || { lo: cy, hi: cy, x: (cx + 0.5) * VOXEL, z: (cz + 0.5) * VOXEL };
+        col.lo = Math.min(col.lo, cy);
+        col.hi = Math.max(col.hi, cy);
+        cols.set(k, col);
+      }
+      const risers = [...cols.values()].filter(c => (c.hi - c.lo + 1) * VOXEL >= FIXTURE_COLUMN_M && wallDistance(walls, poly, c.x, c.z) < FIXTURE_WALL_M).length;
+      if (risers > 0 && risers <= RISER_MAX_COLUMNS && risers < RISER_MAX_SHARE * cols.size) {
+        const parts = splitFixture(g);
+        if (parts.length) {
+          for (const part of parts) consider(groups[part], part);
+          return;
+        }
+      }
+    }
     // After the cuts, so a bin beside a window bench still comes out on its own
-    if (spansWall(fp, width, depth, poly)) {
+    if (builtIn) {
       // Take the frame and wall-side columns off first: what stands in front (a bin by a window bench) is still a piece
       if (!g.fromFixture) {
         const parts = splitFixture(g);
@@ -835,13 +967,28 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   const firstGroups = groups.length;
   for (let label = 0; label < firstGroups; label++) consider(groups[label], label);
   const footprintCols = g => new Set(g.cells.map(c => Math.round(c.x / VOXEL) + ',' + Math.round(c.z / VOXEL)));
+  // Two halves of one thing cut apart by shape (a carved cabinet): a long shared face, about the same height, neither
+  // outlined as its own object in the photos, and together still one piece's size
+  const sideBySide = (ga, gb, ka, kb) => {
+    if (ga.photoPart || gb.photoPart) return false;
+    if (Math.min(ka.height, kb.height) < JOIN_HEIGHT_RATIO * Math.max(ka.height, kb.height)) return false;
+    const keys = new Set(gb.cells.map(c => c.key));
+    let faces = 0;
+    for (const c of ga.cells) {
+      const [cx, cy, cz] = c.key.split(',').map(Number);
+      for (const [dx, dy, dz] of FACE_NEIGHBOURS) if (keys.has(`${cx + dx},${cy + dy},${cz + dz}`)) faces++;
+    }
+    if (faces < JOIN_TOUCH_SHARE * Math.min(ga.cells.length, gb.cells.length)) return false;
+    const fp = fitFootprint(ga.cells.concat(gb.cells).map(c => [c.x, c.z]));
+    return Math.max(fp.width, fp.depth) + VOXEL <= JOIN_MAX_SIDE;
+  };
   for (let merged = true; merged;) {
     merged = false;
     const colSets = kept.map(k => footprintCols(groups[k.label]));
     for (let a = 0; a < kept.length && !merged; a++) {
       for (let b = a + 1; b < kept.length && !merged; b++) {
         const [small, big] = colSets[a].size <= colSets[b].size ? [colSets[a], colSets[b]] : [colSets[b], colSets[a]];
-        if (small.size < MERGE_SIZE_RATIO * big.size) continue;
+        const stacked = small.size >= MERGE_SIZE_RATIO * big.size;
         // Only surfaces fill cells, so a column next to one of the other piece's counts as shared
         let shared = 0;
         for (const c of small) {
@@ -850,9 +997,9 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
           for (let dx = -1; dx <= 1 && !near; dx++) for (let dz = -1; dz <= 1 && !near; dz++) near = big.has((cx + dx) + ',' + (cz + dz));
           if (near) shared++;
         }
-        if (shared < MERGE_OVERLAP * small.size) continue;
         const ga = groups[kept[a].label];
         const gb = groups[kept[b].label];
+        if ((!stacked || shared < MERGE_OVERLAP * small.size) && !sideBySide(ga, gb, kept[a], kept[b])) continue;
         const label = groups.length;
         const g = {
           cells: ga.cells.concat(gb.cells),
@@ -976,7 +1123,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       }
       // Torn bits left standing inside a piece's footprint go with the floor under it: hidden once the piece moves
       const fringe = () => {
-        if (isWallShell(walls, x, z, nrm)) return;
+        if (isWallShell(walls, x, z, nrm, ci, t)) return;
         const f = objects.findIndex(o => y < o.dimensions.height + 0.05 && insideFootprint(o, x, z, FRINGE_MARGIN));
         if (f >= 0) {
           add(under, objects[f].id, ci, t);
@@ -987,7 +1134,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
         fringe();
         continue;
       }
-      if (isWallShell(walls, x, z, nrm)) continue;
+      if (isWallShell(walls, x, z, nrm, ci, t)) continue;
       const n = nearestPiece(x, y, z);
       if (n < 0 || y > objects[n].dimensions.height + 0.1) {
         fringe();
@@ -1021,6 +1168,15 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       return [{ w, u0: Math.min(...along) - MOVED_MARGIN, u1: Math.max(...along) + MOVED_MARGIN }];
     });
   });
+  // Floor columns each piece's own cells stand on, widened by NEAR_PIECE_CELLS
+  const pieceCols = objects.map(() => new Set());
+  kept.forEach((k, n) => {
+    for (const cell of groups[k.label].cells) {
+      const [cx, , cz] = cell.key.split(',').map(Number);
+      for (let dx = -NEAR_PIECE_CELLS; dx <= NEAR_PIECE_CELLS; dx++) for (let dz = -NEAR_PIECE_CELLS; dz <= NEAR_PIECE_CELLS; dz++) pieceCols[n].add(`${cx + dx},${cz + dz}`);
+    }
+  });
+  const nearPieceColumn = (n, x, z) => pieceCols[n].has(`${Math.floor(x / VOXEL)},${Math.floor(z / VOXEL)}`);
   chunks.forEach((chunk, ci) => {
     const P = chunk.positions;
     const I = chunk.indices;
@@ -1040,10 +1196,12 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
         for (const v of [a, b, c]) if (Math.round(W[v]) >= 0) wallVotes++;
         if (wallVotes >= 2) continue;
       }
-      if (y >= FLOOR_BAND && isWallShell(walls, x, z, triangleNormal(P, a, b, c))) continue;
+      if (y >= FLOOR_BAND && isWallShell(walls, x, z, triangleNormal(P, a, b, c), ci, t)) continue;
       const n = objects.findIndex((o, k) => {
         if (y > o.dimensions.height + (o.dimensions.height > MOVED_WALL_TALL ? MOVED_WALL_TOP_MARGIN : MOVED_TOP_MARGIN)) return false;
-        if (y < o.dimensions.height + MOVED_TOP_MARGIN && insideFootprint(o, x, z, MOVED_MARGIN)) return true;
+        // Above the floor, only what stands right by the piece itself: a box holds more than the piece (the chair
+        // beside a bed, the pile next to it), and that must stay in the room
+        if (y < o.dimensions.height + MOVED_TOP_MARGIN && insideFootprint(o, x, z, MOVED_MARGIN) && (y < FLOOR_BAND || nearPieceColumn(k, x, z))) return true;
         return shadows[k].some(({ w, u0, u1 }) => {
           const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
           const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
@@ -1292,7 +1450,7 @@ function attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, 
       const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
       const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
       if (!Number.isFinite(x + y + z) || y > ceilingY || y < FLOOR_BAND) continue;
-      if (isWallShell(walls, x, z, triangleNormal(P, a, b, c))) continue;
+      if (isWallShell(walls, x, z, triangleNormal(P, a, b, c), ci, t)) continue;
       const key = `${Math.floor(x / ISLAND_CELL)},${Math.floor(y / ISLAND_CELL)},${Math.floor(z / ISLAND_CELL)}`;
       if (!cellTris.has(key)) cellTris.set(key, []);
       cellTris.get(key).push(ci, t);
@@ -1347,7 +1505,8 @@ function wallDistance(walls, poly, x, z) {
   return best;
 }
 
-function isWallShell(walls, x, z, n) {
+function isWallShell(walls, x, z, n, ci = -1, t = -1) {
+  if (ci >= 0 && walls.standing?.[ci]?.[t]) return true;
   for (const w of walls) {
     const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
     if (along < -0.2 || along > w.len + 0.2) continue;

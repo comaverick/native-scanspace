@@ -270,7 +270,7 @@ function renderHtml(scanId) {
     }
 
     const container = document.getElementById('canvas');
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
     renderer.setSize(window.innerWidth, window.innerHeight);
     container.appendChild(renderer.domElement);
@@ -1435,6 +1435,11 @@ function renderHtml(scanId) {
 
     function animate() {
       requestAnimationFrame(animate);
+      frame();
+    }
+    // one frame on demand, so scripted screenshots work while the tab is in the background
+    window.scanFrame = () => frame();
+    function frame() {
       const nowMs = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (nowMs - fpState.lastMs) / 1000));
       fpState.lastMs = nowMs;

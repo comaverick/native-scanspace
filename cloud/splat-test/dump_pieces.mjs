@@ -12,7 +12,8 @@ const parsed = parseScanMeshBinary(fs.readFileSync(path.join(dir, 'mesh.bin')), 
 trimScanShards(parsed.chunks);
 const ceilingHeight = Number(preview.ceiling_height_m || header?.ceilingHeight) || 2.6;
 const polygon = preview.metadata?.floorPolygon || header?.polygon || [];
-const found = segmentScanObjects(parsed.chunks, polygon, ceilingHeight, null);
+const labels = process.argv[4] ? JSON.parse(fs.readFileSync(process.argv[4], 'utf8')) : null;
+const found = segmentScanObjects(parsed.chunks, polygon, ceilingHeight, labels);
 const out = found.objects.map(o => {
   const parts = [...(found.triangles.get(o.id) || []), ...(found.under.get(o.id) || [])];
   return {
@@ -26,3 +27,5 @@ const out = found.objects.map(o => {
 });
 fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
 console.log(out.map(o => `${o.id} ${o.tris.length} tris ${JSON.stringify(o.dimensions)}`).join('\n'));
+if (process.env.UNDER) for (const o of found.objects) { const n = k => (found[k].get(o.id) || []).reduce((s, p) => s + p.triangles.length, 0); console.log('UNDER', o.id, 'own', n('triangles'), 'under', n('under')); }
+if (process.env.LEFTOVERS) console.log('leftovers', JSON.stringify(found.leftovers.filter(l => l.tris > 300)));

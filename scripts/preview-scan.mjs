@@ -1116,6 +1116,8 @@ function renderHtml(scanId) {
     window.scanPieces = piecesState;
     window.scanWalk = fpState;
     piecesState.rebuild = () => rebuildPieceGroup();
+    // Cut the pieces again (after changing a setting from the console)
+    piecesState.recut = () => { piecesState.found = null; applyPieces(); return piecesState.found; };
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
       if (piecesState.found && piecesState.cutKey !== undefined) {

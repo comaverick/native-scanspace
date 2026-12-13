@@ -955,7 +955,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
   });
   attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
-  dropStretchedSheets(chunks, objects, pieceTris, under, add);
+  const sheets = dropStretchedSheets(chunks, objects, pieceTris, under, add);
   const specks = dropPieceSpecks(chunks, objects, pieceTris, under, add);
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
@@ -1030,7 +1030,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       return { x: round2(fp.x), z: round2(fp.z), width: round2(fp.width + VOXEL), depth: round2(fp.depth + VOXEL), height: round2(g.maxY + VOXEL / 2), tris: g.tris, reason: r.reason };
     })
     .sort((p, q) => q.tris - p.tris);
-  return { objects, triangles, under, stats, specks, leftovers };
+  return { objects, triangles, under, stats, specks, sheets, leftovers };
 }
 
 /** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */
@@ -1089,6 +1089,7 @@ export function chunkCameraCentre(chunk) {
 
 function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
   const centres = chunks.map(c => chunkCameraCentre(c));
+  let dropped = 0;
   for (const o of objects) {
     const perChunk = pieceTris.get(o.id);
     if (!perChunk) continue;
@@ -1111,12 +1112,13 @@ function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
           const dz = cam.z - (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
           grazing = Math.abs(nrm.nx * dx + nrm.ny * dy + nrm.nz * dz) < GRAZING_COS * Math.hypot(dx, dy, dz);
         }
-        if (sliver || grazing) add(under, o.id, ci, t);
+        if (sliver || grazing) { add(under, o.id, ci, t); dropped++; }
         else keep.push(t);
       }
       perChunk.set(ci, keep);
     }
   }
+  return dropped;
 }
 
 /** Loose specks of a piece (clumps of a few triangles not joined to the rest of it): spikes and torn scraps that float

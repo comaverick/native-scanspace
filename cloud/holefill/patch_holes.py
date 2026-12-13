@@ -25,8 +25,9 @@ out = Path(sys.argv[4]) if len(sys.argv) > 4 else scan / 'holefill'; out.mkdir(p
 PX = 0.01            # texture pixel (m)
 CELL = 2             # mesh cell, in pixels
 ON_PLANE = 0.06      # a scanned triangle this close to a plane (and facing along it) is that surface
-HOLE_MAX = 0.4       # m²: a gap enclosed by the surface up to this size is a hole (bigger: a window, a doorway)
-EDGE_HOLE_MAX = 0.08 # m²: a gap touching the plane's border (a corner) up to this size
+BIG_HOLE = 0.4       # m²: a gap bigger than this is coloured at a coarser step (smooth colour of the surface around it)
+COARSE = 4           # that coarser step, in pixels
+DOOR = (0.6, 1.5, 1.7)  # a wall gap from the floor up, this wide (m) and at least this tall, mostly open: a doorway, left open
 FRONT = (0.08, 0.7)  # something standing this far in front of a wall or floor gap hides it: not filled unless a photo saw it
 SINK = 0.004         # patches sit this far behind the surface, so the scan wins wherever both are
 
@@ -211,10 +212,14 @@ def harmonic(R, known):
         diag += inner | kn
         rows.append(np.where(inner)[0]); cols.append(idx[nyc[inner], nxc[inner]]); vals.append(-np.ones(inner.sum()))
         rhs[kn] += known[nyc[kn], nxc[kn]]
-    diag = np.maximum(diag, 1)
+    # a faint pull towards the average known value: parts of R with no known pixel around them (cut off by the
+    # plane's edge) would otherwise have no solution, and came out black
+    kv = known[~np.isnan(known[..., 0])]
+    mean = kv.mean(0) if len(kv) else np.full(known.shape[2], 0.5)
+    diag = np.maximum(diag, 1) + 1e-3; rhs += 1e-3 * mean
     M = sparse.csr_matrix((np.concatenate(vals + [diag]), (np.concatenate(rows + [np.arange(len(ys))]), np.concatenate(cols + [np.arange(len(ys))]))), shape=(len(ys), len(ys)))
     out = np.zeros((H, W, known.shape[2])); sol = spsolve(M.tocsc(), rhs)
-    out[ys, xs] = sol.reshape(len(ys), -1)
+    out[ys, xs] = np.nan_to_num(sol.reshape(len(ys), -1), nan=0.5)
     return out
 
 def carry_in(img, cov, R):
@@ -235,6 +240,37 @@ def carry_in(img, cov, R):
     if todo.any():  # nothing to copy from: smooth colour from the edge
         known = np.where(cov[..., None], img, np.nan)
         res[todo] = harmonic(todo, known)[todo]
+    return res
+
+def trust_photo(pc_col, img, cov, R):
+    """Photo colours only where they look like the surface around the hole. A spot the scan never caught was mostly
+    hidden by something the scan also missed (a cable, a dark gap, the furniture's edge): a photo 'seeing' it through
+    there shows that thing, a dark blotch on a light wall. Returns which of R's pixels keep their photo colour."""
+    seen = ~np.isnan(pc_col[:, 0])
+    ring = ndimage.binary_dilation(R, iterations=6) & cov & ~R
+    if not seen.any() or ring.sum() < 20: return seen
+    luma = lambda c: c @ np.array([0.299, 0.587, 0.114])
+    ref = np.median(img[ring], axis=0); spread = max(float(np.percentile(np.abs(luma(img[ring]) - luma(ref)), 90)), 0.06)
+    pl = luma(np.nan_to_num(pc_col))
+    # the patch as a whole: photos far from the surface around it are not of this surface
+    if abs(float(np.median(pl[seen])) - float(luma(ref))) > 2.5 * spread: return np.zeros_like(seen)
+    return seen & (np.abs(pl - luma(ref)) < 3 * spread)
+
+def coarse_fill(img, cov, R):
+    """A big gap: the smooth colour of the surface around it, solved at a coarser step (a full-size solve over a wall
+    is slow), with the fine texture of the nearest surface laid over it so it does not look painted."""
+    H, W = R.shape; c = COARSE
+    Hc, Wc = -(-H // c), -(-W // c)
+    pad = lambda a: np.pad(a, [(0, Hc * c - H), (0, Wc * c - W)] + [(0, 0)] * (a.ndim - 2))
+    Rc = pad(R).reshape(Hc, c, Wc, c).any((1, 3))
+    covp = pad(cov).reshape(Hc, c, Wc, c); imgp = pad(img).reshape(Hc, c, Wc, c, 3)
+    n = covp.sum((1, 3))
+    known = np.where((n > 0)[..., None], (imgp * covp[..., None]).sum((1, 3)) / np.maximum(n, 1)[..., None], np.nan)
+    known[Rc] = np.nan
+    sol = harmonic(Rc, known)
+    up = np.repeat(np.repeat(sol, c, 0), c, 1)[:H, :W]
+    up = ndimage.uniform_filter(up, (c * 2 + 1, c * 2 + 1, 1))
+    res = img.copy(); res[R] = up[R]
     return res
 
 def seam_match(fill, img, cov, R):
@@ -299,13 +335,19 @@ for P in planes:
         R = lab == k
         a_m2 = R.sum() * PX * PX
         touches = (R & border).any()
-        if a_m2 < 0.0004 or a_m2 > (EDGE_HOLE_MAX if touches else HOLE_MAX): continue
+        if a_m2 < 0.0004: continue
+        # with no grey shell behind the room any more, every gap on a known surface is filled, whatever its size;
+        # only a doorway is left open
+        if P['kind'].startswith('wall'):
+            ys, xs = np.where(R)
+            wd, ht = np.ptp(xs) * PX, (ys.max() + 1) * PX
+            if ys.min() * PX < 0.1 and DOOR[0] <= wd <= DOOR[1] and ht >= DOOR[2] and R.sum() > 0.6 * (np.ptp(xs) + 1) * (ys.max() + 1): continue
         Pts = P3[R]
         pc_col = photo_colours(Pts, P['n'], bare=False)
         seen = ~np.isnan(pc_col[:, 0])
         hidden = (R & front_staying).sum() / R.sum()
-        if hidden > 0.5 and seen.mean() < 0.5: continue  # behind furniture that stays, never seen: leave it
-        fill = carry_in(img, cov_all, R)
+        seen = trust_photo(pc_col, img, cov_all, R)
+        fill = carry_in(img, cov_all, R) if a_m2 <= BIG_HOLE else coarse_fill(img, cov_all, R)
         fill[R] = np.where(seen[:, None], pc_col, fill[R])
         fill = seam_match(fill, img, cov_all, R)
         patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean())})
@@ -332,9 +374,10 @@ for P in planes:
         if R.sum() * PX * PX < 0.01: continue
         surf = cov_all & ~R  # the surface left once the piece is gone
         Pts = P3[R]
-        pc_col = photo_colours(Pts, P['n'], bare=True)
-        seen = ~np.isnan(pc_col[:, 0])
-        fill = carry_in(img, surf, R)
+        # a photo counts only if it saw the spot past the piece (the piece in the depth test): otherwise it shows the piece
+        pc_col = photo_colours(Pts, P['n'], bare=False)
+        seen = trust_photo(pc_col, img, surf, R)
+        fill = carry_in(img, surf, R) if R.sum() * PX * PX <= BIG_HOLE else coarse_fill(img, surf, R)
         fill[R] = np.where(seen[:, None], pc_col, fill[R])
         fill = seam_match(fill, img, surf, R)
         patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean())})

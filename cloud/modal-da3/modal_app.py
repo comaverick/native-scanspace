@@ -34,6 +34,20 @@ DEPTH_GRID_SCALE = 4
 # GEO_CHUNK photos in capture order. They shape the surface; textures stay with the keyframes.
 GEO_MAX_PHOTOS = 240
 GEO_CHUNK = 8
+# DA3 lines its poses up with ours (Umeyama), which fails for one photo or photos all taken from one spot
+GEO_MIN_RUN = 4
+
+
+def photo_runs(start: int, end: int, size: int) -> list[tuple[int, int]]:
+    """[start, end) in runs of `size`; a short last run takes photos from the one before, so every run has at least
+    GEO_MIN_RUN photos (a photo in two runs is merged like the overlapping keyframe runs)."""
+    if end - start < GEO_MIN_RUN:
+        return []
+    runs = [(s, min(end, s + size)) for s in range(start, end, size)]
+    last_s, last_e = runs[-1]
+    if last_e - last_s < GEO_MIN_RUN:
+        runs[-1] = (max(start, last_e - max(size, GEO_MIN_RUN)), last_e)
+    return runs
 
 
 def photo_sharpness(path) -> float:
@@ -240,7 +254,7 @@ def combine_photos(parsed: dict, geo: dict | None) -> dict:
     out["extrinsics"] = np.concatenate([parsed["extrinsics"], geo["extrinsics"]], axis=0)
     out["intrinsics"] = np.concatenate([parsed["intrinsics"], geo["intrinsics"]], axis=0)
     n_all = len(out["names"])
-    out["geo_spans"] = [(s, min(n_all, s + GEO_CHUNK)) for s in range(n_kf, n_all, GEO_CHUNK)]
+    out["geo_spans"] = [(n_kf, n_all)]
     return out
 
 
@@ -510,23 +524,36 @@ if modal is not None:
                     spans = [(s, min(n_kf, s + chunk_sz)) for s in starts]
                     # Smaller runs when the GPU ran out of memory on bigger ones
                     for gs, ge in geo_spans:
-                        spans += [(s, min(ge, s + chunk_sz)) for s in range(gs, ge, chunk_sz)]
+                        spans += photo_runs(gs, ge, min(chunk_sz, GEO_CHUNK))
 
                     depth_sum = [None] * n_frames
                     w_sum = [None] * n_frames
                     if on_chunk:
                         on_chunk(0, len(spans), attempt)
 
+                    skipped = 0
                     for chunk_no, (s, e) in enumerate(spans, start=1):
-                        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                            pred = self.model.inference(
-                                image=img_paths[s:e],
-                                extrinsics=extrinsics[s:e],
-                                intrinsics=intrinsics[s:e],
-                                process_res=res,
-                                process_res_method="upper_bound_resize",
-                                export_dir=None,
-                            )
+                        try:
+                            with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                pred = self.model.inference(
+                                    image=img_paths[s:e],
+                                    extrinsics=extrinsics[s:e],
+                                    intrinsics=intrinsics[s:e],
+                                    process_res=res,
+                                    process_res_method="upper_bound_resize",
+                                    export_dir=None,
+                                )
+                        except torch.OutOfMemoryError:
+                            raise
+                        except Exception as exc:
+                            # One bad run (e.g. all photos from one spot) must not fail the scan: its photos keep
+                            # whatever other runs gave them, or no DA3 depth (the mesh step then skips them)
+                            skipped += 1
+                            print(f"[da3] run {s}-{e} skipped: {type(exc).__name__}: {exc}", flush=True)
+                            torch.cuda.empty_cache()
+                            if on_chunk:
+                                on_chunk(chunk_no, len(spans), attempt)
+                            continue
                         d_chunk = pred.depth
                         c_chunk = pred.conf if getattr(pred, "conf", None) is not None else np.ones_like(d_chunk)
                         for k_local, idx in enumerate(range(s, e)):
@@ -562,7 +589,15 @@ if modal is not None:
                     offsets = []
                     dims_out = []
                     cursor = 0
+                    if skipped:
+                        print(f"[da3] {skipped} of {len(spans)} runs skipped", flush=True)
+                    if all(depth_sum[i] is None for i in range(n_kf)):
+                        raise RuntimeError("Depth Anything 3 gave no depth for any keyframe")
                     for i in range(n_frames):
+                        if depth_sum[i] is None:
+                            w, h = (n * grid_scale for n in grid_dims[i])
+                            depth_sum[i] = np.zeros((h, w), dtype=np.float32)
+                            w_sum[i] = np.ones((h, w), dtype=np.float32)
                         merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
                         offsets.append(cursor)
                         dims_out.append([n * grid_scale for n in grid_dims[i]])

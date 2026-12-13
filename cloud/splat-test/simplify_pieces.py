@@ -217,14 +217,15 @@ for piece in info['pieces']:
     # Open furniture (a desk or a shelf with space under or through part of it) keeps the shape the scan saw,
     # thickened so thin parts (legs, a top, a shelf) survive the smoothing
     # tall things on legs are racks and shelves: open, not a solid body (a bed or a table is low)
-    open_frame = (not legs and raised > 0.3) or (legs and d['height'] > 1.0)
+    tall_legs = legs and d['height'] > 1.0
+    open_frame = (not legs and raised > 0.3) or tall_legs
     if open_frame: legs = False
     if open_frame:
         occ = ndimage.binary_closing(occ, structure=np.ones((3, 3, 3), bool)) | occ
         occ = ndimage.binary_dilation(occ, structure=np.ones((3, 3, 3), bool)) & ndimage.binary_dilation(has, iterations=1)[:, None, :]
         # above the top of most of it, thin things (a pole, a lamp stem, a strip of curtain) are cut off, layer by layer
         top_k = int(np.percentile(top[has], 60))
-        for y in range(top_k + 1, shape[1]):
+        for y in (range(top_k + 1, shape[1]) if not tall_legs else ()):
             occ[:, y, :] = ndimage.binary_opening(occ[:, y, :], structure=np.ones((thin + 2, thin + 2), bool))
     elif not legs:
         occ = foot[:, None, :] & (ys >= floor_k) & (ys <= top[:, None, :])

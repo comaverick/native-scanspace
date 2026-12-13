@@ -214,7 +214,17 @@ for piece in info['pieces']:
     filled_top = ndimage.grey_closing(np.where(has, top, 0), size=(5, 5))
     top = np.where(has, top, filled_top)
     ys = np.arange(shape[1])[None, :, None]
-    if not legs:
+    # Open furniture (a desk or a shelf with space under or through part of it) keeps the shape the scan saw,
+    # thickened so thin parts (legs, a top, a shelf) survive the smoothing
+    open_frame = not legs and raised > 0.3
+    if open_frame:
+        occ = ndimage.binary_closing(occ, structure=np.ones((3, 3, 3), bool)) | occ
+        occ = ndimage.binary_dilation(occ, structure=np.ones((3, 3, 3), bool)) & ndimage.binary_dilation(has, iterations=1)[:, None, :]
+        # above the top of most of it, thin things (a pole, a lamp stem, a strip of curtain) are cut off, layer by layer
+        top_k = int(np.percentile(top[has], 60))
+        for y in range(top_k + 1, shape[1]):
+            occ[:, y, :] = ndimage.binary_opening(occ[:, y, :], structure=np.ones((thin + 2, thin + 2), bool))
+    elif not legs:
         occ = foot[:, None, :] & (ys >= floor_k) & (ys <= top[:, None, :])
     else:
         # A body held up on legs: solid from the body's own underside (seen or not) to its top; below that only
@@ -231,7 +241,9 @@ for piece in info['pieces']:
         tops = top[foot]
         fill = foot.sum() / ((np.ptp(ii) + 1) * (np.ptp(kk) + 1))
         flat_top = np.abs(tops - np.median(tops)).mean() * CELL < 0.1
-        if fill > 0.8 and flat_top and not legs:
+        # Closed only: nearly every column of a cabinet, bin or closed box starts at the floor. A desk or table with
+        # open space under it (some columns start well above the floor) keeps its real shape.
+        if fill > 0.8 and flat_top and raised < 0.1:
             box = (np.array([ii.min(), floor_k, kk.min()]) * CELL + lo, (np.array([ii.max() + 1, np.percentile(tops, 90) + 1, kk.max() + 1])) * CELL + lo)
     # drop loose bits
     lab, n = ndimage.label(occ)
@@ -274,5 +286,5 @@ for piece in info['pieces']:
     else:
         glb(out / f, [{'pos': verts, 'idx': faces, 'col': col}])
     entries.append({'id': piece['id'], 'file': f, 'camera': [o['x'] + np.sin(th), 1.0, o['z'] + np.cos(th)]})
-    print(piece['id'], 'box' if box is not None else 'legs' if legs else 'solid', round(float(raised), 2), len(verts), 'verts', len(faces), 'faces', flush=True)
+    print(piece['id'], 'box' if box is not None else 'legs' if legs else 'open' if open_frame else 'solid', round(float(raised), 2), len(verts), 'verts', len(faces), 'faces', flush=True)
 (out / 'pieces.json').write_text(json.dumps(entries))

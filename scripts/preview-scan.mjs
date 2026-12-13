@@ -1148,7 +1148,9 @@ function renderHtml(scanId) {
         holesGroup = gltf.scene;
         holesGroup.traverse(m => {
           if (!m.isMesh) return;
-          m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.DoubleSide });
+          // front side only: from outside the room (dollhouse view) a patch is not drawn, like the scanned wall around it
+          m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.FrontSide });
+          if (m.material.map) m.material.map.colorSpace = THREE.SRGBColorSpace;
           m.userData.isBackingShell = true;
         });
         scene.add(holesGroup);

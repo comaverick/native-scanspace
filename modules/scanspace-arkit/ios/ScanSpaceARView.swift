@@ -726,6 +726,8 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
   private var lastTelemetryAt: TimeInterval = 0
   private var lastDepthAt: TimeInterval = 0
   private var latestCameraY: Float = 0.0
+  /// Set once a piece's chest round is done; stays until the phone goes down to waist height
+  private var waistRoundWanted = false
 
   // Tier 2A: ARKit + CoreML Neural Depth + SLAM Auto-Scan state
   private let depthEstimator = NeuralDepthEstimator.shared
@@ -971,6 +973,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameTimestamp = 0
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
+    waistRoundWanted = false
     lastLiveResetToken = -1
     depthEstimator.resetSessionFlag()
     captureAudit.reset()
@@ -1145,6 +1148,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameTimestamp = 0
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
+    waistRoundWanted = false
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()
@@ -1553,6 +1557,16 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       case nil:
         orbitText = "Hold still on this item for a photo, then keep circling it (\(sides))."
       }
+      if focus.step == .lower && !waistRoundWanted {
+        waistRoundWanted = true
+        DispatchQueue.main.async { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
+      }
+    }
+    // The waist round stays asked for, whatever the camera looks at, until the phone is down at waist height
+    if !phoneHigh { waistRoundWanted = false }
+    let showWaistBanner = waistRoundWanted && phoneHigh && snapshot.floorLocked
+    if showWaistBanner {
+      orbitText = "Lower the phone to waist height (about hip level) and circle the furniture again."
     }
     orbitTracker.notePrompt(shown: orbitText != nil && trackingStr == "normal", at: latestFrameTimestamp)
 
@@ -1604,6 +1618,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
       "cameraPose": cameraPose,
       "furnitureItems": furniture.map { FurnitureOrbitTracker.itemDictionary($0, minX: minX, minZ: minZ) },
       "furnitureFocus": focusIndex,
+      "orbitBanner": showWaistBanner ? "lower" : "",
       "guidance": guidance
     ])
   }
@@ -2358,6 +2373,7 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     prevFrameTimestamp = 0
     latestFrameTimestamp = 0
     recentTooFastUntil = 0
+    waistRoundWanted = false
     lastLiveResetToken = -1
     isFinishingScan = false
     depthEstimator.resetSessionFlag()

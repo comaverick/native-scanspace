@@ -47,8 +47,9 @@ final class FurnitureOrbitTracker {
   }
 
   static let doneShare: Float = 0.75
-  /// Camera height above the floor that splits the low (waist, ~0.8 m) and high (chest, ~1.4 m) rounds
-  static let highCameraM: Float = 1.1
+  /// Camera height above the floor that splits the low (waist, ~0.9 m) and high (chest, ~1.5 m) rounds. Scan
+  /// a6bfdee1 held the phone at 1.3-1.75 m nearly all the time, and a lowered phone stops at about 1.1 m.
+  static let highCameraM: Float = 1.2
   private static let cellM: Float = 0.10
   private static let sides = 8
   private static let minHeightM: Float = 0.12

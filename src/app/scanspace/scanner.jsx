@@ -66,6 +66,7 @@ export default function IPhoneScannerScreen() {
   const smoothBetaRef = useRef(null);
   const smoothYawRef = useRef(0);
   const canUseNativeAR = Boolean(NativeARView && nativeCaps.nativeModuleAvailable && nativeCaps.arkitSupported);
+  const waistBanner = nativeTelemetry?.orbitBanner === 'lower';
   useEffect(() => {
     let active = true;
     void detectIPhoneScanCapabilities().then(caps => {
@@ -775,6 +776,10 @@ export default function IPhoneScannerScreen() {
         </View>
 
         {!isRoomPlanLive && renderMiniMap()}
+        {waistBanner && <View style={styles.waistBanner} pointerEvents="none">
+            <MaterialCommunityIcons name="arrow-down-bold" size={30} color="#fff" />
+            <Text style={styles.waistBannerText}>Lower the phone to waist height and circle the furniture again</Text>
+          </View>}
       </View>
 
       {/* Bottom HUD */}
@@ -1202,6 +1207,25 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontSize: 15,
     fontWeight: '700'
+  },
+  waistBanner: {
+    marginTop: Spacing.sm,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    maxWidth: 340,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    backgroundColor: 'rgba(230,110,40,0.92)'
+  },
+  waistBannerText: {
+    flex: 1,
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '700',
+    lineHeight: 21
   },
   hudHint: {
     color: 'rgba(255,255,255,0.75)',

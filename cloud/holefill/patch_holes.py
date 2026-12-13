@@ -432,7 +432,8 @@ for P in planes:
         pc_col = photo_colours(Pts, P['n'], bare=False)
         # a big gap is a part of the room no photo looked at squarely (glare, grazing views): photos there read as
         # bright smears, so it takes the surface's own light and grain instead
-        if a_m2 > BIG_HOLE: pc_col[:] = np.nan
+        # the floor too: shiny tiles throw back the window in every photo; its own pattern carried in reads truer
+        if a_m2 > BIG_HOLE or P['kind'] == 'floor': pc_col[:] = np.nan
         seen = ~np.isnan(pc_col[:, 0])
         hidden = (R & front_staying).sum() / R.sum()
         seen = trust_photo(pc_col, img, cov_all, R)

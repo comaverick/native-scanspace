@@ -1254,7 +1254,9 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       }
     }
   });
+  const swept = sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add);
   const toParts = perChunk => [...perChunk].map(([chunk, list]) => ({ chunk, triangles: Uint32Array.from(list) }));
+  if (loose.has(ROOM_SCRAPS)) loose.set(ROOM_SCRAPS, toParts(loose.get(ROOM_SCRAPS)));
   for (const o of objects) {
     triangles.set(o.id, toParts(pieceTris.get(o.id) || new Map()));
     if (under.has(o.id)) under.set(o.id, toParts(under.get(o.id)));
@@ -1273,7 +1275,117 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       return { x: round2(fp.x), z: round2(fp.z), width: round2(fp.width + VOXEL), depth: round2(fp.depth + VOXEL), height: round2(g.maxY + VOXEL / 2), tris: g.tris, reason: r.reason };
     })
     .sort((p, q) => q.tris - p.tris);
-  return { objects, triangles, under, loose, stats, specks, sheets, spikes, above, wallSheets, leftovers };
+  return { objects, triangles, under, loose, stats, specks, sheets, spikes, above, wallSheets, leftovers, swept };
+}
+
+// Scraps of furniture no piece took (a wardrobe's front frame, bits of a shelf, a cable end): whatever is not wall,
+// floor or ceiling and is still left in the room is gathered into connected bits. A bit within SWEEP_REACH of a piece
+// goes with that piece (it moves with it and leaves with it); a small bit with no piece near is a loose scrap, hidden
+// (under ROOM_SCRAPS in loose). Big things that are no piece stay as they are.
+const ROOM_SCRAPS = '__room_scraps__';
+const SWEEP_CELL = 0.05;
+const SWEEP_REACH_CELLS = 5;   // in VOXEL cells: 30 cm
+const SWEEP_SCRAP_MAX_TRIS = 400;
+const SWEEP_MAX_TO_PIECE = 2500;
+const SWEEP_SCRAP_WALL_GAP = 0.2;   // a bigger connected mass is a part of the room (a window bay, a shelf), not a scrap
+const SWEEP_BOWED_WALL = 0.25;
+function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add) {
+  const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  for (const map of [pieceTris, under, loose]) {
+    for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) taken[ci][t] = 1;
+  }
+  const cellTris = new Map();
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const W = chunk.wallIndices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (taken[ci][t]) continue;
+      const a = I[t * 3], b = I[t * 3 + 1], c = I[t * 3 + 2];
+      const x = (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
+      const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+      const z = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3;
+      if (!Number.isFinite(x + y + z)) continue;
+      const n = triangleNormal(P, a, b, c);
+      if (y < FLOOR_BAND && Math.abs(n.ny) > 0.8) continue;
+      if (y > ceilingY - CEILING_BAND) continue;
+      if (W) {
+        let votes = 0;
+        for (const v of [a, b, c]) if (Math.round(W[v]) >= 0) votes++;
+        if (votes >= 2) continue;
+      }
+      if (isWallShell(walls, x, z, n, ci, t)) continue;
+      // past a wall (a window bay, a doorway's far side): not the room's, left as it is
+      if (walls.some(w => {
+        const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+        return along > 0 && along < w.len && (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset < -0.05;
+      })) continue;
+      // a bowed wall stands further off its fitted line than WALL_BAND: upright and facing along a wall nearby is wall
+      if (Math.abs(n.ny) < 0.35 && walls.some(w => {
+        const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+        const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+        return along > -0.2 && along < w.len + 0.2 && d < SWEEP_BOWED_WALL && Math.abs(n.nx * w.nx + n.nz * w.nz) > 0.8;
+      })) continue;
+      const key = `${Math.floor(x / SWEEP_CELL)},${Math.floor(y / SWEEP_CELL)},${Math.floor(z / SWEEP_CELL)}`;
+      if (!cellTris.has(key)) cellTris.set(key, { x, y, z, tris: [] });
+      cellTris.get(key).tris.push([ci, t]);
+    }
+  });
+  const seen = new Set();
+  const out = { toPiece: 0, hidden: 0, kept: 0, bits: 0, big: [] };
+  for (const start of cellTris.keys()) {
+    if (seen.has(start)) continue;
+    const stack = [start];
+    seen.add(start);
+    const cells = [];
+    while (stack.length) {
+      const k = stack.pop();
+      cells.push(k);
+      const [i, j, l] = k.split(',').map(Number);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+        const q = `${i + dx},${j + dy},${l + dz}`;
+        if (cellTris.has(q) && !seen.has(q)) { seen.add(q); stack.push(q); }
+      }
+    }
+    out.bits++;
+    const votes = new Map();
+    let count = 0;
+    for (const k of cells) {
+      const e = cellTris.get(k);
+      count += e.tris.length;
+      const vx = Math.floor(e.x / VOXEL), vy = Math.floor(e.y / VOXEL), vz = Math.floor(e.z / VOXEL);
+      let best = -1, bestD = Infinity;
+      for (let dx = -SWEEP_REACH_CELLS; dx <= SWEEP_REACH_CELLS; dx++) for (let dy = -SWEEP_REACH_CELLS; dy <= SWEEP_REACH_CELLS; dy++) for (let dz = -SWEEP_REACH_CELLS; dz <= SWEEP_REACH_CELLS; dz++) {
+        const d = dx * dx + dy * dy + dz * dz;
+        if (d >= bestD || d > SWEEP_REACH_CELLS * SWEEP_REACH_CELLS) continue;
+        const p = pieceOfCell.get(`${vx + dx},${vy + dy},${vz + dz}`);
+        if (p !== undefined) { bestD = d; best = p; }
+      }
+      if (best >= 0) votes.set(best, (votes.get(best) || 0) + e.tris.length);
+    }
+    let piece = -1, most = 0;
+    for (const [p, v] of votes) if (v > most) { most = v; piece = p; }
+    if (count >= 200) {
+      const e0 = cellTris.get(cells[0]);
+      out.big.push({ tris: count, at: [e0.x, e0.y, e0.z].map(v => Math.round(v * 100) / 100), piece: piece >= 0 ? objects[piece]?.id : null });
+    }
+    if (piece >= 0 && objects[piece] && count <= SWEEP_MAX_TO_PIECE) {
+      for (const k of cells) for (const [ci, t] of cellTris.get(k).tris) add(pieceTris, objects[piece].id, ci, t);
+      stats[piece].absorbed += count;
+      out.toPiece += count;
+    } else if (count <= SWEEP_SCRAP_MAX_TRIS && cells.every(k => {
+      // only a scrap standing clear in the room: one against a wall is a bump of that wall (hiding it opens a hole)
+      const e = cellTris.get(k);
+      return walls.every(w => {
+        const along = (e.x - w.a.x) * w.dx + (e.z - w.a.z) * w.dz;
+        return along < -0.2 || along > w.len + 0.2 || (e.x - w.a.x) * w.nx + (e.z - w.a.z) * w.nz - w.offset > SWEEP_SCRAP_WALL_GAP;
+      });
+    })) {
+      for (const k of cells) for (const [ci, t] of cellTris.get(k).tris) add(loose, ROOM_SCRAPS, ci, t);
+      out.hidden += count;
+    } else out.kept += count;
+  }
+  return out;
 }
 
 /** Solves the n x n system A x = b (row-major arrays) by Gaussian elimination; null when singular. */

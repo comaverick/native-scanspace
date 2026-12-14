@@ -105,6 +105,24 @@ for rnd in range(ROUNDS):
     vcol = vcol * newg / V[:, 8:11]; V[:, 8:11] = newg
 
 V[:, 8:11] = np.clip(V[:, 8:11], base_gain * np.exp(-MAX_LOG), base_gain * np.exp(MAX_LOG))
+# The room's own walls, floor and ceiling stay exactly as scanned: only the furniture is leveled (a scanned wall that
+# came out brighter or darker here no longer looks like the room that was scanned)
+meta = json.loads((scan / 'room-preview.json').read_text())['metadata']
+poly = np.array([[p['x'], p['z']] for p in (meta.get('floorPolygon') or [])], float)
+P = V[:, :3]; ny = vnrm[:, 1]
+up, down = ny > 0.85, ny < -0.85
+floor_y = np.percentile(P[up, 1], 10) if up.sum() > 100 else P[:, 1].min()
+ceil_y = np.percentile(P[down, 1], 90) if down.sum() > 100 else P[:, 1].max()
+surf = (up & (np.abs(P[:, 1] - floor_y) < 0.08)) | (down & (np.abs(P[:, 1] - ceil_y) < 0.12))
+if len(poly) >= 3:
+    wd = np.full(nv, np.inf)
+    for i in range(len(poly)):
+        a2, b2 = poly[i], poly[(i + 1) % len(poly)]
+        e = b2 - a2; t = np.clip(((P[:, [0, 2]] - a2) @ e) / max(e @ e, 1e-9), 0, 1)
+        wd = np.minimum(wd, np.linalg.norm(P[:, [0, 2]] - (a2 + t[:, None] * e), axis=1))
+    surf |= (np.abs(ny) < 0.35) & (wd < 0.25)
+V[surf, 8:11] = base_gain[surf]
+print('room surface vertices kept as scanned', int(surf.sum()), 'of', nv, flush=True)
 raw[16:16 + nv * 44] = V.astype(np.float32).tobytes()
 out.write_bytes(bytes(raw))
 step0 = np.abs(la - lb).mean()

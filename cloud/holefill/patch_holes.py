@@ -34,6 +34,7 @@ FRONT = (0.08, 0.7)  # something standing this far in front of a wall or floor g
 LIFT = 0.007         # a moved piece's spot is drawn this far above the scan, so it covers the marks it left there
 SPOT_REACH = 12      # px: a piece's marks (contact shadow, colour cast) are looked for this far round its footprint
 WALL_PAST = 0.12     # walls run this far past each corner (no slit where two fitted walls do not quite meet)
+STEP_MIN_PX = 30     # band pixels: a run of the scanned edge this long at another level is a step of the wall, not a stray
 SINK = 0.004         # patches sit this far behind the surface, so the scan wins wherever both are
 
 preview = json.loads((scan / 'room-preview.json').read_text())
@@ -495,7 +496,16 @@ def surface_depth(known, R):
     # just the band around the hole: median-cleaned so stray triangles do not pull the patch out
     if np.isnan(k).all(): return np.zeros(R.shape)
     med = np.nanmedian(k)
-    k = np.where(np.abs(k - med) > 0.03, med, k)
+    # (a wall step beside the gap, a door frame, is a level of its own: kept where it runs on, so the patch slopes
+    # from one level to the other and leaves no slit at the step; only a few stray points are pulled to the median)
+    off = np.abs(k - med) > 0.03
+    lab, n = ndimage.label(off, structure=np.ones((3, 3)))
+    if n:
+        size = np.bincount(lab.ravel(), minlength=n + 1); size[0] = 0
+        stray = off & (size[lab] < STEP_MIN_PX)
+    else:
+        stray = off
+    k = np.where(stray, med, k)
     full = np.full(R.shape + (1,), np.nan); full[..., 0] = np.where(Rb & ~R, k, np.nan)
     ys, xs = np.where(Rb); y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
     c = COARSE

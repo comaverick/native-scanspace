@@ -541,7 +541,7 @@ function buildContactShadow(item) {
   return plane;
 }
 
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon) {
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
@@ -552,7 +552,22 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   const inner = new THREE.Group();
   inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
   outer.add(inner);
-  for (const part of parts) {
+  // Once moved, the cloud's simplified closed model of the piece (when it has arrived) stands in for its scanned
+  // triangles, which are open where the piece met the wall and the floor
+  const useRebuilt = !!rebuilt?.length && isMovedFromScan(item);
+  if (useRebuilt) {
+    // already in the piece's own frame at true size, placed at its scanned spot
+    const frame = new THREE.Group();
+    frame.rotation.y = item.scanOrigin.rotation;
+    frame.position.set(item.scanOrigin.x, 0, item.scanOrigin.z);
+    for (const part of rebuilt) {
+      const mesh = new THREE.Mesh(part.geometry, stage2Material(part.texture, THREE.DoubleSide));
+      mesh.userData = { selectId: item.id, sharedGeometry: true };
+      frame.add(mesh);
+    }
+    inner.add(frame);
+  }
+  for (const part of useRebuilt ? [] : parts) {
     const source = chunkGeometries[part.chunk];
     const mat = chunkMaterials[part.chunk];
     if (!source || !mat) continue;
@@ -569,7 +584,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   }
   // At its scanned place the wall hides the open side; once moved, close it
   if (isMovedFromScan(item)) {
-    const sides = wallFacingSides(item, polygon);
+    const sides = useRebuilt ? [] : wallFacingSides(item, polygon);
     if (sides.length) inner.add(buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials));
     outer.add(buildContactShadow(item));
   }
@@ -583,6 +598,85 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     outer.add(box);
   }
   return outer;
+}
+
+// The cloud's second-stage meshes, drawn like the scan: the photo's own values, unlit. Vertex colours in .glb files
+// are linear, so they go back to display values. Geometry and textures belong to the loaded assets (shared).
+function stage2Material(texture, side) {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: texture } },
+    vertexShader: texture
+      ? 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }'
+      : 'attribute vec4 color; varying vec3 vCol; void main() { vCol = color.rgb; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: texture
+      ? 'precision highp float; uniform sampler2D uMap; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0); }'
+      : 'precision highp float; varying vec3 vCol; void main() { vec3 c = clamp(vCol, 0.0, 1.0); gl_FragColor = vec4(mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)), 1.0); }',
+    side
+  });
+  mat.userData = { sharedMap: true };
+  return mat;
+}
+
+const PATCH_FRAGMENT_SHADER = `
+precision highp float;
+uniform sampler2D uMap;
+uniform sampler2D uWallPalette;
+uniform float uShowPaint;
+uniform float uWallSlot;
+uniform float uMaxY;
+varying vec2 vUv;
+varying float vWorldY;
+void main() {
+  if (vWorldY > uMaxY) discard;
+  vec3 tex = texture2D(uMap, vUv).rgb;
+  vec3 outCol = tex;
+  if (uShowPaint > 0.5 && uWallSlot >= 0.0) {
+    vec4 pal = texture2D(uWallPalette, vec2((uWallSlot + 0.5) / 16.0, 0.25));
+    if (pal.a > 0.5) {
+      // a painted wall: its patches take the paint, shaded by their own light like the scanned wall around
+      float lighting = clamp(dot(tex, vec3(0.299, 0.587, 0.114)) / 0.6, 0.34, 1.42);
+      float floorAO = mix(0.88, 1.0, smoothstep(0.0, 0.16, vWorldY));
+      outCol = mix(tex, clamp(pal.rgb * lighting * floorAO, 0.0, 1.0), pal.a);
+    }
+  }
+  gl_FragColor = vec4(outCol, 1.0);
+}
+`;
+
+/**
+ * The cloud's patches: every hole in the scanned floor, walls and ceiling, and the spot each moved piece leaves
+ * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows.
+ */
+function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
+  const moved = new Set(room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)).map(item => item.scanSourceId));
+  for (const p of stage2.patches) {
+    if (p.kind === 'piece' ? !moved.has(p.pieceId) : p.kind !== 'hole') continue;
+    if (p.surface === 'floor' && floorCustomized) continue;
+    if (p.surface === 'ceiling' && mode !== 'first') continue;
+    const wallSlot = p.surface.startsWith('wall') ? Number(p.surface.slice(4)) : -1;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: p.texture },
+        uWallPalette: { value: paletteTex },
+        uShowPaint: { value: showPaint ? 1.0 : 0.0 },
+        uWallSlot: { value: Number.isFinite(wallSlot) ? wallSlot : -1 },
+        uMaxY: { value: maxY }
+      },
+      vertexShader: 'varying vec2 vUv; varying float vWorldY; void main() { vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vWorldY = w.y; gl_Position = projectionMatrix * viewMatrix * w; }',
+      fragmentShader: PATCH_FRAGMENT_SHADER,
+      // from outside the room (dollhouse view) a patch is not drawn, like the scanned surface around it
+      side: THREE.FrontSide
+    });
+    mat.userData = { sharedMap: true };
+    const mesh = new THREE.Mesh(p.geometry, mat);
+    mesh.renderOrder = -5;
+    mesh.userData = {
+      isBackingShell: true,
+      sharedGeometry: true,
+      ...(p.surface === 'floor' ? { selectId: 'floor' } : wallSlot >= 0 && room.walls[wallSlot] ? { selectId: room.walls[wallSlot].id } : {})
+    };
+    group.add(mesh);
+  }
 }
 
 function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false, maxY = 999.0, hidden = null) {
@@ -966,7 +1060,7 @@ function findSafeInteriorPoint(poly, room, hideAutoSurfs, fallback) {
 function disposeObject3D(root) {
   root.traverse(node => {
     const mesh = node;
-    if (mesh.geometry) mesh.geometry.dispose();
+    if (mesh.geometry && !mesh.userData?.sharedGeometry) mesh.geometry.dispose();
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     mats.filter(Boolean).forEach(m => {
       const std = m;
@@ -1185,7 +1279,7 @@ export function RoomViewport3D({
         const dx = loadedCentroid.x - cam.fpX;
         const dz = loadedCentroid.z - cam.fpZ;
         if (Math.hypot(dx, dz) > 0.15) {
-          lastAimedScanUriRef.current = room.scanMesh.meshUri;
+          lastAimedScanUriRef.current = room.scanMesh.segmentMeshUri || room.scanMesh.meshUri;
           const aimYaw = Math.atan2(-dx, -dz);
           cam.fpTargetYaw = aimYaw;
           cam.fpTargetPitch = -0.04;
@@ -1255,7 +1349,9 @@ export function RoomViewport3D({
       if (assets && manifest.cloudEnhanced) {
         try {
           const cached = scanSplitCacheRef.current;
-          const source = photoLabels ? `${manifest.meshUri}#photo` : manifest.meshUri;
+          // (the second stage's evened-colour mesh has the same triangles: the pieces keep their source and places)
+          const meshKey = manifest.segmentMeshUri || manifest.meshUri;
+          const source = photoLabels ? `${meshKey}#photo` : meshKey;
           const found = cached?.source === source
             ? cached.found
             : segmentScanObjects(assets.chunks, roomRef.current.floorPolygon, roomRef.current.ceilingHeight, photoLabels);
@@ -1284,8 +1380,8 @@ export function RoomViewport3D({
         cam.fpX = safeStart.x;
         cam.fpZ = safeStart.z;
       }
-      if (assets?.centroid && lastAimedScanUriRef.current !== manifest.meshUri) {
-        lastAimedScanUriRef.current = manifest.meshUri;
+      if (assets?.centroid && lastAimedScanUriRef.current !== (manifest.segmentMeshUri || manifest.meshUri)) {
+        lastAimedScanUriRef.current = manifest.segmentMeshUri || manifest.meshUri;
         const dx = assets.centroid.x - cam.fpX;
         const dz = assets.centroid.z - cam.fpZ;
         if (Math.hypot(dx, dz) > 0.15) {
@@ -1500,8 +1596,12 @@ export function RoomViewport3D({
       // pieces leave show the room
       const filled = scanMeshAssetsRef.current?.filledSurfaces;
       if (filled?.length) addFilledSurfaces(roomGroup, filled, room, mode, floorCustomized);
+      // The cloud's patches cover the holes and the spots moved pieces leave: no plain backing behind the room then
+      const stage2 = scanMeshAssetsRef.current?.stage2;
+      const patched = !!stage2?.patches?.length && !!paletteTexRef.current;
+      if (patched) addStage2Patches(roomGroup, stage2, room, mode, floorCustomized, !before, paletteTexRef.current, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
 
-      if (!floorCustomized && !filled?.length) {
+      if (!floorCustomized && !filled?.length && !patched) {
         const backFloorColor = new THREE.Color(room.floorMaterial.color || '#cbc0ae');
         const floorLum = 0.2126 * backFloorColor.r + 0.7152 * backFloorColor.g + 0.0722 * backFloorColor.b;
         if (floorLum < 0.58) {
@@ -1530,7 +1630,7 @@ export function RoomViewport3D({
       const polySign = signedArea(backingPoly) >= 0 ? 1 : -1;
       const useInsetWalls = backingPoly.length === room.walls.length;
       const backWallCutH = mode === 'first' ? null : Math.max(1.5, room.ceilingHeight - 0.18);
-      if (!filled?.length) room.walls.forEach((wall, idx) => {
+      if (!filled?.length && !patched) room.walls.forEach((wall, idx) => {
         const wStart = useInsetWalls ? backingPoly[idx] : wall.start;
         const wEnd = useInsetWalls ? backingPoly[(idx + 1) % backingPoly.length] : wall.end;
         const wHeight = backWallCutH !== null ? Math.min(wall.height, backWallCutH) : wall.height;
@@ -1562,7 +1662,7 @@ export function RoomViewport3D({
         roomGroup.add(backWall);
       });
 
-      if (mode === 'first' && !filled?.some(p => p.kind === 'ceiling')) {
+      if (mode === 'first' && !filled?.some(p => p.kind === 'ceiling') && !patched) {
         const backCeilGeo = backingFloorGeo.clone();
         if (backCeilGeo.index) {
           const idx = backCeilGeo.index;
@@ -1701,7 +1801,8 @@ export function RoomViewport3D({
         room.placedProducts.forEach(item => {
           const parts = item.kind === 'scanned' ? scanObjects.triangles.get(item.scanSourceId) : null;
           if (!parts) return;
-          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon);
+          const rebuilt = scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null;
+          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt);
           piece.renderOrder = 1;
           roomGroup.add(piece);
         });

@@ -103,7 +103,16 @@ function sanitizeScanMesh(raw) {
       cloudEnhanced: true,
       cloudModel: sanitizeText(raw.cloudModel, 80),
       ...(typeof raw.cloudScanId === 'string' && /^[0-9a-f-]{36}$/i.test(raw.cloudScanId) ? { cloudScanId: raw.cloudScanId } : {}),
-      ...(sanitizeLocalUri(raw.photoLabelsUri) ? { photoLabelsUri: sanitizeLocalUri(raw.photoLabelsUri) } : {})
+      ...(sanitizeLocalUri(raw.photoLabelsUri) ? { photoLabelsUri: sanitizeLocalUri(raw.photoLabelsUri) } : {}),
+      // The cloud's second stage: the mesh the pieces were cut from (before colours were evened), the patches and the
+      // simplified pieces
+      ...(sanitizeLocalUri(raw.segmentMeshUri) ? { segmentMeshUri: sanitizeLocalUri(raw.segmentMeshUri) } : {}),
+      ...(sanitizeLocalUri(raw.holePatchesUri) ? { holePatchesUri: sanitizeLocalUri(raw.holePatchesUri) } : {}),
+      ...(Array.isArray(raw.rebuiltPieces) ? {
+        rebuiltPieces: raw.rebuiltPieces.slice(0, 200)
+          .map(e => ({ id: sanitizeText(e?.id, 80), uri: sanitizeLocalUri(e?.uri) }))
+          .filter(e => e.id && e.uri)
+      } : {})
     } : {}),
     ...(rawCaptureUri ? {
       rawCaptureUri,

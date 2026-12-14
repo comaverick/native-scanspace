@@ -278,6 +278,53 @@ async function waitForFilledSurfaces(folder, scanDir) {
   return null;
 }
 
+const STAGE2_POLL_MS = 15000;
+const STAGE2_WAIT_MS = 10 * 60 * 1000;
+
+/**
+ * The cloud's second stage ({folder}/stage2.json is uploaded last): colours evened where photos meet (a new mesh.bin,
+ * same triangles), patches for the scan's holes and for the spots moved pieces leave, and a simplified model of each
+ * piece. Saved beside the mesh; returns the manifest fields that point at them, or null.
+ */
+async function waitForStage2(folder, scanDir) {
+  const until = Date.now() + STAGE2_WAIT_MS;
+  while (Date.now() < until) {
+    let done;
+    try {
+      done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`)));
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, STAGE2_POLL_MS));
+      continue;
+    }
+    const files = Array.isArray(done?.files) ? done.files : [];
+    const out = {};
+    try {
+      if (files.includes('mesh_sl.bin')) {
+        const uri = `${scanDir}/mesh_da3_sl.bin`;
+        await new File(uri).write(await downloadStorageBinary(`${folder}/mesh_sl.bin`));
+        out.meshUri = uri;
+      }
+      if (files.includes('patches.glb')) {
+        const uri = `${scanDir}/da3_patches.glb`;
+        await new File(uri).write(await downloadStorageBinary(`${folder}/patches.glb`));
+        out.holePatchesUri = uri;
+      }
+      const pieces = [];
+      for (const e of Array.isArray(done?.pieces) ? done.pieces : []) {
+        if (!e?.id || !e?.file || !files.includes(`rebuilt/${e.file}`)) continue;
+        const uri = `${scanDir}/da3_piece_${String(e.id).replace(/[^\w-]/g, '_')}.glb`;
+        await new File(uri).write(await downloadStorageBinary(`${folder}/rebuilt/${e.file}`));
+        pieces.push({ id: e.id, uri });
+      }
+      if (pieces.length) out.rebuiltPieces = pieces;
+    } catch {
+      // whatever arrived is used; the rest keeps the plain look
+    }
+    return Object.keys(out).length ? out : null;
+  }
+  return null;
+}
+
 const LABELS_POLL_MS = 15000;
 const LABELS_WAIT_MS = 6 * 60 * 1000;
 
@@ -482,6 +529,16 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       void waitForPhotoLabels(outlines.path, scanDir).then(uri => {
         if (!uri) return;
         latestManifest = { ...latestManifest, photoLabelsUri: uri };
+        onEnhanced?.(latestManifest);
+      });
+    }
+    // Second stage, a few minutes on: evened colours, hole and spot patches, simplified pieces (swapped in when ready)
+    const stage2 = result.manifest.stage2;
+    if (stage2?.folder && scanDir) {
+      void waitForStage2(stage2.folder, scanDir).then(found => {
+        if (!found) return;
+        // (the evened-colour mesh has the same triangles: the pieces keep the source they were cut from)
+        latestManifest = { ...latestManifest, ...found, segmentMeshUri: latestManifest.segmentMeshUri || latestManifest.meshUri, stage2Done: true };
         onEnhanced?.(latestManifest);
       });
     }

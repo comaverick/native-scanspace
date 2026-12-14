@@ -593,7 +593,7 @@ if modal is not None:
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
         timeout=600,
-        scaledown_window=60,
+        scaledown_window=20,  # idle GPUs bill: the runners stop soon after a scan
         max_containers=DA3_RUNNERS * 2,
     )
     class DA3Runner:
@@ -1082,10 +1082,11 @@ if modal is not None:
     @app.local_entrypoint()
     def stage2test(scan_id: str):
         """Times the second stage on the speedtest mesh; writes only under {scan_id}/speedtest/stage2/."""
-        import requests
+        import urllib.request
 
-        man = requests.get(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/speedtest/manifest_da3.json",
-                           headers={"apikey": DEFAULT_SUPABASE_KEY, "Authorization": f"Bearer {DEFAULT_SUPABASE_KEY}"}, timeout=60).json()
+        req = urllib.request.Request(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/speedtest/manifest_da3.json",
+                                     headers={"apikey": DEFAULT_SUPABASE_KEY, "Authorization": f"Bearer {DEFAULT_SUPABASE_KEY}"})
+        man = json.loads(urllib.request.urlopen(req, timeout=60).read())
         t0 = time.time()
         r = stage2_job.remote(scan_id, f"{scan_id}/raw_scan.scraw", DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_KEY, man,
                               out_folder=f"{scan_id}/speedtest", seam=True, labels_path=f"{scan_id}/photo_labels.json")

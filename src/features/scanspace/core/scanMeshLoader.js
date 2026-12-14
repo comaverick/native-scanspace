@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
 import { trimCeilingFringe, trimScanShards } from './scanObjects';
+import { loadStage2Assets } from './stage2Assets';
 
 // Hole-filled walls/floor are paused: they repainted whole walls unlike the scan. The data still arrives; flip to show it.
 const SHOW_FILLED_SURFACES = false;
@@ -97,6 +98,8 @@ export async function loadScanMeshAssets(manifest) {
     }
 
     if (!loadedChunks.length) return null;
+    // The cloud's second stage, once it has arrived: hole and spot patches, simplified pieces
+    const stage2 = manifest.cloudEnhanced ? await loadStage2Assets(manifest).catch(() => null) : null;
 
     return {
       totalVerts: parsed.totalVerts,
@@ -104,7 +107,9 @@ export async function loadScanMeshAssets(manifest) {
       centroid: parsed.centroid,
       chunks: loadedChunks,
       filledSurfaces,
+      stage2,
       dispose() {
+        stage2?.dispose();
         for (const c of loadedChunks) {
           c.texture?.dispose();
         }

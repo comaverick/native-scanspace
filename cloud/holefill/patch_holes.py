@@ -1107,6 +1107,11 @@ def lama_items():
     return items
 
 
+floor_mix = {}
+FLOOR_MIX_SIGMA = 6     # px (cm): finer than this comes from the copied planks / tiles, coarser from LaMa
+FLOOR_MIX_DETAIL = 1.0
+
+
 def lama_take(kind, png):
     from PIL import Image
     import io
@@ -1115,7 +1120,28 @@ def lama_take(kind, png):
         if p['plane']['kind'] == kind:
             R = p['R']; f2 = f[:R.shape[0], :R.shape[1]]
             if f2.shape[:2] != R.shape: continue
-            p['img'] = p['img'].copy(); p['img'][R] = f2[R]
+            if kind == 'floor':
+                # the floor: LaMa's colour and light, the real planks or tiles the rules copied laid on top (LaMa
+                # alone smooths them away)
+                key = id(p['img'])
+                if key not in floor_mix:
+                    rule = p['img']
+                    # blurred within the floor only (what lies off it, unscanned or under a piece, would darken the edge)
+                    D = np.zeros(R.shape, bool)
+                    for q in patches:
+                        if q['plane']['kind'] == kind: D |= q['R']
+                    D |= plane_src[kind][1]
+                    wD = ndimage.gaussian_filter(D.astype(np.float32), FLOOR_MIX_SIGMA) + 1e-6
+                    low = lambda a: np.stack([ndimage.gaussian_filter(a[..., c] * D, FLOOR_MIX_SIGMA) for c in range(3)], -1) / wD[..., None]
+                    # the copied grain as light only (in the floor's hue, LaMa's): copied patches of another hue (a
+                    # bluish shadow, a rug's edge) would show as blotches
+                    Y = np.array([0.299, 0.587, 0.114], np.float32)
+                    ratio = np.clip((rule @ Y + 0.02) / (low(rule) @ Y + 0.02), 0.6, 1.5)
+                    floor_mix[key] = np.clip(low(f2) * (1 + (ratio[..., None] - 1) * FLOOR_MIX_DETAIL), 0, 1).astype(np.float32)
+                mix = floor_mix[key]
+                p['img'] = p['img'].copy(); p['img'][R] = mix[R]
+            else:
+                p['img'] = p['img'].copy(); p['img'][R] = f2[R]
 
 
 t_lama = time.time()

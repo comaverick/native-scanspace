@@ -110,6 +110,8 @@ for k, (t0, pr) in procs.items():
     out, _ = pr.communicate(timeout=900)
     report['steps'][k] = {'ok': pr.returncode == 0, 'sec': round(time.time() - t0, 1)}
     if pr.returncode != 0: report['steps'][k]['error'] = (out or '')[-500:]
+    notes = [ln for ln in (out or '').splitlines() if ln.startswith(('AI fill', 'floor:', 'LAMA'))]
+    if notes: report['steps'][k]['aiFill'] = ' | '.join(notes)[-600:]
     print(k, report['steps'][k], flush=True)
 report['sec'] = round(time.time() - t_all, 1)
 (work / 'stage2.json').write_text(json.dumps(report, indent=1))

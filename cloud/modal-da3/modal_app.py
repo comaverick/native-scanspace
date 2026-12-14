@@ -484,7 +484,8 @@ if modal is not None:
     REPO_ROOT = _RESOLVED.parents[2] if len(_RESOLVED.parents) > 2 else _RESOLVED.parent
 
     # Tests run under another name (SCANSPACE_APP_NAME), never touching the live worker
-    app = modal.App(os.environ.get("SCANSPACE_APP_NAME", "scanspace-da3"))
+    APP_NAME = os.environ.get("SCANSPACE_APP_NAME", "scanspace-da3")
+    app = modal.App(APP_NAME)
     hf_volume = modal.Volume.from_name("scanspace-da3-hf-cache", create_if_missing=True)
 
     image = (
@@ -582,7 +583,36 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
     )
 
-    @app.function(image=stage2_image, cpu=4.0, memory=8192, timeout=900)
+    # The AI fill (LaMa) of the walls, ceiling and the floors with little real floor to copy: patch_holes.py (second
+    # stage) sends each surface as an image + mask and keeps the filled pixels only where it patched. ~25 s on an L4.
+    lama_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .apt_install("libgl1", "libglib2.0-0")
+        .pip_install("torch==2.4.1", "torchvision==0.19.1", "simple-lama-inpainting==0.1.2", "pillow", "numpy<2", "opencv-python-headless")
+        .run_commands("python -c \"from simple_lama_inpainting import SimpleLama; SimpleLama()\"")  # weights in the image
+    )
+
+    @app.function(image=lama_image, gpu="L4", timeout=300, scaledown_window=20)
+    def lama_fill(items):
+        import io as _io
+        import torch
+        from PIL import Image as _Image, ImageFilter
+        from simple_lama_inpainting import SimpleLama
+
+        t0 = time.time()
+        lama = SimpleLama(device=torch.device("cuda"))
+        t1 = time.time()
+        out = {}
+        for name, img_b, mask_b in items:
+            img = _Image.open(_io.BytesIO(img_b)).convert("RGB")
+            mask = _Image.open(_io.BytesIO(mask_b)).convert("L").filter(ImageFilter.MaxFilter(7))
+            res = lama(img, mask).crop((0, 0, img.width, img.height))
+            b = _io.BytesIO(); res.save(b, "PNG"); out[name] = b.getvalue()
+        return out, {"loadSec": round(t1 - t0, 2), "fillSec": round(time.time() - t1, 2)}
+
+    # (the worker's own name, so the second stage reaches lama_fill of the same deploy, test or live)
+    @app.function(image=stage2_image, cpu=4.0, memory=8192, timeout=900,
+                  secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
                    out_folder: str = "", seam: bool = True, labels_path: str = ""):
         """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet),
@@ -608,7 +638,8 @@ if modal is not None:
             (work / "manifest_da3.json").write_text(json.dumps(manifest))
             t_dl = time.time() - t0
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
-                                  + (["--seam"] if seam else []), capture_output=True, text=True, timeout=880)
+                                  + (["--seam"] if seam else []), capture_output=True, text=True, timeout=880,
+                                  env={**os.environ, "LAMA_APP": APP_NAME})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"

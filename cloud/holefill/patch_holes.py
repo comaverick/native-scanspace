@@ -903,7 +903,8 @@ for pi, P in enumerate(planes):
     S_floor = cov_all & (pc < 0) & inside
     CLEAN = clean_floor(img, S_floor, strict=P['kind'] == 'floor')   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
-    plane_src[P['kind']] = (img, cov_all & (pc < 0))
+    # what the AI fill (LaMa) may redo: walls and ceiling always, the floor only when the rules have little to copy
+    plane_src[P['kind']] = [img, cov_all & (pc < 0), P['kind'] != 'floor']
     if os.environ.get('PATCH_DEBUG'): plane_dbg[P['kind']] = {'cov': cov_all.copy(), 'inside': inside.copy(), 'img': img.copy(), 'pc': pc.copy()}
     if os.environ.get('PATCH_DEBUG') and P['kind'] == 'floor': floor_dbg = {'img': img.copy(), 'clean': CLEAN.copy(), 'cov': cov_all.copy(), 'pc': pc.copy()}
     if L is not None: print('floor repeat', np.round(L[0], 1), None if L[1] is None else np.round(L[1], 1), round(L[2], 2), flush=True)
@@ -1044,6 +1045,8 @@ for pi, P in enumerate(planes):
             SQ = clean_floor(img, S_floor & ~U)
             base = smooth_fill(img, SQ, U, blur=20)
             q = lattice_quilt_aligned(img, SQ, U, L, base=base) if (L is not None and L[2] >= 0.25) else None
+            plane_src[P['kind']][2] = q is None or SQ.sum() < U.sum()
+            print('floor: lattice', L is not None and L[2] >= 0.25, 'plain floor', int(SQ.sum()), 'patched', int(U.sum()), '-> AI fill', plane_src[P['kind']][2], flush=True)
             if q is None: q = quilt_fill(img, CLEAN & ~U, U)
             if q is not None:
                 fillU, todo = q
@@ -1085,29 +1088,58 @@ def glb_write(path, items, extras=None):
     path.write_bytes(struct.pack('<III', 0x46546C67, 2, 28 + len(js) + len(blob)) + struct.pack('<II', len(js), 0x4E4F534A) + js + struct.pack('<II', len(blob), 0x004E4942) + blob)
 
 items, listing = [], []
-# AI fill test (LaMa): LAMA_EXPORT writes each surface as an image with the patched part as a mask; LAMA_IMPORT takes
-# the filled images back (only the patched pixels: the scanned surface stays as it is)
-if os.environ.get('LAMA_EXPORT') or os.environ.get('LAMA_IMPORT'):
+# AI fill (LaMa): each chosen surface goes out as an image, its patched part and what was never scanned (or lies
+# under a piece) as the mask; the filled image comes back into the patched pixels only (the scan stays as it is).
+#   LAMA_APP=<modal app>  in the cloud: the app's lama_fill GPU function; if it fails, the rule fill stays
+#   LAMA_EXPORT=<dir> / LAMA_IMPORT=<dir>  laptop tests (dir/<surface>.png, _hole.png out; _filled.png in)
+def lama_items():
     from PIL import Image
-    lam = Path(os.environ.get('LAMA_EXPORT') or os.environ['LAMA_IMPORT']); lam.mkdir(parents=True, exist_ok=True)
-    names = []
-    for kind, (img_k, real) in plane_src.items():
+    import io
+    items = []
+    for kind, (img_k, real, use) in plane_src.items():
         U = np.zeros(real.shape, bool)
         for p in patches:
             if p['plane']['kind'] == kind: U |= p['R']
-        if not U.any(): continue
-        if os.environ.get('LAMA_EXPORT'):
-            names.append({'name': kind})
-            Image.fromarray((np.clip(np.where(U[..., None], 0.5, img_k), 0, 1) * 255).astype(np.uint8)).save(lam / f'{kind}.png')
-            # the mask: what is patched, and around the surface what was never scanned (nothing real to keep there)
-            Image.fromarray((U * 255).astype(np.uint8)).save(lam / f'{kind}_hole.png')
-        elif (lam / f'{kind}_filled.png').exists():
-            f = np.asarray(Image.open(lam / f'{kind}_filled.png').convert('RGB')).astype(np.float32) / 255
-            f = f[:U.shape[0], :U.shape[1]]
-            for p in patches:
-                if p['plane']['kind'] == kind:
-                    p['img'] = p['img'].copy(); p['img'][p['R']] = f[p['R']]
-    if os.environ.get('LAMA_EXPORT'): (lam / 'planes.json').write_text(json.dumps(names))
+        if not use or not U.any(): continue
+        mask = U | ~real
+        enc = lambda a: (lambda b: (Image.fromarray(a).save(b, 'PNG'), b.getvalue())[1])(io.BytesIO())
+        items.append((kind, enc((np.clip(np.where(mask[..., None], 0.5, img_k), 0, 1) * 255).astype(np.uint8)), enc((mask * 255).astype(np.uint8))))
+    return items
+
+
+def lama_take(kind, png):
+    from PIL import Image
+    import io
+    f = np.asarray(Image.open(io.BytesIO(png)).convert('RGB')).astype(np.float32) / 255
+    for p in patches:
+        if p['plane']['kind'] == kind:
+            R = p['R']; f2 = f[:R.shape[0], :R.shape[1]]
+            if f2.shape[:2] != R.shape: continue
+            p['img'] = p['img'].copy(); p['img'][R] = f2[R]
+
+
+t_lama = time.time()
+print('LAMA app', os.environ.get('LAMA_APP'), [k for k, v in plane_src.items() if v[2]], flush=True)
+if os.environ.get('LAMA_EXPORT'):
+    lam = Path(os.environ['LAMA_EXPORT']); lam.mkdir(parents=True, exist_ok=True)
+    its = lama_items()
+    for kind, ib, mb in its:
+        (lam / f'{kind}.png').write_bytes(ib); (lam / f'{kind}_hole.png').write_bytes(mb)
+    (lam / 'planes.json').write_text(json.dumps([{'name': k} for k, _, _ in its]))
+elif os.environ.get('LAMA_IMPORT'):
+    lam = Path(os.environ['LAMA_IMPORT'])
+    for kind, _, _ in lama_items():
+        if (lam / f'{kind}_filled.png').exists(): lama_take(kind, (lam / f'{kind}_filled.png').read_bytes())
+elif os.environ.get('LAMA_APP'):
+    try:
+        import modal
+        its = lama_items()
+        if its:
+            filled, meta = modal.Function.from_name(os.environ['LAMA_APP'], 'lama_fill').remote(its)
+            for kind, png in filled.items(): lama_take(kind, png)
+            print('AI fill', sorted(filled), meta, round(time.time() - t_lama, 1), 's', flush=True)
+    except Exception as exc:  # noqa: BLE001 - the rule fill stays
+        print('AI fill failed, rule fill kept:', str(exc)[-300:], flush=True)
 
 for p in patches:
     P, R = p['plane'], p['R']

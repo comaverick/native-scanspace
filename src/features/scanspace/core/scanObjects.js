@@ -45,6 +45,8 @@ const SMALL_MAX_TOP = 0.6;
 const SMALL_MIN_FOOTPRINT = 0.04;
 const SMALL_WALL_GAP = 0.15;
 const SMALL_MIN_HEIGHT = 0.05;
+const SMALL_CELL_WALL_GAP = 0.08;  // a small thing by a wall: most of it (SMALL_CLEAR_SHARE) at least this far off
+const SMALL_CLEAR_SHARE = 0.6;     // the wall (plates leaning on it touch it only at the top)
 const MIN_BOX_VOLUME = 0.05;
 const MIN_TRIANGLES = 60;
 const MIN_SURFACE_M2 = 0.15;
@@ -909,17 +911,22 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
     const w = fp.width + VOXEL, d = fp.depth + VOXEL;
     if (w * d < SMALL_MIN_FOOTPRINT || Math.max(w, d) > 1.0) return false;
-    return insidePolygon(fp.x, fp.z, poly) && wallDistance(walls, poly, fp.x, fp.z) > SMALL_WALL_GAP + Math.max(w, d) / 2;
+    if (!insidePolygon(fp.x, fp.z, poly)) return false;
+    if (wallDistance(walls, poly, fp.x, fp.z) > SMALL_WALL_GAP + Math.max(w, d) / 2) return true;
+    // by a wall but standing clear of it (barbell plates, a bag against the wall): a bump of the wall touches it
+    const clear = g.cells.filter(c => wallDistance(walls, poly, c.x, c.z) > SMALL_CELL_WALL_GAP).length;
+    return clear >= SMALL_CLEAR_SHARE * g.cells.length ? 'by a wall' : false;
   };
-  const keepSmall = (g, label) => {
+  const keepSmall = (g, label, extra = false) => {
     const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
-    kept.push({ label, fp, width: fp.width + VOXEL, depth: fp.depth + VOXEL, height: Math.max(SMALL_MIN_HEIGHT, Math.min(ceilingHeight, g.maxY + VOXEL / 2)), tris: g.tris, lying: true });
+    kept.push({ label, fp, width: fp.width + VOXEL, depth: fp.depth + VOXEL, height: Math.max(SMALL_MIN_HEIGHT, Math.min(ceilingHeight, g.maxY + VOXEL / 2)), tris: g.tris, lying: true, extra });
   };
   const consider = (g, label) => {
     const reject = reason => {
       // Something small left standing on the open floor (shoes, a bag, a toy): a small piece of its own, so the room
       // can be cleared of it too
-      if (reason !== 'outside the room' && isSmallThing(g)) return keepSmall(g, label);
+      const small = reason !== 'outside the room' && isSmallThing(g);
+      if (small) return keepSmall(g, label, small === 'by a wall');
       if (g.tris >= LEFTOVER_MIN_TRIS) rejected.push({ label, reason });
     };
     // One object outlined in the photos (most of its surface under one outline) may be smaller than a shape-only piece
@@ -1060,7 +1067,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   kept.length = Math.min(kept.length, MAX_SCANNED_OBJECTS);
   // Ids from the position, so the same mesh always gives the same ids; things lying on the floor numbered last, so
   // the pieces of rooms saved before they counted keep their ids
-  kept.sort((p, q) => (p.lying ? 1 : 0) - (q.lying ? 1 : 0) || p.fp.x - q.fp.x || p.fp.z - q.fp.z);
+  // (things found by the later rules — by a wall, leaning — last of all, so the ids of saved rooms stay)
+  kept.sort((p, q) => (p.extra ? 2 : p.lying ? 1 : 0) - (q.extra ? 2 : q.lying ? 1 : 0) || p.fp.x - q.fp.x || p.fp.z - q.fp.z);
 
   const objects = [];
   const triangles = new Map();
@@ -1289,11 +1297,35 @@ const SWEEP_SCRAP_MAX_TRIS = 400;
 const SWEEP_MAX_TO_PIECE = 2500;
 const SWEEP_SCRAP_WALL_GAP = 0.2;   // a bigger connected mass is a part of the room (a window bay, a shelf), not a scrap
 const SWEEP_BOWED_WALL = 0.25;
+// a pile bigger than SWEEP_MAX_TO_PIECE still goes with a piece when most of it touches the piece and little of it
+// stands by a wall (a window bay or a shelf along a wall stays the room's)
+const SWEEP_PILE_MAX_TRIS = 9000;
+const SWEEP_PILE_TOUCH = 0.5;      // share of its triangles within 2 cells (12 cm) of the piece
+const SWEEP_PILE_WALL = 0.35;
+const SWEEP_HEAP_MIN_TRIS = 600;   // a heap no piece took becomes a piece: this big,
+const SWEEP_HEAP_FOOT = 0.3;       // on the floor,
+const SWEEP_HEAP_TOP = 1.0;        // and low (nine tenths of it under this)       // at most this share of its cells within 30 cm of a wall
+// wall-marked triangles inside a piece's footprint, this far off every wall and further off it than the piece's middle:
+// the piece's front (a wardrobe's frame); its back half is where a bowed wall stands
+const SWEEP_FRONT_OFF_WALL = 0.12;
+const SWEEP_FRONT_MIN_HEIGHT = 1.5;
+
+function offWall(walls, x, z) {
+  let best = Infinity;
+  for (const w of walls) {
+    const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+    if (along < -0.2 || along > w.len + 0.2) continue;
+    best = Math.min(best, Math.abs((x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset));
+  }
+  return best;
+}
 function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add) {
   const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
   for (const map of [pieceTris, under, loose]) {
     for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) taken[ci][t] = 1;
   }
+  // (only tall pieces have a frame: a wardrobe, a shelf unit)
+  const middleOff = objects.map(o => o.dimensions.height < SWEEP_FRONT_MIN_HEIGHT ? Infinity : Math.max(SWEEP_FRONT_OFF_WALL, offWall(walls, o.scanOrigin.x, o.scanOrigin.z)));
   const cellTris = new Map();
   chunks.forEach((chunk, ci) => {
     const P = chunk.positions;
@@ -1309,12 +1341,13 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
       const n = triangleNormal(P, a, b, c);
       if (y < FLOOR_BAND && Math.abs(n.ny) > 0.8) continue;
       if (y > ceilingY - CEILING_BAND) continue;
-      if (W) {
+      const front = objects.some((o, k) => y < o.dimensions.height && insideFootprint(o, x, z, 0.05) && offWall(walls, x, z) > middleOff[k]);
+      if (W && !front) {
         let votes = 0;
         for (const v of [a, b, c]) if (Math.round(W[v]) >= 0) votes++;
         if (votes >= 2) continue;
       }
-      if (isWallShell(walls, x, z, n, ci, t)) continue;
+      if (!front && isWallShell(walls, x, z, n, ci, t)) continue;
       // past a wall (a window bay, a doorway's far side): not the room's, left as it is
       if (walls.some(w => {
         const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
@@ -1325,7 +1358,7 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
         const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
         const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
         return along > -0.2 && along < w.len + 0.2 && d < SWEEP_BOWED_WALL && Math.abs(n.nx * w.nx + n.nz * w.nz) > 0.8;
-      })) continue;
+      }) && !front) continue;
       const key = `${Math.floor(x / SWEEP_CELL)},${Math.floor(y / SWEEP_CELL)},${Math.floor(z / SWEEP_CELL)}`;
       if (!cellTris.has(key)) cellTris.set(key, { x, y, z, tris: [] });
       cellTris.get(key).tris.push([ci, t]);
@@ -1349,7 +1382,7 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
     }
     out.bits++;
     const votes = new Map();
-    let count = 0;
+    let count = 0, touching = 0, byWall = 0;
     for (const k of cells) {
       const e = cellTris.get(k);
       count += e.tris.length;
@@ -1362,17 +1395,36 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
         if (p !== undefined) { bestD = d; best = p; }
       }
       if (best >= 0) votes.set(best, (votes.get(best) || 0) + e.tris.length);
+      if (best >= 0 && bestD <= 4) touching += e.tris.length;
+      if (offWall(walls, e.x, e.z) < 0.3) byWall++;
     }
     let piece = -1, most = 0;
     for (const [p, v] of votes) if (v > most) { most = v; piece = p; }
     if (count >= 200) {
       const e0 = cellTris.get(cells[0]);
-      out.big.push({ tris: count, at: [e0.x, e0.y, e0.z].map(v => Math.round(v * 100) / 100), piece: piece >= 0 ? objects[piece]?.id : null });
+      out.big.push({ ys: (ys => [ys[0], ys[Math.floor(ys.length * 0.9)]].map(v => Math.round(v * 100) / 100))(cells.map(k => cellTris.get(k).y).sort((p, q) => p - q)), tris: count, touch: Math.round(100 * touching / count), byWall: Math.round(100 * byWall / cells.length), at: [e0.x, e0.y, e0.z].map(v => Math.round(v * 100) / 100), piece: piece >= 0 ? objects[piece]?.id : null });
     }
-    if (piece >= 0 && objects[piece] && count <= SWEEP_MAX_TO_PIECE) {
+    const pile = count <= SWEEP_PILE_MAX_TRIS && touching >= SWEEP_PILE_TOUCH * count && byWall <= SWEEP_PILE_WALL * cells.length;
+    if (piece >= 0 && objects[piece] && (count <= SWEEP_MAX_TO_PIECE || pile)) {
       for (const k of cells) for (const [ci, t] of cellTris.get(k).tris) add(pieceTris, objects[piece].id, ci, t);
       stats[piece].absorbed += count;
       out.toPiece += count;
+    } else if (count >= SWEEP_HEAP_MIN_TRIS && byWall <= SWEEP_PILE_WALL * cells.length && objects.length < MAX_SCANNED_OBJECTS && (() => {
+      // a heap on the floor out in the room (clothes next to the bed): a piece of its own, numbered after the others
+      const ys = cells.map(k => cellTris.get(k).y).sort((p, q) => p - q);
+      return ys[0] < SWEEP_HEAP_FOOT && ys[Math.floor(ys.length * 0.9)] < SWEEP_HEAP_TOP;
+    })()) {
+      const fp = fitFootprint(cells.map(k => [cellTris.get(k).x, cellTris.get(k).z]));
+      const top = Math.max(...cells.map(k => cellTris.get(k).y));
+      const id = `scan-${objects.length}-${Math.round(fp.x * 100)}-${Math.round(fp.z * 100)}`;
+      const origin = { x: round2(fp.x), z: round2(fp.z), rotation: round3(fp.rotation) };
+      objects.push({ id, kind: 'scanned', scanSourceId: id, scanOrigin: origin, productId: '', name: `Scanned item ${objects.length + 1}`, color: '#9a9a9a',
+        position: { x: origin.x, y: 0, z: origin.z }, rotation: origin.rotation,
+        dimensions: { width: round2(Math.max(0.05, fp.width + SWEEP_CELL)), height: round2(Math.max(0.05, top + SWEEP_CELL)), depth: round2(Math.max(0.05, fp.depth + SWEEP_CELL)) },
+        triangleCount: count });
+      stats.push({ own: count, absorbed: 0, under: 0 });
+      for (const k of cells) for (const [ci, t] of cellTris.get(k).tris) add(pieceTris, id, ci, t);
+      out.heaps = (out.heaps || 0) + 1;
     } else if (count <= SWEEP_SCRAP_MAX_TRIS && cells.every(k => {
       // only a scrap standing clear in the room: one against a wall is a bump of that wall (hiding it opens a hole)
       const e = cellTris.get(k);

@@ -559,7 +559,7 @@ def lattice_fill(img, S, R, L):
         res[ty[sel], tx[sel]] = img[fy[sel], fx[sel]]; todo[ty[sel], tx[sel]] = False
     return res, todo
 
-def clean_floor(img, S):
+def clean_floor(img, S, strict=False):
     """The plain floor (or wall): scanned floor whose colour is the floor's own (not a cable, a sock, a dark smear or a piece's
     shadow), in solid areas. Fills copy only from here."""
     if S.sum() < 100: return S
@@ -573,8 +573,59 @@ def clean_floor(img, S):
     med = np.median(ch[C], axis=0) if C.sum() > 50 else np.median(ch[S], axis=0)
     cd = np.linalg.norm(ch - med, axis=-1)
     C &= cd < max(float(np.percentile(cd[C], 75)) * 1.8, 0.03) if C.sum() > 50 else True
+    if strict and C.sum() > 500:
+        # the floor: also of its usual light and hue overall (not a shadow pool, a grey blanket's edge, a white sock)
+        # hue as shares of the light (a dark blue and a dark brown differ little in plain differences)
+        ch = img / np.maximum(img.sum(-1, keepdims=True), 1e-3)
+        lc, cc = l[C], ch[C]
+        lm, cmed = np.median(lc), np.median(cc, axis=0)
+        lmad = max(float(np.percentile(np.abs(lc - lm), 80)), 0.02)
+        cmad = max(float(np.percentile(np.linalg.norm(cc - cmed, axis=-1), 80)), 0.01)
+        C &= (np.abs(l - lm) < min(2.0 * lmad, 0.2)) & (np.linalg.norm(ch - cmed, axis=-1) < min(2.0 * cmad, 0.05))
     C = ndimage.binary_opening(C, iterations=2)
     return ndimage.binary_erosion(C, iterations=1)
+
+def quilt_fill(img, S, R, B=24, ov=6, seed=0):
+    """Fill R with blocks of plain surface (S) laid edge to edge, each picked to agree with what is already round it
+    and blended over a narrow overlap: the floor's own grain and plank lines, no flat smear and no repeated stamp."""
+    H, W = R.shape
+    step = B - ov
+    # candidate source blocks: wholly plain surface, outside the gap
+    ok = S & ~R
+    ii = ndimage.uniform_filter(ok.astype(np.float32), B, mode='constant')
+    cy, cx = np.where(ii[B // 2:H - B // 2 + 1:3, B // 2:W - B // 2 + 1:3] > 0.8)
+    if len(cy) < 8: return None
+    sy, sx = cy * 3, cx * 3
+    # (the odd pixel in a block that is not plain takes its nearest plain neighbour's colour)
+    _, (ny, nx) = ndimage.distance_transform_edt(~ok, return_indices=True)
+    src = img[ny, nx]
+    blocks = np.stack([src[y:y + B, x:x + B] for y, x in zip(sy, sx)]).astype(np.float32)
+    rng = np.random.default_rng(seed)
+    out = img.copy().astype(np.float32); have = (~R).copy() & ok
+    wsum = np.zeros((H, W), np.float32); acc = np.zeros((H, W, 3), np.float32)
+    ramp = np.minimum(1, (np.arange(B) + 1) / (ov + 1)); ramp = np.minimum(ramp, ramp[::-1])
+    wt = np.outer(ramp, ramp).astype(np.float32)
+    ys, xs = np.where(R)
+    for y0 in range(max(0, ys.min() - ov), ys.max() + 1, step):
+        for x0 in range(max(0, xs.min() - ov), xs.max() + 1, step):
+            y1, x1 = min(H, y0 + B), min(W, x0 + B)
+            r = R[y0:y1, x0:x1]
+            if not r.any(): continue
+            h, w = y1 - y0, x1 - x0
+            k = have[y0:y1, x0:x1] | (wsum[y0:y1, x0:x1] > 0)
+            if k.sum() > 20:
+                cur = np.where((wsum[y0:y1, x0:x1] > 0)[..., None], acc[y0:y1, x0:x1] / np.maximum(wsum[y0:y1, x0:x1], 1e-6)[..., None], out[y0:y1, x0:x1])
+                cand = blocks[:, :h, :w]
+                e = (((cand - cur[None]) ** 2).sum(-1) * k[None]).sum((1, 2)) / k.sum()
+                best = np.argsort(e)[:6]
+                b = cand[rng.choice(best)]
+            else:
+                b = blocks[rng.integers(len(blocks)), :h, :w]
+            ww = wt[:h, :w]
+            acc[y0:y1, x0:x1] += b * ww[..., None]; wsum[y0:y1, x0:x1] += ww
+    got = R & (wsum > 0)
+    out[got] = acc[got] / wsum[got][:, None]
+    return out, R & ~got
 
 def floor_fill(img, S, R, L):
     """A floor gap: the floor's repeat continued if it has one, else the nearby floor carried in (S: plain floor)."""
@@ -585,9 +636,25 @@ def floor_fill(img, S, R, L):
         res[todo] = res2[todo]
     return res
 
-def marks_around(img, S, R, pc):
+def marks_around(img, S, R, pc, plain=None):
     """The ring just outside a piece's spot that still carries the piece (its colour smeared onto the floor, its
-    contact shadow): pixels there that differ clearly from the surface a little further out. Joined to the spot."""
+    contact shadow): pixels there that differ clearly from the surface a little further out. Joined to the spot.
+    With plain (the floor's own plain surface): a wider ring, measured against the whole floor's own colour (what
+    lay on the floor round a piece, a blanket's edge or clothes, is not floor however far it spreads)."""
+    if plain is not None and plain.sum() > 2000:
+        band = ndimage.binary_dilation(R, iterations=120) & ~R & S
+        q = img[plain]
+        med = np.median(q, axis=0); mad = np.maximum(np.percentile(np.abs(q - med), 95, axis=0), 0.04)
+        ch = lambda c: c / np.maximum(c.sum(-1, keepdims=True), 1e-3)
+        cm = np.median(ch(q), axis=0); cmad = max(float(np.percentile(np.abs(ch(q) - cm).max(-1), 95)), 0.02)
+        off = (np.abs(img - med) > 1.3 * mad).any(-1) | (np.abs(ch(img) - cm).max(-1) > 1.5 * cmad)
+        off = ndimage.binary_opening(off, iterations=1)
+        mark = band & off
+        lab, n = ndimage.label(mark | R)
+        keep = np.isin(lab, np.unique(lab[R]))
+        out = R | (mark & keep)
+        out |= ndimage.binary_dilation(R, iterations=2) & S
+        return ndimage.binary_closing(out, iterations=2)
     band = ndimage.binary_dilation(R, iterations=10) & ~R & S
     ref = ndimage.binary_dilation(R, iterations=30) & ~ndimage.binary_dilation(R, iterations=12) & S & (pc < 0)
     if ref.sum() < 100 or not band.any(): return R
@@ -675,8 +742,9 @@ for pi, P in enumerate(planes):
     # 1) holes already there
     holes = inside & ~cov_all
     S_floor = cov_all & (pc < 0) & inside
-    CLEAN = clean_floor(img, S_floor)   # the plain surface, once per plane: every fill copies only from here
+    CLEAN = clean_floor(img, S_floor, strict=P['kind'] == 'floor')   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
+    if os.environ.get('PATCH_DEBUG') and P['kind'] == 'floor': floor_dbg = {'img': img.copy(), 'clean': CLEAN.copy(), 'cov': cov_all.copy(), 'pc': pc.copy()}
     if L is not None: print('floor repeat', np.round(L[0], 1), None if L[1] is None else np.round(L[1], 1), round(L[2], 2), flush=True)
     lab, nl = ndimage.label(holes)
     border = ~ndimage.binary_erosion(inside, iterations=1, border_value=0)
@@ -713,11 +781,22 @@ for pi, P in enumerate(planes):
         pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
         # (behind a piece the scan round the gap is in its shadow and goes with it: matched to the plain wall only)
-        fill = seam_match(fill, img, lit_near if by_piece else cov_all, R)
+        # (a floor gap is matched to the plain floor only: what lay round it, a blanket, would tint it)
+        fill = seam_match(fill, img, lit_near if by_piece else CLEAN if P['kind'] == 'floor' else cov_all, R)
         patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all, 'seen': float(seen.mean()), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
     # 2) the spot each piece leaves
     # the scan just around this surface (bumps and shards off it included), for what goes with each spot
     band_t = (best_plane == pi) & ~is_fill & (piece_of < 0)
+    lay = None
+    if P['kind'] == 'floor':
+        # what lies on the floor a little above it (a sheet, clothes): not the floor, it goes with the piece it spreads from
+        lay_t = (np.abs(nrm @ P['n']) > 0.5) & (d >= ON_PLANE * 0.5) & (d < 0.3) & ~is_fill & (piece_of < 0)
+        band_t = band_t | lay_t
+        Xl, _, _ = sample_tris(lay_t, spacing=0.01)
+        lu = ((Xl - P['origin']) @ P['u'] / PX).astype(int); lv = ((Xl - P['origin']) @ P['v'] / PX).astype(int)
+        okl = (lu >= 0) & (lu < Wp) & (lv >= 0) & (lv < Hp)
+        lay = np.zeros((Hp, Wp), bool); lay[lv[okl], lu[okl]] = True
+        lay = ndimage.binary_opening(ndimage.binary_closing(lay, iterations=2), iterations=1)
     Xb, _, repb = sample_tris(band_t, spacing=0.01)
     bu = ((Xb - P['origin']) @ P['u'] / PX).astype(int); bv = ((Xb - P['origin']) @ P['v'] / PX).astype(int)
     okb = (bu >= 0) & (bu < Wp) & (bv >= 0) & (bv < Hp)
@@ -743,7 +822,11 @@ for pi, P in enumerate(planes):
         R = inside & (foot | mine) & ~(others & ~mine)
         R = ndimage.binary_opening(R, iterations=1)
         if R.sum() * PX * PX < 0.01: continue
-        R = inside & marks_around(img, cov_all, R, pc)
+        R = inside & marks_around(img, cov_all, R, pc, CLEAN if P['kind'] == 'floor' else None)
+        if lay is not None and lay.any():
+            lab, _ = ndimage.label(lay | R)
+            touch = np.unique(lab[ndimage.binary_dilation(R, iterations=3)]); touch = touch[touch > 0]
+            R = inside & (R | (np.isin(lab, touch) & ndimage.binary_dilation(R, iterations=150)))
         # the scanned triangles mostly under the spot (its shadow, its colour smeared on, bumps of the wall poking
         # through) go with the piece: hidden once it moves, the patch grown to cover them whole
         inR = np.bincount(repb, weights=R[bv, bu], minlength=len(T))
@@ -770,8 +853,22 @@ for pi, P in enumerate(planes):
             fill = coarse_fill(img, cs, R)
         pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
-        fill = seam_match(fill, img, surf, R)
+        fill = seam_match(fill, img, (CLEAN & surf) if P["kind"] == "floor" else surf, R)
         patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'depth': surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT})
+    if P['kind'] == 'floor':
+        # one fill for the whole floor: the gaps and the spots overlap (all show once every piece is moved), and
+        # different fills over each other flicker as a patchwork; drawn once, they agree wherever they overlap
+        mine_p = [p for p in patches if p['plane'] is P]
+        if mine_p:
+            U = np.zeros_like(mine_p[0]['R'])
+            for p in mine_p: U |= p['R']
+            q = quilt_fill(img, CLEAN & ~U, U)
+            if q is not None:
+                fillU, todo = q
+                if todo.any(): fillU[todo] = carry_in(img, CLEAN & ~U, todo)[todo]
+            else: fillU = floor_fill(img, CLEAN & ~U, U, L)
+            fillU = seam_match(fillU, img, CLEAN & ~U, U)
+            for p in mine_p: p['img'] = fillU
     # 3) shadows that were there in only a few photos (the person scanning)
     if os.environ.get('RELIGHT', '1') == '1':
         # (not right by a piece: photos from aside catch the piece's own colour there)
@@ -854,7 +951,7 @@ print('ghost triangles per piece', {k: len(v) for k, v in ghost_list.items()}, f
 glb_write(out / 'patches.glb', items, {'ghosts': ghost_list})
 if os.environ.get('PATCH_DEBUG'):
     import pickle
-    pickle.dump({'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R']} for p in patches], 'planes': planes,
+    pickle.dump({'floor': floor_dbg, 'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R'], 'img': p['img'] if p['plane']['kind'] == 'floor' else None} for p in patches], 'planes': planes,
                  'best_plane': best_plane, 'ghost_extra': ghost_extra, 'piece_ids': piece_ids}, open(os.environ['PATCH_DEBUG'], 'wb'))
 (out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list}, indent=1))
 print(len(items), 'patches,', round((out / 'patches.glb').stat().st_size / 1e6, 1), 'MB,', round(time.time() - t0, 1), 's')

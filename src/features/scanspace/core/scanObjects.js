@@ -34,6 +34,17 @@ const STANDING_COLUMN = 0.2;
 const STANDING_BAND = 0.15;
 /** Pieces lower than this, or smaller, stay part of the room. */
 const MIN_HEIGHT = 0.2;
+// A low but broad thing lying on the floor still counts (m above the floor, m² of surface and of footprint)
+const LYING_MIN_HEIGHT = 0.08;
+const LYING_MIN_AREA = 0.5;
+// A small thing left on the open floor (shoes, a bag): enough scan to be something, resting on the floor, not tall,
+// clear of the walls (what sits against a wall is mostly the wall's own skirting or a socket)
+const SMALL_MIN_TRIS = 150;
+const SMALL_MAX_BOTTOM = 0.1;
+const SMALL_MAX_TOP = 0.6;
+const SMALL_MIN_FOOTPRINT = 0.04;
+const SMALL_WALL_GAP = 0.15;
+const SMALL_MIN_HEIGHT = 0.05;
 const MIN_BOX_VOLUME = 0.05;
 const MIN_TRIANGLES = 60;
 const MIN_SURFACE_M2 = 0.15;
@@ -893,8 +904,22 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
     return total > 0 && votes.size ? Math.max(...votes.values()) / total : 0;
   };
+  const isSmallThing = g => {
+    if (g.tris < SMALL_MIN_TRIS || g.minY > SMALL_MAX_BOTTOM || g.maxY > SMALL_MAX_TOP) return false;
+    const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
+    const w = fp.width + VOXEL, d = fp.depth + VOXEL;
+    if (w * d < SMALL_MIN_FOOTPRINT || Math.max(w, d) > 1.0) return false;
+    return insidePolygon(fp.x, fp.z, poly) && wallDistance(walls, poly, fp.x, fp.z) > SMALL_WALL_GAP + Math.max(w, d) / 2;
+  };
+  const keepSmall = (g, label) => {
+    const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
+    kept.push({ label, fp, width: fp.width + VOXEL, depth: fp.depth + VOXEL, height: Math.max(SMALL_MIN_HEIGHT, Math.min(ceilingHeight, g.maxY + VOXEL / 2)), tris: g.tris, lying: true });
+  };
   const consider = (g, label) => {
     const reject = reason => {
+      // Something small left standing on the open floor (shoes, a bag, a toy): a small piece of its own, so the room
+      // can be cleared of it too
+      if (reason !== 'outside the room' && isSmallThing(g)) return keepSmall(g, label);
       if (g.tris >= LEFTOVER_MIN_TRIS) rejected.push({ label, reason });
     };
     // One object outlined in the photos (most of its surface under one outline) may be smaller than a shape-only piece
@@ -905,7 +930,9 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     const width = fp.width + VOXEL;
     const depth = fp.depth + VOXEL;
     const height = Math.min(ceilingHeight, g.maxY + VOXEL / 2);
-    if (g.maxY - g.minY + VOXEL < MIN_HEIGHT * small || height < MIN_HEIGHT) return reject('too low');
+    // Something broad lying on the floor (a blanket, a mattress, a rug, clothes in a heap): low, but a piece of its own
+    const lying = height >= LYING_MIN_HEIGHT && g.area >= LYING_MIN_AREA && width * depth >= LYING_MIN_AREA && Math.min(width, depth) >= 0.5;
+    if (!lying && (g.maxY - g.minY + VOXEL < MIN_HEIGHT * small || height < MIN_HEIGHT)) return reject('too low');
     if (width * depth * height < MIN_BOX_VOLUME * small || Math.max(width, depth) < MIN_HEIGHT) return reject('too small');
     if (!insidePolygon(fp.x, fp.z, poly)) return reject('outside the room');
     // A thin, tall, wide piece is a window or door frame
@@ -969,7 +996,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       }
       return reject('built in along a wall');
     }
-    kept.push({ label, fp, width, depth, height, tris: g.tris });
+    kept.push({ label, fp, width, depth, height, tris: g.tris, lying: lying && height < MIN_HEIGHT * 1.5 });
   };
   const firstGroups = groups.length;
   for (let label = 0; label < firstGroups; label++) consider(groups[label], label);
@@ -1031,8 +1058,9 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   }
   kept.sort((p, q) => q.tris - p.tris);
   kept.length = Math.min(kept.length, MAX_SCANNED_OBJECTS);
-  // Ids from the position, so the same mesh always gives the same ids
-  kept.sort((p, q) => p.fp.x - q.fp.x || p.fp.z - q.fp.z);
+  // Ids from the position, so the same mesh always gives the same ids; things lying on the floor numbered last, so
+  // the pieces of rooms saved before they counted keep their ids
+  kept.sort((p, q) => (p.lying ? 1 : 0) - (q.lying ? 1 : 0) || p.fp.x - q.fp.x || p.fp.z - q.fp.z);
 
   const objects = [];
   const triangles = new Map();

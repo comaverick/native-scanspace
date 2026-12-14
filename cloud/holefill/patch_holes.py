@@ -32,6 +32,7 @@ PHOTO_MIN_AREA = 0.01  # m²: photo colour is used in solid areas at least this 
 DOOR = (0.6, 1.5, 1.7)  # a wall gap from the floor up, this wide (m) and at least this tall, mostly open: a doorway, left open
 FRONT = (0.08, 0.7)  # something standing this far in front of a wall or floor gap hides it: not filled unless a photo saw it
 LIFT = 0.007         # a moved piece's spot is drawn this far above the scan, so it covers the marks it left there
+WALL_PAST = 0.12     # walls run this far past each corner (no slit where two fitted walls do not quite meet)
 SINK = 0.004         # patches sit this far behind the surface, so the scan wins wherever both are
 
 preview = json.loads((scan / 'room-preview.json').read_text())
@@ -144,9 +145,11 @@ for i in range(len(poly)):
     facing = np.abs(nrm[:, 0] * n_in[0] + nrm[:, 2] * n_in[1]) > 0.85
     near = facing & (np.abs(d) < 0.25) & (along > 0) & (along < L)
     off = float(np.median(d[near])) if near.sum() > 50 else 0.0
-    o3 = np.array([a[0] + n_in[0] * off, floor_y, a[1] + n_in[1] * off])
+    # a little past each end: the walls are fitted on their own, so at a corner one can stop short of the next and
+    # leave a slit to the outside; past the corner it is behind the next wall
+    o3 = np.array([a[0] + n_in[0] * off - e[0] * WALL_PAST, floor_y, a[1] + n_in[1] * off - e[1] * WALL_PAST])
     planes.append({'kind': f'wall{i}', 'origin': o3, 'u': np.array([e[0], 0, e[1]]), 'v': np.array([0, 1, 0.]),
-                   'n': np.array([n_in[0], 0, n_in[1]]), 'size': np.array([L, ceil_y - floor_y])})
+                   'n': np.array([n_in[0], 0, n_in[1]]), 'size': np.array([L + 2 * WALL_PAST, ceil_y - floor_y])})
 
 # ---- cameras: depth maps of the whole scan, and of the scan without the furniture pieces ----
 offs = np.array(CAMS['roomOffset']); ZS = 8
@@ -636,18 +639,20 @@ def floor_fill(img, S, R, L):
         res[todo] = res2[todo]
     return res
 
-def marks_around(img, S, R, pc, plain=None):
+def marks_around(img, S, R, pc, plain=None, hue_only=False, reach=120):
     """The ring just outside a piece's spot that still carries the piece (its colour smeared onto the floor, its
     contact shadow): pixels there that differ clearly from the surface a little further out. Joined to the spot.
     With plain (the floor's own plain surface): a wider ring, measured against the whole floor's own colour (what
     lay on the floor round a piece, a blanket's edge or clothes, is not floor however far it spreads)."""
     if plain is not None and plain.sum() > 2000:
-        band = ndimage.binary_dilation(R, iterations=120) & ~R & S
+        band = ndimage.binary_dilation(R, iterations=reach) & ~R & S
         q = img[plain]
         med = np.median(q, axis=0); mad = np.maximum(np.percentile(np.abs(q - med), 95, axis=0), 0.04)
         ch = lambda c: c / np.maximum(c.sum(-1, keepdims=True), 1e-3)
         cm = np.median(ch(q), axis=0); cmad = max(float(np.percentile(np.abs(ch(q) - cm).max(-1), 95)), 0.02)
-        off = (np.abs(img - med) > 1.3 * mad).any(-1) | (np.abs(ch(img) - cm).max(-1) > 1.5 * cmad)
+        hue_off = np.abs(ch(img) - cm).max(-1) > max(1.5 * cmad, 0.04 if hue_only else 0)
+        # (on a wall only the piece's own hue smeared onto it counts: light and shade vary along a wall)
+        off = hue_off if hue_only else (np.abs(img - med) > 1.3 * mad).any(-1) | hue_off
         off = ndimage.binary_opening(off, iterations=1)
         mark = band & off
         lab, n = ndimage.label(mark | R)
@@ -669,7 +674,7 @@ def marks_around(img, S, R, pc, plain=None):
     return ndimage.binary_closing(out, iterations=2)
 
 patches = []
-ghost_extra = {}
+ghost_extra = {}; plane_dbg = {}; floor_dbg = None
 # each triangle's own surface: the plane it lies closest to (facing along it, within the plane's extent), so a spot
 # on one wall never takes triangles of the wall next to it
 best_d = np.full(len(T), np.inf); best_plane = np.full(len(T), -1)
@@ -684,6 +689,9 @@ for pi, P in enumerate(planes):
     P3 = P['origin'][None, None] + gu[..., None] * P['u'] + gv[..., None] * P['v']
     if P['kind'] in ('floor', 'ceiling'):
         inside = inside_poly(P3[..., 0].ravel(), P3[..., 2].ravel()).reshape(Hp, Wp)
+        # a little past the outline, under the walls: the floor and the wall patches then meet with no slit between
+        # (the outline and the fitted walls differ by a few cm; what lies past them is behind the wall anyway)
+        inside = ndimage.binary_dilation(inside, iterations=8)
     else:
         inside = np.ones((Hp, Wp), bool)
     # the scanned surface on this plane, as an image
@@ -744,6 +752,7 @@ for pi, P in enumerate(planes):
     S_floor = cov_all & (pc < 0) & inside
     CLEAN = clean_floor(img, S_floor, strict=P['kind'] == 'floor')   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
+    if os.environ.get('PATCH_DEBUG'): plane_dbg[P['kind']] = {'cov': cov_all.copy(), 'inside': inside.copy(), 'img': img.copy(), 'pc': pc.copy()}
     if os.environ.get('PATCH_DEBUG') and P['kind'] == 'floor': floor_dbg = {'img': img.copy(), 'clean': CLEAN.copy(), 'cov': cov_all.copy(), 'pc': pc.copy()}
     if L is not None: print('floor repeat', np.round(L[0], 1), None if L[1] is None else np.round(L[1], 1), round(L[2], 2), flush=True)
     lab, nl = ndimage.label(holes)
@@ -783,7 +792,7 @@ for pi, P in enumerate(planes):
         # (behind a piece the scan round the gap is in its shadow and goes with it: matched to the plain wall only)
         # (a floor gap is matched to the plain floor only: what lay round it, a blanket, would tint it)
         fill = seam_match(fill, img, lit_near if by_piece else CLEAN if P['kind'] == 'floor' else cov_all, R)
-        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all, 'seen': float(seen.mean()), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
+        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all & (pc < 0), 'seen': float(seen.mean()), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
     # 2) the spot each piece leaves
     # the scan just around this surface (bumps and shards off it included), for what goes with each spot
     band_t = (best_plane == pi) & ~is_fill & (piece_of < 0)
@@ -822,7 +831,8 @@ for pi, P in enumerate(planes):
         R = inside & (foot | mine) & ~(others & ~mine)
         R = ndimage.binary_opening(R, iterations=1)
         if R.sum() * PX * PX < 0.01: continue
-        R = inside & marks_around(img, cov_all, R, pc, CLEAN if P['kind'] == 'floor' else None)
+        if P['kind'] == 'floor': R = inside & marks_around(img, cov_all, R, pc, CLEAN)
+        else: R = inside & marks_around(img, cov_all, R, pc)
         if lay is not None and lay.any():
             lab, _ = ndimage.label(lay | R)
             touch = np.unique(lab[ndimage.binary_dilation(R, iterations=3)]); touch = touch[touch > 0]
@@ -854,7 +864,12 @@ for pi, P in enumerate(planes):
         pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
         fill = seam_match(fill, img, (CLEAN & surf) if P["kind"] == "floor" else surf, R)
-        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'depth': surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT})
+        spot_depth = surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT
+        if P['kind'] != 'floor':
+            # never out in front of the wall the scan shows behind the spot (the ring round a spot by a wardrobe can
+            # be the wardrobe's own side: the patch would float in the room)
+            spot_depth = np.where(np.isfinite(behind), np.minimum(spot_depth, behind + LIFT), spot_depth)
+        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'depth': spot_depth})
     if P['kind'] == 'floor':
         # one fill for the whole floor: the gaps and the spots overlap (all show once every piece is moved), and
         # different fills over each other flicker as a patchwork; drawn once, they agree wherever they overlap
@@ -874,7 +889,7 @@ for pi, P in enumerate(planes):
         # (not right by a piece: photos from aside catch the piece's own colour there)
         rl = relight(P, img, cov_all & lit, pc, depth_known, P3)
         if rl is not None:
-            patches.append({'name': f"hole__{P['kind']}__relit", 'plane': P, 'R': rl['R'], 'img': rl['img'], 'cov': cov_all, 'seen': 1.0, 'depth': rl['depth']})
+            patches.append({'name': f"hole__{P['kind']}__relit", 'plane': P, 'R': rl['R'], 'img': rl['img'], 'cov': cov_all & (pc < 0), 'seen': 1.0, 'depth': rl['depth']})
     print(P['kind'], 'done', len(patches), 'patches so far', round(time.time() - t0, 1), 's', flush=True)
 
 # ---- GLB: one mesh per patch, cells of CELL px, textured with the patch's crop ----
@@ -951,7 +966,7 @@ print('ghost triangles per piece', {k: len(v) for k, v in ghost_list.items()}, f
 glb_write(out / 'patches.glb', items, {'ghosts': ghost_list})
 if os.environ.get('PATCH_DEBUG'):
     import pickle
-    pickle.dump({'floor': floor_dbg, 'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R'], 'img': p['img'] if p['plane']['kind'] == 'floor' else None} for p in patches], 'planes': planes,
+    pickle.dump({'floor': floor_dbg, 'plane_dbg': plane_dbg, 'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R'], 'img': p['img'] if p['plane']['kind'] == 'floor' else None} for p in patches], 'planes': planes,
                  'best_plane': best_plane, 'ghost_extra': ghost_extra, 'piece_ids': piece_ids}, open(os.environ['PATCH_DEBUG'], 'wb'))
 (out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list}, indent=1))
 print(len(items), 'patches,', round((out / 'patches.glb').stat().st_size / 1e6, 1), 'MB,', round(time.time() - t0, 1), 's')

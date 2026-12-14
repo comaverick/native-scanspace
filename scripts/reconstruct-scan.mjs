@@ -1537,6 +1537,28 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
       const ccy = m[1] * centerX + m[5] * centerY + m[9] * centerZ + m[13];
       const ccz = -(m[2] * centerX + m[6] * centerY + m[10] * centerZ + m[14]);
       if (ccz < 0.3 || ccz > 5.2 || Math.abs(ccx) > ccz + 0.3 || Math.abs(ccy) > ccz + 0.3) continue;
+      const imgW = meta.imageWidth, imgH = meta.imageHeight;
+      // Skipped whole when every voxel centre fails the same near or image-edge test below (each is a half-space in
+      // camera space, so the block's 8 corner voxels decide it): the same samples, fewer projections
+      {
+        const x0 = (bx * BLOCK_DIM + 0.5) * vs, y0 = (by * BLOCK_DIM + 0.5) * vs, z0 = (bz * BLOCK_DIM + 0.5) * vs;
+        const d = 7 * vs;
+        let allNear = true, allL = true, allR = true, allT = true, allB = true, inFront = true;
+        for (let corner = 0; corner < 8; corner++) {
+          const px = x0 + ((corner & 1) ? d : 0), py = y0 + ((corner & 2) ? d : 0), pz = z0 + ((corner & 4) ? d : 0);
+          const qx = m[0] * px + m[4] * py + m[8] * pz + m[12];
+          const qy = m[1] * px + m[5] * py + m[9] * pz + m[13];
+          const zq = -(m[2] * px + m[6] * py + m[10] * pz + m[14]);
+          if (zq >= 0.34) allNear = false;
+          if (zq <= 0.01) { inFront = false; continue; }
+          if (fx * qx + (cx - 3.5) * zq >= 0) allL = false;
+          if (fx * qx + (cx - (imgW - 3.5)) * zq <= 0) allR = false;
+          if ((cy - 3.5) * zq - fy * qy >= 0) allT = false;
+          if ((cy - (imgH - 3.5)) * zq - fy * qy <= 0) allB = false;
+        }
+        if (allNear || (inFront && (allL || allR || allT || allB))) continue;
+      }
+      const orientation = meta.orientation, fitW = meta.fitWidth, padX = meta.padX;
 
       for (let i = 0; i < BLOCK_VOXELS; i++) {
         if (share[i] <= 0) continue;
@@ -1547,8 +1569,13 @@ function refineVolume(blockEntries, sampleCoarse, inputs, walls, polygon, floorY
         if (zCam < 0.35) continue;
         const su = fx * ((m[0] * x + m[4] * y + m[8] * z + m[12]) / zCam) + cx;
         const sv = cy - fy * ((m[1] * x + m[5] * y + m[9] * z + m[13]) / zCam);
-        if (su < 4 || su > meta.imageWidth - 4 || sv < 4 || sv > meta.imageHeight - 4) continue;
-        const [mx, my] = sensorToModel(su, sv, meta.imageWidth, meta.imageHeight, meta.orientation, meta.fitWidth, meta.padX);
+        if (su < 4 || su > imgW - 4 || sv < 4 || sv > imgH - 4) continue;
+        // (sensorToModel, written out)
+        let mx, my;
+        if (orientation === 6) { mx = padX + (1.0 - sv / imgH) * fitW; my = (su / imgW) * MODEL_HEIGHT; }
+        else if (orientation === 8) { mx = padX + (sv / imgH) * fitW; my = (1.0 - su / imgW) * MODEL_HEIGHT; }
+        else if (orientation === 3) { mx = (1.0 - su / imgW) * MODEL_WIDTH; my = (1.0 - sv / imgH) * MODEL_HEIGHT; }
+        else { mx = (su / imgW) * MODEL_WIDTH; my = (sv / imgH) * MODEL_HEIGHT; }
         const gx = ((mx - depth.padX) / depth.fitWidth) * depth.cols - 0.5;
         const gy = (my / MODEL_HEIGHT) * depth.rows - 0.5;
         const c0 = Math.floor(gx), r0 = Math.floor(gy);
@@ -1791,6 +1818,9 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
     const halfMX = Math.max(1.0, meta.fitWidth * 0.5);
     const centerMY = MODEL_HEIGHT * 0.5;
     const halfMY = Math.max(1.0, MODEL_HEIGHT * 0.5);
+    const imgW = meta.imageWidth, imgH = meta.imageHeight;
+    const orientation = meta.orientation, fitW = meta.fitWidth, padX = meta.padX;
+    const weightScale = input.weightScale ?? 1.0;
 
     for (const [, block, bx, by, bz] of blockEntries) {
       const bcX = (bx * BLOCK_DIM + 4.0) * vs;
@@ -1804,6 +1834,29 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
           Math.abs(ccx) > zCamCenter * 1.30 + 0.60 ||
           Math.abs(ccy) > zCamCenter * 1.30 + 0.60) {
         continue;
+      }
+      // A block whose voxel centres all fail the same depth or image-edge test below is skipped whole. Each test is a
+      // half-space in camera space (for points in front of the camera), so if the block's 8 corner voxels fail it,
+      // every voxel inside does: the same voxels are integrated, only faster. A margin keeps rounding on the safe side.
+      {
+        const x0 = (bx * BLOCK_DIM + 0.5) * vs, y0 = (by * BLOCK_DIM + 0.5) * vs, z0 = (bz * BLOCK_DIM + 0.5) * vs;
+        const d = 7 * vs;
+        let allNear = true, allFar = true, allL = true, allR = true, allT = true, allB = true, inFront = true;
+        for (let corner = 0; corner < 8; corner++) {
+          const px = x0 + ((corner & 1) ? d : 0), py = y0 + ((corner & 2) ? d : 0), pz = z0 + ((corner & 4) ? d : 0);
+          const qx = m[0] * px + m[4] * py + m[8] * pz + m[12];
+          const qy = m[1] * px + m[5] * py + m[9] * pz + m[13];
+          const z = -(m[2] * px + m[6] * py + m[10] * pz + m[14]);
+          if (z >= 0.34) allNear = false;
+          if (z <= 5.31) allFar = false;
+          if (z <= 0.01) { inFront = false; continue; }
+          // u < 4 <=> fx*qx + (cx-4)*z < 0, linear in camera coordinates
+          if (fx * qx + (cx - 3.5) * z >= 0) allL = false;
+          if (fx * qx + (cx - (imgW - 3.5)) * z <= 0) allR = false;
+          if ((cy - 3.5) * z - fy * qy >= 0) allT = false;
+          if ((cy - (imgH - 3.5)) * z - fy * qy <= 0) allB = false;
+        }
+        if (allNear || allFar || (inFront && (allL || allR || allT || allB))) continue;
       }
 
       const baseGX = bx * BLOCK_DIM, baseGY = by * BLOCK_DIM, baseGZ = bz * BLOCK_DIM;
@@ -1823,7 +1876,12 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
             const v = cy - fy * (pcy / zCam);
             if (u < 4.0 || u > meta.imageWidth - 4.0 || v < 4.0 || v > meta.imageHeight - 4.0) continue;
 
-            const [mx, my] = sensorToModel(u, v, meta.imageWidth, meta.imageHeight, meta.orientation, meta.fitWidth, meta.padX);
+            // (sensorToModel, written out: no array per voxel)
+            let mx, my;
+            if (orientation === 6) { mx = padX + (1.0 - v / imgH) * fitW; my = (u / imgW) * MODEL_HEIGHT; }
+            else if (orientation === 8) { mx = padX + (v / imgH) * fitW; my = (1.0 - u / imgW) * MODEL_HEIGHT; }
+            else if (orientation === 3) { mx = (1.0 - u / imgW) * MODEL_WIDTH; my = (1.0 - v / imgH) * MODEL_HEIGHT; }
+            else { mx = (u / imgW) * MODEL_WIDTH; my = (v / imgH) * MODEL_HEIGHT; }
             const fxGrid = ((mx - xMin) / spanX) * cols - 0.5;
             const fyGrid = ((my - yMin) / spanY) * rows - 0.5;
             if (fxGrid < -0.49 || fxGrid > cols - 1 + 0.49 || fyGrid < -0.49 || fyGrid > rows - 1 + 0.49) continue;
@@ -1889,7 +1947,6 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
             const centerBoost = Math.max(0.55, 1.0 - 0.35 * Math.max(mxDist, myDist));
             const viewBoost = 0.35 + 0.65 * cosView * cosView;
             const rawBaseW = clamp((viewBoost * centerBoost) / (0.65 + 0.22 * zCam) / calFactor, 0.35, 1.6);
-            const weightScale = input.weightScale ?? 1.0;
             const baseW = Math.max(0.25, rawBaseW * weightScale);
 
             const vIdx = (lz << 6) | (ly << 3) | lx;
@@ -2071,7 +2128,8 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
   let activeEntries = Array.from(blocks.entries()).map(([k, b]) => [k, b, ...blockCoords.get(k)]);
 
   // Step C2b: 7-pass 18-neighborhood isotropic 3D morphological closing
-  function sampleLocal18(nbBlocks, lx, ly, lz, ox, oy, oz) {
+  // The same sample written into `out` (no object per sample: the closing below reads millions). False if empty.
+  function sampleInto18(out, nbBlocks, lx, ly, lz, ox, oy, oz) {
     let rx = lx + ox, bxOff = 1;
     if (rx < 0) { rx += 8; bxOff = 0; } else if (rx >= 8) { rx -= 8; bxOff = 2; }
     let ry = ly + oy, byOff = 1;
@@ -2079,16 +2137,20 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
     let rz = lz + oz, bzOff = 1;
     if (rz < 0) { rz += 8; bzOff = 0; } else if (rz >= 8) { rz -= 8; bzOff = 2; }
     const b = nbBlocks[bzOff * 9 + byOff * 3 + bxOff];
-    if (!b) return null;
+    if (!b) return false;
     const idx = (rz << 6) | (ry << 3) | rx;
     const w = b.weight[idx];
-    if (w <= 0) return null;
+    if (w <= 0) return false;
     const cw = b.colorWeight[idx];
-    const r = cw > 1e-4 ? b.colorR[idx] / cw : 0.78;
-    const g = cw > 1e-4 ? b.colorG[idx] / cw : 0.76;
-    const bl = cw > 1e-4 ? b.colorB[idx] / cw : 0.72;
-    return { tsdf: b.tsdf[idx], weight: w, r, g, b: bl };
+    out.r = cw > 1e-4 ? b.colorR[idx] / cw : 0.78;
+    out.g = cw > 1e-4 ? b.colorG[idx] / cw : 0.76;
+    out.b = cw > 1e-4 ? b.colorB[idx] / cw : 0.72;
+    out.tsdf = b.tsdf[idx];
+    out.weight = w;
+    return true;
   }
+  const scratchA = { tsdf: 0, weight: 0, r: 0, g: 0, b: 0 };
+  const scratchB = { tsdf: 0, weight: 0, r: 0, g: 0, b: 0 };
 
   const pairs18 = [
     [[1, 0, 0], [-1, 0, 0], 1.0],
@@ -2128,11 +2190,11 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
             let nbCount = 0;
             let hasConsistentOpp = false;
             let sumT = 0, sumR = 0, sumG = 0, sumB = 0, sumW = 0;
-            for (const [posOff, negOff, distW] of pairs18) {
-              const sA = sampleLocal18(nbBlocks, lx, ly, lz, posOff[0], posOff[1], posOff[2]);
-              const sB = sampleLocal18(nbBlocks, lx, ly, lz, negOff[0], negOff[1], negOff[2]);
-              const okA = sA !== null && sA.weight >= 0.22;
-              const okB = sB !== null && sB.weight >= 0.22;
+            for (let pi = 0; pi < pairs18.length; pi++) {
+              const [posOff, negOff, distW] = pairs18[pi];
+              const sA = scratchA, sB = scratchB;
+              const okA = sampleInto18(sA, nbBlocks, lx, ly, lz, posOff[0], posOff[1], posOff[2]) && sA.weight >= 0.22;
+              const okB = sampleInto18(sB, nbBlocks, lx, ly, lz, negOff[0], negOff[1], negOff[2]) && sB.weight >= 0.22;
               if (okA) {
                 nbCount++;
                 const effW = sA.weight * distW;

@@ -1737,8 +1737,12 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
   let blocks = new Map();
   const blockCoords = new Map();
 
+  // (the block asked for last is skipped without a lookup: rays ask for the same few blocks over and over)
+  let lastAllocKey = NaN;
   function allocBlock(bx, by, bz) {
     const key = blockKeyInt(bx, by, bz);
+    if (key === lastAllocKey) return;
+    lastAllocKey = key;
     if (!blocks.has(key) && blocks.size < MAX_BLOCKS) {
       blocks.set(key, makeTSDFBlock());
       blockCoords.set(key, [bx, by, bz]);
@@ -2565,6 +2569,7 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
     const coarse = activeEntries.map(([, block, bx, by, bz]) => [block, bx, by, bz]);
     const refined = refineVolume(coarse, sampleVoxel, inputs, walls, polygon, floorY, ceilingY);
     blocks = new Map(Array.from(refined, ([key, [block]]) => [key, block]));
+    lastAllocKey = NaN;
     activeEntries = Array.from(refined, ([key, entry]) => [key, ...entry]);
     vs = FINE_VOXEL_SIZE;
   }

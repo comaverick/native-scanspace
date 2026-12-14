@@ -1118,6 +1118,7 @@ export function RoomViewport3D({
   onModeChange,
   onToggleBefore,
   onMoveObject,
+  onResetPieces,
   onScannedObjects
 }) {
   const {
@@ -1164,6 +1165,16 @@ export function RoomViewport3D({
   const [elevHeight, setElevHeight] = useState(defaultEyeY);
   const [elevDragging, setElevDragging] = useState(false);
   const [hudMinimal, setHudMinimal] = useState(false);
+  // Pieces: touch a piece (or store furniture) in any view to slide it on the floor, a second finger twists it
+  const [piecesMode, setPiecesMode] = useState(false);
+  // Performance readout (fps, triangles drawn, GPU objects, JS heap where the engine tells it)
+  const [debugOn, setDebugOn] = useState(false);
+  const [debugStats, setDebugStats] = useState(null);
+  const debugOnRef = useRef(false);
+  useEffect(() => {
+    debugOnRef.current = debugOn;
+  }, [debugOn]);
+  const statsRef = useRef({ frames: 0, t0: 0 });
   const center = useMemo(() => {
     const poly = room.floorPolygon;
     return {
@@ -1995,6 +2006,27 @@ export function RoomViewport3D({
           });
         }
         renderer.render(scene, activeCamera);
+        const st = statsRef.current;
+        st.frames += 1;
+        if (!st.t0) st.t0 = nowMs;
+        if (nowMs - st.t0 >= 1000) {
+          if (debugOnRef.current) {
+            const info = renderer.info;
+            const heap = global.HermesInternal?.getInstrumentedStats?.()?.js_heapSize;
+            const pieces = roomGroupRef.current ? roomGroupRef.current.children.filter(c => c.userData?.isObject).length : 0;
+            setDebugStats({
+              fps: Math.round(st.frames * 1000 / (nowMs - st.t0)),
+              tris: info.render.triangles,
+              calls: info.render.calls,
+              geos: info.memory.geometries,
+              tex: info.memory.textures,
+              heapMb: heap ? Math.round(heap / 1048576) : null,
+              pieces
+            });
+          }
+          st.frames = 0;
+          st.t0 = nowMs;
+        }
         gl.endFrameEXP();
       };
       renderLoop();
@@ -2045,6 +2077,21 @@ export function RoomViewport3D({
     }
     return null;
   }
+  // Only the pieces and furniture are tested (the room scan is hundreds of thousands of triangles: too slow per touch)
+  function pickObjectId(locX, locY) {
+    const cam = getActiveCamera();
+    const group = roomGroupRef.current;
+    if (!cam || !group || size.width <= 0 || size.height <= 0) return null;
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(locX / size.width * 2 - 1, -(locY / size.height) * 2 + 1), cam);
+    const hits = raycaster.intersectObjects(group.children.filter(c => c.userData?.isObject), true);
+    for (const hit of hits) {
+      let o = hit.object;
+      while (o && !o.userData?.isObject) o = o.parent;
+      if (o?.userData?.selectId) return o.userData.selectId;
+    }
+    return null;
+  }
   function beginCanvasDrag(pageX, pageY, locationX, locationY) {
     const g = gestureRef.current;
     g.startX = pageX;
@@ -2053,14 +2100,13 @@ export function RoomViewport3D({
     g.dragObjectId = null;
     g.dragObjectMesh = null;
     g.latestPos = null;
-    if (mode === 'orbit') {
-      g.startYaw = cameraStateRef.current.orbitYaw;
-      g.startPitch = cameraStateRef.current.orbitPitch;
-    } else if (mode === 'first') {
-      g.startYaw = cameraStateRef.current.fpTargetYaw;
-      g.startPitch = cameraStateRef.current.fpTargetPitch;
-    } else if (mode === 'top' && !before) {
-      const hitId = raycastSelectId(locationX, locationY);
+    g.latestRot = null;
+    g.twistId = null;
+    g.lastPageX = pageX;
+    g.lastPageY = pageY;
+    // a piece under the finger is moved (top-down view always, the other views with Pieces on); else the camera turns
+    if (!before && (mode === 'top' || piecesMode)) {
+      const hitId = mode === 'top' ? raycastSelectId(locationX, locationY) : pickObjectId(locationX, locationY);
       const hitObj = room.placedProducts.find(o => o.id === hitId);
       if (hitObj) {
         onSelect(hitObj.id);
@@ -2069,7 +2115,17 @@ export function RoomViewport3D({
         g.dragOffsetX = floorHit ? hitObj.position.x - floorHit.x : 0;
         g.dragOffsetZ = floorHit ? hitObj.position.z - floorHit.z : 0;
         g.dragObjectMesh = roomGroupRef.current?.children.find(child => child.userData?.selectId === hitObj.id) || null;
+        g.startRotation = hitObj.rotation || 0;
+        g.meshStartRotY = g.dragObjectMesh ? g.dragObjectMesh.rotation.y : 0;
+        return;
       }
+    }
+    if (mode === 'orbit') {
+      g.startYaw = cameraStateRef.current.orbitYaw;
+      g.startPitch = cameraStateRef.current.orbitPitch;
+    } else if (mode === 'first') {
+      g.startYaw = cameraStateRef.current.fpTargetYaw;
+      g.startPitch = cameraStateRef.current.fpTargetPitch;
     }
   }
   function updateCanvasDrag(pageX, pageY, locationX, locationY) {
@@ -2077,13 +2133,21 @@ export function RoomViewport3D({
     const dx = pageX - g.startX;
     const dy = pageY - g.startY;
     if (Math.hypot(dx, dy) > 5) g.moved = true;
-    if (mode === 'orbit') {
+    g.lastPageX = pageX;
+    g.lastPageY = pageY;
+    if (g.dragObjectId) {
+      dragObjectTo(locationX, locationY);
+    } else if (mode === 'orbit') {
       cameraStateRef.current.orbitYaw = g.startYaw - dx * 0.008;
       cameraStateRef.current.orbitPitch = Math.max(0.16, Math.min(1.38, g.startPitch + dy * 0.006));
     } else if (mode === 'first') {
       cameraStateRef.current.fpTargetYaw = g.startYaw - dx * 0.0055;
       cameraStateRef.current.fpTargetPitch = Math.max(-0.92, Math.min(0.92, g.startPitch - dy * 0.0045));
-    } else if (mode === 'top' && g.dragObjectId) {
+    }
+  }
+  function dragObjectTo(locationX, locationY) {
+    const g = gestureRef.current;
+    {
       const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
       const floorHit = screenToFloorPoint(locationX, locationY);
       if (!obj || !floorHit) return;
@@ -2137,8 +2201,9 @@ export function RoomViewport3D({
   }
   function endCanvasDrag(locationX, locationY) {
     const g = gestureRef.current;
-    if (g.dragObjectId && g.latestPos) {
-      onMoveObject(g.dragObjectId, g.latestPos);
+    if (g.dragObjectId && (g.latestPos || g.latestRot !== null)) {
+      const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
+      if (obj) onMoveObject(g.dragObjectId, g.latestPos || obj.position, g.latestRot !== null ? g.latestRot : undefined);
     } else if (!g.moved && !before) {
       const hitId = raycastSelectId(locationX, locationY);
       if (hitId) onSelect(hitId);
@@ -2146,10 +2211,23 @@ export function RoomViewport3D({
     g.dragObjectId = null;
     g.dragObjectMesh = null;
     g.latestPos = null;
+    g.latestRot = null;
+    g.twistId = null;
   }
   function handleCanvasTouchStart(event) {
-    if (lookTouchIdRef.current !== null) return;
     const changed = event.nativeEvent.changedTouches || [];
+    const g = gestureRef.current;
+    if (lookTouchIdRef.current !== null) {
+      // a second finger while a piece is held: twist to turn it
+      if (!g.dragObjectId || g.twistId !== null) return;
+      const t2 = changed.find(t => t.identifier !== lookTouchIdRef.current && t.identifier !== joyTouchIdRef.current && t.identifier !== elevTouchIdRef.current);
+      if (!t2) return;
+      g.twistId = t2.identifier;
+      g.twistStart = Math.atan2(t2.pageY - g.lastPageY, t2.pageX - g.lastPageX);
+      g.twistBaseRot = g.latestRot !== null ? g.latestRot : g.startRotation;
+      g.twistBaseMeshRot = g.dragObjectMesh ? g.dragObjectMesh.rotation.y : 0;
+      return;
+    }
     const touch = changed.find(t => t.identifier !== joyTouchIdRef.current && t.identifier !== elevTouchIdRef.current);
     if (!touch) return;
     lookTouchIdRef.current = touch.identifier;
@@ -2160,11 +2238,27 @@ export function RoomViewport3D({
     const touches = event.nativeEvent.touches || event.nativeEvent.changedTouches || [];
     const touch = touches.find(t => t.identifier === lookTouchIdRef.current);
     if (!touch) return;
+    const g = gestureRef.current;
+    const t2 = g.twistId !== null ? touches.find(t => t.identifier === g.twistId) : null;
+    if (t2 && g.dragObjectId) {
+      // turned like a dial: clockwise on screen turns it clockwise seen from above
+      let d = Math.atan2(t2.pageY - touch.pageY, t2.pageX - touch.pageX) - g.twistStart;
+      d = Math.atan2(Math.sin(d), Math.cos(d));
+      g.latestRot = g.twistBaseRot - d;
+      if (g.dragObjectMesh) g.dragObjectMesh.rotation.y = g.twistBaseMeshRot - d;
+      g.moved = true;
+      return;
+    }
     updateCanvasDrag(touch.pageX, touch.pageY, touch.locationX, touch.locationY);
   }
   function handleCanvasTouchEnd(event) {
     if (lookTouchIdRef.current === null) return;
     const changed = event.nativeEvent.changedTouches || [];
+    const g = gestureRef.current;
+    if (g.twistId !== null && changed.some(t => t.identifier === g.twistId)) {
+      // the held finger slides the piece on
+      g.twistId = null;
+    }
     const touch = changed.find(t => t.identifier === lookTouchIdRef.current);
     if (!touch) return;
     lookTouchIdRef.current = null;
@@ -2446,6 +2540,22 @@ export function RoomViewport3D({
           {!hudMinimal && <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
               <Ionicons name="refresh" size={15} color={colors.ink} />
             </Pressable>}
+          {!hudMinimal && !before && <Pressable onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.topIconBtn, piecesMode && {
+          backgroundColor: colors.accent
+        }]}>
+              <Ionicons name="move" size={15} color={piecesMode ? colors.onAccent : colors.ink} />
+            </Pressable>}
+          {!hudMinimal && piecesMode && onResetPieces && <Pressable onPress={onResetPieces} accessibilityLabel="Put the scanned pieces back" style={styles.topIconBtn}>
+              <Ionicons name="arrow-undo" size={15} color={colors.ink} />
+            </Pressable>}
+          {!hudMinimal && <Pressable onPress={() => {
+          setDebugOn(v => !v);
+          setDebugStats(null);
+        }} accessibilityLabel={debugOn ? 'Hide performance readout' : 'Show performance readout'} style={[styles.topIconBtn, debugOn && {
+          backgroundColor: colors.accent
+        }]}>
+              <Ionicons name="speedometer-outline" size={15} color={debugOn ? colors.onAccent : colors.ink} />
+            </Pressable>}
           <Pressable onPress={() => setHudMinimal(v => !v)} accessibilityLabel={hudMinimal ? 'Show HUD controls' : 'Hide HUD controls'} style={[styles.topIconBtn, hudMinimal && {
           backgroundColor: colors.accent
         }]}>
@@ -2453,6 +2563,19 @@ export function RoomViewport3D({
           </Pressable>
         </GlassSurface>
       </View>
+
+      {debugOn && <View pointerEvents="none" style={[styles.debugBox, {
+      top: topOffset + 44
+    }]}>
+          <Text style={styles.debugText}>
+            {debugStats ? `${debugStats.fps} fps · ${debugStats.pieces} pieces · ${(debugStats.tris / 1000).toFixed(0)}k tris · ${debugStats.calls} draws\n${debugStats.geos} meshes · ${debugStats.tex} textures${debugStats.heapMb !== null ? ` · JS ${debugStats.heapMb} MB` : ''}` : 'measuring…'}
+          </Text>
+        </View>}
+      {piecesMode && !before && !controlsHidden && <View pointerEvents="none" style={[styles.debugBox, {
+      top: topOffset + (debugOn ? 88 : 44)
+    }]}>
+          <Text style={styles.debugText}>Drag a piece to slide it · second finger twists it</Text>
+        </View>}
 
       {/* Polycam-Style Walk Thumbstick + Vertical Eye-Height Scrubber */}
       {mode === 'first' && !controlsHidden && <>
@@ -2623,6 +2746,19 @@ const styles = StyleSheet.create({
     padding: 3,
     borderRadius: Radii.pill,
     gap: 2
+  },
+  debugBox: {
+    position: 'absolute',
+    left: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: 'rgba(0,0,0,0.55)'
+  },
+  debugText: {
+    color: '#ffffff',
+    fontSize: 11,
+    fontVariant: ['tabular-nums']
   },
   topIconBtn: {
     width: 30,

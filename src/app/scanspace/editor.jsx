@@ -195,14 +195,26 @@ export default function RoomEditorScreen() {
       // Leave the room as it was; the scan still shows as one piece
     }
   }
-  function handleMoveObject(id, position) {
+  function handleMoveObject(id, position, rotation) {
     safeEdit(r => {
       const target = r.placedProducts.find(o => o.id === id);
       if (target) {
         target.position = position;
-        settleScannedPiece(r, target);
+        // turned by hand (two-finger twist): kept as turned; only slid: its back stays towards a wall
+        if (rotation !== undefined) target.rotation = rotation;
+        else settleScannedPiece(r, target);
       }
     });
+  }
+  function handleResetPieces() {
+    safeEdit(r => {
+      for (const o of r.placedProducts) {
+        if (o.kind !== 'scanned' || !o.scanOrigin) continue;
+        o.position = { ...o.position, x: o.scanOrigin.x, z: o.scanOrigin.z };
+        o.rotation = o.scanOrigin.rotation;
+      }
+    });
+    setNotice('Scanned pieces put back where they were scanned.');
   }
   function handleCalculate(addToCart = false) {
     setError('');
@@ -270,7 +282,7 @@ export default function RoomEditorScreen() {
           setTab('surfaces');
         }
         setSheetOpen(true);
-      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onScannedObjects={handleScannedObjects} />
+      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} />
 
         {/* Floating iOS Glass Top Bar */}
         <View style={[styles.floatingHeader, {

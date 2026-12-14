@@ -614,8 +614,10 @@ if modal is not None:
     @app.function(image=stage2_image, cpu=4.0, memory=8192, timeout=900,
                   secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
-                   out_folder: str = "", seam: bool = True, labels_path: str = ""):
-        """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet),
+                   out_folder: str = "", seam: bool = False, labels_path: str = ""):
+        # seam leveling off by default: it recoloured 2-4% of what is on screen with nothing moved (the scan is kept as
+        # scanned); seam=True still runs it
+        """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet, with seam=True),
         patches.glb, rebuilt/<piece id>.glb + rebuilt/pieces.json, and last stage2.json (what the app waits for)."""
         import requests
 

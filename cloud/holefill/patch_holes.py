@@ -19,6 +19,7 @@ from scipy import ndimage, sparse
 from scipy.sparse.linalg import spsolve
 
 t0 = time.time()
+np.random.seed(0)  # the same points on every run: the same patches for the same scan
 scan = Path(sys.argv[1]); info = json.loads(Path(sys.argv[2]).read_text()); CAMS = json.loads(Path(sys.argv[3]).read_text())
 out = Path(sys.argv[4]) if len(sys.argv) > 4 else scan / 'holefill'; out.mkdir(parents=True, exist_ok=True)
 
@@ -172,7 +173,8 @@ gains = {k['textureFile']: (k.get('colorGain') or [1, 1, 1]) for k in kfs}
 photo_cache = {}
 def photo(fname):
     if fname not in photo_cache:
-        photo_cache[fname] = np.asarray(Image.open(scan / fname).convert('RGB')).astype(np.float32) / 255 * np.array(gains.get(fname, [1, 1, 1]), np.float32)
+        # kept as bytes (300 photos as float would be gigabytes); colours are scaled where they are read
+        photo_cache[fname] = (np.asarray(Image.open(scan / fname).convert('RGB')), np.array(gains.get(fname, [1, 1, 1]), np.float32) / 255)
     return photo_cache[fname]
 
 def photo_colours(P3, n_in, bare):
@@ -192,10 +194,10 @@ def photo_colours(P3, n_in, bare):
         sc = np.where(ok, cosang ** 2 / np.maximum(dist, 0.6), 0)
         better = sc > best
         if not better.any(): continue
-        im = photo(c['file'])
+        im, g = photo(c['file'])
         sx, sy = im.shape[1] / c['w'], im.shape[0] / c['h']
         uu = np.clip((u[better] * sx).astype(int), 0, im.shape[1] - 1); vv = np.clip((v[better] * sy).astype(int), 0, im.shape[0] - 1)
-        col[better] = im[vv, uu]; best[better] = sc[better]
+        col[better] = im[vv, uu].astype(np.float32) * g; best[better] = sc[better]
     return np.clip(col, 0, 1)
 
 def harmonic(R, known):
@@ -266,14 +268,22 @@ def trust_photo(pc_col, img, cov, R):
         M = np.isin(lab, 1 + np.where(sizes * PX * PX >= PHOTO_MIN_AREA)[0])
     return M[R]
 
+def window(R, m):
+    """The slices of R's bounding box grown by m pixels (clipped to the image): per-patch work stays inside it."""
+    ys, xs = np.where(R)
+    return slice(max(ys.min() - m, 0), ys.max() + 1 + m), slice(max(xs.min() - m, 0), xs.max() + 1 + m)
+
 def photo_fill(pc_col, keep, img, cov, R):
     """The photo colours of R's kept pixels, cleaned of specks and glare (median), at the exposure and white balance
     of the surface around the hole (one gain per patch), so a photo taken brighter does not leave a bright spot."""
     ring = ndimage.binary_dilation(R, iterations=6) & cov & ~R
     pc = np.nan_to_num(pc_col)
-    full = np.zeros(R.shape + (3,)); full[R] = pc
+    if not keep.any(): return np.clip(pc, 0, 1)  # (no photo pixel is used)
+    # the median only around the patch (a 5-pixel median needs 2 pixels of margin): same result, not the whole wall
+    wy, wx = window(R, 3); Rw = R[wy, wx]
+    full = np.zeros(Rw.shape + (3,)); full[Rw] = pc
     for ch in range(3): full[..., ch] = ndimage.median_filter(full[..., ch], size=5)
-    pc = full[R]
+    pc = full[Rw]
     if keep.any() and ring.sum() >= 20:
         ref = np.median(img[ring], axis=0); got = np.median(pc[keep], axis=0)
         pc = pc * np.clip(ref / np.maximum(got, 1e-3), 0.6, 1.2)
@@ -343,6 +353,12 @@ def surface_depth(known, R):
 
 def seam_match(fill, img, cov, R):
     """Shift the patch's colours so they meet the surface at its edge without a step (smooth correction)."""
+    # worked out only around the patch (the ring is 2 pixels out, its smoothing 2 more): same result, far less work
+    wy, wx = window(R, 8)
+    out = fill.copy(); out[wy, wx] = seam_match_w(fill[wy, wx], img[wy, wx], cov[wy, wx], R[wy, wx])
+    return out
+
+def seam_match_w(fill, img, cov, R):
     ring = ndimage.binary_dilation(R, iterations=2) & cov & ~R
     if not ring.any(): return fill
     # mismatch measured just inside the edge: nearest patch pixel to each ring pixel
@@ -439,8 +455,7 @@ def clean_floor(img, S):
     return ndimage.binary_erosion(C, iterations=1)
 
 def floor_fill(img, S, R, L):
-    """A floor gap: the floor's repeat continued if it has one, else the nearby floor carried in."""
-    S = clean_floor(img, S)
+    """A floor gap: the floor's repeat continued if it has one, else the nearby floor carried in (S: plain floor)."""
     if L is None: return carry_in(img, S, R)
     res, todo = lattice_fill(img, S, R, L)
     if todo.any():
@@ -522,6 +537,7 @@ for P in planes:
     # 1) holes already there
     holes = inside & ~cov_all
     S_floor = cov_all & (pc < 0) & inside
+    CLEAN = clean_floor(img, S_floor)   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
     if L is not None: print('floor repeat', np.round(L[0], 1), None if L[1] is None else np.round(L[1], 1), round(L[2], 2), flush=True)
     lab, nl = ndimage.label(holes)
@@ -538,7 +554,9 @@ for P in planes:
             wd, ht = np.ptp(xs) * PX, (ys.max() + 1) * PX
             if ys.min() * PX < 0.1 and DOOR[0] <= wd <= DOOR[1] and ht >= DOOR[2] and R.sum() > 0.6 * (np.ptp(xs) + 1) * (ys.max() + 1): continue
         Pts = P3[R]
-        pc_col = photo_colours(Pts, P['n'], bare=False)
+        # (photos are only looked up where they can be used)
+        use_photos = not (a_m2 > BIG_HOLE or P['kind'] == 'floor')
+        pc_col = photo_colours(Pts, P['n'], bare=False) if use_photos else np.full((len(Pts), 3), np.nan, np.float32)
         # a big gap is a part of the room no photo looked at squarely (glare, grazing views): photos there read as
         # bright smears, so it takes the surface's own light and grain instead
         # the floor too: shiny tiles throw back the window in every photo; its own pattern carried in reads truer
@@ -546,7 +564,7 @@ for P in planes:
         seen = ~np.isnan(pc_col[:, 0])
         hidden = (R & front_staying).sum() / R.sum()
         seen = trust_photo(pc_col, img, cov_all, R)
-        if P['kind'] == 'floor': fill = floor_fill(img, S_floor, R, L)
+        if P['kind'] == 'floor': fill = floor_fill(img, CLEAN, R, L)
         else: fill = carry_in(img, cov_all, R) if a_m2 <= BIG_HOLE else coarse_fill(img, cov_all, R)
         pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
@@ -577,13 +595,13 @@ for P in planes:
         surf = cov_all & ~R & (pc < 0)  # the surface left once the piece is gone
         Pts = P3[R]
         # a photo counts only if it saw the spot past the piece (the piece in the depth test): otherwise it shows the piece
-        pc_col = photo_colours(Pts, P['n'], bare=False)
-        if R.sum() * PX * PX > BIG_HOLE: pc_col[:] = np.nan
+        if R.sum() * PX * PX > BIG_HOLE or P['kind'] == 'floor': pc_col = np.full((len(Pts), 3), np.nan, np.float32)
+        else: pc_col = photo_colours(Pts, P['n'], bare=False)
         seen = trust_photo(pc_col, img, surf, R)
-        if P['kind'] == 'floor': fill = floor_fill(img, surf & ~holes, R, L); pc_col[:] = np.nan; seen[:] = False
+        if P['kind'] == 'floor': fill = floor_fill(img, CLEAN & surf & ~holes, R, L); pc_col[:] = np.nan; seen[:] = False
         else:
             # the wall left behind a piece: copied only from its plain parts (not the piece's colour smeared onto it)
-            cs = clean_floor(img, surf)
+            cs = CLEAN & surf
             fill = carry_in(img, cs, R) if R.sum() * PX * PX <= BIG_HOLE else coarse_fill(img, cs, R)
         pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
@@ -629,9 +647,10 @@ for p in patches:
     y0, y1, x0, x1 = cy.min(), cy.max() + 1, cx.min(), cx.max() + 1
     # texture crop (pixels), edge pixels outside the patch keep the surface's own colour
     py0, py1, px0, px1 = y0 * CELL, min(y1 * CELL, R.shape[0]), x0 * CELL, min(x1 * CELL, R.shape[1])
-    _, (iy, ix) = ndimage.distance_transform_edt(~R, return_indices=True)
-    ext = p['img'][iy, ix]
-    crop = ext[py0:py1, px0:px1]
+    # (the whole patch lies inside the crop, so its nearest patch pixel does too)
+    Rc = R[py0:py1, px0:px1]
+    _, (iy, ix) = ndimage.distance_transform_edt(~Rc, return_indices=True)
+    crop = p['img'][py0:py1, px0:px1][iy, ix]
     buf = io.BytesIO(); Image.fromarray((np.clip(crop, 0, 1) * 255).astype(np.uint8)).save(buf, 'JPEG', quality=85)
     # grid vertices of the cells
     vid = -np.ones((y1 - y0 + 1, x1 - x0 + 1), np.int64)

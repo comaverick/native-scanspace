@@ -258,6 +258,37 @@ def combine_photos(parsed: dict, geo: dict | None) -> dict:
     return out
 
 
+def da3_spans(n_kf: int, geo_spans: list, chunk_sz: int, step: int) -> list[tuple[int, int]]:
+    """The DA3 calls of a scan: keyframes in overlapping runs, shape photos in runs of GEO_CHUNK."""
+    starts = list(range(0, max(1, n_kf - chunk_sz + 1), step))
+    if starts[-1] + chunk_sz < n_kf:
+        starts.append(max(0, n_kf - chunk_sz))
+    spans = [(s, min(n_kf, s + chunk_sz)) for s in starts]
+    for gs, ge in geo_spans:
+        spans += photo_runs(gs, ge, min(chunk_sz, GEO_CHUNK))
+    return spans
+
+
+def split_even(items: list, n: int) -> list[list]:
+    """items in n contiguous groups of about equal size (neighbouring runs share photos: keep them together)."""
+    n = max(1, min(n, len(items)))
+    out, at = [], 0
+    for k in range(n):
+        size = len(items) // n + (1 if k < len(items) % n else 0)
+        out.append(items[at:at + size])
+        at += size
+    return out
+
+
+def to_grid(arr: np.ndarray, rotated: bool, tw: int, th: int) -> np.ndarray:
+    """One DA3 output map turned back upright and resized to the photo's depth grid (NEAREST: a mean across an
+    object's edge would float in the air between object and wall)."""
+    a = arr.astype(np.float32)
+    if rotated:
+        a = np.rot90(a, k=1)
+    return np.array(Image.fromarray(np.ascontiguousarray(a), mode="F").resize((tw, th), Image.NEAREST), dtype=np.float32, copy=True)
+
+
 class ProgressReporter:
     """Writes {scanId}/progress.json, which the phone reads to show a real progress bar. The uploads run on one
     background thread and only the latest report is sent, so they never slow the scan, and a failed upload is ignored."""
@@ -308,6 +339,12 @@ class ProgressReporter:
 # The filled room surfaces are made by a CPU-only job after the mesh, so the GPU stops billing and the app gets the
 # room first (about +$0.005 a scan). Set False to skip them.
 FILLED_SURFACES = False  # paused: the filled walls looked unlike the scan
+# The depth step's DA3 runs go to this many GPU containers at once (each loads the model once, then takes its share of
+# runs in order); the main container only coordinates and builds the mesh on CPU. 1 keeps them all on one GPU.
+DA3_RUNNERS = 6
+# Second stage: seam leveling, simplified pieces, hole patches ({scanId}/stage2/), after the room is shown. It runs
+# after the photo outlines (so its pieces are cut exactly like the app's), or straight away without them.
+STAGE2 = True
 PIECE_OUTLINES = True  # photo outlines that let the app cut merged pieces apart (separate GPU job, never blocks the scan)
 
 
@@ -395,7 +432,8 @@ if modal is not None:
     _RESOLVED = Path(__file__).resolve()
     REPO_ROOT = _RESOLVED.parents[2] if len(_RESOLVED.parents) > 2 else _RESOLVED.parent
 
-    app = modal.App("scanspace-da3")
+    # Tests run under another name (SCANSPACE_APP_NAME), never touching the live worker
+    app = modal.App(os.environ.get("SCANSPACE_APP_NAME", "scanspace-da3"))
     hf_volume = modal.Volume.from_name("scanspace-da3-hf-cache", create_if_missing=True)
 
     image = (
@@ -472,16 +510,93 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "piece_outlines.py"), "/opt/scanspace/piece_outlines.py")
     )
 
+
+    # One DA3 container of the parallel depth step. Takes a group of runs (photos + poses), returns for every photo it
+    # touched the confidence-weighted depth sum and the confidence sum on the photo's depth grid (zlib float16), which
+    # the main container adds up exactly as the single-GPU path did.
+    # Second stage (after the room is shown): seam leveling, simplified pieces, hole patches. CPU only, its own small image.
+    stage2_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .apt_install("curl", "ca-certificates")
+        .run_commands("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*")
+        .pip_install("numpy", "scipy", "pillow", "scikit-image", "requests")
+        .run_commands("mkdir -p /opt/scanspace/src && echo '{\"type\":\"module\"}' > /opt/scanspace/src/package.json"
+                      " && mkdir -p /opt/scanspace/cloud/splat-test && echo '{\"type\":\"module\"}' > /opt/scanspace/cloud/splat-test/package.json")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/src/features/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/src/features/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "dump_pieces.mjs"), "/opt/scanspace/cloud/splat-test/dump_pieces.mjs")
+        .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "simplify_pieces.py"), "/opt/scanspace/cloud/splat-test/simplify_pieces.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "seam_level.py"), "/opt/scanspace/cloud/holefill/seam_level.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "patch_holes.py"), "/opt/scanspace/cloud/holefill/patch_holes.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
+    )
+
+    @app.function(image=stage2_image, cpu=4.0, memory=8192, timeout=900)
+    def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
+                   out_folder: str = "", seam: bool = True, labels_path: str = ""):
+        """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet),
+        patches.glb, rebuilt/<piece id>.glb + rebuilt/pieces.json, and last stage2.json (what the app waits for)."""
+        import requests
+
+        headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+        base = f"{supabase_url.rstrip('/')}/storage/v1/object/scan-captures"
+        out_folder = (out_folder or scan_id).strip("/")
+        work = Path(tempfile.mkdtemp(prefix=f"s2_{scan_id[:8]}_"))
+        t0 = time.time()
+        try:
+            wanted = [("raw_scan.scraw", bundle_path, True), ("raw_geo.scraw", f"{scan_id}/raw_geo.scraw", False),
+                      ("mesh_da3.bin", f"{out_folder}/mesh_da3.bin", True)]
+            if labels_path:
+                wanted.append(("photo_labels.json", labels_path, False))
+            for name, path, needed in wanted:
+                r = requests.get(f"{base}/{path}", headers=headers, timeout=120)
+                if r.status_code == 200:
+                    (work / name).write_bytes(r.content)
+                elif needed:
+                    raise RuntimeError(f"download {path} ({r.status_code})")
+            (work / "manifest_da3.json").write_text(json.dumps(manifest))
+            t_dl = time.time() - t0
+            proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
+                                  + (["--seam"] if seam else []), capture_output=True, text=True, timeout=880)
+            print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
+            report = json.loads((work / "stage2.json").read_text())
+            scan = work / "scan"
+            uploads = []
+            if seam and report["steps"].get("seam_level", {}).get("ok"):
+                uploads.append(("mesh_sl.bin", scan / "mesh.bin", "application/octet-stream"))
+            if (scan / "holefill" / "patches.glb").exists():
+                uploads.append(("patches.glb", scan / "holefill" / "patches.glb", "model/gltf-binary"))
+            rebuilt = []
+            if (scan / "rebuilt" / "pieces.json").exists():
+                for e in json.loads((scan / "rebuilt" / "pieces.json").read_text()):
+                    uploads.append((f"rebuilt/{e['file']}", scan / "rebuilt" / e["file"], "model/gltf-binary"))
+                    rebuilt.append(e)
+            t_up = time.time()
+            for name, pth, ctype in uploads:
+                up = requests.post(f"{base}/{out_folder}/stage2/{name}", headers={**headers, "Content-Type": ctype, "x-upsert": "true"},
+                                   data=pth.read_bytes(), timeout=120)
+                if not up.ok:
+                    raise RuntimeError(f"upload {name} ({up.status_code})")
+            done = {"files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
+                    "sec": {"download": round(t_dl, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
+                            "total": round(time.time() - t0, 1)}}
+            requests.post(f"{base}/{out_folder}/stage2/stage2.json", headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
+                          data=json.dumps(done).encode("utf-8"), timeout=60)
+            return {"ok": True, **done}
+        except Exception as exc:  # noqa: BLE001 - the room is already shown; the app keeps its plain look
+            return {"ok": False, "error": str(exc)[-500:], "sec": round(time.time() - t0, 1)}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     @app.cls(
         image=image,
         gpu="L4",
         volumes={"/models/hf-cache": hf_volume},
-        # 900 s: with 240 shape photos DA3 alone takes about 6 minutes
-        timeout=900,
-        scaledown_window=30,
-        max_containers=1,
+        timeout=600,
+        scaledown_window=60,
+        max_containers=DA3_RUNNERS * 2,
     )
-    class DA3Worker:
+    class DA3Runner:
         @modal.enter()
         def load_model(self):
             import torch
@@ -489,128 +604,173 @@ if modal is not None:
             src_path = "/opt/Depth-Anything-3/src"
             if src_path not in sys.path:
                 sys.path.insert(0, src_path)
-
             import depth_anything_3.utils as _da3_utils
 
             fake_export = types.ModuleType("depth_anything_3.utils.export")
             fake_export.export = lambda *a, **k: None
             sys.modules["depth_anything_3.utils.export"] = fake_export
             setattr(_da3_utils, "export", fake_export)
-
             from depth_anything_3.api import DepthAnything3
 
             self.torch = torch
-            self.model_id = DEFAULT_MODEL_ID
-            self.model = DepthAnything3.from_pretrained(self.model_id).to("cuda").eval()
-            hf_volume.commit()
+            t0 = time.time()
+            self.model = DepthAnything3.from_pretrained(DEFAULT_MODEL_ID).to("cuda").eval()
+            self.load_s = time.time() - t0
 
-        def _infer_chunked_depths(self, parsed: dict, grid_scale: int = DEPTH_GRID_SCALE, on_chunk=None) -> tuple[np.ndarray, list[int], list[list[int]], str]:
+        @modal.method()
+        def warm(self) -> float:
+            """Nothing but the model load: called when a scan starts, so the runners are ready when its photos arrive."""
+            return self.load_s
+
+        @modal.method()
+        def run_group(self, group: dict) -> dict:
+            import zlib
+
             torch = self.torch
-            img_paths = parsed["img_paths"]
-            extrinsics = parsed["extrinsics"]
-            intrinsics = parsed["intrinsics"]
-            rotated_flags = parsed["rotated_flags"]
-            grid_dims = parsed["grid_dims"]
-            n_frames = len(img_paths)
-            # Without shape photos: every photo is a keyframe and there are no extra calls
-            n_kf = parsed.get("n_kf", n_frames)
-            geo_spans = parsed.get("geo_spans", [])
-
-            for attempt, (res, chunk_sz, step) in enumerate(DA3_CONFIGS):
-                try:
-                    starts = list(range(0, max(1, n_kf - chunk_sz + 1), step))
-                    if starts[-1] + chunk_sz < n_kf:
-                        starts.append(max(0, n_kf - chunk_sz))
-                    spans = [(s, min(n_kf, s + chunk_sz)) for s in starts]
-                    # Smaller runs when the GPU ran out of memory on bigger ones
-                    for gs, ge in geo_spans:
-                        spans += photo_runs(gs, ge, min(chunk_sz, GEO_CHUNK))
-
-                    depth_sum = [None] * n_frames
-                    w_sum = [None] * n_frames
-                    if on_chunk:
-                        on_chunk(0, len(spans), attempt)
-
-                    skipped = 0
-                    for chunk_no, (s, e) in enumerate(spans, start=1):
+            t0 = time.time()
+            work = tempfile.mkdtemp(prefix="da3r_")
+            try:
+                paths = {}
+                for idx, data in group["images"].items():
+                    pth = os.path.join(work, f"{int(idx):04d}.jpg")
+                    with open(pth, "wb") as f:
+                        f.write(data)
+                    paths[int(idx)] = pth
+                ext = {int(k): np.asarray(v, dtype=np.float32) for k, v in group["extrinsics"].items()}
+                intr = {int(k): np.asarray(v, dtype=np.float32) for k, v in group["intrinsics"].items()}
+                rot = {int(k): bool(v) for k, v in group["rotated"].items()}
+                grid = {int(k): tuple(v) for k, v in group["grid"].items()}
+                dsum, wsum = {}, {}
+                skipped = 0
+                for s_, e_ in group["spans"]:
+                    ids = list(range(s_, e_))
+                    pred = None
+                    for res in (group["res"], 756, 504):
                         try:
                             with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                                 pred = self.model.inference(
-                                    image=img_paths[s:e],
-                                    extrinsics=extrinsics[s:e],
-                                    intrinsics=intrinsics[s:e],
+                                    image=[paths[i] for i in ids],
+                                    extrinsics=np.stack([ext[i] for i in ids]),
+                                    intrinsics=np.stack([intr[i] for i in ids]),
                                     process_res=res,
                                     process_res_method="upper_bound_resize",
                                     export_dir=None,
                                 )
+                            break
                         except torch.OutOfMemoryError:
-                            raise
-                        except Exception as exc:
-                            # One bad run (e.g. all photos from one spot) must not fail the scan: its photos keep
-                            # whatever other runs gave them, or no DA3 depth (the mesh step then skips them)
-                            skipped += 1
-                            print(f"[da3] run {s}-{e} skipped: {type(exc).__name__}: {exc}", flush=True)
                             torch.cuda.empty_cache()
-                            if on_chunk:
-                                on_chunk(chunk_no, len(spans), attempt)
-                            continue
-                        d_chunk = pred.depth
-                        c_chunk = pred.conf if getattr(pred, "conf", None) is not None else np.ones_like(d_chunk)
-                        for k_local, idx in enumerate(range(s, e)):
-                            d = d_chunk[k_local].astype(np.float32)
-                            c = np.clip(c_chunk[k_local].astype(np.float32), 1e-3, 1e4)
-                            if rotated_flags[idx]:
-                                d = np.rot90(d, k=1)
-                                c = np.rot90(c, k=1)
-                            tw, th = (n * grid_scale for n in grid_dims[idx])
-                            # NEAREST: a mean across an object's edge floats in the air between object and wall
-                            d_rs = np.array(
-                                Image.fromarray(d, mode="F").resize((tw, th), Image.NEAREST),
-                                dtype=np.float32,
-                                copy=True,
-                            )
-                            c_rs = np.array(
-                                Image.fromarray(c, mode="F").resize((tw, th), Image.NEAREST),
-                                dtype=np.float32,
-                                copy=True,
-                            )
-                            if depth_sum[idx] is None:
-                                depth_sum[idx] = (d_rs * c_rs).copy()
-                                w_sum[idx] = c_rs.copy()
-                            else:
-                                depth_sum[idx] += d_rs * c_rs
-                                w_sum[idx] += c_rs
-                        del pred
-                        torch.cuda.empty_cache()
-                        if on_chunk:
-                            on_chunk(chunk_no, len(spans), attempt)
-
-                    flat_parts = []
-                    offsets = []
-                    dims_out = []
-                    cursor = 0
-                    if skipped:
-                        print(f"[da3] {skipped} of {len(spans)} runs skipped", flush=True)
-                    if all(depth_sum[i] is None for i in range(n_kf)):
-                        raise RuntimeError("Depth Anything 3 gave no depth for any keyframe")
-                    for i in range(n_frames):
-                        if depth_sum[i] is None:
-                            w, h = (n * grid_scale for n in grid_dims[i])
-                            depth_sum[i] = np.zeros((h, w), dtype=np.float32)
-                            w_sum[i] = np.ones((h, w), dtype=np.float32)
-                        merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
-                        offsets.append(cursor)
-                        dims_out.append([n * grid_scale for n in grid_dims[i]])
-                        flat_parts.append(merged)
-                        cursor += merged.size
-                    return np.concatenate(flat_parts), offsets, dims_out, f"{self.model_id}@res{res}_chunk{chunk_sz}"
-                except torch.OutOfMemoryError:
+                        except Exception as exc:  # one bad run never fails the scan
+                            print(f"[da3] run {s_}-{e_} skipped: {type(exc).__name__}: {exc}", flush=True)
+                            torch.cuda.empty_cache()
+                            break
+                    if pred is None:
+                        skipped += 1
+                        continue
+                    d_chunk = pred.depth
+                    c_chunk = pred.conf if getattr(pred, "conf", None) is not None else np.ones_like(d_chunk)
+                    for k_local, idx in enumerate(ids):
+                        tw, th = grid[idx]
+                        d = to_grid(d_chunk[k_local], rot[idx], tw, th)
+                        c = np.clip(to_grid(c_chunk[k_local], rot[idx], tw, th), 1e-3, 1e4)
+                        if idx in dsum:
+                            dsum[idx] += d * c
+                            wsum[idx] += c
+                        else:
+                            dsum[idx], wsum[idx] = d * c, c
+                    del pred
                     torch.cuda.empty_cache()
+                # depth (weighted mean) and weight: float16 is plenty for both, zlib for the wire
+                out = {}
+                for idx in dsum:
+                    w = wsum[idx]
+                    out[idx] = (zlib.compress((dsum[idx] / np.maximum(w, 1e-6)).astype("<f2").tobytes(), 1),
+                                zlib.compress(np.minimum(w, 6e4).astype("<f2").tobytes(), 1), list(dsum[idx].shape))
+                return {"frames": out, "skipped": skipped, "runs": len(group["spans"]), "sec": time.time() - t0,
+                        "load_s": self.load_s}
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
 
-            raise RuntimeError("Depth Anything 3 ran out of GPU VRAM on all chunk sizes")
+    def parallel_depths(parsed: dict, grid_scale: int, on_chunk=None, runners: int = DA3_RUNNERS):
+        """The depth step across `runners` GPU containers. Same runs, same merge as the one-GPU path."""
+        import zlib
+
+        res, chunk_sz, step = DA3_CONFIGS[0]
+        n_frames = len(parsed["img_paths"])
+        n_kf = parsed.get("n_kf", n_frames)
+        spans = da3_spans(n_kf, parsed.get("geo_spans", []), chunk_sz, step)
+        groups = []
+        for part in split_even(spans, runners):
+            ids = sorted({i for s_, e_ in part for i in range(s_, e_)})
+            groups.append({
+                "spans": part, "res": res,
+                "images": {i: Path(parsed["img_paths"][i]).read_bytes() for i in ids},
+                "extrinsics": {i: parsed["extrinsics"][i].tolist() for i in ids},
+                "intrinsics": {i: parsed["intrinsics"][i].tolist() for i in ids},
+                "rotated": {i: bool(parsed["rotated_flags"][i]) for i in ids},
+                "grid": {i: [n * grid_scale for n in parsed["grid_dims"][i]] for i in ids},
+            })
+        if on_chunk:
+            on_chunk(0, len(spans), 0)
+        depth_sum = [None] * n_frames
+        w_sum = [None] * n_frames
+        done_runs, skipped, stats = 0, 0, []
+        for r in DA3Runner().run_group.map(groups, order_outputs=False):
+            done_runs += r["runs"]
+            skipped += r["skipped"]
+            stats.append((round(r["sec"], 1), round(r["load_s"], 1)))
+            for idx, (dz, wz, shape) in r["frames"].items():
+                idx = int(idx)
+                d = np.frombuffer(zlib.decompress(dz), "<f2").astype(np.float32).reshape(shape)
+                w = np.frombuffer(zlib.decompress(wz), "<f2").astype(np.float32).reshape(shape)
+                if depth_sum[idx] is None:
+                    depth_sum[idx], w_sum[idx] = d * w, w.copy()
+                else:
+                    depth_sum[idx] += d * w
+                    w_sum[idx] += w
+            if on_chunk:
+                on_chunk(done_runs, len(spans), 0)
+        print(f"[da3] {len(groups)} runners (run s, load s): {stats}; {skipped} of {len(spans)} runs skipped", flush=True)
+        if all(depth_sum[i] is None for i in range(n_kf)):
+            raise RuntimeError("Depth Anything 3 gave no depth for any keyframe")
+        flat_parts, offsets, dims_out, cursor = [], [], [], 0
+        for i in range(n_frames):
+            if depth_sum[i] is None:
+                w_, h_ = (n * grid_scale for n in parsed["grid_dims"][i])
+                depth_sum[i] = np.zeros((h_, w_), dtype=np.float32)
+                w_sum[i] = np.ones((h_, w_), dtype=np.float32)
+            merged = (depth_sum[i] / np.maximum(w_sum[i], 1e-6)).astype(np.float32).reshape(-1)
+            offsets.append(cursor)
+            dims_out.append([n * grid_scale for n in parsed["grid_dims"][i]])
+            flat_parts.append(merged)
+            cursor += merged.size
+        return np.concatenate(flat_parts), offsets, dims_out, f"{DEFAULT_MODEL_ID}@res{res}_chunk{chunk_sz}_x{len(groups)}"
+
+    # The main worker: downloads the capture, hands the depth step to the DA3Runner GPUs, builds the mesh on CPU and
+    # uploads it. No GPU of its own (the mesh step used to keep an idle L4 billing for minutes). Several scans at once.
+    @app.cls(
+        image=image,
+        cpu=4.0,
+        memory=8192,
+        timeout=900,
+        scaledown_window=30,
+        max_containers=4,
+    )
+    class DA3Worker:
+        @modal.method()
+        def warm(self, runners: int = DA3_RUNNERS) -> list:
+            """Called when a scan starts (the phone, or at the first upload): loads the model on the runners meanwhile."""
+            return list(DA3Runner().warm.map([None] * runners, order_outputs=False)) if runners else []
+
+        @modal.method()
+        def process(self, body: dict):
+            """Same as the web endpoint, callable from tests (modal run)."""
+            return self._enhance(body)
 
         @modal.fastapi_endpoint(method="POST")
         def enhance_scan(self, body: dict):
+            return self._enhance(body)
+
+        def _enhance(self, body: dict):
             import requests
 
             t0 = time.time()
@@ -627,8 +787,11 @@ if modal is not None:
                 "Authorization": f"Bearer {supabase_key}",
             }
 
+            # Tests write everything under another folder, so the scan's own files stay as they are
+            out_folder = str(body.get("outFolder") or scan_id).strip("/")
             work_dir = tempfile.mkdtemp(prefix=f"da3_{scan_id[:8]}_")
-            progress = ProgressReporter(supabase_url, headers, scan_id, str(body.get("progressId") or ""))
+            progress = ProgressReporter(supabase_url, headers, out_folder, str(body.get("progressId") or ""))
+            timings = {}
             try:
                 progress.report("download")
                 dl_url = f"{supabase_url}/storage/v1/object/scan-captures/{bundle_path}"
@@ -643,6 +806,7 @@ if modal is not None:
                 with open(raw_path, "wb") as f:
                     f.write(raw_bytes)
 
+                timings["download"] = round(time.time() - t0, 1)
                 progress.report("prepare")
                 parsed = parse_scr1_for_da3(raw_bytes, work_dir)
                 # Shape photos from new phone builds, beside the raw scan. Optional: older scans have none.
@@ -661,10 +825,14 @@ if modal is not None:
                 t_da3 = time.time()
                 # Opt-in for tests: depthScale 4 keeps DA3 depth at 4x the phone grid (384x512) instead of 2x
                 grid_scale = 4 if body.get("depthScale") == 4 else DEPTH_GRID_SCALE
-                depths_flat, offsets, dims_out, used_model = self._infer_chunked_depths(
-                    parsed, grid_scale, on_chunk=lambda done, total, attempt: progress.report("depth", done, total, attempt)
+                depths_flat, offsets, dims_out, used_model = parallel_depths(
+                    parsed, grid_scale, on_chunk=lambda done, total, attempt: progress.report("depth", done, total, attempt),
+                    runners=int(body.get("runners") or DA3_RUNNERS),
                 )
                 da3_ms = int((time.time() - t_da3) * 1000)
+                timings["prepare"] = round(t_da3 - t0 - timings["download"], 1)
+                timings["depth"] = round(da3_ms / 1000, 1)
+                t_mesh = time.time()
 
                 depths_bin_path = os.path.join(work_dir, "depths.f32")
                 meta_path = os.path.join(work_dir, "depths_meta.json")
@@ -723,8 +891,10 @@ if modal is not None:
                 with open(out_manifest_path, "r", encoding="utf-8") as f:
                     manifest = json.load(f)
 
-                mesh_obj_path = f"{scan_id}/mesh_da3.bin"
-                manifest_obj_path = f"{scan_id}/manifest_da3.json"
+                timings["mesh"] = round(time.time() - t_mesh, 1)
+                t_save = time.time()
+                mesh_obj_path = f"{out_folder}/mesh_da3.bin"
+                manifest_obj_path = f"{out_folder}/manifest_da3.json"
                 progress.report("save")
 
                 up_mesh = requests.post(
@@ -769,11 +939,21 @@ if modal is not None:
                 # scan: without them the app cuts by shape alone. body.pieceOutlines = False skips them for one call.
                 if PIECE_OUTLINES and body.get("pieceOutlines", True) is not False:
                     try:
-                        piece_outlines_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)))
+                        piece_outlines_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)),
+                                                 out_folder if STAGE2 and body.get("stage2", True) is not False else None)
                         # The app looks for this file until it appears
                         manifest["photoLabels"] = {"path": f"{scan_id}/photo_labels.json", "pending": True}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["photoLabelsError"] = str(exc)[-400:]
+
+                if STAGE2 and body.get("stage2", True) is not False:
+                    try:
+                        if not (PIECE_OUTLINES and body.get("pieceOutlines", True) is not False):
+                            stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder)
+                        # The app looks for {folder}/stage2.json until it appears (it is uploaded last)
+                        manifest["stage2"] = {"folder": f"{out_folder}/stage2", "pending": True}
+                    except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
+                        manifest["stage2Error"] = str(exc)[-400:]
 
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",
@@ -791,6 +971,7 @@ if modal is not None:
                     "manifestPath": manifest_obj_path,
                     "meshBytes": len(mesh_bytes),
                     "da3Ms": da3_ms,
+                    "timings": {**timings, "save": round(time.time() - t_save, 1)},
                     "totalMs": int((time.time() - t0) * 1000),
                     "manifest": manifest,
                     "stats": manifest.get("stats", {}),
@@ -834,7 +1015,8 @@ if modal is not None:
 
     # About 1-2 minutes of L4 a scan (most of it SAM 2's automatic outlines): roughly $0.02
     @app.function(image=outlines_image, gpu="L4", cpu=2.0, memory=8192, timeout=600)
-    def piece_outlines_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict):
+    def piece_outlines_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
+                           stage2_folder: str | None = None):
         """Uploads {scanId}/photo_labels.json: which pieces the photos show as separate things (piece_outlines.py)."""
         import requests
 
@@ -872,8 +1054,39 @@ if modal is not None:
                                data=json.dumps(labels, separators=(",", ":")).encode("utf-8"), timeout=60)
             if not up.ok:
                 raise RuntimeError(f"upload photo_labels.json ({up.status_code})")
+            if stage2_folder:
+                stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, manifest, stage2_folder,
+                                 labels_path=f"{scan_id}/photo_labels.json")
             return {"ok": True, **labels["stats"]}
         except Exception as exc:  # noqa: BLE001
+            if stage2_folder:  # without outlines the second stage still runs (pieces cut by shape alone, like the app)
+                stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, manifest, stage2_folder)
             return {"ok": False, "error": str(exc)[-400:]}
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+
+if modal is not None:
+    @app.local_entrypoint()
+    def speedtest(scan_id: str, runners: int = DA3_RUNNERS):
+        """Times the whole cloud step on an uploaded scan; writes only under {scan_id}/speedtest/."""
+        t0 = time.time()
+        w = DA3Worker()
+        r = w.process.remote({"scanId": scan_id, "outFolder": f"{scan_id}/speedtest", "runners": runners,
+                              "pieceOutlines": False, "filledSurfaces": False})
+        r.pop("manifest", None)
+        print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))
+
+
+if modal is not None:
+    @app.local_entrypoint()
+    def stage2test(scan_id: str):
+        """Times the second stage on the speedtest mesh; writes only under {scan_id}/speedtest/stage2/."""
+        import requests
+
+        man = requests.get(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/speedtest/manifest_da3.json",
+                           headers={"apikey": DEFAULT_SUPABASE_KEY, "Authorization": f"Bearer {DEFAULT_SUPABASE_KEY}"}, timeout=60).json()
+        t0 = time.time()
+        r = stage2_job.remote(scan_id, f"{scan_id}/raw_scan.scraw", DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_KEY, man,
+                              out_folder=f"{scan_id}/speedtest", seam=True, labels_path=f"{scan_id}/photo_labels.json")
+        print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))

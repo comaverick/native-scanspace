@@ -1,0 +1,116 @@
+"""Second stage of a cloud scan: everything that comes after the room mesh, so the app can show the room first.
+
+From a finished capture (raw_scan.scraw, optional raw_geo.scraw, mesh_da3.bin + manifest_da3.json and, when the photo
+outline job made it, photo_labels.json) this lays the scan out the way the laptop tools read it, then runs:
+  seam_level.py      colour steps where the scan's photos meet evened out (rewrites mesh.bin)      [--seam]
+  dump_pieces.mjs    the furniture pieces, cut with the app's own code (same ids as the app)
+  simplify_pieces.py clean, closed furniture pieces for moving (rebuilt/<id>.glb + pieces.json)
+  patch_holes.py     hole patches on the floor, walls and ceiling (holefill/patches.glb + .json)
+Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
+
+usage: stage2.py <work dir> <tools dir> [--seam] [--no-pieces] [--no-holes]
+  tools dir holds holefill/*.py, splat-test/*.{py,mjs} and src/features/scanspace/core/*.js (repo layout)
+"""
+import json, os, shutil, struct, subprocess, sys, time
+from pathlib import Path
+import numpy as np
+
+work = Path(sys.argv[1]); tools = Path(sys.argv[2]); flags = set(sys.argv[3:])
+scan = work / 'scan'; scan.mkdir(parents=True, exist_ok=True)
+report = {'steps': {}}
+t_all = time.time()
+
+
+def header_of(b):
+    n = struct.unpack('<I', b[8:12])[0]
+    return json.loads(b[12:12 + n]), 12 + n
+
+
+def unpack_photos(raw, prefix):
+    h, base = header_of(raw)
+    for i, k in enumerate(h.get('keyframes') or []):
+        n = int(k.get('jpegLength') or 0)
+        if n > 0:
+            off = base + int(k.get('jpegOffset') or 0)
+            (scan / f'{prefix}_{i}.jpg').write_bytes(raw[off:off + n])
+    return h
+
+
+def cam_cv(k):
+    """OpenCV camera-to-world and K of a photo, upright (the sensor image turned clockwise), as the laptop tools use."""
+    arr = lambda v: np.array(json.loads(v) if isinstance(v, str) else v, dtype=np.float64)
+    T = arr(k['cameraTransform']).reshape(4, 4).T
+    c2w = T @ np.diag([1, -1, -1, 1])
+    fx, fy, cx, cy = arr(k['intrinsics'])[[0, 4, 6, 7]]
+    Ws, Hs = k['imageWidth'], k['imageHeight']
+    tw, th = k.get('texWidth') or Hs, k.get('texHeight') or Ws
+    s = th / Ws
+    Rus = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float)
+    K = [fy * s, fx * s, (Hs - cy) * s, cx * s]
+    out = np.eye(4); out[:3, :3] = c2w[:3, :3] @ Rus.T; out[:3, 3] = c2w[:3, 3]
+    return out, K, tw, th
+
+
+def step(name, fn):
+    t0 = time.time()
+    try:
+        fn()
+        report['steps'][name] = {'ok': True, 'sec': round(time.time() - t0, 1)}
+    except Exception as exc:  # noqa: BLE001 - one step failing leaves the others
+        report['steps'][name] = {'ok': False, 'sec': round(time.time() - t0, 1), 'error': str(exc)[-500:]}
+    print(name, report['steps'][name], flush=True)
+
+
+def run(cmd):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=900)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout)[-500:])
+    return p.stdout
+
+
+def layout():
+    raw = (work / 'raw_scan.scraw').read_bytes()
+    h = unpack_photos(raw, 'kf')
+    cams = [(f'kf_{i}.jpg', k) for i, k in enumerate(h['keyframes'])]
+    if (work / 'raw_geo.scraw').exists():
+        g = unpack_photos((work / 'raw_geo.scraw').read_bytes(), 'geo')
+        cams += [(f'geo_{i}.jpg', k) for i, k in enumerate(g.get('keyframes') or [])]
+    shutil.copy(work / 'mesh_da3.bin', scan / 'mesh.bin')
+    manifest = json.loads((work / 'manifest_da3.json').read_text())
+    min_x, min_z, floor_y = float(h.get('minX') or 0), float(h.get('minZ') or 0), float(h.get('floorY') or 0)
+    polygon = [{'x': float(p[0]) - min_x, 'z': float(p[1]) - min_z} for p in h.get('polygon') or []]
+    ceiling = float(h.get('ceilingHeight') or 2.5)
+    (scan / 'header.json').write_text(json.dumps(h))
+    (scan / 'room-preview.json').write_text(json.dumps({'ceiling_height_m': ceiling,
+                                                        'metadata': {'scanMesh': manifest, 'floorPolygon': polygon}}))
+    frames = []
+    for name, k in cams:
+        if not (scan / name).exists(): continue
+        c2w, K, tw, th = cam_cv(k)
+        frames.append({'file': name, 'c2w': c2w.tolist(), 'K': K, 'w': tw, 'h': th})
+    (work / 'cameras.json').write_text(json.dumps({'frames': frames, 'roomOffset': [min_x, floor_y, min_z]}))
+
+
+py = sys.executable
+step('layout', layout)
+if '--seam' in flags:
+    step('seam_level', lambda: run([py, tools / 'holefill' / 'seam_level.py', scan]))
+labels = work / 'photo_labels.json'
+step('pieces', lambda: run(['node', tools / 'splat-test' / 'dump_pieces.mjs', scan, work / 'pieces.json']
+                           + ([labels] if labels.exists() else [])))
+# the simplified pieces and the hole patches need nothing from each other: both at once, on their own cores
+jobs = {}
+if '--no-pieces' not in flags and report['steps'].get('pieces', {}).get('ok'):
+    jobs['simplify_pieces'] = [py, tools / 'splat-test' / 'simplify_pieces.py', scan, work / 'pieces.json', '0.02', work / 'cameras.json']
+if '--no-holes' not in flags and report['steps'].get('pieces', {}).get('ok'):
+    jobs['patch_holes'] = [py, tools / 'holefill' / 'patch_holes.py', scan, work / 'pieces.json', work / 'cameras.json']
+t_par = time.time()
+procs = {k: (time.time(), subprocess.Popen([str(c) for c in v], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for k, v in jobs.items()}
+for k, (t0, pr) in procs.items():
+    out, _ = pr.communicate(timeout=900)
+    report['steps'][k] = {'ok': pr.returncode == 0, 'sec': round(time.time() - t0, 1)}
+    if pr.returncode != 0: report['steps'][k]['error'] = (out or '')[-500:]
+    print(k, report['steps'][k], flush=True)
+report['sec'] = round(time.time() - t_all, 1)
+(work / 'stage2.json').write_text(json.dumps(report, indent=1))
+print(json.dumps(report))

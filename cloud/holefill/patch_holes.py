@@ -1177,6 +1177,277 @@ elif os.environ.get('LAMA_APP'):
     except Exception as exc:  # noqa: BLE001 - the rule fill stays
         print('AI fill failed, rule fill kept:', str(exc)[-300:], flush=True)
 
+# ---- fine fill: each patched surface again at PX / HI a pixel, the patched part laid with real pieces of that surface
+# copied from the photos (planks with their grain, tiles with their grout, plaster), not painted. Steps per surface:
+#  1. the surface straight on at 2.5 mm, coloured from as few photos as can cover it (a big area from one photo, the
+#     next photo's exposure matched to what is already there): no patchwork of photos, so no triangle facets;
+#  2. the clean real surface in it (not what lies on it) cut into squares, flattened of their own light;
+#  3. the patched part laid with those squares block by block, each fitting what is already laid beside it, cut
+#     along the least visible line (no blending); the same square is not laid next to itself and squares used often
+#     give way to others, so no repeat shows;
+#  4. the light and colour of the 1 cm fill (rules / LaMa) put back on, so the patch sits in the room's light.
+# FINE_FILL=0 turns it off; FINE_DUMP=dir writes each surface's images (for comparison sheets).
+HI = 4
+FINE = os.environ.get('FINE_FILL', '1') != '0'
+cam_sharp = {}
+def photo_sharpness(c):
+    if c['file'] not in cam_sharp:
+        im, _ = photo(c['file'])
+        l = im[::4, ::4].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32) / 255
+        b = ndimage.gaussian_filter(l, 0.8) - ndimage.gaussian_filter(l, 2.5)
+        cam_sharp[c['file']] = float(b.std() / (l.mean() + 0.05))
+    return cam_sharp[c['file']]
+
+def hires_box(kind):
+    mine = [p for p in patches if p['plane']['kind'] == kind]
+    if not mine: return None
+    U = np.zeros(mine[0]['R'].shape, bool)
+    for p in mine: U |= p['R']
+    ys, xs = np.where(ndimage.binary_dilation(U, iterations=40))
+    return mine, U, int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+
+def cam_view(c, P3, n):
+    """Where each point lands in photo c (u, v in its own pixels) and how well c sees it (0: not at all)."""
+    X = P3 @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
+    d = X[:, 2]; fx, fy, cx, cy = c['K']
+    u = fx * X[:, 0] / np.maximum(d, 1e-3) + cx; v = fy * X[:, 1] / np.maximum(d, 1e-3) + cy
+    view = P3 - c['pos']; dist = np.linalg.norm(view, axis=1); cosang = -(view @ n) / (dist + 1e-9)
+    ok = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2) & (cosang > 0.3)
+    zi = np.clip((v / ZS).astype(int), 0, c['zb'].shape[0] - 1); zj = np.clip((u / ZS).astype(int), 0, c['zb'].shape[1] - 1)
+    ok &= d < c['zb'][zi, zj] + 0.05
+    return u, v, np.where(ok, cosang ** 2 / np.maximum(dist, 0.6), 0).astype(np.float32)
+
+def sample(c, u, v):
+    im, g = photo(c['file'])
+    sx, sy = im.shape[1] / c['w'], im.shape[0] / c['h']
+    uu = np.clip(u * sx - 0.5, 0, im.shape[1] - 1.001); vv = np.clip(v * sy - 0.5, 0, im.shape[0] - 1.001)
+    u0, v0 = uu.astype(int), vv.astype(int); fu, fv = (uu - u0)[:, None], (vv - v0)[:, None]
+    u1, v1 = np.minimum(u0 + 1, im.shape[1] - 1), np.minimum(v0 + 1, im.shape[0] - 1)
+    px = im[v0, u0] * (1 - fu) * (1 - fv) + im[v0, u1] * fu * (1 - fv) + im[v1, u0] * (1 - fu) * fv + im[v1, u1] * fu * fv
+    return px.astype(np.float32) * g
+
+def fine_plane(kind):
+    r = hires_box(kind)
+    if r is None: return None
+    mine, U, y0, y1, x0, x1 = r
+    P = mine[0]['plane']
+    Hc, Wc = y1 - y0, x1 - x0
+    gv, gu = np.meshgrid(y0 + 0.5 + np.arange(Hc), x0 + 0.5 + np.arange(Wc), indexing='ij')
+    Pc = P['origin'][None] + (gu.ravel() * PX)[:, None] * P['u'] + (gv.ravel() * PX)[:, None] * P['v']
+    # how well each photo sees each 1 cm cell
+    cand = []
+    for c in cams:
+        _, _, sc = cam_view(c, Pc, P['n'])
+        idx = np.nonzero(sc)[0]
+        if len(idx) < 200: continue
+        cand.append((c, idx, sc[idx] * photo_sharpness(c)))
+    if not cand: return None
+    N = Hc * Wc
+    best = np.zeros(N, np.float32)
+    for _, idx, s in cand: np.maximum.at(best, idx, s)
+    # as few photos as cover it: each next photo takes what it sees nearly as well as the best photo there
+    label = np.full(N, -1); free = best > 0
+    def gain(k):
+        _, idx, s = cand[k]; m = free[idx] & (s >= 0.5 * best[idx]); return float(s[m].sum()), idx[m]
+    ub = [float(s.sum()) for _, _, s in cand]
+    order = []
+    while True:
+        k = int(np.argmax(ub))
+        if ub[k] <= 0: break
+        g, take = gain(k); ub[k] = g
+        if g < max(ub) - 1e-9: continue          # (lazy: its gain dropped, try the next)
+        if len(take) < 400: break
+        label[take] = len(order); free[take] = False; order.append(k); ub[k] = 0
+    # what is left: the photo that sees it best
+    if free.any():
+        bk = np.full(N, -1)
+        for k, (_, idx, s) in enumerate(cand):
+            m = free[idx] & (s >= best[idx] - 1e-9); bk[idx[m]] = k
+        for k in np.unique(bk[free]):
+            if k < 0: continue
+            if k not in order: order.append(int(k))
+            label[free & (bk == k)] = order.index(int(k))
+    lab = label.reshape(Hc, Wc)
+    # small islands of a photo go to the photo around them (where that one sees them)
+    big = np.zeros_like(lab, bool)
+    for j in range(len(order)):
+        cc, n = ndimage.label(lab == j)
+        if n:
+            sz = ndimage.sum(np.ones_like(lab), cc, np.arange(1, n + 1))
+            big |= np.isin(cc, np.nonzero(sz >= 1500)[0] + 1)
+    if big.any():
+        _, (iy, ix) = ndimage.distance_transform_edt(~big, return_indices=True)
+        nl = lab[iy, ix]
+        for j in range(len(order)):
+            m = (~big) & (lab >= 0) & (nl == j)
+            if not m.any(): continue
+            _, idx, s = cand[order[j]]; sees = np.zeros(N, bool); sees[idx] = True
+            mm = m.ravel() & sees; lab.ravel()[mm] = j
+    # render at HI, photo by photo in that order, each one's exposure matched to what is already laid around it
+    H, W = Hc * HI, Wc * HI
+    img = np.zeros((H, W, 3), np.float32); have = np.zeros((H, W), bool)
+    sub = (np.arange(HI) + 0.5) / HI
+    for j, k in enumerate(order):
+        c = cand[k][0]
+        m = lab == j
+        if not m.any(): continue
+        ring = ndimage.binary_dilation(m, iterations=6) & ~m
+        cy_, cx_ = np.nonzero(m | ring)
+        fy = (cy_[:, None, None] + sub[None, :, None]).repeat(HI, 2).reshape(-1)
+        fx = (cx_[:, None, None] + sub[None, None, :]).repeat(HI, 1).reshape(-1)
+        hy = (cy_[:, None, None] * HI + np.arange(HI)[None, :, None]).repeat(HI, 2).reshape(-1)
+        hx = (cx_[:, None, None] * HI + np.arange(HI)[None, None, :]).repeat(HI, 1).reshape(-1)
+        P3 = P['origin'][None] + ((x0 + fx) * PX)[:, None] * P['u'] + ((y0 + fy) * PX)[:, None] * P['v']
+        u, v, sc = cam_view(c, P3, P['n'])
+        ok = sc > 0
+        col = np.zeros((len(P3), 3), np.float32); col[ok] = sample(c, u[ok], v[ok])
+        inm = m[hy // HI, hx // HI]
+        ov = ok & ~inm & have[hy, hx]
+        gn = np.ones(3, np.float32)
+        if ov.sum() > 200:
+            a = img[hy[ov], hx[ov]]; b = col[ov]
+            gn = np.clip(np.median(a + 0.01, 0) / np.median(b + 0.01, 0), 0.5, 2.0).astype(np.float32)
+        w = ok & inm
+        img[hy[w], hx[w]] = np.clip(col[w] * gn, 0, 1); have[hy[w], hx[w]] = True
+    up = lambda a: np.repeat(np.repeat(a[y0:y1, x0:x1], HI, 0), HI, 1)
+    hole = up(U)
+    known = have & up(plane_src[kind][1] if kind in plane_src else ~U) & ~hole
+    base = (plane_src[kind][0] if kind in plane_src else mine[0]['img']).copy()
+    for p in mine: base[p['R']] = p['img'][p['R']]
+    return img, hole, known, np.clip(up(base), 0, 1), (y0, x0), len(np.unique(lab[lab >= 0]))
+
+def fine_source(img, known):
+    """The clean real surface: no speckle, nothing lying on it (light and colour near the surface's usual)."""
+    src = ndimage.binary_opening(known, iterations=3)
+    if src.sum() < 2000: return src
+    l = img.mean(-1); ch = img / np.maximum(img.sum(-1, keepdims=True), 1e-3)
+    lm = np.median(l[src]); cm = np.median(ch[src], axis=0)
+    la = np.percentile(np.abs(l[src] - lm), 75); ca = np.percentile(np.linalg.norm(ch[src] - cm, axis=-1), 75)
+    src &= np.abs(ndimage.uniform_filter(l, 25) - lm) < 3 * la + 0.03
+    src &= ndimage.uniform_filter(np.linalg.norm(ch - cm, axis=-1), 25) < 2.5 * ca + 0.01
+    return ndimage.binary_erosion(ndimage.binary_opening(src, iterations=4), iterations=2)
+
+def flatten(a, sig=12):
+    lo = np.stack([ndimage.gaussian_filter(a[..., c], sig) for c in range(3)], -1)
+    return np.clip(a / (lo + 0.02) * 0.5, 0, 1).astype(np.float32)
+
+def fine_squares(flat, src, n=10):
+    """Squares of clean surface to copy from: the sharpest (most grain, grout, plank edges) with no blot in them
+    (a dark mark, a shadow, a smear from a blurred photo), not overlapping each other. Biggest size that gives 3."""
+    lum = flat.mean(-1)
+    hp = np.abs(lum - ndimage.gaussian_filter(lum, 2.0))
+    med = np.median(lum[src]) if src.any() else 0.5
+    blot = np.abs(ndimage.gaussian_filter(lum, 3) - med) > 0.12
+    thin = (lum < 0.3) | (lum > 0.8)
+    dt = ndimage.distance_transform_edt(src)
+    for S in (160, 120, 88):
+        ys, xs = np.nonzero(dt[::S // 4, ::S // 4] >= S / 2)
+        ys, xs = ys * (S // 4), xs * (S // 4)
+        cand = []
+        for y, x in zip(ys, xs):
+            y0, x0 = y - S // 2, x - S // 2
+            if y0 < 0 or x0 < 0: continue
+            bl = blot[y0:y0 + S, x0:x0 + S].mean()
+            if bl > 0.02: continue
+            # nor a thin thing lying there (a cable, a hair, a crumb): it would show again with every copy
+            if thin[y0:y0 + S, x0:x0 + S].mean() > 0.002: continue
+            cand.append((float(hp[y0:y0 + S, x0:x0 + S].mean()), y0, x0))
+        cand.sort(reverse=True)
+        if cand:
+            keep = cand[0][0] * 0.6       # (no square much blurrier than the sharpest)
+            cand = [c for c in cand if c[0] >= keep]
+        out = []
+        for _, y0, x0 in cand:
+            if all(abs(y0 - a) >= S * 0.75 or abs(x0 - b) >= S * 0.75 for a, b in out): out.append((y0, x0))
+            if len(out) >= n: break
+        if len(out) >= 3:
+            return [flat[y0:y0 + S, x0:x0 + S].copy() for y0, x0 in out], S
+    return [], 0
+
+def min_cut(err, axis):
+    """Over an overlap strip, True where the new block wins: the least-error path across."""
+    e = err if axis == 1 else err.T
+    acc = e.copy()
+    for r_ in range(1, len(e)):
+        p_ = acc[r_ - 1]
+        acc[r_] += np.minimum(np.minimum(p_, np.r_[p_[1:], np.inf]), np.r_[np.inf, p_[:-1]])
+    m = np.zeros(e.shape, bool); k = int(np.argmin(acc[-1]))
+    for r_ in range(len(e) - 1, -1, -1):
+        m[r_, k:] = True
+        if r_:
+            lo, hi_ = max(k - 1, 0), min(k + 2, e.shape[1]); k = lo + int(np.argmin(acc[r_ - 1][lo:hi_]))
+    return m if axis == 1 else m.T
+
+def fine_quilt(flat, hole, src, sq, B=128, ov=32, ncand=300, seed=0):
+    rng = np.random.default_rng(seed)
+    out = flat.copy(); filled = src & ~hole
+    ys, xs = np.where(hole)
+    st = B - ov
+    need = ndimage.binary_dilation(hole, iterations=4)
+    used = {}; placed = {}
+    for bi, by in enumerate(range(ys.min(), ys.max() + 1, st)):
+        for bj, bx in enumerate(range(xs.min(), xs.max() + 1, st)):
+            h = min(B, flat.shape[0] - by); w = min(B, flat.shape[1] - bx)
+            if h < 8 or w < 8 or not need[by:by + h, bx:bx + w].any(): continue
+            tgt = out[by:by + h, bx:bx + w]; fm = filled[by:by + h, bx:bx + w]
+            near = [placed.get(q) for q in ((bi, bj - 1), (bi - 1, bj), (bi - 1, bj - 1), (bi - 1, bj + 1))]
+            cands = []
+            for _ in range(ncand):
+                e = int(rng.integers(len(sq))); E = sq[e]
+                if E.shape[0] < h or E.shape[1] < w: continue
+                ey, ex = int(rng.integers(0, E.shape[0] - h + 1)), int(rng.integers(0, E.shape[1] - w + 1))
+                # not the same piece of the same square as a block beside it (that is how a repeat shows)
+                if any(q and q[0] == e and abs(q[1] - ey) < B // 2 and abs(q[2] - ex) < B // 2 for q in near): continue
+                blk = E[ey:ey + h, ex:ex + w]
+                d = float(((blk[::2, ::2] - tgt[::2, ::2]) ** 2).sum(-1)[fm[::2, ::2]].mean()) if fm.any() else 0.0
+                key = (e, ey // 32, ex // 32)
+                cands.append((d * (1 + 0.35 * used.get(key, 0)), d, e, ey, ex, key))
+            if not cands:          # (every piece was the one beside it: take any)
+                e = int(rng.integers(len(sq))); E = sq[e]
+                ey, ex = int(rng.integers(0, E.shape[0] - h + 1)), int(rng.integers(0, E.shape[1] - w + 1))
+                cands = [(0, 0, e, ey, ex, (e, ey // 32, ex // 32))]
+            cands.sort(key=lambda t: t[0])
+            top = [t for t in cands if t[0] <= cands[0][0] * 1.1 + 1e-6][:8]
+            _, _, e, ey, ex, key = top[int(rng.integers(len(top)))]
+            used[key] = used.get(key, 0) + 1; placed[(bi, bj)] = (e, ey, ex)
+            blk = sq[e][ey:ey + h, ex:ex + w]
+            take = np.ones((h, w), bool); err = ((blk - tgt) ** 2).sum(-1)
+            if fm[:, :ov].any(): take[:, :ov] &= min_cut(np.where(fm[:, :ov], err[:, :ov], 0), 1) | ~fm[:, :ov]
+            if fm[:ov, :].any(): take[:ov, :] &= min_cut(np.where(fm[:ov, :], err[:ov, :], 0), 0) | ~fm[:ov, :]
+            take &= hole[by:by + h, bx:bx + w] | ~fm
+            sub_ = out[by:by + h, bx:bx + w]; sub_[take] = blk[take]
+            filled[by:by + h, bx:bx + w] |= take
+    return out
+
+fine_note = {}
+if FINE:
+    t_f = time.time()
+    dump = Path(os.environ['FINE_DUMP']) if os.environ.get('FINE_DUMP') else None
+    if dump: dump.mkdir(parents=True, exist_ok=True)
+    for kind in sorted({p['plane']['kind'] for p in patches}):
+        try:
+            r = fine_plane(kind)
+            if r is None: continue
+            img, hole, known, base, (gy0, gx0), nphot = r
+            src = fine_source(img, known)
+            sq, S = fine_squares(flatten(img), src)
+            if len(sq) < 3:
+                fine_note[kind] = 'too little clean surface to copy: 1 cm fill kept'; continue
+            B = S * 3 // 4
+            q = fine_quilt(flatten(img), hole, src, sq, B=B, ov=B // 4)
+            lb = np.stack([ndimage.gaussian_filter(base[..., c], 12) for c in range(3)], -1)
+            res = img.copy(); res[hole] = np.clip(q * 2 * lb, 0, 1)[hole]
+            for p in patches:
+                if p['plane']['kind'] == kind: p['hi'] = (gy0, gx0, res)
+            fine_note[kind] = f'{nphot} photos, {len(sq)} squares, {round(time.time() - t_f, 1)} s'
+            if dump:
+                for nm, a in (('img', img), ('base', base), ('fine', res)):
+                    Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).save(dump / f'{kind}_{nm}.png')
+                Image.fromarray((hole * 255).astype(np.uint8)).save(dump / f'{kind}_hole.png')
+        except Exception as exc:  # noqa: BLE001 - the 1 cm fill stays
+            fine_note[kind] = f'failed, 1 cm fill kept: {exc}'
+        print('fine fill', kind, fine_note.get(kind), flush=True)
+
 for p in patches:
     P, R = p['plane'], p['R']
     # a cell is drawn if any of its pixels is in the patch, plus one cell under the surface's edge (no slivers)
@@ -1195,6 +1466,15 @@ for p in patches:
     Rc = R[py0:py1, px0:px1]; own = Rc | p['cov'][py0:py1, px0:px1]
     _, (iy, ix) = ndimage.distance_transform_edt(~own, return_indices=True)
     crop = p['img'][py0:py1, px0:px1][iy, ix]
+    if 'hi' in p:
+        gy0, gx0, hi = p['hi']
+        a0, b0 = (py0 - gy0) * HI, (px0 - gx0) * HI
+        hcrop = np.repeat(np.repeat(crop, HI, 0), HI, 1)
+        Rh = np.repeat(np.repeat(Rc, HI, 0), HI, 1)
+        if a0 >= 0 and b0 >= 0:
+            sub = hi[a0:a0 + hcrop.shape[0], b0:b0 + hcrop.shape[1]]
+            if sub.shape == hcrop.shape: hcrop[Rh] = sub[Rh]
+        crop = hcrop
     buf = io.BytesIO(); Image.fromarray((np.clip(crop, 0, 1) * 255).astype(np.uint8)).save(buf, 'JPEG', quality=85)
     # grid vertices of the cells
     vid = -np.ones((y1 - y0 + 1, x1 - x0 + 1), np.int64)
@@ -1228,5 +1508,5 @@ if os.environ.get('PATCH_DEBUG'):
     import pickle
     pickle.dump({'floor': floor_dbg, 'plane_dbg': plane_dbg, 'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R'], 'img': p['img'] if p['plane']['kind'] == 'floor' else None} for p in patches], 'planes': planes,
                  'best_plane': best_plane, 'ghost_extra': ghost_extra, 'piece_ids': piece_ids}, open(os.environ['PATCH_DEBUG'], 'wb'))
-(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list}, indent=1))
+(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list, 'fineFill': fine_note}, indent=1))
 print(len(items), 'patches,', round((out / 'patches.glb').stat().st_size / 1e6, 1), 'MB,', round(time.time() - t0, 1), 's')

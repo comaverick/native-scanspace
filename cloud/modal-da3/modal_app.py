@@ -258,6 +258,57 @@ def combine_photos(parsed: dict, geo: dict | None) -> dict:
     return out
 
 
+def fetch_geo_bundle(supabase_url: str, headers: dict, scan_id: str):
+    """The scan's shape photos as one raw_geo.scraw. New phone builds send each photo while the scan runs
+    ({scanId}/geo_parts/<file>) and at Finish only raw_geo_index.json (the bundle's header, naming each photo's file):
+    the bundle is put together here, and saved beside the scan for the later jobs. None without shape photos."""
+    import concurrent.futures
+    import struct
+    import threading
+
+    import requests
+
+    base = f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}"
+    r = requests.get(f"{base}/raw_geo.scraw", headers=headers, timeout=90)
+    if r.status_code == 200 and len(r.content) > 12:
+        return r.content
+    r = requests.get(f"{base}/raw_geo_index.json", headers=headers, timeout=30)
+    if r.status_code != 200:
+        return None
+    try:
+        header = r.json()
+        files = [k["file"] for k in header["keyframes"]]
+    except Exception:  # noqa: BLE001
+        return None
+
+    def part(name):
+        for _ in range(3):
+            pr = requests.get(f"{base}/geo_parts/{name}", headers=headers, timeout=60)
+            if pr.status_code == 200:
+                return pr.content
+        raise RuntimeError(f"geo part {name} ({pr.status_code})")
+
+    with concurrent.futures.ThreadPoolExecutor(16) as ex:
+        parts = list(ex.map(part, files))
+    # offsets as the photos really are (the header's were counted on the phone from the same files)
+    off = 0
+    for k, b in zip(header["keyframes"], parts):
+        k["jpegOffset"], k["jpegLength"] = off, len(b)
+        off += len(b)
+    hj = json.dumps(header).encode("utf-8")
+    bundle = struct.pack("<3I", 0x53435231, 1, len(hj)) + hj + b"".join(parts)
+
+    def save():
+        try:
+            requests.post(f"{base}/raw_geo.scraw", headers={**headers, "Content-Type": "application/octet-stream", "x-upsert": "true"},
+                          data=bundle, timeout=120)
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=save, daemon=True).start()
+    return bundle
+
+
 def da3_spans(n_kf: int, geo_spans: list, chunk_sz: int, step: int) -> list[tuple[int, int]]:
     """The DA3 calls of a scan: keyframes in overlapping runs, shape photos in runs of GEO_CHUNK."""
     starts = list(range(0, max(1, n_kf - chunk_sz + 1), step))
@@ -770,6 +821,15 @@ if modal is not None:
         def enhance_scan(self, body: dict):
             return self._enhance(body)
 
+        @modal.fastapi_endpoint(method="POST")
+        def warm_runners(self, body: dict):
+            """The phone calls this when the scan is finished, before its upload: the runners load the model while the
+            photos go up (about the same time), so depth starts at once. Returns at once."""
+            runners = max(0, min(int((body or {}).get("runners") or DA3_RUNNERS), DA3_RUNNERS))
+            for _ in range(runners):
+                DA3Runner().warm.spawn()
+            return {"ok": True, "runners": runners}
+
         def _enhance(self, body: dict):
             import requests
 
@@ -813,14 +873,12 @@ if modal is not None:
                 geo = None
                 geo_path = None
                 if body.get("geometryPhotos", True) is not False:
-                    geo_resp = requests.get(
-                        f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}/raw_geo.scraw", headers=headers, timeout=90
-                    )
-                    if geo_resp.status_code == 200 and len(geo_resp.content) > 12:
+                    geo_bytes = fetch_geo_bundle(supabase_url, headers, scan_id)
+                    if geo_bytes:
                         geo_path = os.path.join(work_dir, "raw_geo.scraw")
                         with open(geo_path, "wb") as f:
-                            f.write(geo_resp.content)
-                        geo = parse_geometry_photos(geo_resp.content, work_dir)
+                            f.write(geo_bytes)
+                        geo = parse_geometry_photos(geo_bytes, work_dir)
                 parsed = combine_photos(parsed, geo)
                 t_da3 = time.time()
                 # Opt-in for tests: depthScale 4 keeps DA3 depth at 4x the phone grid (384x512) instead of 2x
@@ -886,6 +944,22 @@ if modal is not None:
                         "error": f"TSDF reconstruction failed: {proc.stderr[-600:] or proc.stdout[-600:]}",
                     }
 
+                # the mesh step's phases (from the node tool), for timing
+                try:
+                    timings["meshPhases"] = json.loads(proc.stdout.strip().splitlines()[-1]).get("phases")
+                except Exception:  # noqa: BLE001
+                    pass
+                if body.get("keepMeshInputs"):
+                    # tests only: the mesh step's inputs, so it can be timed and changed on a laptop
+                    for name, pth in [("depths.bin", depths_bin_path), ("meta.json", meta_path)] + (
+                            [("geo_rgb.bin", geo["rgb_path"])] if geo else []):
+                        try:
+                            with open(pth, "rb") as f:
+                                requests.post(f"{supabase_url}/storage/v1/object/scan-captures/{out_folder}/meshinputs/{name}",
+                                              headers={**headers, "Content-Type": "application/octet-stream", "x-upsert": "true"},
+                                              data=f.read(), timeout=120)
+                        except Exception:  # noqa: BLE001
+                            pass
                 with open(out_mesh_path, "rb") as f:
                     mesh_bytes = f.read()
                 with open(out_manifest_path, "r", encoding="utf-8") as f:
@@ -1068,12 +1142,19 @@ if modal is not None:
 
 if modal is not None:
     @app.local_entrypoint()
-    def speedtest(scan_id: str, runners: int = DA3_RUNNERS):
+    def speedtest(scan_id: str, runners: int = DA3_RUNNERS, warm: bool = False, keep_inputs: bool = False):
         """Times the whole cloud step on an uploaded scan; writes only under {scan_id}/speedtest/."""
         t0 = time.time()
         w = DA3Worker()
+        if warm:
+            # as the phone does at Finish: the runners load while the photos upload (taken as 25 s here)
+            for _ in range(runners):
+                DA3Runner().warm.spawn()
+            time.sleep(25)
+            t0 = time.time()
         r = w.process.remote({"scanId": scan_id, "outFolder": f"{scan_id}/speedtest", "runners": runners,
-                              "pieceOutlines": False, "filledSurfaces": False})
+                              "pieceOutlines": False, "filledSurfaces": False, "stage2": False,
+                              "keepMeshInputs": keep_inputs})
         r.pop("manifest", None)
         print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))
 

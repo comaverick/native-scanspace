@@ -14,7 +14,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { APP_BUILD } from '@/features/scanspace/core/appBuild';
 import { area, distance, material, normalizeRoom, placementValid } from '@/features/scanspace/core/domain';
 import { buildRoomFromScannedCorners, computeCeilingHeightFromPitch, computeFloorDistanceFromPitch, detectIPhoneScanCapabilities, normalizeAngleDelta, projectCornerXZ } from '@/features/scanspace/core/iphoneMath';
-import { uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
+import { startLiveGeoUpload, stopLiveGeoUpload, uploadRawScanCapture } from '@/features/scanspace/core/scanCloudSync';
 import { SCAN_DEBUG_RECORDING } from '@/features/scanspace/core/scanDebug';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
@@ -51,6 +51,18 @@ export default function IPhoneScannerScreen() {
   // Native ARKit view ref + telemetry state
   const nativeARRef = useRef(null);
   const [nativeTelemetry, setNativeTelemetry] = useState(null);
+  // Shape photos go up while the scan runs (a scanner build that cannot list them sends them all at Finish)
+  const liveGeoKeptRef = useRef(false);
+  const listNativeGeoPhotos = useCallback(async () => (await nativeARRef.current?.geoPhotoFiles?.()) || [], []);
+  const scanningNative = engineMode === 'native-arkit' && phase !== 'guide';
+  useEffect(() => {
+    if (!scanningNative) return undefined;
+    liveGeoKeptRef.current = false;
+    startLiveGeoUpload(listNativeGeoPhotos);
+    return () => {
+      if (!liveGeoKeptRef.current) stopLiveGeoUpload();
+    };
+  }, [scanningNative, listNativeGeoPhotos]);
 
   // Expo Go / fallback camera+motion state
   const [cameraHeight, setCameraHeight] = useState(1.4);
@@ -333,6 +345,9 @@ export default function IPhoneScannerScreen() {
     setError('');
     if (engineMode === 'native-arkit') {
       setIsBuildingMesh(true);
+      // the photos sent so far stay for the upload at Finish
+      liveGeoKeptRef.current = true;
+      stopLiveGeoUpload(false);
       void nativeARRef.current?.finishScan();
       return;
     }
@@ -871,6 +886,8 @@ export default function IPhoneScannerScreen() {
               <Pressable disabled={isBuildingMesh} onPress={() => {
                 setIsBuildingMesh(false);
                 void nativeARRef.current?.resetScan();
+                liveGeoKeptRef.current = false;
+                startLiveGeoUpload(listNativeGeoPhotos);
               }} style={[styles.hudSecondaryBtn, isBuildingMesh && {
                 opacity: 0.45
               }]}>

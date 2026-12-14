@@ -2244,6 +2244,11 @@ public class ScanSpaceARView: ExpoView, ARSCNViewDelegate, ARSessionDelegate {
     }
   }
 
+  /// The shape photos saved so far (sent while the scan goes on).
+  func geoPhotoFiles() -> [[String: Any]] {
+    return geometryPhotos.writtenFiles()
+  }
+
   func finishScan() {
     if activeMode == "roomplan" {
       #if canImport(RoomPlan) && !targetEnvironment(simulator)

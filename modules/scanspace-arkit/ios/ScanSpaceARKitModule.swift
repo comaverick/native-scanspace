@@ -107,6 +107,10 @@ public class ScanSpaceARKitModule: Module {
         }
       }
 
+      AsyncFunction("geoPhotoFiles") { (view: ScanSpaceARView) -> [[String: Any]] in
+        return view.geoPhotoFiles()
+      }
+
       AsyncFunction("resetScan") { (view: ScanSpaceARView) in
         DispatchQueue.main.async {
           view.resetScan()

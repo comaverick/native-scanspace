@@ -51,6 +51,13 @@ final class GeometryPhotoRecorder {
     return entries.count
   }
 
+  /// The photos saved so far (file URL, file name, size), so the app can send them while the scan goes on.
+  func writtenFiles() -> [[String: Any]] {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries.map { ["uri": $0.url.absoluteString, "file": $0.url.lastPathComponent, "bytes": $0.bytes] }
+  }
+
   /// A new scan: forgets the photos of the last one and removes their files.
   func reset() {
     picker.reset()
@@ -189,6 +196,7 @@ final class GeometryPhotoRecorder {
       headers.append([
         "jpegOffset": offset,
         "jpegLength": e.bytes,
+        "file": e.url.lastPathComponent,
         "texWidth": e.width,
         "texHeight": e.height,
         "cameraTransform": [

@@ -609,6 +609,89 @@ async function uploadDebugRecording(recording, objectPath) {
   }
 }
 
+// ---- Shape photos sent while the scan goes on ----
+// The phone saves a shape photo every second or so; each goes up as soon as it is saved ({scanId}/geo_parts/<file>),
+// so at Finish only the bundle's header is left to send (raw_geo_index.json; the cloud puts the bundle together).
+const LIVE_GEO_POLL_MS = 4000;
+let liveGeo = null;
+
+/**
+ * Starts sending the scan's shape photos while it runs. `listFiles` gives the photos saved so far
+ * ([{ uri, file, bytes }]); an app build whose scanner cannot list them simply sends them all at Finish.
+ */
+export function startLiveGeoUpload(listFiles) {
+  stopLiveGeoUpload();
+  if (Platform.OS === 'web' || typeof listFiles !== 'function') return;
+  const session = { scanId: randomUuid(), uploaded: new Set(), stopped: false, busy: null };
+  liveGeo = session;
+  const tick = async () => {
+    let files = [];
+    try {
+      files = (await listFiles()) || [];
+    } catch {
+      files = [];
+    }
+    for (const f of files) {
+      if (session.stopped) return;
+      if (!f?.file || !f?.uri || session.uploaded.has(f.file)) continue;
+      try {
+        await uploadStorageBinary(`${session.scanId}/geo_parts/${f.file}`, await new File(f.uri).bytes());
+        session.uploaded.add(f.file);
+      } catch {
+        return; // offline for now: tried again next time
+      }
+    }
+  };
+  void (async () => {
+    while (!session.stopped) {
+      session.busy = tick();
+      await session.busy;
+      await new Promise(resolve => setTimeout(resolve, LIVE_GEO_POLL_MS));
+    }
+  })();
+}
+
+/** Stops the polling (the photos already sent stay). Keeps the session for the upload at Finish unless `discard`. */
+export function stopLiveGeoUpload(discard = true) {
+  if (!liveGeo) return;
+  liveGeo.stopped = true;
+  if (discard) liveGeo = null;
+}
+
+/**
+ * The shape photos of a finished scan, sent the quick way: the photos the live session has not sent yet, then the
+ * bundle's header naming each photo's file. False when that cannot be done (an older scanner build): send the bundle.
+ */
+async function sendGeoByParts(session, geoBytes) {
+  const view = new DataView(geoBytes.buffer, geoBytes.byteOffset, geoBytes.byteLength);
+  if (geoBytes.byteLength < 12 || view.getUint32(0, true) !== 0x53435231) return false;
+  const headerLen = view.getUint32(8, true);
+  const header = JSON.parse(new TextDecoder().decode(geoBytes.subarray(12, 12 + headerLen)));
+  const kfs = Array.isArray(header?.keyframes) ? header.keyframes : [];
+  if (!kfs.length || !kfs.every(k => typeof k.file === 'string' && /^[\w.-]+$/.test(k.file))) return false;
+  await session.busy?.catch(() => {});
+  // most still unsent (offline during the scan): one bundle goes up quicker than many small files
+  if (kfs.filter(k => session.uploaded.has(k.file)).length < kfs.length * 0.6) return false;
+  const base = 12 + headerLen;
+  for (const k of kfs) {
+    if (session.uploaded.has(k.file)) continue;
+    await uploadStorageBinary(`${session.scanId}/geo_parts/${k.file}`, geoBytes.subarray(base + k.jpegOffset, base + k.jpegOffset + k.jpegLength));
+    session.uploaded.add(k.file);
+  }
+  await uploadStorageBinary(`${session.scanId}/raw_geo_index.json`, new TextEncoder().encode(JSON.stringify(header)));
+  return true;
+}
+
+/** Asks the cloud worker to start its depth runners now (fire and forget; an older worker without it just says 404). */
+function warmCloudRunners() {
+  if (!DA3_CLOUD_URL || !DA3_CLOUD_URL.includes('enhance-scan')) return;
+  void fetch(DA3_CLOUD_URL.replace('enhance-scan', 'warm-runners'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  }).catch(() => {});
+}
+
 /**
  * Automatically uploads a completed ARKit raw scan capture bundle (`raw_scan.scraw`)
  * and compiled `mesh.bin` + metadata to Supabase so scans can be re-reconstructed
@@ -619,7 +702,11 @@ export async function uploadRawScanCapture(room, options = {}) {
     return null;
   }
 
-  const scanId = randomUuid();
+  // The shape photos already sent while scanning went up under this scan's id
+  const live = liveGeo;
+  stopLiveGeoUpload(false);
+  liveGeo = null;
+  const scanId = live?.scanId || randomUuid();
   const bundlePath = `${scanId}/raw_scan.scraw`;
   emitCloudSyncState({
     status: 'uploading',
@@ -632,6 +719,9 @@ export async function uploadRawScanCapture(room, options = {}) {
     error: '',
     ...phasePatch('upload', { workerProgress: false })
   });
+
+  // The cloud loads its depth model while the photos go up, so depth starts as soon as they are there
+  warmCloudRunners();
 
   try {
     const rawFile = new File(room.scanMesh.rawCaptureUri);
@@ -652,7 +742,8 @@ export async function uploadRawScanCapture(room, options = {}) {
       try {
         const geoBytes = await new File(room.scanMesh.rawGeoUri).bytes();
         if (geoBytes && geoBytes.byteLength > 0 && geoBytes.byteLength <= MAX_UPLOAD_BYTES) {
-          await uploadStorageBinary(`${scanId}/raw_geo.scraw`, geoBytes);
+          const byParts = live ? await sendGeoByParts(live, geoBytes).catch(() => false) : false;
+          if (!byParts) await uploadStorageBinary(`${scanId}/raw_geo.scraw`, geoBytes);
           geoBytesLen = geoBytes.byteLength;
         }
       } catch {

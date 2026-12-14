@@ -930,6 +930,11 @@ async function main() {
     const walls = buildWallSegments(polygon);
     const maxWallY = floorY + ceilingHeight + 0.15;
 
+    // time of each phase, in the stats (the worker reports them)
+    const phases = {};
+    let tPhase = Date.now();
+    const mark = name => { const now = Date.now(); phases[name] = now - tPhase; tPhase = now; };
+    mark('load');
     const filtered = textureKeyframes.map(filterKeyframeGrid);
     const alignedInputs = alignAllKeyframes(textureKeyframes, filtered, walls, floorY, maxWallY);
     // Each shape photo takes the depth scale the alignment gave its nearest keyframes (DA3 saw them together)
@@ -969,6 +974,7 @@ async function main() {
         if (process.env.SCANSPACE_ICP_KF === '1') alignInputsToMesh(alignedInputs, ref, 'keyframes');
       }
     }
+    mark('align');
     const tsdfInputs = geoInputs.length ? alignedInputs.concat(geoInputs) : alignedInputs;
     let fusedMesh = reconstructTSDF(
       dropPointsAboveCeiling(tsdfInputs, floorY, ceilingHeight),
@@ -980,6 +986,7 @@ async function main() {
     if (!fusedMesh) {
       throw new Error('DA3 TSDF reconstruction returned null');
     }
+    mark('tsdf');
     if (process.env.SCANSPACE_FLATTEN === '1') fusedMesh = flattenFlatFaces(fusedMesh);
     if (process.env.SCANSPACE_POISSON_CMD && args['core-dir']) {
       try {
@@ -991,6 +998,7 @@ async function main() {
       }
     }
 
+    mark('poisson');
     // Shape photos with a colour grid can also texture, at a lower weight (only those, so the app has their JPEGs)
     const geoTextureInputs = GEO_TEXTURE_WEIGHT > 0
       ? geoInputs
@@ -999,6 +1007,7 @@ async function main() {
       : [];
     const textureInputs = geoTextureInputs.length ? alignedInputs.concat(geoTextureInputs) : alignedInputs;
     const out = buildTexturedSCM1V2(fusedMesh, textureInputs, walls, floorY, ceilingHeight, minX, minZ);
+    mark('texture');
     // A chunk textured by a shape photo names it in raw_geo.scraw (rawGeoIndex) instead of raw_scan.scraw
     let geoTexturedTris = 0;
     for (const chunk of out.manifest.keyframes || []) {
@@ -1022,6 +1031,7 @@ async function main() {
     } catch (err) {
       console.error(`[room fit] skipped: ${err instanceof Error ? err.message : err}`);
     }
+    mark('roomFit');
     const finalManifest = {
       ...out.manifest,
       ...(roomFit ? { roomFit } : {}),
@@ -1033,6 +1043,7 @@ async function main() {
         geoTexturedTris,
         meshBinBytes: out.binBuf.byteLength,
         elapsedMs: Date.now() - t0,
+        phases,
       },
     };
 

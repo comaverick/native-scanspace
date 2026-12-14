@@ -2149,6 +2149,23 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
     out.weight = w;
     return true;
   }
+  // Only the weight and level of that sample: most empty voxels are turned down on these alone, before any colour
+  function weightInto18(out, nbBlocks, lx, ly, lz, ox, oy, oz) {
+    let rx = lx + ox, bxOff = 1;
+    if (rx < 0) { rx += 8; bxOff = 0; } else if (rx >= 8) { rx -= 8; bxOff = 2; }
+    let ry = ly + oy, byOff = 1;
+    if (ry < 0) { ry += 8; byOff = 0; } else if (ry >= 8) { ry -= 8; byOff = 2; }
+    let rz = lz + oz, bzOff = 1;
+    if (rz < 0) { rz += 8; bzOff = 0; } else if (rz >= 8) { rz -= 8; bzOff = 2; }
+    const b = nbBlocks[bzOff * 9 + byOff * 3 + bxOff];
+    if (!b) return false;
+    const idx = (rz << 6) | (ry << 3) | rx;
+    const w = b.weight[idx];
+    if (w <= 0) return false;
+    out.tsdf = b.tsdf[idx];
+    out.weight = w;
+    return true;
+  }
   const scratchA = { tsdf: 0, weight: 0, r: 0, g: 0, b: 0 };
   const scratchB = { tsdf: 0, weight: 0, r: 0, g: 0, b: 0 };
 
@@ -2189,6 +2206,19 @@ export function reconstructTSDF(inputs, polygon, floorY, ceilingHeight, { fineDe
             if (block.weight[vIdx] !== 0) continue;
             let nbCount = 0;
             let hasConsistentOpp = false;
+            // first whether it gets filled at all (weights and levels only), then its value (same sums as always)
+            for (let pi = 0; pi < pairs18.length; pi++) {
+              const [posOff, negOff] = pairs18[pi];
+              const sA = scratchA, sB = scratchB;
+              const okA = weightInto18(sA, nbBlocks, lx, ly, lz, posOff[0], posOff[1], posOff[2]) && sA.weight >= 0.22;
+              const okB = weightInto18(sB, nbBlocks, lx, ly, lz, negOff[0], negOff[1], negOff[2]) && sB.weight >= 0.22;
+              if (okA) nbCount++;
+              if (okB) nbCount++;
+              if (okA && okB && Math.abs(sA.tsdf - sB.tsdf) <= 0.75) hasConsistentOpp = true;
+            }
+            if (nbCount < minNeighbors || !hasConsistentOpp) continue;
+            nbCount = 0;
+            hasConsistentOpp = false;
             let sumT = 0, sumR = 0, sumG = 0, sumB = 0, sumW = 0;
             for (let pi = 0; pi < pairs18.length; pi++) {
               const [posOff, negOff, distW] = pairs18[pi];
@@ -3705,11 +3735,13 @@ function buildTexturedSCM1V2(fusedMesh, alignedInputs, walls, floorY, ceilingHei
       const cosView = (fnx * tcx + fny * tcy + fnz * tcz) / tcLen;
       if (cosView < -0.06) continue;
 
+      // the centre first: most photos do not see it, and then the corners need no projecting (same result)
+      const prC = projectWorldPoint(cx, cy, cz, meta, true);
+      if (!prC || prC.u < 0 || prC.u > 1 || prC.v < 0 || prC.v > 1) continue;
       const pr0 = projectWorldPoint(p0x, p0y, p0z, meta, true);
       const pr1 = projectWorldPoint(p1x, p1y, p1z, meta, true);
       const pr2 = projectWorldPoint(p2x, p2y, p2z, meta, true);
-      const prC = projectWorldPoint(cx, cy, cz, meta, true);
-      if (!pr0 || !pr1 || !pr2 || !prC) continue;
+      if (!pr0 || !pr1 || !pr2) continue;
 
       const inBoundsAny =
         prC.u >= 0 && prC.u <= 1 && prC.v >= 0 && prC.v <= 1 &&

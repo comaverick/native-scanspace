@@ -825,7 +825,7 @@ def marks_around(img, S, R, pc, plain=None, hue_only=False, reach=120):
     return ndimage.binary_closing(out, iterations=2)
 
 patches = []
-ghost_extra = {}; plane_dbg = {}; floor_dbg = None
+ghost_extra = {}; plane_dbg = {}; floor_dbg = None; plane_src = {}
 # each triangle's own surface: the plane it lies closest to (facing along it, within the plane's extent), so a spot
 # on one wall never takes triangles of the wall next to it
 best_d = np.full(len(T), np.inf); best_plane = np.full(len(T), -1)
@@ -903,6 +903,7 @@ for pi, P in enumerate(planes):
     S_floor = cov_all & (pc < 0) & inside
     CLEAN = clean_floor(img, S_floor, strict=P['kind'] == 'floor')   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
+    plane_src[P['kind']] = (img, cov_all & (pc < 0))
     if os.environ.get('PATCH_DEBUG'): plane_dbg[P['kind']] = {'cov': cov_all.copy(), 'inside': inside.copy(), 'img': img.copy(), 'pc': pc.copy()}
     if os.environ.get('PATCH_DEBUG') and P['kind'] == 'floor': floor_dbg = {'img': img.copy(), 'clean': CLEAN.copy(), 'cov': cov_all.copy(), 'pc': pc.copy()}
     if L is not None: print('floor repeat', np.round(L[0], 1), None if L[1] is None else np.round(L[1], 1), round(L[2], 2), flush=True)
@@ -1084,6 +1085,30 @@ def glb_write(path, items, extras=None):
     path.write_bytes(struct.pack('<III', 0x46546C67, 2, 28 + len(js) + len(blob)) + struct.pack('<II', len(js), 0x4E4F534A) + js + struct.pack('<II', len(blob), 0x004E4942) + blob)
 
 items, listing = [], []
+# AI fill test (LaMa): LAMA_EXPORT writes each surface as an image with the patched part as a mask; LAMA_IMPORT takes
+# the filled images back (only the patched pixels: the scanned surface stays as it is)
+if os.environ.get('LAMA_EXPORT') or os.environ.get('LAMA_IMPORT'):
+    from PIL import Image
+    lam = Path(os.environ.get('LAMA_EXPORT') or os.environ['LAMA_IMPORT']); lam.mkdir(parents=True, exist_ok=True)
+    names = []
+    for kind, (img_k, real) in plane_src.items():
+        U = np.zeros(real.shape, bool)
+        for p in patches:
+            if p['plane']['kind'] == kind: U |= p['R']
+        if not U.any(): continue
+        if os.environ.get('LAMA_EXPORT'):
+            names.append({'name': kind})
+            Image.fromarray((np.clip(np.where(U[..., None], 0.5, img_k), 0, 1) * 255).astype(np.uint8)).save(lam / f'{kind}.png')
+            # the mask: what is patched, and around the surface what was never scanned (nothing real to keep there)
+            Image.fromarray((U * 255).astype(np.uint8)).save(lam / f'{kind}_hole.png')
+        elif (lam / f'{kind}_filled.png').exists():
+            f = np.asarray(Image.open(lam / f'{kind}_filled.png').convert('RGB')).astype(np.float32) / 255
+            f = f[:U.shape[0], :U.shape[1]]
+            for p in patches:
+                if p['plane']['kind'] == kind:
+                    p['img'] = p['img'].copy(); p['img'][p['R']] = f[p['R']]
+    if os.environ.get('LAMA_EXPORT'): (lam / 'planes.json').write_text(json.dumps(names))
+
 for p in patches:
     P, R = p['plane'], p['R']
     # a cell is drawn if any of its pixels is in the patch, plus one cell under the surface's edge (no slivers)

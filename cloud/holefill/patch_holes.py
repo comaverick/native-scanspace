@@ -11,7 +11,7 @@ keeps its pattern), with the edge colours matched smoothly. No AI inpainting.
 usage: patch_holes.py <scan dir> <pieces.json from dump_pieces.mjs> <cameras.json> [out dir, default <scan>/holefill]
 Writes <out>/patches.glb (one node per patch: "hole:<plane>:<n>" or "piece:<id>:<plane>") and patches.json.
 """
-import io, json, struct, sys, time
+import io, json, os, struct, sys, time
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -68,6 +68,11 @@ for ci, k in enumerate(kfs):
     loc = tris[ci] - k['vertexOffset']
     for j, (a, b, c) in enumerate(loc):
         lookup[(ci, a, b, c)] = chunk_start[ci] + j
+# bits the app never draws (dropped off a piece as spikes, sheets, specks): not surface, their spots are holes
+for p in info['pieces']:
+    for key in p.get('looseTris', []):
+        g = lookup.get(tuple(int(x) for x in key))
+        if g is not None: is_fill[g] = True
 piece_of = np.full(len(T), -1)
 piece_ids = list(piece_tris)
 for n, pid in enumerate(piece_ids):
@@ -166,8 +171,13 @@ for f in CAMS['frames']:
         zb = np.full((H, W), 99.0, np.float32)
         np.minimum.at(zb, (v[m].astype(int), u[m].astype(int)), X[m, 2])
         return ndimage.grey_erosion(zb, size=3)
+    # the pieces alone: how near the nearest piece is at each pixel, and which piece it is (nearest written last)
+    mp = inb & (pt_piece >= 0)
+    zp = np.full((H, W), 99.0, np.float32); zid = np.full((H, W), -1, np.int32)
+    order = np.where(mp)[0][np.argsort(-X[mp, 2])]
+    zp[v[order].astype(int), u[order].astype(int)] = X[order, 2]; zid[v[order].astype(int), u[order].astype(int)] = pt_piece[order]
     cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'pos': c2w[:3, 3],
-                 'zb': zbuf(inb), 'zb_bare': zbuf(inb & (pt_piece < 0))})
+                 'zb': zbuf(inb), 'zb_bare': zbuf(inb & (pt_piece < 0)), 'zp': zp, 'zid': zid})
 print(len(cams), 'photos', round(time.time() - t0, 1), 's', flush=True)
 gains = {k['textureFile']: (k.get('colorGain') or [1, 1, 1]) for k in kfs}
 photo_cache = {}
@@ -176,6 +186,118 @@ def photo(fname):
         # kept as bytes (300 photos as float would be gigabytes); colours are scaled where they are read
         photo_cache[fname] = (np.asarray(Image.open(scan / fname).convert('RGB')), np.array(gains.get(fname, [1, 1, 1]), np.float32) / 255)
     return photo_cache[fname]
+
+cam_of = {c['file']: c for c in cams}
+# Scanned surface (not a piece) whose colour came from a photo where a piece stood in front of it: that colour is the
+# piece's, a ghost of it. Such triangles go with the piece: hidden once it moves, and patched like the spot it leaves.
+ghost_of = np.full(len(T), -1)
+for ci, k in enumerate(kfs):
+    c = cam_of.get(k['textureFile'])
+    if c is None: continue
+    g = np.arange(chunk_start[ci], chunk_start[ci + 1])
+    g = g[(piece_of[g] < 0) & ~is_fill[g]]
+    if not len(g): continue
+    Q = ctr[g] @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
+    d = Q[:, 2]; fx, fy, cx, cy = c['K']
+    u = (fx * Q[:, 0] / np.maximum(d, 1e-3) + cx) / ZS; v = (fy * Q[:, 1] / np.maximum(d, 1e-3) + cy) / ZS
+    H, W = c['zp'].shape
+    ok = (d > 0.1) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    ui, vi = np.clip(u.astype(int), 0, W - 1), np.clip(v.astype(int), 0, H - 1)
+    hit = ok & (c['zp'][vi, ui] < d - 0.08)
+    ghost_of[g[hit]] = c['zid'][vi[hit], ui[hit]]
+print('ghost triangles', int((ghost_of >= 0).sum()), flush=True)
+
+def photo_median(P3, n_in):
+    """The lit colour of each 3D point over every photo that saw it unblocked (upper quarter of their light), and how
+    many did. A shadow that came and went while scanning (the person scanning, their phone) is left out."""
+    cols = []
+    for c in cams:
+        X = P3 @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
+        d = X[:, 2]
+        fx, fy, cx, cy = c['K']
+        u = fx * X[:, 0] / np.maximum(d, 1e-3) + cx; v = fy * X[:, 1] / np.maximum(d, 1e-3) + cy
+        view = P3 - c['pos']; dist = np.linalg.norm(view, axis=1); cosang = -(view @ n_in) / (dist + 1e-9)
+        ok = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2) & (cosang > 0.25)
+        if not ok.any(): continue
+        zi = np.clip((v / ZS).astype(int), 0, c['zb'].shape[0] - 1); zj = np.clip((u / ZS).astype(int), 0, c['zb'].shape[1] - 1)
+        ok &= d < c['zb'][zi, zj] + 0.05
+        if not ok.any(): continue
+        im, g = photo(c['file'])
+        sx, sy = im.shape[1] / c['w'], im.shape[0] / c['h']
+        col = np.full((len(P3), 3), np.nan, np.float32)
+        uu = np.clip((u[ok] * sx).astype(int), 0, im.shape[1] - 1); vv = np.clip((v[ok] * sy).astype(int), 0, im.shape[0] - 1)
+        col[ok] = im[vv, uu].astype(np.float32) * g
+        cols.append(col)
+    if not cols: return np.full((len(P3), 3), np.nan), np.zeros(len(P3), int)
+    S = np.stack(cols)
+    n = (~np.isnan(S[..., 0])).sum(0)
+    with np.errstate(all='ignore'):
+        # the upper quarter, not the middle: the person scanning a wall stands in front of it, so their shadow is on
+        # most photos of it; the few taken from aside see it lit (a glare spot is in fewer still)
+        lum = S @ np.array([0.299, 0.587, 0.114], np.float32)
+        q = np.nanpercentile(lum, 75, axis=0)
+        pick = np.abs(lum - q[None]) == np.nanmin(np.abs(lum - q[None]), axis=0)[None]
+        med = np.nanmean(np.where(pick[..., None], S, np.nan), axis=0)
+    return med, n
+
+def relight(P, img, cov, pc, depth_known, P3):
+    """Shadows that are in the scan's colour but not in most photos of that spot (the person scanning, a passing
+    shade): the scan there is lit back up to the photos' median, keeping its own texture. One patch over the scan."""
+    G = 4
+    Hp, Wp = cov.shape; Hc, Wc = -(-Hp // G), -(-Wp // G)
+    pad = lambda a: np.pad(a, [(0, Hc * G - Hp), (0, Wc * G - Wp)] + [(0, 0)] * (a.ndim - 2))
+    covc = pad(cov & (pc < 0)).reshape(Hc, G, Wc, G); nc = covc.sum((1, 3))
+    scan_c = (pad(img).reshape(Hc, G, Wc, G, 3) * covc[..., None]).sum((1, 3)) / np.maximum(nc, 1)[..., None]
+    Pc = pad(P3).reshape(Hc, G, Wc, G, 3)[:, G // 2, :, G // 2]
+    use = nc >= G * G // 2
+    if use.sum() < 50: return None
+    med = np.full((Hc, Wc, 3), np.nan); cnt = np.zeros((Hc, Wc), int)
+    m, n = photo_median(Pc[use], P['n']); med[use] = m; cnt[use] = n
+    lum = lambda c: c @ np.array([0.299, 0.587, 0.114])
+    ls, lm = lum(scan_c), lum(np.nan_to_num(med))
+    # the photos' light against the scan's own, on the whole surface (exposure differs a little between them)
+    okr = use & (cnt >= 5) & (ls > 0.03)
+    if okr.sum() < 50: return None
+    base = np.median(lm[okr] / ls[okr])
+    shade = okr & (lm > ls * base * 1.3) & (lm - ls * base > 0.06)
+    shade = ndimage.binary_opening(shade, iterations=1)
+    lab, k = ndimage.label(shade)
+    if not k: return None
+    sizes = ndimage.sum(shade, lab, np.arange(1, k + 1)) * (G * PX) ** 2
+    shade = np.isin(lab, 1 + np.where(sizes >= 0.02)[0])
+    if not shade.any(): return None
+    shade = ndimage.binary_closing(shade, iterations=2) & okr
+    # gain per channel, smooth, 1 at the edge of the shade
+    # the lit colour from the photos, brought to the scan's own white balance (worked out where both agree), smooth;
+    # the scan's own fine texture laid over it
+    agree = okr & ~ndimage.binary_dilation(shade, iterations=3)
+    if agree.sum() < 30: return None
+    wb = np.median(np.nan_to_num(med)[agree] / np.maximum(scan_c[agree], 0.02), axis=0)
+    # a lit colour of another hue than the surface around is something else seen from aside (a piece's edge, a
+    # reflection): those spots stay as scanned
+    lit_c = np.nan_to_num(med) / wb
+    chroma = lambda c: c / np.maximum(c.sum(-1, keepdims=True), 1e-3)
+    lab, k = ndimage.label(shade)
+    for j in range(1, k + 1):
+        m = lab == j
+        ring = agree & ndimage.binary_dilation(m, iterations=6)
+        if ring.sum() < 10: shade[m] = False; continue
+        ref = np.median(chroma(scan_c[ring]), axis=0)
+        if np.abs(np.median(chroma(lit_c[m]), axis=0) - ref).max() > 0.03: shade[m] = False
+    if not shade.any(): return None
+    target = np.where(shade[..., None], lit_c, scan_c)
+    target = ndimage.gaussian_filter(target, (1.0, 1.0, 0))
+    up = np.repeat(np.repeat(target, G, 0), G, 1)[:Hp, :Wp]
+    up = ndimage.uniform_filter(up, (G + 1, G + 1, 1))
+    R = np.repeat(np.repeat(ndimage.binary_dilation(shade, iterations=1), G, 0), G, 1)[:Hp, :Wp] & cov & (pc < 0)
+    if R.sum() * PX * PX < 0.02: return None
+    detail = img - ndimage.gaussian_filter(img, (3, 3, 0))
+    ramp = np.clip(ndimage.distance_transform_edt(R) / 6, 0, 1)[..., None]
+    out = img.copy(); out[R] = np.clip((1 - ramp) * img + ramp * (up + 0.7 * detail), 0, 1)[R]
+    dep = ndimage.grey_dilation(np.where(np.isfinite(depth_known), depth_known, -1), size=5)
+    dep = np.where(dep > -1, dep, np.nanmedian(depth_known))
+    print(P['kind'], 'relit', round(float(R.sum() * PX * PX), 2), 'm2', flush=True)
+    return {'R': R, 'img': out, 'depth': dep + LIFT}
 
 def photo_colours(P3, n_in, bare):
     """Best photo colour for each 3D point on a plane (nan where no photo saw it unblocked)."""
@@ -480,7 +602,16 @@ def marks_around(img, S, R, pc):
     return ndimage.binary_closing(out, iterations=2)
 
 patches = []
-for P in planes:
+ghost_extra = {}
+# each triangle's own surface: the plane it lies closest to (facing along it, within the plane's extent), so a spot
+# on one wall never takes triangles of the wall next to it
+best_d = np.full(len(T), np.inf); best_plane = np.full(len(T), -1)
+for pi, P in enumerate(planes):
+    dd = np.abs((ctr - P['origin']) @ P['n'])
+    cu = (ctr - P['origin']) @ P['u']; cv = (ctr - P['origin']) @ P['v']
+    okp = (np.abs(nrm @ P['n']) > 0.35) & (dd < 0.15) & (cu >= -0.02) & (cu <= P['size'][0] + 0.02) & (cv >= -0.02) & (cv <= P['size'][1] + 0.02)
+    b = okp & (dd < best_d); best_d[b] = dd[b]; best_plane[b] = pi
+for pi, P in enumerate(planes):
     Wp, Hp = (P['size'] / PX).astype(int) + 1
     gu, gv = np.meshgrid((np.arange(Wp) + 0.5) * PX, (np.arange(Hp) + 0.5) * PX)
     P3 = P['origin'][None, None] + gu[..., None] * P['u'] + gv[..., None] * P['v']
@@ -524,6 +655,9 @@ for P in planes:
     img = np.nan_to_num(img)
     # what belongs to a piece (hidden with it) is not this surface once the piece moves
     pc = np.full((Hp, Wp), -1); pc[pv, pu] = piece_of[rep]
+    # surface coloured from a photo where a piece stood in front: the piece's ghost, it goes with that piece
+    gh = ghost_of[rep]; sel = gh >= 0
+    pc[pv[sel], pu[sel]] = gh[sel]
     # things standing just in front (furniture that stays): its gaps are hidden anyway
     fr = (d > FRONT[0]) & (d < FRONT[1]) & ~is_fill
     Xf, _, repf = sample_tris(fr, spacing=0.03)
@@ -533,6 +667,10 @@ for P in planes:
     front = ndimage.binary_dilation(front, iterations=3)
     front_staying = np.zeros((Hp, Wp), bool); st = okf & (piece_of[repf] < 0)
     front_staying[fv[st], fu[st]] = True; front_staying = ndimage.binary_dilation(front_staying, iterations=3)
+    front_piece = np.zeros((Hp, Wp), bool); fp = okf & (piece_of[repf] >= 0)
+    front_piece[fv[fp], fu[fp]] = True; front_piece = ndimage.binary_dilation(front_piece, iterations=3)
+    # the surface out of the pieces' shadow: scanned, not a piece's, not right behind one
+    lit = cov_all & (pc < 0) & ~ndimage.binary_dilation(front_piece, iterations=15)
 
     # 1) holes already there
     holes = inside & ~cov_all
@@ -555,7 +693,12 @@ for P in planes:
             if ys.min() * PX < 0.1 and DOOR[0] <= wd <= DOOR[1] and ht >= DOOR[2] and R.sum() > 0.6 * (np.ptp(xs) + 1) * (ys.max() + 1): continue
         Pts = P3[R]
         # (photos are only looked up where they can be used)
-        use_photos = not (a_m2 > BIG_HOLE or P['kind'] == 'floor')
+        # nor behind a piece: every photo there shows the gap in the piece's shadow
+        # (only with plain wall close by to take the colour from: a gap deep behind a wardrobe on a dark wall keeps
+        # the usual fill, else it comes out as a light square on the dark wall)
+        lit_near = lit & ndimage.binary_dilation(R, iterations=25) if P['kind'] != 'floor' else None
+        by_piece = P['kind'] != 'floor' and (ndimage.binary_dilation(R, iterations=10) & front_piece).any() and lit_near.sum() > 300
+        use_photos = not (a_m2 > BIG_HOLE or P['kind'] == 'floor' or by_piece)
         pc_col = photo_colours(Pts, P['n'], bare=False) if use_photos else np.full((len(Pts), 3), np.nan, np.float32)
         # a big gap is a part of the room no photo looked at squarely (glare, grazing views): photos there read as
         # bright smears, so it takes the surface's own light and grain instead
@@ -565,12 +708,21 @@ for P in planes:
         hidden = (R & front_staying).sum() / R.sum()
         seen = trust_photo(pc_col, img, cov_all, R)
         if P['kind'] == 'floor': fill = floor_fill(img, CLEAN, R, L)
+        elif by_piece: fill = coarse_fill(img, lit_near, R)
         else: fill = carry_in(img, cov_all, R) if a_m2 <= BIG_HOLE else coarse_fill(img, cov_all, R)
         pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
-        fill = seam_match(fill, img, cov_all, R)
-        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean()), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
+        # (behind a piece the scan round the gap is in its shadow and goes with it: matched to the plain wall only)
+        fill = seam_match(fill, img, lit_near if by_piece else cov_all, R)
+        patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all, 'seen': float(seen.mean()), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
     # 2) the spot each piece leaves
+    # the scan just around this surface (bumps and shards off it included), for what goes with each spot
+    band_t = (best_plane == pi) & ~is_fill & (piece_of < 0)
+    Xb, _, repb = sample_tris(band_t, spacing=0.01)
+    bu = ((Xb - P['origin']) @ P['u'] / PX).astype(int); bv = ((Xb - P['origin']) @ P['v'] / PX).astype(int)
+    okb = (bu >= 0) & (bu < Wp) & (bv >= 0) & (bv < Hp)
+    bu, bv, repb = bu[okb], bv[okb], repb[okb]
+    nb = np.bincount(repb, minlength=len(T))
     for n, pid in enumerate(piece_ids):
         mine = pc == n
         # where the piece itself stands over this surface (floor: its footprint; wall: what is right in front)
@@ -592,25 +744,44 @@ for P in planes:
         R = ndimage.binary_opening(R, iterations=1)
         if R.sum() * PX * PX < 0.01: continue
         R = inside & marks_around(img, cov_all, R, pc)
+        # the scanned triangles mostly under the spot (its shadow, its colour smeared on, bumps of the wall poking
+        # through) go with the piece: hidden once it moves, the patch grown to cover them whole
+        inR = np.bincount(repb, weights=R[bv, bu], minlength=len(T))
+        take = (nb > 0) & (inR >= 0.5 * nb)
+        if take.any():
+            tk = take[repb]
+            R[bv[tk], bu[tk]] = True
+            R = inside & (ndimage.binary_closing(R, iterations=2) | R)
+            ghost_extra.setdefault(n, set()).update(np.where(take)[0].tolist())
         surf = cov_all & ~R & (pc < 0)  # the surface left once the piece is gone
         Pts = P3[R]
         # a photo counts only if it saw the spot past the piece (the piece in the depth test): otherwise it shows the piece
-        if R.sum() * PX * PX > BIG_HOLE or P['kind'] == 'floor': pc_col = np.full((len(Pts), 3), np.nan, np.float32)
-        else: pc_col = photo_colours(Pts, P['n'], bare=False)
+        # no photos here: every photo of the spot shows it in the piece's shadow (the light of the day of the scan),
+        # so the plain surface around is carried in instead
+        pc_col = np.full((len(Pts), 3), np.nan, np.float32)
         seen = trust_photo(pc_col, img, surf, R)
         if P['kind'] == 'floor': fill = floor_fill(img, CLEAN & surf & ~holes, R, L); pc_col[:] = np.nan; seen[:] = False
         else:
             # the wall left behind a piece: copied only from its plain parts (not the piece's colour smeared onto it)
-            cs = CLEAN & surf
-            fill = carry_in(img, cs, R) if R.sum() * PX * PX <= BIG_HOLE else coarse_fill(img, cs, R)
+            cs = lit & surf & ndimage.binary_dilation(R, iterations=25)
+            if cs.sum() < 300: cs = CLEAN & surf
+            # smooth colour of the plain wall all round with its grain: a copy of a nearby part would bring that
+            # part's marks along (a dark stain, the next piece's shadow)
+            fill = coarse_fill(img, cs, R)
         pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
         fill[R] = np.where(seen[:, None], pf, fill[R])
         fill = seam_match(fill, img, surf, R)
-        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'seen': float(seen.mean()), 'depth': surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT})
+        patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'depth': surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT})
+    # 3) shadows that were there in only a few photos (the person scanning)
+    if os.environ.get('RELIGHT', '1') == '1':
+        # (not right by a piece: photos from aside catch the piece's own colour there)
+        rl = relight(P, img, cov_all & lit, pc, depth_known, P3)
+        if rl is not None:
+            patches.append({'name': f"hole__{P['kind']}__relit", 'plane': P, 'R': rl['R'], 'img': rl['img'], 'cov': cov_all, 'seen': 1.0, 'depth': rl['depth']})
     print(P['kind'], 'done', len(patches), 'patches so far', round(time.time() - t0, 1), 's', flush=True)
 
 # ---- GLB: one mesh per patch, cells of CELL px, textured with the patch's crop ----
-def glb_write(path, items):
+def glb_write(path, items, extras=None):
     bufs, views, acc, meshes, nodes, mats, imgs, texs = [], [], [], [], [], [], [], []
     off = 0
     def view(b):
@@ -628,7 +799,7 @@ def glb_write(path, items):
         meshes.append({'primitives': [{'attributes': {'POSITION': len(acc) - 3, 'TEXCOORD_0': len(acc) - 2}, 'indices': len(acc) - 1, 'material': len(mats) - 1}]})
         nodes.append({'mesh': len(meshes) - 1, 'name': it['name']})
     blob = b''.join(bufs)
-    gl = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': list(range(len(nodes)))}], 'nodes': nodes, 'meshes': meshes,
+    gl = {'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': list(range(len(nodes))), **({'extras': extras} if extras else {})}], 'nodes': nodes, 'meshes': meshes,
           'materials': mats, 'images': imgs, 'textures': texs, 'samplers': [{'magFilter': 9729, 'minFilter': 9729, 'wrapS': 33071, 'wrapT': 33071}],
           'buffers': [{'byteLength': len(blob)}], 'bufferViews': views, 'accessors': acc}
     js = json.dumps(gl).encode(); js += b' ' * (-len(js) % 4)
@@ -648,8 +819,10 @@ for p in patches:
     # texture crop (pixels), edge pixels outside the patch keep the surface's own colour
     py0, py1, px0, px1 = y0 * CELL, min(y1 * CELL, R.shape[0]), x0 * CELL, min(x1 * CELL, R.shape[1])
     # (the whole patch lies inside the crop, so its nearest patch pixel does too)
-    Rc = R[py0:py1, px0:px1]
-    _, (iy, ix) = ndimage.distance_transform_edt(~Rc, return_indices=True)
+    # past the patch's edge its cells show the scanned surface's own colour where there is one (so the cell steps do
+    # not show against the scan around), else the nearest patch colour
+    Rc = R[py0:py1, px0:px1]; own = Rc | p['cov'][py0:py1, px0:px1]
+    _, (iy, ix) = ndimage.distance_transform_edt(~own, return_indices=True)
     crop = p['img'][py0:py1, px0:px1][iy, ix]
     buf = io.BytesIO(); Image.fromarray((np.clip(crop, 0, 1) * 255).astype(np.uint8)).save(buf, 'JPEG', quality=85)
     # grid vertices of the cells
@@ -669,6 +842,19 @@ for p in patches:
     if t0n @ P['n'] < 0: idx = idx[:, ::-1]
     items.append({'name': p['name'], 'pos': pos, 'uv': uv, 'idx': idx, 'jpeg': buf.getvalue()})
     listing.append({'name': p['name'], 'area_m2': round(float(R.sum() * PX * PX), 3), 'photo_share': round(p['seen'], 2)})
-glb_write(out / 'patches.glb', items)
-(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y}, indent=1))
+# ghost triangles per piece: hidden with the piece's spot once it moves
+ghost_sets = {}
+# (only what a patch was grown over is listed: the photo ghosts are in there, under their piece's spot)
+for n, st in ghost_extra.items(): ghost_sets.setdefault(n, set()).update(st)
+# as [chunk, a, b, c] (the triangle's vertices in its chunk), like the pieces list: the app trims the scan's torn
+# fringe before it looks, so triangle numbers would not match there
+ghost_list = {piece_ids[n]: [[int(TC[g])] + [int(x) for x in T[g] - kfs[TC[g]]['vertexOffset']] for g in sorted(st)] for n, st in ghost_sets.items()}
+print('ghost triangles per piece', {k: len(v) for k, v in ghost_list.items()}, flush=True)
+# (in the .glb too, so the app has it with the patches: hidden with the piece's own triangles once it moves)
+glb_write(out / 'patches.glb', items, {'ghosts': ghost_list})
+if os.environ.get('PATCH_DEBUG'):
+    import pickle
+    pickle.dump({'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R']} for p in patches], 'planes': planes,
+                 'best_plane': best_plane, 'ghost_extra': ghost_extra, 'piece_ids': piece_ids}, open(os.environ['PATCH_DEBUG'], 'wb'))
+(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list}, indent=1))
 print(len(items), 'patches,', round((out / 'patches.glb').stat().st_size / 1e6, 1), 'MB,', round(time.time() - t0, 1), 's')

@@ -77,21 +77,26 @@ async function loadGlbParts(uri) {
       parts.push({ name: node.name, geometry: geometryOf(prim), texture: prim.image >= 0 ? textures[prim.image] : null });
     }
   }
-  return { parts, textures };
+  return { parts, textures, extras: glb.extras };
 }
 
 /**
  * @returns {Promise<null | { patches: { name: string, kind: string, surface: string, pieceId: string|null,
- *   geometry: THREE.BufferGeometry, texture: THREE.Texture }[], pieces: Map<string, { geometry, texture }[]>, dispose(): void }>}
+ *   geometry: THREE.BufferGeometry, texture: THREE.Texture }[], pieces: Map<string, { geometry, texture }[]>,
+ *   ghosts: Record<string, number[][]>, dispose(): void }>}
  */
 export async function loadStage2Assets(manifest) {
   if (!manifest?.holePatchesUri && !manifest?.rebuiltPieces?.length) return null;
   const owned = [];
   const patches = [];
   const pieces = new Map();
+  // per piece, the scan's wall and floor triangles that go with its spot once it moves (its shadow on the wall, the
+  // wall coloured from photos with the piece in front), as [chunk, a, b, c]
+  let ghosts = {};
   if (manifest.holePatchesUri) {
     try {
-      const { parts, textures } = await loadGlbParts(manifest.holePatchesUri);
+      const { parts, textures, extras } = await loadGlbParts(manifest.holePatchesUri);
+      ghosts = extras?.ghosts || {};
       owned.push(...parts, ...textures.map(texture => ({ texture })));
       for (const p of parts) {
         if (!p.texture) continue;
@@ -115,6 +120,7 @@ export async function loadStage2Assets(manifest) {
   return {
     patches,
     pieces,
+    ghosts,
     dispose() {
       for (const o of owned) {
         o.geometry?.dispose();

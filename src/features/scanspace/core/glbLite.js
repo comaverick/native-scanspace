@@ -71,5 +71,6 @@ export function parseGlb(input) {
       };
     })
   }));
-  return { nodes, images };
+  // what the scene carries besides meshes (glTF extras), e.g. the triangles hidden with each moved piece
+  return { nodes, images, extras: json.scenes?.[json.scene || 0]?.extras || null };
 }

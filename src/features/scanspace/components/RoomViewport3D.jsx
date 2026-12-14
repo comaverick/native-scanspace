@@ -647,6 +647,38 @@ void main() {
  * The cloud's patches: every hole in the scanned floor, walls and ceiling, and the spot each moved piece leaves
  * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows.
  */
+/**
+ * The second stage's ghost triangles of the given pieces (wall and floor that go with a moved piece's spot: its shadow,
+ * wall coloured from photos with the piece in front), as cutout parts. They come as [chunk, a, b, c] (vertex numbers),
+ * matched here against the chunks as loaded (their torn fringe trimmed, so triangle numbers differ from the file's).
+ */
+function stage2GhostParts(chunks, ghosts, ids) {
+  if (!ghosts || !ids.length) return [];
+  const lookups = new Map();
+  const lookup = c => {
+    if (!lookups.has(c)) {
+      const m = new Map();
+      const I = chunks[c].indices;
+      for (let t = 0; t < I.length / 3; t++) m.set(`${I[t * 3]},${I[t * 3 + 1]},${I[t * 3 + 2]}`, t);
+      lookups.set(c, m);
+    }
+    return lookups.get(c);
+  };
+  const out = [];
+  for (const id of ids) {
+    const by = new Map();
+    for (const [c, a, b, d] of ghosts[id] || []) {
+      if (!chunks[c]) continue;
+      const t = lookup(c).get(`${a},${b},${d}`);
+      if (t === undefined) continue;
+      if (!by.has(c)) by.set(c, []);
+      by.get(c).push(t);
+    }
+    if (by.size) out.push([...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) })));
+  }
+  return out;
+}
+
 function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
   const moved = new Set(room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)).map(item => item.scanSourceId));
   for (const p of stage2.patches) {
@@ -1787,7 +1819,8 @@ export function RoomViewport3D({
       if (scanObjects) {
         // The scanned floor under a piece goes too once nothing stands there any more, so the plain floor shows
         const leftSpots = [...scanObjects.under.keys()].filter(id => !room.placedProducts.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
-        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id))]);
+        const ghostSpots = stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots);
+        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...ghostSpots]);
       }
       const {
         group,

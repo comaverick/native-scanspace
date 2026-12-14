@@ -276,10 +276,13 @@ function renderHtml(scanId) {
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#16181d');
+    // ?bg=ff00ff: a loud background, so gaps in the room show up in checks
+    scene.background = new THREE.Color('#' + (new URLSearchParams(location.search).get('bg') || '16181d').replace(/[^0-9a-f]/gi, '').slice(0, 6));
+    window.scanScene = scene;
     scene.add(new THREE.AmbientLight(0xffffff, 0.92));
     scene.add(new THREE.HemisphereLight(0xf6f3ee, 0xb99d7a, 0.35));
     const camera = new THREE.PerspectiveCamera(58, window.innerWidth / window.innerHeight, 0.05, 80);
+    window.scanCamera = camera;
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
 
@@ -928,6 +931,8 @@ function renderHtml(scanId) {
 
       scene.remove(meshGroup);
       meshGroup = new THREE.Group();
+      window.scanMeshGroup = meshGroup;
+      window.THREE_ = THREE;
       materials = [];
       const texLoader = new THREE.TextureLoader();
       const holeFillTex = makeColorCubeTexture();
@@ -1141,7 +1146,9 @@ function renderHtml(scanId) {
     // the room's own floor, walls and ceiling: "hole__*" always shown, "piece__<id>__*" only once that piece has moved.
     // With them on, the plain backing and the old hole fill are not drawn. ?holes=0 turns them off.
     let holesGroup = null;
+    let holeGhosts = {}, holeGhostList = {};
     function loadHolePatches() {
+      fetch('/scan/holefill/patches.json?t=' + Date.now()).then(r => r.ok ? r.json() : null).then(j => { holeGhostList = j?.ghosts || {}; holeGhosts = null; }).catch(() => {});
       if (holesGroup) { scene.remove(holesGroup); holesGroup = null; }
       if (new URLSearchParams(location.search).get('holes') === '0') return;
       new GLTFLoader().load('/scan/holefill/patches.glb?t=' + Date.now(), gltf => {
@@ -1235,8 +1242,22 @@ function renderHtml(scanId) {
         }
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
-      const leftSpots = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it)));
-      const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id))];
+      const isLeft = id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it));
+      const leftSpots = [...piecesState.found.under.keys()].filter(isLeft);
+      // ghosts (holefill/patches.json): wall and floor coloured from photos with the piece in front go with its spot
+      if (!holeGhosts) {
+        // [chunk, a, b, c] -> triangle numbers in the (trimmed) chunks
+        holeGhosts = {};
+        const lookup = new Map();
+        const tri = c => { if (!lookup.has(c)) { const m = new Map(), I = piecesState.chunks[c].indices; for (let t = 0; t < I.length / 3; t++) m.set(I[t * 3] + ',' + I[t * 3 + 1] + ',' + I[t * 3 + 2], t); lookup.set(c, m); } return lookup.get(c); };
+        for (const [id, list] of Object.entries(holeGhostList)) {
+          const by = new Map();
+          for (const [c, a, b, d] of list) { const t = piecesState.chunks[c] ? tri(c).get(a + ',' + b + ',' + d) : undefined; if (t === undefined) continue; if (!by.has(c)) by.set(c, []); by.get(c).push(t); }
+          holeGhosts[id] = [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+        }
+      }
+      const ghostSpots = Object.keys(holeGhosts).filter(isLeft).map(id => holeGhosts[id]);
+      const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id)), ...ghostSpots];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       meshGroup.children.forEach((m, ci) => {
         const keep = [];

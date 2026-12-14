@@ -21,7 +21,8 @@ const out = found.objects.map(o => {
     return [p.chunk, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]];
   }));
   // own: the piece itself; under: what is hidden with it when it moves (floor under it, bits of wall behind it)
-  return { id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions, tris: flat(found.triangles.get(o.id) || []), underTris: flat(found.under.get(o.id) || []) };
+  // loose: bits dropped from the piece (spikes, sheets, specks): never drawn, in place or moved
+  return { id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions, tris: flat(found.triangles.get(o.id) || []), underTris: flat(found.under.get(o.id) || []), looseTris: flat(found.loose?.get(o.id) || []) };
 });
 fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
 console.log(out.map(o => `${o.id} ${o.tris.length} tris (+${o.underTris.length} under) ${JSON.stringify(o.dimensions)}`).join('\n'));

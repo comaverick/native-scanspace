@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { watchFile } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -36,7 +37,7 @@ async function findScanDir(requestedId) {
   return dirs[0];
 }
 
-function renderHtml(scanId) {
+function renderPage(scanId, rooms = [], room = null) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -89,6 +90,7 @@ function renderHtml(scanId) {
 </head>
 <body>
   <div class="hud">
+    ${rooms.length ? `<div class="pill">${rooms.map(r => `<button data-room="${r.key}"${r.key === room?.key ? ' class="active"' : ''}>${r.label}</button>`).join('')}</div>` : ''}
     <div class="pill mode-pill">
       <button id="btn-orbit" class="active">Dollhouse</button>
       <button id="btn-top">Top down</button>
@@ -1005,7 +1007,7 @@ function renderHtml(scanId) {
       // object labels from photo outlines: segmentScanObjects cuts pieces that hold two outlined objects. ?photo=0 turns off
       const rp = await fetch('/scan/rebuilt/photo_labels.json').catch(() => null);
       if (rp && rp.ok && new URLSearchParams(location.search).get('photo') !== '0') piecesState.photoLabels = await rp.json();
-      if (new URLSearchParams(location.search).get('rebuilt') !== '1') return;  // AI-rebuilt pieces paused: ?rebuilt=1 shows them
+      if (new URLSearchParams(location.search).get('rebuilt') === '0') return;  // ?rebuilt=0 shows the pieces as scanned
       const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
       if (!r || !r.ok) return;
       const list = await r.json();
@@ -1561,15 +1563,60 @@ function renderHtml(scanId) {
     loadScan();
     animate();
   </script>
+  ${room ? `<script>
+    // One address for every room: the switcher remembers the room, and the page reloads by itself once what it shows
+    // has changed on disk (and has stopped changing)
+    document.querySelectorAll('[data-room]').forEach(b => b.addEventListener('click', () => {
+      document.cookie = 'scanRoom=' + b.dataset.room + '; path=/; max-age=31536000; SameSite=Lax';
+      location.href = '/';
+    }));
+    let shown = '${room.version}', last = shown;
+    setInterval(async () => {
+      const v = await fetch('/version/${room.key}').then(r => r.ok ? r.text() : '').catch(() => '');
+      if (v && v !== shown && v === last) location.reload();
+      if (v) last = v;
+    }, 3000);
+  </script>` : ''}
 </body>
 </html>`;
+}
+
+// With several rooms, each page asks for its own room's files
+function renderHtml(scanId, rooms, room) {
+  const html = renderPage(scanId, rooms, room);
+  return room ? html.replaceAll("'/scan/", `'/scan/${room.key}/`) : html;
+}
+
+// SCAN_PREVIEW_ROOMS="New room=<dir>;First room=<dir>" (dirs under .scan-debug): one address with a room switcher
+function roomsFromEnv() {
+  return (process.env.SCAN_PREVIEW_ROOMS || '').split(';').filter(Boolean).map(entry => {
+    const at = entry.indexOf('=');
+    const label = entry.slice(0, at).trim();
+    const scanId = entry.slice(at + 1).trim();
+    return { key: label.toLowerCase().replace(/[^a-z0-9]+/g, '-'), label, scanId, dir: path.resolve(process.cwd(), '.scan-debug', scanId) };
+  });
+}
+
+// Checked patches go in holefill_shown; holefill itself is where tests are tried out
+async function roomFile(room, rel) {
+  if (!rel.startsWith('holefill/')) return rel;
+  const checked = 'holefill_shown/' + rel.slice('holefill/'.length);
+  return fs.access(path.join(room.dir, checked)).then(() => checked, () => rel);
+}
+
+async function roomVersion(room) {
+  const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json'];
+  const paths = [...await Promise.all(files.map(async f => path.join(room.dir, await roomFile(room, f)))), process.argv[1], path.resolve(process.cwd(), 'src/features/scanspace/core/scanObjects.js')];
+  const times = await Promise.all(paths.map(f => fs.stat(f).then(s => Math.round(s.mtimeMs), () => 0)));
+  return times.join('-');
 }
 
 async function main() {
   const args = process.argv.slice(2);
   const requestedId = args.find(a => !a.startsWith('-')) || '';
   const port = Number(process.env.SCAN_PREVIEW_PORT || 4173);
-  const { scanId, dir: scanDir } = await findScanDir(requestedId);
+  const rooms = roomsFromEnv();
+  const { scanId, dir: scanDir } = rooms[0] || await findScanDir(requestedId);
   const threeDir = path.resolve(process.cwd(), 'node_modules', 'three');
 
   const server = http.createServer(async (req, res) => {
@@ -1579,7 +1626,15 @@ async function main() {
 
       if (pathname === '/' || pathname === '/index.html') {
         res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store' });
-        res.end(renderHtml(scanId));
+        const saved = /(?:^|;\s*)scanRoom=([^;]+)/.exec(req.headers.cookie || '')?.[1];
+        const room = rooms.find(r => r.key === saved) || rooms[0] || null;
+        res.end(renderHtml(room?.scanId || scanId, rooms, room && { ...room, version: await roomVersion(room) }));
+        return;
+      }
+      if (rooms.length && pathname.startsWith('/version/')) {
+        const room = rooms.find(r => r.key === pathname.slice('/version/'.length));
+        res.writeHead(room ? 200 : 404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+        res.end(room ? await roomVersion(room) : '');
         return;
       }
 
@@ -1588,6 +1643,11 @@ async function main() {
       if (pathname.startsWith('/scan/')) {
         baseDir = scanDir;
         relPath = pathname.slice('/scan/'.length);
+        const room = rooms.find(r => relPath.startsWith(r.key + '/'));
+        if (room) {
+          baseDir = room.dir;
+          relPath = await roomFile(room, relPath.slice(room.key.length + 1));
+        }
       } else if (pathname === '/core/scanObjects.js') {
         baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'core');
         relPath = 'scanObjects.js';
@@ -1616,6 +1676,9 @@ async function main() {
       res.end('Not found');
     }
   });
+
+  // The page is built by this file: with the room switcher, stop when it changes so the loop round it starts the new one
+  if (rooms.length) watchFile(process.argv[1], { interval: 2000 }, () => process.exit(0));
 
   server.listen(port, '127.0.0.1', () => {
     console.log(`ScanSpace preview server running for ${scanId} at http://127.0.0.1:${port}`);

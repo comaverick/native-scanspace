@@ -182,13 +182,15 @@ async function uploadStorageBinary(objectPath, bytes) {
   }
 }
 
-async function downloadStorageBinary(objectPath) {
+async function downloadStorageBinary(objectPath, fresh = false) {
   const url = `${SUPABASE_URL}/storage/v1/object/scan-captures/${objectPath}`;
   const resp = await fetch(url, {
     headers: {
       apikey: SUPABASE_PUBLISHABLE_KEY,
-      Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
-    }
+      Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+      ...(fresh ? { 'Cache-Control': 'no-cache' } : {})
+    },
+    ...(fresh ? { cache: 'no-store' } : {})
   });
   if (!resp.ok) {
     const detail = await resp.text().catch(() => '');
@@ -291,38 +293,119 @@ async function waitForStage2(folder, scanDir) {
   while (Date.now() < until) {
     let done;
     try {
-      done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`)));
+      done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`, true)));
     } catch {
       await new Promise(resolve => setTimeout(resolve, STAGE2_POLL_MS));
       continue;
     }
-    const files = Array.isArray(done?.files) ? done.files : [];
-    const out = {};
-    try {
-      if (files.includes('mesh_sl.bin')) {
-        const uri = `${scanDir}/mesh_da3_sl.bin`;
-        await new File(uri).write(await downloadStorageBinary(`${folder}/mesh_sl.bin`));
-        out.meshUri = uri;
-      }
-      if (files.includes('patches.glb')) {
-        const uri = `${scanDir}/da3_patches.glb`;
-        await new File(uri).write(await downloadStorageBinary(`${folder}/patches.glb`));
-        out.holePatchesUri = uri;
-      }
-      const pieces = [];
-      for (const e of Array.isArray(done?.pieces) ? done.pieces : []) {
-        if (!e?.id || !e?.file || !files.includes(`rebuilt/${e.file}`)) continue;
-        const uri = `${scanDir}/da3_piece_${String(e.id).replace(/[^\w-]/g, '_')}.glb`;
-        await new File(uri).write(await downloadStorageBinary(`${folder}/rebuilt/${e.file}`));
-        pieces.push({ id: e.id, uri });
-      }
-      if (pieces.length) out.rebuiltPieces = pieces;
-    } catch {
-      // whatever arrived is used; the rest keeps the plain look
-    }
-    return Object.keys(out).length ? out : null;
+    const out = await downloadStage2(folder, scanDir, done);
+    return Object.keys(out.fields).length ? { ...out.fields, stage2Stamp: stage2StampOf(done) } : null;
   }
   return null;
+}
+
+const stage2StampOf = done => Math.max(0, Math.round(Number(done?.madeAt) || 0));
+
+/** Saves a finished second stage beside the mesh: { fields: what arrived, complete: whether that is everything }. */
+async function downloadStage2(folder, scanDir, done) {
+  // (names carry the result's time: textures are unpacked beside their .glb once and kept, so a newer result must
+  // not land on an older one's name)
+  const stamp = stage2StampOf(done);
+  const tag = stamp ? `_${stamp}` : '';
+  const files = Array.isArray(done?.files) ? done.files : [];
+  const out = {};
+  let complete = false;
+  try {
+    if (files.includes('mesh_sl.bin')) {
+      const uri = `${scanDir}/mesh_da3_sl${tag}.bin`;
+      await new File(uri).write(await downloadStorageBinary(`${folder}/mesh_sl.bin`, true));
+      out.meshUri = uri;
+    }
+    if (files.includes('patches.glb')) {
+      const uri = `${scanDir}/da3_patches${tag}.glb`;
+      await new File(uri).write(await downloadStorageBinary(`${folder}/patches.glb`, true));
+      out.holePatchesUri = uri;
+    }
+    const pieces = [];
+    for (const e of Array.isArray(done?.pieces) ? done.pieces : []) {
+      if (!e?.id || !e?.file || !files.includes(`rebuilt/${e.file}`)) continue;
+      const uri = `${scanDir}/da3_piece_${String(e.id).replace(/[^\w-]/g, '_')}${tag}.glb`;
+      await new File(uri).write(await downloadStorageBinary(`${folder}/rebuilt/${e.file}`, true));
+      pieces.push({ id: e.id, uri });
+    }
+    if (pieces.length) out.rebuiltPieces = pieces;
+    complete = true;
+  } catch {
+    // whatever arrived is used; the rest keeps the plain look
+  }
+  return { fields: out, complete };
+}
+
+/** The cloud id of a room's scan: the saved one, or else the newest upload of exactly the same capture size. */
+async function findCloudScanId(sm) {
+  if (sm.cloudScanId) return sm.cloudScanId;
+  const bytes = Number(sm.rawCaptureBytes) || 0;
+  if (!bytes) return '';
+  const headers = { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}` };
+  const resp = await fetch(`${SUPABASE_URL}/rest/v1/scan_captures?select=id&bundle_bytes=eq.${bytes}&order=created_at.desc&limit=1`, { headers });
+  return resp.ok ? (await resp.json())?.[0]?.id || '' : '';
+}
+
+/**
+ * A room the cloud has worked on again since this phone got it: fetches the newer hole patches and pieces, and the
+ * mesh when that is another one too. Returns the manifest fields to change, or null when there is nothing newer or
+ * not everything arrived (tried again next time the app runs).
+ */
+export async function fetchNewerStage2(room) {
+  const sm = room?.scanMesh;
+  if (Platform.OS === 'web' || !sm?.cloudEnhanced || !sm.meshUri) return null;
+  try {
+    const scanId = await findCloudScanId(sm);
+    if (!scanId) return null;
+    const folder = `${scanId}/stage2`;
+    const done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`, true)));
+    const stamp = stage2StampOf(done);
+    if (!stamp || stamp <= (sm.stage2Stamp || 0)) return null;
+    const scanDir = String(sm.meshUri).slice(0, String(sm.meshUri).lastIndexOf('/'));
+    const { fields, complete } = await downloadStage2(folder, scanDir, done);
+    if (!complete || !fields.holePatchesUri) return null;
+    let mesh = null;
+    if (Number(done.triangleCount) !== sm.triangleCount) {
+      const manifest = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${scanId}/manifest_da3.json`, true)));
+      if (manifest.triangleCount !== done.triangleCount || !sm.rawCaptureUri) return null;
+      // (the separate jobs' results are fetched here, not waited for: everything is swapped in at once)
+      const { photoLabels: _l, stage2: _s, filledSurfaces: _f, ...plain } = manifest;
+      mesh = await enhanceScanWithCloudDA3({
+        scanId,
+        bundlePath: `${scanId}/raw_scan.scraw`,
+        room,
+        finishedResult: { ok: true, meshPath: `${scanId}/mesh_da3.bin`, manifest: plain },
+        meshTag: `_${stamp}`
+      });
+      if (!mesh) return null;
+    }
+    // The cloud cut the pieces with the photo outlines when there are any: the phone must cut them the same way
+    let photoLabelsUri = mesh ? '' : sm.photoLabelsUri;
+    if (!photoLabelsUri) {
+      const bytes = await downloadStorageBinary(`${scanId}/photo_labels.json`).catch(() => null);
+      if (bytes) {
+        photoLabelsUri = `${scanDir}/photo_labels_${stamp}.json`;
+        await new File(photoLabelsUri).write(bytes);
+      }
+    }
+    return {
+      ...mesh,
+      ...fields,
+      cloudScanId: scanId,
+      stage2Stamp: stamp,
+      piecesStamp: stamp,
+      pieceCut: done.cut,
+      segmentMeshUri: mesh?.meshUri || sm.segmentMeshUri || sm.meshUri,
+      ...(photoLabelsUri ? { photoLabelsUri } : {})
+    };
+  } catch {
+    return null;
+  }
 }
 
 const LABELS_POLL_MS = 15000;
@@ -357,7 +440,7 @@ async function waitForPhotoLabels(objectPath, scanDir) {
  * an uploaded `raw_scan.scraw` capture into higher-accuracy `mesh_da3.bin` geometry
  * and swaps the upgraded assets seamlessly into local device storage + store state.
  */
-export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnhanced, finishedResult = null }) {
+export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnhanced, finishedResult = null, meshTag = '' }) {
   if (!DA3_CLOUD_URL || Platform.OS === 'web' || !scanId || !bundlePath || !room?.scanMesh?.meshUri) {
     return null;
   }
@@ -399,7 +482,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     }
     emitCloudSyncState(phasePatch('finish'));
 
-    const meshBytes = await downloadStorageBinary(result.meshPath);
+    const meshBytes = await downloadStorageBinary(result.meshPath, !!finishedResult);
     const localMeshUri = String(room.scanMesh.meshUri);
     const lastSlash = localMeshUri.lastIndexOf('/');
     const scanDir = lastSlash >= 0 ? localMeshUri.slice(0, lastSlash) : '';
@@ -407,7 +490,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       throw new Error('Could not resolve local scan directory.');
     }
 
-    const da3MeshUri = `${scanDir}/mesh_da3.bin`;
+    const da3MeshUri = `${scanDir}/mesh_da3${meshTag}.bin`;
     await new File(da3MeshUri).write(meshBytes);
 
     const neededKfIndices = new Set();
@@ -572,15 +655,8 @@ export async function pickUpFinishedCloudResult(room, onEnhanced) {
   if (Platform.OS === 'web' || !sm?.rawCaptureUri || !sm.meshUri || sm.cloudEnhanced) return null;
   const headers = { apikey: SUPABASE_PUBLISHABLE_KEY, Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}` };
   try {
-    let scanId = sm.cloudScanId || '';
-    if (!scanId) {
-      const bytes = Number(sm.rawCaptureBytes) || 0;
-      if (!bytes) return null;
-      const resp = await fetch(`${SUPABASE_URL}/rest/v1/scan_captures?select=id&bundle_bytes=eq.${bytes}&order=created_at.desc&limit=1`, { headers });
-      if (!resp.ok) return null;
-      scanId = (await resp.json())?.[0]?.id || '';
-      if (!scanId) return null;
-    }
+    const scanId = await findCloudScanId(sm);
+    if (!scanId) return null;
     const mresp = await fetch(`${SUPABASE_URL}/storage/v1/object/scan-captures/${scanId}/manifest_da3.json`, { headers });
     if (!mresp.ok) return null;
     const manifest = await mresp.json();

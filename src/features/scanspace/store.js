@@ -233,7 +233,8 @@ function applyRoomFit(room, fit) {
     && p.every((a, i) => Math.abs(a.x - q[i].x) <= 0.01 && Math.abs(a.z - q[i].z) <= 0.01);
   const fitted = clone(room);
   let changed = false;
-  if (Array.isArray(fit.floorPolygon) && same(room.floorPolygon, fit.fromFloorPolygon)) {
+  // (previousFloorPolygon: what an earlier cloud result for this scan had moved the walls to)
+  if (Array.isArray(fit.floorPolygon) && (same(room.floorPolygon, fit.fromFloorPolygon) || same(room.floorPolygon, fit.previousFloorPolygon))) {
     fitted.floorPolygon = fit.floorPolygon.map(p => ({ x: Number(p.x), z: Number(p.z) }));
     changed = true;
   }

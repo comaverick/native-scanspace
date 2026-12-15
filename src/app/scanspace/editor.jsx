@@ -10,7 +10,7 @@ import { Radii, Spacing } from '@/constants/theme';
 import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
-import { pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
+import { fetchNewerStage2, pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { carryJoined, isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
@@ -50,9 +50,19 @@ export default function RoomEditorScreen() {
   const rawCaptureUri = room?.scanMesh?.rawCaptureUri;
   const cloudEnhanced = room?.scanMesh?.cloudEnhanced === true;
   useEffect(() => {
-    if (!rawCaptureUri || cloudEnhanced || cloudPickupTried.has(rawCaptureUri)) return;
-    cloudPickupTried.add(rawCaptureUri);
+    const tried = `${rawCaptureUri}${cloudEnhanced ? '#newer' : ''}`;
+    if (!rawCaptureUri || cloudPickupTried.has(tried)) return;
+    cloudPickupTried.add(tried);
     const current = useScanSpaceStore.getState().room;
+    if (cloudEnhanced) {
+      // Worked on again in the cloud since: newer hole patches and pieces
+      void fetchNewerStage2(current).then(newer => {
+        const now = useScanSpaceStore.getState().room?.scanMesh;
+        if (!newer || now?.rawCaptureUri !== rawCaptureUri) return;
+        useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, { ...now, ...newer });
+      });
+      return;
+    }
     void pickUpFinishedCloudResult(current, enhanced => {
       useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, enhanced);
     });
@@ -195,7 +205,15 @@ export default function RoomEditorScreen() {
       edit(r => {
         const others = r.placedProducts.filter(o => o.kind !== 'scanned');
         const room = Math.max(0, 80 - others.length);
-        const fitting = objects.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);
+        // Cut again for a newer cloud result: a piece found in the same place stays where it was moved to
+        const earlier = new Map(r.placedProducts.filter(o => o.kind === 'scanned').map(o => [o.scanSourceId, o]));
+        const kept = objects.map(o => {
+          const old = earlier.get(o.scanSourceId);
+          if (!old?.scanOrigin || !o.scanOrigin || !isMovedFromScan(old)) return o;
+          if (Math.hypot(old.scanOrigin.x - o.scanOrigin.x, old.scanOrigin.z - o.scanOrigin.z) > 0.1) return o;
+          return { ...o, position: { ...o.position, x: old.position.x, z: old.position.z }, rotation: old.rotation };
+        });
+        const fitting = kept.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);
         r.placedProducts = [...others, ...fitting.slice(0, room)];
         r.scannedObjectsSource = source;
         r.scannedObjectsCount = Math.min(fitting.length, room);

@@ -80,6 +80,15 @@ def layout():
     min_x, min_z, floor_y = float(h.get('minX') or 0), float(h.get('minZ') or 0), float(h.get('floorY') or 0)
     polygon = [{'x': float(p[0]) - min_x, 'z': float(p[1]) - min_z} for p in h.get('polygon') or []]
     ceiling = float(h.get('ceilingHeight') or 2.5)
+    # the app moves the walls and ceiling to where the cloud mesh shows them (applyRoomFit in store.js) and cuts the
+    # pieces in that room: the same room here, or pieces get other ids and the phone finds no patch or model for them
+    fit = manifest.get('roomFit') or {}
+    to, frm = fit.get('floorPolygon') or [], fit.get('fromFloorPolygon') or []
+    if to and len(frm) == len(polygon) and all(abs(p[k] - q[k]) <= 0.011 for p, q in zip(polygon, frm) for k in 'xz'):
+        polygon = [{'x': float(p['x']), 'z': float(p['z'])} for p in to]
+    if fit.get('ceilingHeight') and abs(ceiling - float(fit['fromCeilingHeight'])) <= 0.011:
+        ceiling = float(fit['ceilingHeight'])
+    report['cut'] = {'floorPolygon': polygon, 'ceilingHeight': ceiling}     # the room the pieces were cut in
     (scan / 'header.json').write_text(json.dumps(h))
     (scan / 'room-preview.json').write_text(json.dumps({'ceiling_height_m': ceiling,
                                                         'metadata': {'scanMesh': manifest, 'floorPolygon': polygon}}))

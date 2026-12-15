@@ -41,6 +41,14 @@ function sanitizeDebugRecording(raw) {
   };
 }
 
+/** The room outline and ceiling the cloud cut the pieces in: the phone cuts in the same, or pieces get other ids. */
+function sanitizePieceCut(raw) {
+  const ceilingHeight = Number(raw?.ceilingHeight);
+  const pts = Array.isArray(raw?.floorPolygon) ? raw.floorPolygon.map(p => ({ x: Number(p?.x), z: Number(p?.z) })) : [];
+  if (!(ceilingHeight > 1 && ceilingHeight < 20) || pts.length < 3 || pts.length > 32) return null;
+  return pts.every(p => Math.abs(p.x) < 100 && Math.abs(p.z) < 100) ? { floorPolygon: pts, ceilingHeight } : null;
+}
+
 function sanitizeScanMesh(raw) {
   if (!raw || typeof raw !== 'object' || (raw.version !== 1 && raw.version !== 2)) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
@@ -108,6 +116,10 @@ function sanitizeScanMesh(raw) {
       // simplified pieces
       ...(sanitizeLocalUri(raw.segmentMeshUri) ? { segmentMeshUri: sanitizeLocalUri(raw.segmentMeshUri) } : {}),
       ...(sanitizeLocalUri(raw.holePatchesUri) ? { holePatchesUri: sanitizeLocalUri(raw.holePatchesUri) } : {}),
+      // when the cloud made the second stage; piecesStamp: set when a newer one replaced it, the pieces are cut again
+      ...(Number(raw.stage2Stamp) > 0 ? { stage2Stamp: Math.round(Number(raw.stage2Stamp)) } : {}),
+      ...(Number(raw.piecesStamp) > 0 ? { piecesStamp: Math.round(Number(raw.piecesStamp)) } : {}),
+      ...(sanitizePieceCut(raw.pieceCut) ? { pieceCut: sanitizePieceCut(raw.pieceCut) } : {}),
       ...(Array.isArray(raw.rebuiltPieces) ? {
         rebuiltPieces: raw.rebuiltPieces.slice(0, 200)
           .map(e => ({ id: sanitizeText(e?.id, 80), uri: sanitizeLocalUri(e?.uri) }))

@@ -1394,10 +1394,11 @@ export function RoomViewport3D({
           const cached = scanSplitCacheRef.current;
           // (the second stage's evened-colour mesh has the same triangles: the pieces keep their source and places)
           const meshKey = manifest.segmentMeshUri || manifest.meshUri;
-          const source = photoLabels ? `${meshKey}#photo` : meshKey;
+          const source = `${meshKey}${photoLabels ? '#photo' : ''}${manifest.piecesStamp ? `@${manifest.piecesStamp}` : ''}`;
+          const cut = manifest.pieceCut || roomRef.current;
           const found = cached?.source === source
             ? cached.found
-            : segmentScanObjects(assets.chunks, roomRef.current.floorPolygon, roomRef.current.ceilingHeight, photoLabels);
+            : segmentScanObjects(assets.chunks, cut.floorPolygon, cut.ceilingHeight, photoLabels);
           scanSplitCacheRef.current = {
             source,
             found

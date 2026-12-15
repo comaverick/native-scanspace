@@ -662,7 +662,10 @@ if modal is not None:
                                    data=pth.read_bytes(), timeout=120)
                 if not up.ok:
                     raise RuntimeError(f"upload {name} ({up.status_code})")
-            done = {"files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
+            # madeAt + triangleCount: the app takes a newer result for a room it already has, if it is for the same mesh
+            done = {"madeAt": int(time.time()), "triangleCount": manifest.get("triangleCount"),
+                    "cut": report.get("cut"),
+                    "files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
                     "sec": {"download": round(t_dl, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
                             "total": round(time.time() - t0, 1)}}
             requests.post(f"{base}/{out_folder}/stage2/stage2.json", headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},

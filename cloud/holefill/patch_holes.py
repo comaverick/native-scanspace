@@ -1403,6 +1403,7 @@ STAND_M2 = 0.5
 STAND_GAP = 45       # pixels between the two sides
 STAND_HOLE_M2 = 0.35
 STAND_CREASE = 150   # pixels
+STAND_SIDE = 0.35    # share of the edge of what a piece took that is this wall
 STAND_RIM = 0.75     # share of a gap's edge that is this wall (an opening's edge, a window frame, has less)
 def standing_walls():
     free = (best_plane < 0) & (piece_of < 0) & ~is_fill & (ghost_of < 0) & (np.abs(nrm[:, 1]) < 0.3)
@@ -1432,7 +1433,12 @@ def standing_walls():
         m = g[(np.abs(ctr[g] @ n - o) < 0.06) & (np.abs(nrm[g] @ n) > 0.9)]
         free[g[np.abs(ctr[g] @ n - o) < 0.08]] = False
         if area[m].sum() < STAND_M2: continue
-        if eye @ n < o: n, o = -n, -o
+        # (it faces the photos its colours came from: the middle of the room can lie behind a partition)
+        side = 0.0
+        for ci in np.unique(TC[m]):
+            c = cam_of.get(kfs[ci]['textureFile'])
+            if c is not None: side += area[m[TC[m] == ci]].sum() * np.sign(np.asarray(c['pos']) @ n - o)
+        if side < 0 or (side == 0 and eye @ n < o): n, o = -n, -o
         u = np.array([-n[2], 0, n[0]]); al = ctr[m] @ u
         lo, hi = al.min() - 0.05, al.max() + 0.05
         P = {'kind': f'stand{k}', 'origin': n * o + u * lo + np.array([0, floor_y, 0]), 'u': u, 'v': np.array([0, 1, 0.]), 'n': n,
@@ -1467,12 +1473,7 @@ def standing_walls():
         _, _, fu, fv = raster(is_fill & (np.abs(dist) < ON_PLANE) & (np.abs(nrm @ n) > 0.8))
         cut = np.zeros((Hp, Wp), bool); cut[fv, fu] = True
         holes |= cut
-        lab, nl = ndimage.label(holes); done = 0
-        for j in range(1, nl + 1):
-            R = lab == j; m2 = R.sum() * PX * PX
-            if (m2 < 0.0002 and not (cut & R).any()) or m2 > STAND_HOLE_M2: continue
-            if cov[ndimage.binary_dilation(R, iterations=2) & ~R].mean() < STAND_RIM: continue
-            R = ndimage.binary_dilation(R, iterations=1)
+        def filled(R):
             # the wall's colour carried straight across from the hole's rim (smoothed along it), with its grain
             wy, wx = window(R, 12)
             Rw, cw = R[wy, wx], (cov & ~R)[wy, wx]
@@ -1480,11 +1481,36 @@ def standing_walls():
             rim = np.stack([ndimage.gaussian_filter(img[wy, wx, c] * cw, 3) for c in range(3)], -1) / np.maximum(wt, 1e-6)[..., None]
             known = np.where((cw & ndimage.binary_dilation(Rw, iterations=2))[..., None], rim, np.nan)
             todo = Rw | (ndimage.binary_dilation(Rw, iterations=2) & ~cw)
-            if not np.isfinite(known).any(): continue
+            if not np.isfinite(known).any(): return None, None
             fill = img.copy(); fill[wy, wx] = np.where(Rw[..., None], harmonic(todo, known), img[wy, wx])
             fill = np.where(R[..., None], np.clip(fill + grain(img, cov, R), 0, 1), fill)
-            depth = surface_depth(np.where(dn > 0, dep / np.maximum(dn, 1), np.nan), R) - 0.004
+            return fill, surface_depth(np.where(dn > 0, dep / np.maximum(dn, 1), np.nan), R) - 0.004
+        lab, nl = ndimage.label(holes); done = 0
+        for j in range(1, nl + 1):
+            R = lab == j; m2 = R.sum() * PX * PX
+            if (m2 < 0.0002 and not (cut & R).any()) or m2 > STAND_HOLE_M2: continue
+            if cov[ndimage.binary_dilation(R, iterations=2) & ~R].mean() < STAND_RIM: continue
+            R = ndimage.binary_dilation(R, iterations=1)
+            fill, depth = filled(R)
+            if fill is None: continue
             patches.append({'name': f"hole__{P['kind']}__{j}", 'plane': P, 'R': R, 'img': fill, 'cov': cov, 'seen': 0.0, 'scan': cov, 'depth': depth}); done += 1
+        # what a piece's cut took out of this wall (the strip it stood against): patched once the piece moves
+        for i, pid in enumerate(piece_ids):
+            mine = piece_of == i
+            if i in ghost_extra: mine[list(ghost_extra[i])] = True
+            _, _, qu, qv = raster(mine & ~is_fill & (np.abs(dist) < ON_PLANE) & (np.abs(nrm @ n) > 0.8))
+            R = np.zeros((Hp, Wp), bool); R[qv, qu] = True
+            R = ndimage.binary_closing(R, iterations=2) & ~cov
+            lab, nl = ndimage.label(R); size = np.bincount(lab.ravel())
+            for j in range(1, nl + 1):     # (only where the wall itself goes on round it, not a piece's own flat side)
+                b = lab == j
+                if size[j] < 5 or cov[ndimage.binary_dilation(b, iterations=3) & ~b].mean() < STAND_SIDE: R &= ~b
+            if R.sum() * PX * PX < 0.0005: continue
+            R = ndimage.binary_dilation(R, iterations=1)
+            fill, depth = filled(R)
+            if fill is None: continue
+            patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': cov, 'seen': 0.0, 'scan': cov, 'depth': depth})
+            print('  ', pid, 'took', round(float(R.sum() * PX * PX), 3), 'm2 of it', flush=True)
         print('standing wall', k, np.round(area[m].sum(), 2), 'm2', done, 'gaps filled', flush=True)
 try: standing_walls()
 except Exception as exc: print('standing walls failed, left as they are:', str(exc)[-300:], flush=True)  # noqa: BLE001
@@ -1911,6 +1937,31 @@ if FINE:
             fine_note[kind] = f'failed, 1 cm fill kept: {exc}'
         print('fine fill', kind, fine_note.get(kind), flush=True)
 
+# A part of one piece (a chair's back against the wall) and the scan close round it stay when its neighbour moves: they
+# do not hide with the neighbour, and the neighbour's patch, a few mm in front of the wall, does not cover them.
+for n, st in piece_parts.items():
+    if not st: continue
+    from scipy.spatial import cKDTree
+    near = cKDTree(ctr[sorted(st)])
+    for m, other in ghost_extra.items():
+        if m == n or not other: continue
+        o = np.array(sorted(other)); o = o[near.query(ctr[o])[0] < 0.05]
+        other.difference_update(o.tolist())
+    sel = np.zeros(len(T), bool); sel[sorted(st)] = True
+    Xp = sample_tris(sel, spacing=0.005)[0]
+    for p in patches:
+        P = p['plane']
+        if not p['name'].startswith('piece__') or p['name'].split('__')[1] == piece_ids[n] or not P['kind'].startswith('wall'): continue
+        q = Xp[np.abs((Xp - P['origin']) @ P['n']) < 0.15]
+        u, v = ((q - P['origin']) @ P['u'] / PX).astype(int), ((q - P['origin']) @ P['v'] / PX).astype(int)
+        ok = (u >= 0) & (v >= 0) & (u < p['R'].shape[1]) & (v < p['R'].shape[0])
+        if not ok.any(): continue
+        keep = np.zeros(p['R'].shape, bool); keep[v[ok], u[ok]] = True
+        # (a patch is drawn in whole cells, one past its edge)
+        keep = ndimage.binary_dilation(ndimage.binary_closing(np.pad(keep, 12), iterations=8)[12:-12, 12:-12], iterations=2 * CELL)
+        if (keep & p['R']).any():
+            print(p['name'], 'leaves', int((keep & p['R']).sum()), 'px to', piece_ids[n], flush=True)
+            p['R'] = p['R'] & ~keep
 patched = {}
 for p in patches:
     U = patched.setdefault(id(p['plane']), np.zeros(p['R'].shape, bool)); U |= p['R']

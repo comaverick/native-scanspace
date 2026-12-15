@@ -179,6 +179,19 @@ def box_mesh(lo3, hi3, step=0.04):
             verts.append(v); faces.append(tri)
     return np.concatenate(verts), np.concatenate(faces)
 
+def seen_empty(X):
+    """Which room points the photos looked straight through: three or more saw something scanned well behind them."""
+    n = np.zeros(len(X), int)
+    for c in cams:
+        Q = X @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]; d = Q[:, 2]
+        fx, fy, cx, cy = c['K']
+        u = (fx * Q[:, 0] / np.maximum(d, 1e-3) + cx) / ZS; v = (fy * Q[:, 1] / np.maximum(d, 1e-3) + cy) / ZS
+        zb = c['zb']
+        ok = (d > 0.2) & (u >= 0) & (u < zb.shape[1]) & (v >= 0) & (v < zb.shape[0])
+        z = zb[v[ok].astype(int), u[ok].astype(int)]
+        n[np.where(ok)[0][(z < 50) & (z > d[ok] + 0.08)]] += 1
+    return n >= 3
+
 entries = []
 for piece in info['pieces']:
     o, d = piece['scanOrigin'], piece['dimensions']
@@ -237,6 +250,19 @@ for piece in info['pieces']:
         body = foot[:, None, :] & (ys >= bottom[:, None, :]) & (ys <= top[:, None, :])
         legs_occ = ndimage.binary_dilation(occ, structure=np.ones((3, 3, 3), bool)) & (ys < body_k) & foot[:, None, :]
         occ = body | legs_occ
+    # What no photo saw (the back of a cart, the far side under a bed) is solid down to the floor, not a hollow: only
+    # space the photos looked through stays open
+    if (open_frame or legs) and cams:
+        fill = foot[:, None, :] & (ys >= floor_k) & (ys <= top[:, None, :]) & ~occ
+        ix = np.argwhere(fill); X = (ix + 0.5) * CELL + lo
+        R = np.stack([X[:, 0] * np.cos(th) + X[:, 2] * np.sin(th) + o['x'], X[:, 1], -X[:, 0] * np.sin(th) + X[:, 2] * np.cos(th) + o['z']], 1)
+        solid = np.zeros_like(occ); solid[tuple(ix[~seen_empty(R)].T)] = True
+        solid = ndimage.binary_opening(solid, structure=np.ones((3, 3, 3), bool))
+        # (a strip of it under a pole or a hanging edge is no body)
+        lab, n = ndimage.label(solid.any(1))
+        if n: solid &= (np.bincount(lab.ravel())[lab] * CELL * CELL >= 0.04)[:, None, :]
+        print('  unseen inside filled', round(float(solid.sum() / max(1, fill.sum())), 2))
+        occ = occ | solid
     # Box-shaped furniture (a cabinet, a shoe rack, a bin) becomes a box with flat sides
     box = None
     if foot.any():
@@ -280,24 +306,25 @@ for piece in info['pieces']:
     luma = C @ np.array([0.3, 0.59, 0.11])
     lit = luma > 0.15 if (luma > 0.15).mean() > 0.3 else np.ones(len(C), bool)
     main = C[lit & (key == np.bincount(key[lit], minlength=216).argmax())].mean(0)
-    # Unseen sides: furniture is mostly symmetric, so the side facing away takes the colours of the mirrored point
-    # on the side that was scanned (a little darker, as a back in shade); where nothing mirrors, the main colour,
-    # shaded darker towards the floor, so the back is not one flat fill
-    tree_m = cKDTree(L)
+    # Unseen sides carry on what was scanned straight across the piece: each point takes the colours scanned at its
+    # height and place along the piece, whatever their depth (the front's on the back, the one side's on the other), a
+    # little darker, as a back in shade. One coherent surface, not patches of mirrored bits on a flat colour.
     h_top = max(float(verts[:, 1].max()), 0.1)
     shade = (0.7 + 0.25 * np.clip(verts[:, 1] / h_top, 0, 1))[:, None]
     col[:] = main * shade
-    best_d = np.full(len(verts), np.inf)
-    # (a flat-sided box keeps its shaded main colour: mirroring brings its dark inside onto the outside)
-    for mx, mz in (() if box is not None else ((-1, 1), (1, -1), (-1, -1))):
-        q = verts * np.array([mx, 1, mz])
-        dd, ii = tree_m.query(q, k=8, distance_upper_bound=0.06)
-        ok = np.isfinite(dd[:, 0]) & (dd[:, 0] < best_d)
-        if not ok.any(): continue
-        ii = np.where(ii < len(L), ii, 0); w = np.isfinite(dd).astype(float)
-        mcol = (C[ii] * w[..., None]).sum(1) / np.maximum(w.sum(1, keepdims=True), 1)
-        col[ok] = mcol[ok] * 0.85
-        best_d[ok] = dd[ok, 0]
+    if box is None:     # (a flat-sided box keeps its main colour: its dark inside would come onto the outside)
+        tri = verts[faces]; fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        vn = np.zeros_like(verts)
+        for k in range(3): np.add.at(vn, faces[:, k], fn)
+        along_x = np.abs(vn[:, 0]) > np.abs(vn[:, 2])
+        sub = np.random.choice(len(L), min(len(L), 60000), replace=False)
+        for side, squash in ((along_x, (0.15, 1, 1)), (~along_x, (1, 1, 0.15))):
+            if not side.any(): continue
+            dd, ii = cKDTree(L[sub] * squash).query(verts[side] * squash, k=24)
+            w = 1.0 / (dd + 0.02)
+            got = (C[sub][ii] * w[..., None]).sum(1) / w.sum(1, keepdims=True)
+            near = np.clip(1.5 - dd[:, :1] / 0.15, 0, 1)     # far from anything scanned: the main colour
+            col[side] = near * got * 0.85 + (1 - near) * col[side]
     f = f"{piece['id']}.glb"
     if cams:
         # local -> room frame

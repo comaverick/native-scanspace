@@ -113,6 +113,9 @@ for k, (t0, pr) in procs.items():
     notes = [ln for ln in (out or '').splitlines() if ln.startswith(('AI fill', 'floor:', 'LAMA'))]
     if notes: report['steps'][k]['aiFill'] = ' | '.join(notes)[-600:]
     print(k, report['steps'][k], flush=True)
+# a part of a piece the cut left on the wall (a chair's back), found by the hole patches: into the piece's model
+if all(report['steps'].get(k, {}).get('ok') for k in ('simplify_pieces', 'patch_holes')):
+    step('piece_parts', lambda: run([py, tools / 'holefill' / 'piece_parts.py', scan, work / 'pieces.json', scan / 'holefill' / 'patches.json']))
 report['sec'] = round(time.time() - t_all, 1)
 (work / 'stage2.json').write_text(json.dumps(report, indent=1))
 print(json.dumps(report))

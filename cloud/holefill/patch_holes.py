@@ -991,6 +991,9 @@ def floor_scraps(P, pi, img, cov_all, CLEAN, depth_known, bu, bv, repb, nb):
 # colour, not the wall's, joined to its spot), and the black inside of a shelf, scanned as a sheet behind the wall.
 WALL_OFF = 0.10; WALL_BIT_M2 = 0.15; WALL_TOUCH = 0.08    # hue; size; share of its edge on the piece's spot
 DARK_BIT_M2 = 0.25; DARK_Y = 0.12; DARK_IN = 0.5          # size; light; share of its edge within the pieces' spots
+PART_PX = 600; SHADE_WIDE = 4; SHADE_REACH = 40; SHADE = 0.72; FLECK_REACH = 25; FLECK_HUE = 0.10    # px; share of the wall's light; px; how coloured
+piece_parts = {}      # piece -> triangles of the scan that are a part of it (a chair's back): piece_parts.py adds them to its model
+dark_wall = {}        # wall -> (pixels, colours) seen past a piece: what the wall there really looks like
 def wall_scraps(P, img, cov_all, d, depth_known):
     mine = [p for p in patches if p['plane'] is P and p['name'].startswith('piece__')]
     if not mine: return
@@ -1006,7 +1009,7 @@ def wall_scraps(P, img, cov_all, d, depth_known):
     nq = np.bincount(rp, minlength=len(T))
     hue = lambda c: c / (c.sum(-1, keepdims=True) + 0.02)
     H = hue(ndimage.gaussian_filter(img, (1, 1, 0))); hq = hue(np.nan_to_num(col[ok]))
-    bits = []
+    bits = []; flecks = []      # (flecks: hidden with the piece, never made a part of its model)
     for p in mine:
         _, pcol, _ = sample_tris(piece_of == piece_ids.index(p['name'].split('__')[1]), spacing=0.02)
         pcol = pcol[np.nan_to_num(pcol.sum(-1)) > 0.3]
@@ -1023,6 +1026,43 @@ def wall_scraps(P, img, cov_all, d, depth_known):
             h = H[m & off]; h = h[:: max(1, len(h) // 300)]
             own = (np.abs(h[:, None] - ph[None]).max(-1) < 0.04).mean(1) > 0.03
             if own.mean() >= 0.5: bits.append((p, ndimage.binary_fill_holes(ndimage.binary_dilation(m, iterations=2)), ref))
+        # single flecks of the piece's own strong colour close round its spot
+        fl = ndimage.binary_dilation(p['R'], iterations=FLECK_REACH)[qv, qu] & (np.abs(hq - ref).max(-1) > WALL_OFF) & (np.ptp(hq, axis=1) > FLECK_HUE) & (Y > 0.15)
+        if fl.any():
+            ph2 = ph[np.ptp(ph, axis=1) > FLECK_HUE]; i = np.where(fl)[0]
+            if len(ph2) > 20:
+                from scipy.spatial import cKDTree
+                i = i[cKDTree(ph2).query(hq[i], k=10)[0][:, -1] < 0.08]
+                m = np.zeros((Hp, Wp), bool); m[qv[i], qu[i]] = True
+                if m.any() and m.sum() < WALL_BIT_M2 * 1e4: bits.append((p, m, ref)); flecks.append(id(m))
+    # the piece's shadow smeared along its spot: clearly darker than the wall further out, and ending there
+    far = cov_all & ndimage.binary_dilation(U, iterations=2 * SHADE_REACH + 10) & ~ndimage.binary_dilation(U, iterations=SHADE_REACH)
+    if far.sum() > 500:
+        Yi = ndimage.gaussian_filter(img, (1, 1, 0)) @ np.array([0.3, 0.59, 0.11])
+        w = ndimage.gaussian_filter(far.astype(float), 8); Yf = ndimage.gaussian_filter(Yi * far, 8) / np.maximum(w, 1e-6)
+        dist_far, (iy, ix) = ndimage.distance_transform_edt(~far, return_indices=True); Yf = Yf[iy, ix]
+        du = ndimage.distance_transform_edt(~U)
+        sh = cov_all & ~U & (du <= SHADE_REACH) & (dist_far < 1.5 * SHADE_REACH) & (Yi < SHADE * Yf)
+        sd = (du[qv, qu] <= SHADE_REACH) & ~U[qv, qu] & (dist_far[qv, qu] < 1.5 * SHADE_REACH) & (Y < SHADE * Yf[qv, qu])
+        # black bits standing off the wall (torn edges of the gap behind a wardrobe), however small; dark lines on the
+        # wall itself (pipes, seams) stay
+        stand = np.zeros((Hp, Wp), bool); sb = (du[qv, qu] <= SHADE_REACH) & ~U[qv, qu] & (np.abs((X[ok] - P['origin']) @ P['n']) > 0.03) & (Y < 0.4 * Yf[qv, qu])
+        stand[qv[sb], qu[sb]] = True
+        # (a small pale thing of another hue on the wall, a socket or a switch, stays, with the wall just round it)
+        hw = H[far]; hw = np.median(hw[:: max(1, len(hw) // 20000)], axis=0)
+        lab, n = ndimage.label(cov_all & ~U & (np.abs(H - hw).max(-1) > 0.04) & (Yi > 0.6 * Yf))
+        size = np.bincount(lab.ravel()); keep = (size >= 20) & (size <= 500); keep[0] = False
+        keep = ndimage.binary_dilation(keep[lab], iterations=8)
+        sh = ndimage.binary_closing(sh, iterations=1) & ~U & ~keep
+        # only a wide shadow, without the thin lines that run out of it
+        sh &= ndimage.binary_dilation(ndimage.binary_opening(sh | U, iterations=SHADE_WIDE) & ~U & sh, iterations=2)
+        black = stand
+        lab, n = ndimage.label((sh | ndimage.binary_closing(stand, iterations=1)) & ~U)
+        for k in range(1, n + 1):
+            m = lab == k
+            if m.sum() < 4 or m.sum() > WALL_BIT_M2 * 1e4 or du[m].min() > (12 if (black & m).sum() > 0.5 * m.sum() else 1.5): continue
+            if (m & (du > SHADE_REACH - 3)).sum() > 0.08 * m.sum(): continue     # runs on: the wall itself is dark
+            bits.append((max(mine, key=lambda p: (ring(m) & p['R']).sum()), ndimage.binary_dilation(m, iterations=1), 'shade'))
     dark = np.zeros((Hp, Wp), bool); dark[qv[Y < DARK_Y], qu[Y < DARK_Y]] = True
     light = np.zeros((Hp, Wp), bool); light[qv[Y >= DARK_Y], qu[Y >= DARK_Y]] = True
     lab, n = ndimage.label(ndimage.binary_closing(dark, iterations=1) & ~U & ~light)
@@ -1033,17 +1073,32 @@ def wall_scraps(P, img, cov_all, d, depth_known):
         if (r & U).sum() < DARK_IN * r.sum(): continue
         bits.append((max(mine, key=lambda p: (r & p['R']).sum()), ndimage.binary_dilation(m, iterations=2), None))
     for p, m, ref in bits:
+        kind = ref if isinstance(ref, str) else 'dark' if ref is None else 'part'
         # (round a part, the single flecks of its colour too)
-        on_it = m[qv, qu] & (Y < 2 * DARK_Y) if ref is None else m[qv, qu] | (ndimage.binary_dilation(m, iterations=12)[qv, qu] & (np.abs(hq - ref).max(-1) > WALL_OFF) & (Y > 0.1))
+        on_it = m[qv, qu] & (Y < 2 * DARK_Y) if kind == 'dark' else m[qv, qu] if kind == 'shade' else m[qv, qu] | (ndimage.binary_dilation(m, iterations=12)[qv, qu] & (np.abs(hq - ref).max(-1) > WALL_OFF) & (Y > 0.1))
         take = (nq > 0) & (np.bincount(rp, weights=on_it, minlength=len(T)) >= 0.4 * nq)
         if not take.any(): continue
-        ghost_extra.setdefault(piece_ids.index(p['name'].split('__')[1]), set()).update(np.where(take)[0].tolist())
+        who = piece_ids.index(p['name'].split('__')[1])
+        ghost_extra.setdefault(who, set()).update(np.where(take)[0].tolist())
+        if kind == 'part' and id(m) not in flecks and m.sum() >= PART_PX and np.median(Y[take[rp]]) > 0.2:
+            # (its own colour only: the curtain showing between the slats of a chair's back stays behind)
+            own_px = (np.abs(hq - ref).max(-1) > 0.6 * WALL_OFF) & (Y > 0.05)
+            mine_t = take & (np.bincount(rp, weights=own_px, minlength=len(T)) >= 0.5 * nq)
+            piece_parts.setdefault(who, set()).update(np.where(mine_t)[0].tolist())
+        if kind == 'dark':
+            # a dark sheet behind the wall's plane is the wall itself, seen past the piece: the fill takes its colour
+            b = m[qv, qu] & (Y < DARK_Y) & (((X[ok] - P['origin']) @ P['n']) < -0.05)
+            if b.sum() > 200:
+                a_, c_ = np.zeros((Hp, Wp, 3)), np.zeros((Hp, Wp))
+                np.add.at(a_, (qv[b], qu[b]), np.nan_to_num(col[ok][b])); np.add.at(c_, (qv[b], qu[b]), 1)
+                _, (jy, jx) = ndimage.distance_transform_edt(c_ == 0, return_indices=True)
+                dark_wall.setdefault(P['kind'], []).append((ndimage.binary_closing(c_ > 0, iterations=3), (a_ / np.maximum(c_, 1)[..., None])[jy, jx]))
         tk = take[rp]; R = p['R'] | m; R[qv[tk], qu[tk]] = True
         new = R & ~p['R']; surf = p['cov'] & ~R
         im = p['img'].copy()
         _, (iy, ix) = ndimage.distance_transform_edt(new, return_indices=True); im[new] = im[iy[new], ix[new]]
         p.update(R=R, cov=surf, img=im, depth=surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT)
-        print('wall scrap', P['kind'], 'dark' if ref is None else 'part', round(m.sum() * 1e-4, 3), 'm2 with', p['name'], flush=True)
+        print('wall scrap', P['kind'], kind, round(m.sum() * 1e-4, 3), 'm2 with', p['name'], flush=True)
 
 backing = {}
 patches = []
@@ -1512,6 +1567,8 @@ def lama_items():
         if not use or not U.any(): continue
         mask = U | ~real
         if kind.startswith('wall'): img_k, mask = edge_guides(kind, img_k, mask)
+        for px, c in dark_wall.get(kind, []):
+            img_k = np.where(px[..., None], c, img_k); mask = mask & ~px
         enc = lambda a: (lambda b: (Image.fromarray(a).save(b, 'PNG'), b.getvalue())[1])(io.BytesIO())
         items.append((kind, enc((np.clip(np.where(mask[..., None], 0.5, img_k), 0, 1) * 255).astype(np.uint8)), enc((mask * 255).astype(np.uint8))))
     return items
@@ -1965,6 +2022,7 @@ for n, st in ghost_extra.items(): ghost_sets.setdefault(n, set()).update(st)
 # as [chunk, a, b, c] (the triangle's vertices in its chunk), like the pieces list: the app trims the scan's torn
 # fringe before it looks, so triangle numbers would not match there
 ghost_list = {piece_ids[n]: [[int(TC[g])] + [int(x) for x in T[g] - kfs[TC[g]]['vertexOffset']] for g in sorted(st)] for n, st in ghost_sets.items()}
+parts_list = {piece_ids[n]: [[int(TC[g])] + [int(x) for x in T[g] - kfs[TC[g]]['vertexOffset']] for g in sorted(st)] for n, st in piece_parts.items() if st}
 print('ghost triangles per piece', {k: len(v) for k, v in ghost_list.items()}, flush=True)
 # (in the .glb too, so the app has it with the patches: hidden with the piece's own triangles once it moves)
 glb_write(out / 'patches.glb', items, {'ghosts': ghost_list})
@@ -1972,5 +2030,5 @@ if os.environ.get('PATCH_DEBUG'):
     import pickle
     pickle.dump({'floor': floor_dbg, 'plane_dbg': plane_dbg, 'patches': [{'name': p['name'], 'kind': p['plane']['kind'], 'R': p['R'], 'img': p['img'] if p['plane']['kind'] == 'floor' else None} for p in patches], 'planes': planes,
                  'best_plane': best_plane, 'ghost_extra': ghost_extra, 'piece_ids': piece_ids}, open(os.environ['PATCH_DEBUG'], 'wb'))
-(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list, 'fineFill': fine_note}, indent=1))
+(out / 'patches.json').write_text(json.dumps({'patches': listing, 'floorY': floor_y, 'ceilingY': ceil_y, 'ghosts': ghost_list, 'parts': parts_list, 'fineFill': fine_note}, indent=1))
 print(len(items), 'patches,', round((out / 'patches.glb').stat().st_size / 1e6, 1), 'MB,', round(time.time() - t0, 1), 's')

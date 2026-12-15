@@ -580,6 +580,7 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "simplify_pieces.py"), "/opt/scanspace/cloud/splat-test/simplify_pieces.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "seam_level.py"), "/opt/scanspace/cloud/holefill/seam_level.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "patch_holes.py"), "/opt/scanspace/cloud/holefill/patch_holes.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "piece_parts.py"), "/opt/scanspace/cloud/holefill/piece_parts.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
     )
 

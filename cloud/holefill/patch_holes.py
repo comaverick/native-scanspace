@@ -216,6 +216,39 @@ for ci, k in enumerate(kfs):
     ghost_of[g[hit]] = c['zid'][vi[hit], ui[hit]]
 print('ghost triangles', int((ghost_of >= 0).sum()), flush=True)
 
+# Scraps: small bits of scan joined to nothing (a fleck of a bed's edge, a curl of wall behind a wardrobe) would hang
+# there once the furniture by them has moved. They go with the nearest piece, like its ghosts, and are patched behind.
+SCRAP_M2 = 0.04
+SCRAP_REACH = 0.8    # m from the piece
+ghost_extra = {}
+def scraps():
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    g = np.where((piece_of < 0) & ~is_fill & (ghost_of < 0))[0]
+    own = np.where(piece_of >= 0)[0]
+    if not len(g) or not len(own): return
+    _, w = np.unique(np.round(V[:, :3] / 0.002).astype(np.int64), axis=0, return_inverse=True)
+    t = w.ravel()[T[g]]; m = int(w.max()) + 1
+    e = np.concatenate([t[:, :2], t[:, 1:]])
+    _, lab = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(m, m)), directed=False)
+    lab = lab[t[:, 0]]
+    size = np.bincount(lab, weights=area[g])
+    small = g[size[lab] < SCRAP_M2]
+    if not len(small): return
+    d, i = cKDTree(ctr[own]).query(ctr[small])
+    # (a whole scrap goes with one piece, the one nearest to any of it)
+    ls = lab[size[lab] < SCRAP_M2]; order = np.argsort(d)
+    first = {}
+    for k in order: first.setdefault(ls[k], (d[k], piece_of[own[i[k]]]))
+    n = 0
+    for k, tri in enumerate(small):
+        dist, piece = first[ls[k]]
+        if dist > SCRAP_REACH: continue
+        ghost_of[tri] = piece; ghost_extra.setdefault(int(piece), set()).add(int(tri)); n += 1
+    print('scraps', len(first), 'bits,', n, 'triangles go with a piece', flush=True)
+scraps()
+
 def photo_median(P3, n_in):
     """The lit colour of each 3D point over every photo that saw it unblocked (upper quarter of their light), and how
     many did. A shadow that came and went while scanning (the person scanning, their phone) is left out."""
@@ -864,7 +897,7 @@ def feet_photos(P, on, X, col, rep):
 
 backing = {}
 patches = []
-ghost_extra = {}; plane_dbg = {}; floor_dbg = None; plane_src = {}
+plane_dbg = {}; floor_dbg = None; plane_src = {}
 # each triangle's own surface: the plane it lies closest to (facing along it, within the plane's extent), so a spot
 # on one wall never takes triangles of the wall next to it
 best_d = np.full(len(T), np.inf); best_plane = np.full(len(T), -1)
@@ -1136,6 +1169,95 @@ for pi, P in enumerate(planes):
         if rl is not None:
             patches.append({'name': f"hole__{P['kind']}__relit", 'plane': P, 'R': rl['R'], 'img': rl['img'], 'cov': cov_all & (pc < 0), 'seen': 1.0, 'scan': cov_all & (pc < 0), 'depth': rl['depth']})
     print(P['kind'], 'done', len(patches), 'patches so far', round(time.time() - t0, 1), 's', flush=True)
+
+# ---- walls standing inside the outline (a bathroom's corner, a partition): no surface of the room's plan, so their
+# holes would show the far wall and floor behind them. Each is found from the scan itself and only its gaps are filled:
+# narrow ones, with the same wall on both sides, where the scan has nothing just behind (a door's recess).
+STAND_M2 = 0.5
+STAND_GAP = 45       # pixels between the two sides
+STAND_HOLE_M2 = 0.35
+STAND_CREASE = 150   # pixels
+STAND_RIM = 0.75     # share of a gap's edge that is this wall (an opening's edge, a window frame, has less)
+def standing_walls():
+    free = (best_plane < 0) & (piece_of < 0) & ~is_fill & (ghost_of < 0) & (np.abs(nrm[:, 1]) < 0.3)
+    eye = np.mean([c['pos'] for c in cams], axis=0)
+    for k in range(4):
+        g = np.where(free)[0]
+        if area[g].sum() < STAND_M2: return
+        ang = np.arctan2(nrm[g, 2], nrm[g, 0]) % np.pi
+        best = (0, None)
+        for a in np.radians(np.arange(0, 180, 3)):
+            m = np.abs(np.sin(ang - a)) < 0.12
+            if not m.any(): continue
+            o = ctr[g[m], 0] * np.cos(a) + ctr[g[m], 2] * np.sin(a)
+            h, ed = np.histogram(o, bins=np.arange(o.min() - 0.04, o.max() + 0.12, 0.04), weights=area[g[m]])
+            j = int(h.argmax())
+            if h[j] > best[0]: best = (h[j], (a, ed[j] + 0.02))
+        if best[1] is None or best[0] < STAND_M2 / 2: return
+        a, o = best[1]
+        for _ in range(3):      # (fitted to its own points)
+            n = np.array([np.cos(a), 0, np.sin(a)])
+            m = g[(np.abs(ctr[g] @ n - o) < 0.06) & (np.abs(nrm[g] @ n) > 0.9)]
+            if len(m) < 50: break
+            q = ctr[m][:, [0, 2]]; c0 = np.average(q, axis=0, weights=area[m])
+            _, _, vt = np.linalg.svd((q - c0) * np.sqrt(area[m])[:, None], full_matrices=False)
+            a = np.arctan2(vt[1, 1], vt[1, 0]); o = float(c0 @ vt[1])
+        n = np.array([np.cos(a), 0, np.sin(a)])
+        m = g[(np.abs(ctr[g] @ n - o) < 0.06) & (np.abs(nrm[g] @ n) > 0.9)]
+        free[g[np.abs(ctr[g] @ n - o) < 0.08]] = False
+        if area[m].sum() < STAND_M2: continue
+        if eye @ n < o: n, o = -n, -o
+        u = np.array([-n[2], 0, n[0]]); al = ctr[m] @ u
+        lo, hi = al.min() - 0.05, al.max() + 0.05
+        P = {'kind': f'stand{k}', 'origin': n * o + u * lo + np.array([0, floor_y, 0]), 'u': u, 'v': np.array([0, 1, 0.]), 'n': n,
+             'size': np.array([hi - lo, ceil_y - floor_y])}
+        Wp, Hp = (P['size'] / PX).astype(int) + 1
+        dist = (ctr - P['origin']) @ n
+        stay = (piece_of < 0) & ~is_fill & (ghost_of < 0)
+        def raster(sel):
+            X, col, _ = sample_tris(sel)
+            pu = ((X - P['origin']) @ u / PX).astype(int); pv = ((X - P['origin']) @ P['v'] / PX).astype(int)
+            ok = (pu >= 0) & (pu < Wp) & (pv >= 0) & (pv < Hp)
+            return X[ok], col[ok], pu[ok], pv[ok]
+        X, col, pu, pv = raster(stay & (np.abs(dist) < ON_PLANE) & (np.abs(nrm @ n) > 0.8))
+        cov = np.zeros((Hp, Wp), bool); cov[pv, pu] = True; cov = ndimage.binary_closing(cov, iterations=1) | cov
+        cnt = np.zeros((Hp, Wp)); acc = np.zeros((Hp, Wp, 3)); dep = np.zeros((Hp, Wp)); dn = np.zeros((Hp, Wp))
+        good = ~np.isnan(col[:, 0]); np.add.at(acc, (pv[good], pu[good]), col[good]); np.add.at(cnt, (pv[good], pu[good]), 1)
+        np.add.at(dep, (pv, pu), (X - P['origin']) @ n); np.add.at(dn, (pv, pu), 1)
+        if (cnt > 0).sum() < 1000: continue
+        _, (iy, ix) = ndimage.distance_transform_edt(cnt == 0, return_indices=True)
+        img = (acc / np.maximum(cnt, 1)[..., None])[iy, ix]
+        _, _, bu, bv = raster(stay & (dist > -0.35) & (dist < 0.1))
+        near = np.zeros((Hp, Wp), bool); near[bv, bu] = True; near = ndimage.binary_closing(near, iterations=1) | near
+        # (a small bit just behind is a crease of the wall itself, not a recess)
+        lab, _ = ndimage.label(near & ~cov); near &= cov | (np.bincount(lab.ravel())[lab] >= STAND_CREASE)
+        def between(c):     # how wide the gap is at each pixel along a row
+            x = np.arange(c.shape[1])[None]
+            l = np.maximum.accumulate(np.where(c, x, -10 ** 6), axis=1)
+            r = np.minimum.accumulate(np.where(c, x, 10 ** 6)[:, ::-1], axis=1)[:, ::-1]
+            return r - l
+        holes = ~near & ((between(cov) <= STAND_GAP) | (between(cov.T).T <= STAND_GAP))
+        lab, nl = ndimage.label(holes); done = 0
+        for j in range(1, nl + 1):
+            R = lab == j; m2 = R.sum() * PX * PX
+            if m2 < 0.0004 or m2 > STAND_HOLE_M2: continue
+            if cov[ndimage.binary_dilation(R, iterations=2) & ~R].mean() < STAND_RIM: continue
+            R = ndimage.binary_dilation(R, iterations=1)
+            # the wall's colour carried straight across from the hole's rim (smoothed along it), with its grain
+            wy, wx = window(R, 12)
+            Rw, cw = R[wy, wx], (cov & ~R)[wy, wx]
+            wt = ndimage.gaussian_filter(cw.astype(float), 3)
+            rim = np.stack([ndimage.gaussian_filter(img[wy, wx, c] * cw, 3) for c in range(3)], -1) / np.maximum(wt, 1e-6)[..., None]
+            known = np.where((cw & ndimage.binary_dilation(Rw, iterations=2))[..., None], rim, np.nan)
+            todo = Rw | (ndimage.binary_dilation(Rw, iterations=2) & ~cw)
+            if not np.isfinite(known).any(): continue
+            fill = img.copy(); fill[wy, wx] = np.where(Rw[..., None], harmonic(todo, known), img[wy, wx])
+            fill = np.where(R[..., None], np.clip(fill + grain(img, cov, R), 0, 1), fill)
+            depth = surface_depth(np.where(dn > 0, dep / np.maximum(dn, 1), np.nan), R) - 0.004
+            patches.append({'name': f"hole__{P['kind']}__{j}", 'plane': P, 'R': R, 'img': fill, 'cov': cov, 'seen': 0.0, 'scan': cov, 'depth': depth}); done += 1
+        print('standing wall', k, np.round(area[m].sum(), 2), 'm2', done, 'gaps filled', flush=True)
+try: standing_walls()
+except Exception as exc: print('standing walls failed, left as they are:', str(exc)[-300:], flush=True)  # noqa: BLE001
 
 # ---- GLB: one mesh per patch, cells of CELL px, textured with the patch's crop ----
 def glb_write(path, items, extras=None):

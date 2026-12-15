@@ -1424,7 +1424,8 @@ if FINE:
     t_f = time.time()
     dump = Path(os.environ['FINE_DUMP']) if os.environ.get('FINE_DUMP') else None
     if dump: dump.mkdir(parents=True, exist_ok=True)
-    for kind in sorted({p['plane']['kind'] for p in patches}):
+    # (the floor only: on walls and ceilings the copied squares showed as ribs and mottling on plain paint)
+    for kind in sorted({p['plane']['kind'] for p in patches} & {'floor'}):
         try:
             r = fine_plane(kind)
             if r is None: continue

@@ -396,6 +396,9 @@ DA3_RUNNERS = 6
 # Second stage: seam leveling, simplified pieces, hole patches ({scanId}/stage2/), after the room is shown. It runs
 # after the photo outlines (so its pieces are cut exactly like the app's), or straight away without them.
 STAGE2 = True
+STAGE2_CORES = 8         # each wall, the floor and the ceiling on its own, beside the simplified pieces
+OUTLINE_GPUS = 3         # GPUs the outlined photos are shared over
+OUTLINES_WARM_SEC = 50   # into the mesh step (about 95 s): the outlines' GPU starts loading its model
 PIECE_OUTLINES = True  # photo outlines that let the app cut merged pieces apart (separate GPU job, never blocks the scan)
 
 
@@ -593,7 +596,10 @@ if modal is not None:
         .run_commands("python -c \"from simple_lama_inpainting import SimpleLama; SimpleLama()\"")  # weights in the image
     )
 
-    @app.function(image=lama_image, gpu="L4", timeout=300, scaledown_window=20)
+    _lama = {}      # the model, kept while the container lives
+
+    # (each surface asks on its own, as soon as it is ready; no items: only loads the model, ahead of the first one)
+    @app.function(image=lama_image, gpu="L4", timeout=300, scaledown_window=30, max_containers=4)
     def lama_fill(items):
         import io as _io
         import torch
@@ -601,7 +607,9 @@ if modal is not None:
         from simple_lama_inpainting import SimpleLama
 
         t0 = time.time()
-        lama = SimpleLama(device=torch.device("cuda"))
+        lama = _lama.get("model")
+        if lama is None:
+            lama = _lama["model"] = SimpleLama(device=torch.device("cuda"))
         t1 = time.time()
         out = {}
         for name, img_b, mask_b in items:
@@ -612,10 +620,11 @@ if modal is not None:
         return out, {"loadSec": round(t1 - t0, 2), "fillSec": round(time.time() - t1, 2)}
 
     # (the worker's own name, so the second stage reaches lama_fill of the same deploy, test or live)
-    @app.function(image=stage2_image, cpu=4.0, memory=8192, timeout=900,
+    @app.function(image=stage2_image, cpu=float(STAGE2_CORES), memory=12288, timeout=900,
                   secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
-                   out_folder: str = "", seam: bool = False, labels_path: str = ""):
+                   out_folder: str = "", seam: bool = False, labels_path: str = "", outlines_call: str = "",
+                   progress_id: str = ""):
         # seam leveling off by default: it recoloured 2-4% of what is on screen with nothing moved (the scan is kept as
         # scanned); seam=True still runs it
         """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet, with seam=True),
@@ -627,22 +636,44 @@ if modal is not None:
         out_folder = (out_folder or scan_id).strip("/")
         work = Path(tempfile.mkdtemp(prefix=f"s2_{scan_id[:8]}_"))
         t0 = time.time()
+        # (the phone waits for this stage too: it shows how far it is, and hears at once if it fails)
+        progress = ProgressReporter(supabase_url.rstrip("/"), headers, out_folder, progress_id) if progress_id else None
+        tell = progress.report if progress else (lambda *a, **k: None)
         try:
+            tell("outlines")
             wanted = [("raw_scan.scraw", bundle_path, True), ("raw_geo.scraw", f"{scan_id}/raw_geo.scraw", False),
                       ("mesh_da3.bin", f"{out_folder}/mesh_da3.bin", True)]
-            if labels_path:
+            if labels_path and not outlines_call:
                 wanted.append(("photo_labels.json", labels_path, False))
-            for name, path, needed in wanted:
+            def fetch(w):
+                name, path, needed = w
                 r = requests.get(f"{base}/{path}", headers=headers, timeout=120)
                 if r.status_code == 200:
                     (work / name).write_bytes(r.content)
                 elif needed:
                     raise RuntimeError(f"download {path} ({r.status_code})")
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(fetch, wanted))
             (work / "manifest_da3.json").write_text(json.dumps(manifest))
             t_dl = time.time() - t0
+            if outlines_call:
+                # the photo outlines, made meanwhile; without them the pieces are cut by shape alone, like the app does
+                try:
+                    if modal.FunctionCall.from_id(outlines_call).get(timeout=240).get("ok"):
+                        fetch(("photo_labels.json", labels_path, False))
+                except Exception as exc:  # noqa: BLE001
+                    print("no photo outlines:", str(exc)[-300:], flush=True)
+            t_wait = time.time() - t0 - t_dl
+            try:
+                lama_fill.spawn([])
+            except Exception:  # noqa: BLE001 - only a head start
+                pass
+            tell("fill")
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
                                   + (["--seam"] if seam else []), capture_output=True, text=True, timeout=880,
-                                  env={**os.environ, "LAMA_APP": APP_NAME})
+                                  env={**os.environ, "LAMA_APP": APP_NAME, "PATCH_CORES": str(STAGE2_CORES),
+                                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"
@@ -657,23 +688,29 @@ if modal is not None:
                     uploads.append((f"rebuilt/{e['file']}", scan / "rebuilt" / e["file"], "model/gltf-binary"))
                     rebuilt.append(e)
             t_up = time.time()
-            for name, pth, ctype in uploads:
+            def send(u):
+                name, pth, ctype = u
                 up = requests.post(f"{base}/{out_folder}/stage2/{name}", headers={**headers, "Content-Type": ctype, "x-upsert": "true"},
                                    data=pth.read_bytes(), timeout=120)
                 if not up.ok:
                     raise RuntimeError(f"upload {name} ({up.status_code})")
+            with ThreadPoolExecutor(6) as pool:
+                list(pool.map(send, uploads))
             # madeAt + triangleCount: the app takes a newer result for a room it already has, if it is for the same mesh
             done = {"madeAt": int(time.time()), "triangleCount": manifest.get("triangleCount"),
                     "cut": report.get("cut"),
                     "files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
-                    "sec": {"download": round(t_dl, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
+                    "sec": {"download": round(t_dl, 1), "outlinesWait": round(t_wait, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
                             "total": round(time.time() - t0, 1)}}
             requests.post(f"{base}/{out_folder}/stage2/stage2.json", headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
                           data=json.dumps(done).encode("utf-8"), timeout=60)
             return {"ok": True, **done}
-        except Exception as exc:  # noqa: BLE001 - the room is already shown; the app keeps its plain look
+        except Exception as exc:  # noqa: BLE001 - the app opens the room with its plain look
+            tell("stage2_failed")
             return {"ok": False, "error": str(exc)[-500:], "sec": round(time.time() - t0, 1)}
         finally:
+            if progress:
+                progress.close()
             shutil.rmtree(work, ignore_errors=True)
 
     @app.cls(
@@ -951,6 +988,21 @@ if modal is not None:
                 out_mesh_path = os.path.join(work_dir, "mesh_da3.bin")
                 out_manifest_path = os.path.join(work_dir, "manifest_da3.json")
                 progress.report("mesh")
+                want_stage2 = STAGE2 and body.get("stage2", True) is not False
+                want_outlines = PIECE_OUTLINES and body.get("pieceOutlines", True) is not False
+                if want_outlines:
+                    import threading
+
+                    def warm_outlines():
+                        try:
+                            piece_outlines_job.spawn("", "", "", "", {})
+                            for _ in range(OUTLINE_GPUS - 1):
+                                outline_photos.spawn(None)
+                        except Exception:  # noqa: BLE001 - only a head start
+                            pass
+                    timer = threading.Timer(OUTLINES_WARM_SEC, warm_outlines)
+                    timer.daemon = True
+                    timer.start()
                 proc = subprocess.run(
                     [
                         "node",
@@ -1048,21 +1100,27 @@ if modal is not None:
 
                 # Photo outlines for cutting merged pieces apart, from a separate GPU job a minute or two later. Never fails the
                 # scan: without them the app cuts by shape alone. body.pieceOutlines = False skips them for one call.
-                if PIECE_OUTLINES and body.get("pieceOutlines", True) is not False:
+                outlines_call = ""
+                labels_path = f"{out_folder}/photo_labels.json"
+                # (results made before this moment are an earlier run's: the app waits for newer ones)
+                since = int(time.time())
+                if want_outlines:
                     try:
-                        piece_outlines_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)),
-                                                 out_folder if STAGE2 and body.get("stage2", True) is not False else None)
+                        outlines_call = piece_outlines_job.spawn(scan_id, bundle_path, supabase_url, supabase_key,
+                                                                 json.loads(json.dumps(manifest)), out_folder).object_id
                         # The app looks for this file until it appears
-                        manifest["photoLabels"] = {"path": f"{scan_id}/photo_labels.json", "pending": True}
+                        manifest["photoLabels"] = {"path": labels_path, "pending": True, "since": since}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["photoLabelsError"] = str(exc)[-400:]
 
-                if STAGE2 and body.get("stage2", True) is not False:
+                # The second stage starts at once: it fetches its files while the outlines are made, then waits for them
+                if want_stage2:
                     try:
-                        if not (PIECE_OUTLINES and body.get("pieceOutlines", True) is not False):
-                            stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder)
+                        stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder,
+                                         labels_path=labels_path if outlines_call else "", outlines_call=outlines_call,
+                                         progress_id=progress.progress_id)
                         # The app looks for {folder}/stage2.json until it appears (it is uploaded last)
-                        manifest["stage2"] = {"folder": f"{out_folder}/stage2", "pending": True}
+                        manifest["stage2"] = {"folder": f"{out_folder}/stage2", "pending": True, "since": since}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["stage2Error"] = str(exc)[-400:]
 
@@ -1125,22 +1183,42 @@ if modal is not None:
             shutil.rmtree(work_dir, ignore_errors=True)
 
     # About 1-2 minutes of L4 a scan (most of it SAM 2's automatic outlines): roughly $0.02
-    @app.function(image=outlines_image, gpu="L4", cpu=2.0, memory=8192, timeout=600)
+    @app.function(image=outlines_image, gpu="L4", cpu=2.0, memory=8192, timeout=300, scaledown_window=45, max_containers=8)
+    def outline_photos(share):
+        """Part of the photos outlined on a GPU of its own (None: only loads the model, ahead of the call)."""
+        sys.path.insert(0, "/opt/scanspace")
+        import piece_outlines
+        from io import BytesIO
+        from PIL import Image as _Image
+
+        piece_outlines.sam_model()
+        if share is None:
+            return None
+        jpegs, prompts = share
+        return piece_outlines.pack(piece_outlines.segment(prompts, lambda k: np.asarray(_Image.open(BytesIO(jpegs[k])).convert("RGB"))))
+
+    @app.function(image=outlines_image, gpu="L4", cpu=4.0, memory=8192, timeout=600, scaledown_window=45)
     def piece_outlines_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
-                           stage2_folder: str | None = None):
-        """Uploads {scanId}/photo_labels.json: which pieces the photos show as separate things (piece_outlines.py)."""
+                           out_folder: str = ""):
+        """Uploads {folder}/photo_labels.json: which pieces the photos show as separate things (piece_outlines.py).
+        Without a scan it only loads the model, ahead of the call that needs it."""
         import requests
 
         sys.path.insert(0, "/opt/scanspace")
+        from functools import partial
         import piece_outlines
 
+        if not scan_id:
+            piece_outlines.sam_model()
+            return {"ok": True, "warm": True}
+        out_folder = (out_folder or scan_id).strip("/")
         headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
         base = f"{supabase_url.rstrip('/')}/storage/v1/object/scan-captures"
         work_dir = tempfile.mkdtemp(prefix=f"outl_{scan_id[:8]}_")
         t0 = time.time()
         try:
             got = {}
-            for key, path in (("raw", bundle_path), ("mesh", f"{scan_id}/mesh_da3.bin")):
+            for key, path in (("raw", bundle_path), ("mesh", f"{out_folder}/mesh_da3.bin")):
                 r = requests.get(f"{base}/{path}", headers=headers, timeout=90)
                 if r.status_code != 200:
                     raise RuntimeError(f"download {path} ({r.status_code})")
@@ -1158,20 +1236,17 @@ if modal is not None:
             pieces = find_pieces(work_dir, mesh_path, manifest_path, polygon, ceiling)
             img_dir = Path(work_dir) / "imgs"
             labels, stats = piece_outlines.build(got["mesh"], manifest, lambda k: str(img_dir / f"kf_{k:03d}.jpg"),
-                                                 pieces, polygon, ceiling)
+                                                 pieces, polygon, ceiling, others=OUTLINE_GPUS - 1,
+                                                 send=lambda share: partial(outline_photos.spawn(share).get, timeout=120))
             labels["stats"] = {**stats, "ms": int((time.time() - t0) * 1000)}
-            up = requests.post(f"{base}/{scan_id}/photo_labels.json",
+            labels["madeAt"] = int(time.time())
+            up = requests.post(f"{base}/{out_folder}/photo_labels.json",
                                headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
                                data=json.dumps(labels, separators=(",", ":")).encode("utf-8"), timeout=60)
             if not up.ok:
                 raise RuntimeError(f"upload photo_labels.json ({up.status_code})")
-            if stage2_folder:
-                stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, manifest, stage2_folder,
-                                 labels_path=f"{scan_id}/photo_labels.json")
             return {"ok": True, **labels["stats"]}
         except Exception as exc:  # noqa: BLE001
-            if stage2_folder:  # without outlines the second stage still runs (pieces cut by shape alone, like the app)
-                stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, manifest, stage2_folder)
             return {"ok": False, "error": str(exc)[-400:]}
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

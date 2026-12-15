@@ -121,6 +121,8 @@ for k, (t0, pr) in procs.items():
     if pr.returncode != 0: report['steps'][k]['error'] = (out or '')[-500:]
     notes = [ln for ln in (out or '').splitlines() if ln.startswith(('AI fill', 'floor:', 'LAMA'))]
     if notes: report['steps'][k]['aiFill'] = ' | '.join(notes)[-600:]
+    marks = [ln for ln in (out or '').splitlines() if ln.endswith(' s')]      # (how far it was when: for speed work)
+    if marks: report['steps'][k]['times'] = ' | '.join(marks)[-900:]
     print(k, report['steps'][k], flush=True)
 # a part of a piece the cut left on the wall (a chair's back), found by the hole patches: into the piece's model
 if all(report['steps'].get(k, {}).get('ok') for k in ('simplify_pieces', 'patch_holes')):

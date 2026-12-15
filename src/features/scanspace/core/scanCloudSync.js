@@ -86,7 +86,7 @@ let cloudSyncState = {
   keyframeCount: 0,
   error: '',
   // Progress for the loading screen (see scanProgress.js). Phone phases: upload, queued, finish, done. Worker
-  // phases come from {scanId}/progress.json: download, prepare, depth, mesh, save.
+  // phases come from {scanId}/progress.json: download, prepare, depth, mesh, save, then outlines, fill.
   phase: '',
   phaseStartedAt: 0,
   phaseDone: 0,
@@ -214,9 +214,10 @@ const PROGRESS_POLL_MS = 2500;
 
 /**
  * Reads the worker's {scanId}/progress.json while the DA3 call runs, and moves the sync state's phase along.
- * Reports from an earlier call for the same scan carry another progressId and are ignored. Returns a stop function.
+ * Reports from an earlier call for the same scan carry another progressId and are ignored. `onStage2Failed` is called when the
+ * second stage reports that it failed. Returns a stop function.
  */
-function watchWorkerProgress(scanId, progressId) {
+function watchWorkerProgress(scanId, progressId, onStage2Failed) {
   let stopped = false;
   let lastKey = '';
   let lastDone = -1;
@@ -241,6 +242,10 @@ function watchWorkerProgress(scanId, progressId) {
       }
       if (stopped || cloudSyncState.scanId !== scanId || cloudSyncState.status !== 'enhancing') continue;
       if (report?.progressId !== progressId || typeof report.stage !== 'string') continue;
+      if (report.stage === 'stage2_failed') {
+        onStage2Failed?.();
+        break;
+      }
       const done = Number(report.done) || 0;
       const total = Number(report.total) || 0;
       // A depth retry after running out of GPU memory starts its chunks again with a new attempt number
@@ -280,22 +285,37 @@ async function waitForFilledSurfaces(folder, scanDir) {
   return null;
 }
 
-const STAGE2_POLL_MS = 15000;
+const STAGE2_POLL_MS = 4000;
 const STAGE2_WAIT_MS = 10 * 60 * 1000;
+// A new scan is shown once its second stage is in too, or at the latest this long (app in front) after the mesh
+const FINAL_WAIT_SEC = 240;
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Counts seconds the app is running, not the clock: after a while in the background the results get a fair look. */
+async function finalWaitOver(stopped) {
+  for (let sec = 0; sec < FINAL_WAIT_SEC && !stopped(); sec++) await sleep(1000);
+}
 
 /**
  * The cloud's second stage ({folder}/stage2.json is uploaded last): colours evened where photos meet (a new mesh.bin,
  * same triangles), patches for the scan's holes and for the spots moved pieces leave, and a simplified model of each
- * piece. Saved beside the mesh; returns the manifest fields that point at them, or null.
+ * piece. Saved beside the mesh; returns the manifest fields that point at them, or null. `since`: the cloud's clock when
+ * this scan's second stage started.
  */
-async function waitForStage2(folder, scanDir) {
+async function waitForStage2(folder, scanDir, since = 0) {
   const until = Date.now() + STAGE2_WAIT_MS;
-  while (Date.now() < until) {
-    let done;
+  for (let last = false; !last;) {
+    last = Date.now() >= until; // (one more look after a long time in the background)
+    let done = null;
     try {
       done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`, true)));
     } catch {
-      await new Promise(resolve => setTimeout(resolve, STAGE2_POLL_MS));
+      // not there yet
+    }
+    // (an older one is an earlier run's, of another mesh)
+    if (!done || (since && stage2StampOf(done) < since)) {
+      if (!last) await sleep(STAGE2_POLL_MS);
       continue;
     }
     const out = await downloadStage2(folder, scanDir, done);
@@ -410,22 +430,27 @@ export async function fetchNewerStage2(room) {
   }
 }
 
-const LABELS_POLL_MS = 15000;
+const LABELS_POLL_MS = 4000;
 const LABELS_WAIT_MS = 6 * 60 * 1000;
 
-/** Looks for the separate job's photo_labels.json (photo outlines of the pieces) and saves it beside the mesh. */
-async function waitForPhotoLabels(objectPath, scanDir) {
+/**
+ * Looks for the separate job's photo_labels.json (photo outlines of the pieces) and saves it beside the mesh.
+ * `isLast()`: true once no newer one will come (the second stage, which waits for it, is done).
+ */
+async function waitForPhotoLabels(objectPath, scanDir, since = 0, isLast = () => false) {
   const until = Date.now() + LABELS_WAIT_MS;
-  while (Date.now() < until) {
-    await new Promise(resolve => setTimeout(resolve, LABELS_POLL_MS));
+  for (let last = false; !last;) {
+    if (!isLast()) await sleep(LABELS_POLL_MS);
+    last = isLast() || Date.now() >= until;
     let bytes;
     try {
-      bytes = await downloadStorageBinary(objectPath);
+      bytes = await downloadStorageBinary(objectPath, true);
     } catch {
       continue;
     }
     try {
       const labels = JSON.parse(new TextDecoder().decode(bytes));
+      if (since && !(Number(labels?.madeAt) >= since)) continue; // an earlier run's
       if (!Array.isArray(labels?.points) || !labels.points.length) return null;
       const uri = `${scanDir}/photo_labels.json`;
       await new File(uri).write(bytes);
@@ -456,10 +481,13 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
   });
 
   const progressId = randomUuid();
-  const stopWatching = finishedResult ? () => {} : watchWorkerProgress(scanId, progressId);
+  let stage2Failed = false;
+  const stopWatching = finishedResult ? () => {} : watchWorkerProgress(scanId, progressId, () => {
+    stage2Failed = true;
+  });
   try {
     let result = finishedResult;
-    if (!result) try {
+    if (!result) {
       const resp = await fetch(DA3_CLOUD_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -476,8 +504,6 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
         throw new Error(`DA3 worker HTTP ${resp.status}: ${detail.slice(0, 160)}`);
       }
       result = await resp.json();
-    } finally {
-      stopWatching();
     }
     if (!result?.ok || !result?.meshPath || !Array.isArray(result?.manifest?.keyframes)) {
       throw new Error(result?.error || 'DA3 cloud worker did not return a valid mesh.');
@@ -610,23 +636,38 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     }
     // Photo outlines let the room cut pieces the shape split merged (a chair pushed under a desk)
     const outlines = result.manifest.photoLabels;
+    const stage2 = result.manifest.stage2;
+    let stage2In = false;
+    const waits = [];
     if (outlines?.path && scanDir) {
-      void waitForPhotoLabels(outlines.path, scanDir).then(uri => {
+      waits.push(waitForPhotoLabels(outlines.path, scanDir, Number(outlines.since) || 0, () => stage2In).then(uri => {
         if (!uri) return;
         latestManifest = { ...latestManifest, photoLabelsUri: uri };
         onEnhanced?.(latestManifest);
-      });
+      }));
     }
-    // Second stage, a few minutes on: evened colours, hole and spot patches, simplified pieces (swapped in when ready)
-    const stage2 = result.manifest.stage2;
+    // Second stage: hole and spot patches, simplified pieces (and evened colours)
     if (stage2?.folder && scanDir) {
-      void waitForStage2(stage2.folder, scanDir).then(found => {
+      waits.push(waitForStage2(stage2.folder, scanDir, Number(stage2.since) || 0).then(found => {
+        stage2In = true;
         if (!found) return;
         // (the evened-colour mesh has the same triangles: the pieces keep the source they were cut from)
         latestManifest = { ...latestManifest, ...found, segmentMeshUri: latestManifest.segmentMeshUri || latestManifest.meshUri, stage2Done: true };
         onEnhanced?.(latestManifest);
-      });
+      }));
     }
+    // A new scan stays 'enhancing' until they are in, so it is first shown finished. If the second stage fails or takes
+    // too long the room is shown as it is, and what still comes is swapped in.
+    if (!finishedResult && stage2?.folder && waits.length) {
+      if (cloudSyncState.scanId === scanId && cloudSyncState.phase === 'finish') emitCloudSyncState(phasePatch('outlines', { workerProgress: true }));
+      let settled = false;
+      const all = Promise.all(waits).catch(() => {}).then(() => {
+        settled = true;
+      });
+      await Promise.race([all, finalWaitOver(() => settled || stage2Failed)]);
+    }
+    stopWatching();
+    if (cloudSyncState.scanId !== scanId) return latestManifest; // another scan is under way: its progress stays
     emitCloudSyncState({
       status: 'enhanced',
       scanId,
@@ -634,8 +675,9 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       error: '',
       ...phasePatch('done')
     });
-    return enhancedManifest;
+    return latestManifest;
   } catch (err) {
+    stopWatching();
     const message = err instanceof Error ? err.message : 'Cloud DA3 enhancement failed.';
     emitCloudSyncState({
       status: 'enhance_error',

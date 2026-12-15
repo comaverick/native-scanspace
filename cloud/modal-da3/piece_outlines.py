@@ -8,7 +8,7 @@ sits inside the other, like things on a shelf).
 
 Output: {"version": 1, "points": [[x, y, z]], "labels": [n]} in mesh coordinates, one point per 2 cm, labelled only.
 """
-import io
+import time
 
 import numpy as np
 from PIL import Image
@@ -107,14 +107,25 @@ def make_prompts(views, owner, n_pieces):
     return out
 
 
+_sam = None
+
+
+def sam_model(device="cuda"):
+    """SAM 2, loaded once per container."""
+    global _sam
+    if _sam is None:
+        from sam2.build_sam import build_sam2_hf
+        _sam = build_sam2_hf(SAM_MODEL, device=device)
+    return _sam
+
+
 def segment(prompts, image_of, device="cuda"):
     """SAM 2 outlines: the prompted mask per (photo, piece), and the automatic outlines of each prompted photo (1/4 size)."""
     import torch
     from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-    from sam2.build_sam import build_sam2_hf
     from sam2.sam2_image_predictor import SAM2ImagePredictor
 
-    model = build_sam2_hf(SAM_MODEL, device=device)
+    model = sam_model(device)
     pred = SAM2ImagePredictor(model)
     gen = SAM2AutomaticMaskGenerator(model, points_per_side=AUTO_POINTS_PER_SIDE, points_per_batch=128,
                                      pred_iou_thresh=0.7, stability_score_thresh=0.88, min_mask_region_area=400)
@@ -135,6 +146,42 @@ def segment(prompts, image_of, device="cuda"):
                     small.append(np.asarray(Image.fromarray(a["segmentation"].astype(np.uint8) * 255).resize((img.shape[1] // 4, img.shape[0] // 4))) > 127)
             auto[k] = small
     return masks, auto
+
+
+def segment_shared(prompts, jpeg_of, others, send):
+    """segment() with the photos shared out over this GPU and `others` more: send((jpegs, prompts)) starts one at once
+    and returns a function that waits for its packed result. A share that fails elsewhere is done here."""
+    from io import BytesIO
+    keys = list(prompts)
+    shares = [keys[i::others + 1] for i in range(others + 1)]
+    away = [({k: jpeg_of(k) for k in sh}, {k: prompts[k] for k in sh}) for sh in shares[1:] if sh]
+    waiting = []
+    for share in away:
+        try:
+            waiting.append(send(share))
+        except Exception:  # noqa: BLE001 - done here below
+            waiting.append(None)
+    here = lambda k: np.asarray(Image.open(BytesIO(jpeg_of(k))).convert("RGB"))
+    masks, auto = segment({k: prompts[k] for k in shares[0]}, here)
+    for sh, result in zip([s for s in shares[1:] if s], waiting):
+        try:
+            m, a = unpack(result())
+        except Exception as exc:  # noqa: BLE001
+            print("photos outlined here instead:", str(exc)[-200:], flush=True)
+            m, a = segment({k: prompts[k] for k in sh}, here)
+        masks.update(m)
+        auto.update(a)
+    return masks, auto
+
+
+def pack(result):
+    f = lambda m: (m.shape, np.packbits(m).tobytes())
+    return {k: f(m) for k, m in result[0].items()}, {k: [f(m) for m in ms] for k, ms in result[1].items()}
+
+
+def unpack(result):
+    f = lambda t: np.unpackbits(np.frombuffer(t[1], np.uint8), count=t[0][0] * t[0][1]).reshape(t[0]).astype(bool)
+    return {k: f(t) for k, t in result[0].items()}, {k: [f(t) for t in ts] for k, ts in result[1].items()}
 
 
 def vote(room, views, allt, owner, n_pieces, prompts, masks, auto):
@@ -194,7 +241,7 @@ def compact(points, labels, cell=0.02):
     return {"version": 1, "points": np.round(pts[first], 2).tolist(), "labels": lab[first].astype(int).tolist()}
 
 
-def build(mesh_bytes, manifest, photo_path, pieces, polygon, ceiling, device="cuda"):
+def build(mesh_bytes, manifest, photo_path, pieces, polygon, ceiling, device="cuda", others=0, send=None):
     """photo_path(k) -> keyframe JPEG path. Returns (labels json dict, stats)."""
     import holefill
 
@@ -212,11 +259,21 @@ def build(mesh_bytes, manifest, photo_path, pieces, polygon, ceiling, device="cu
             sizes[k] = Image.open(photo_path(k)).size
         return sizes[k]
 
+    t0 = time.time()
     views = _Views(room, allt, photo_size)
     prompts = make_prompts(views, owner, n)
-    masks, auto = segment(prompts, lambda k: np.asarray(Image.open(photo_path(k)).convert("RGB")), device)
+    t1 = time.time()
+    def jpeg_of(k):
+        with open(photo_path(k), "rb") as f:
+            return f.read()
+    if others and send:
+        masks, auto = segment_shared(prompts, jpeg_of, others, send)
+    else:
+        masks, auto = segment(prompts, lambda k: np.asarray(Image.open(photo_path(k)).convert("RGB")), device)
+    t2 = time.time()
     labels, agree = vote(room, views, allt, owner, n, prompts, masks, auto)
     out = compact(room.C[allt], labels)
     stats = {"pieces": n, "photos": len(prompts), "outlines": len(masks), "autoOutlines": sum(len(v) for v in auto.values()),
-             "points": len(out["points"]), "ownObjectPhotos": agree.tolist()}
+             "points": len(out["points"]), "ownObjectPhotos": agree.tolist(),
+             "sec": {"views": round(t1 - t0, 1), "sam": round(t2 - t1, 1), "vote": round(time.time() - t2, 1)}}
     return out, stats

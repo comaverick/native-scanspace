@@ -11,7 +11,7 @@ import { enhanceScanWithCloudDA3, getScanCloudSyncState, subscribeScanCloudSync,
 import { estimateScanProgress, scanProgressLabel } from '@/features/scanspace/core/scanProgress';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 
-// The worker itself stops at 15 minutes; a typical scan takes about 5
+// The worker itself stops at 15 minutes; a typical scan takes about 6
 const TIMEOUT_MS = 15 * 60 * 1000;
 const TICK_MS = 500;
 
@@ -67,7 +67,10 @@ export default function ScanProcessingScreen() {
   const scanMesh = reviewDraft?.scanMesh;
   const hasDraft = Boolean(reviewDraft);
   const needsCloud = Boolean(scanMesh?.rawCaptureUri && scanMesh?.meshUri);
-  const readyToOpen = hasDraft && (!needsCloud || scanMesh.cloudEnhanced === true);
+  // The room's mesh is in, but its furniture and wall fills are still being made: it opens once they are in as well
+  // (scanCloudSync stops waiting for them after a few minutes, or when they fail)
+  const meshIn = needsCloud && scanMesh.cloudEnhanced === true;
+  const readyToOpen = hasDraft && (!needsCloud || (meshIn && cloudSync.status !== 'enhancing'));
 
   useEffect(() => subscribeScanCloudSync(next => {
     if (next.scanId === scanIdRef.current) setCloudSync(next);
@@ -193,7 +196,7 @@ export default function ScanProcessingScreen() {
                 <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
                 <ProgressBar value={progress} trackColor={colors.line} fillColor={colors.accent} />
                 <Text style={[styles.body, { color: colors.muted }]}>
-                  {formatElapsed(elapsedMs)} elapsed · about 5 minutes in all. Keep the app open.
+                  {formatElapsed(elapsedMs)} elapsed · about 6 minutes in all. Keep the app open.
                 </Text>
               </> : <>
                 <ActivityIndicator size="large" color={colors.accent} />
@@ -201,7 +204,7 @@ export default function ScanProcessingScreen() {
               </>}
           </View>
           {needsCloud && !readyToOpen ? <Pressable accessibilityRole="button" onPress={openEditor} hitSlop={8} style={styles.skip}>
-              <Text style={[styles.skipText, { color: colors.muted }]}>Skip, use phone scan</Text>
+              <Text style={[styles.skipText, { color: colors.muted }]}>{meshIn ? 'Open now, finish the furniture later' : 'Skip, use phone scan'}</Text>
             </Pressable> : null}
         </>}
     </View>;

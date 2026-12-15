@@ -11,7 +11,7 @@ keeps its pattern), with the edge colours matched smoothly. No AI inpainting.
 usage: patch_holes.py <scan dir> <pieces.json from dump_pieces.mjs> <cameras.json> [out dir, default <scan>/holefill]
 Writes <out>/patches.glb (one node per patch: "hole:<plane>:<n>" or "piece:<id>:<plane>") and patches.json.
 """
-import io, json, os, struct, sys, time
+import io, json, multiprocessing, os, pickle, struct, sys, time, traceback
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -165,9 +165,20 @@ pt_piece = np.concatenate([np.full(nv, -1), piece_of])
 vp = np.full(nv, -1)
 for k in range(3): vp[T[piece_of >= 0, k]] = piece_of[piece_of >= 0]
 pt_piece[:nv] = vp
-cams = []
-for f in CAMS['frames']:
-    if not (scan / f['file']).exists(): continue
+# In the cloud (Linux) the work is shared out over the cores by forking: each process starts with everything read so far.
+# PATCH_PARALLEL=0 does it all in one process, in order, as on Windows.
+PAR = hasattr(os, 'fork') and os.environ.get('PATCH_PARALLEL', '1') != '0'
+CORES = int(os.environ.get('PATCH_CORES') or os.cpu_count() or 1)
+def spread(fn, n):
+    """[fn(0) .. fn(n - 1)], on all cores where it can."""
+    global _spread
+    if not PAR or CORES < 2 or n < 2: return [fn(i) for i in range(n)]
+    _spread = fn     # (the forked processes find it here: nothing to send over)
+    with multiprocessing.get_context('fork').Pool(min(CORES, n)) as pool: return pool.map(_spread_one, range(n), chunksize=max(1, n // (4 * CORES)))
+def _spread_one(i): return _spread(i)
+def camera(fi):
+    f = CAMS['frames'][fi]
+    if not (scan / f['file']).exists(): return None
     c2w = np.array(f['c2w']); c2w[:3, 3] -= offs
     w2c = np.linalg.inv(c2w)
     fx, fy, cx, cy = f['K']
@@ -185,8 +196,9 @@ for f in CAMS['frames']:
     zp = np.full((H, W), 99.0, np.float32); zid = np.full((H, W), -1, np.int32)
     order = np.where(mp)[0][np.argsort(-X[mp, 2])]
     zp[v[order].astype(int), u[order].astype(int)] = X[order, 2]; zid[v[order].astype(int), u[order].astype(int)] = pt_piece[order]
-    cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'pos': c2w[:3, 3],
-                 'zb': zbuf(inb), 'zb_bare': zbuf(inb & (pt_piece < 0)), 'zp': zp, 'zid': zid})
+    return {'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'pos': c2w[:3, 3],
+            'zb': zbuf(inb), 'zb_bare': zbuf(inb & (pt_piece < 0)), 'zp': zp, 'zid': zid}
+cams = [c for c in spread(camera, len(CAMS['frames'])) if c]
 print(len(cams), 'photos', round(time.time() - t0, 1), 's', flush=True)
 gains = {k['textureFile']: (k.get('colorGain') or [1, 1, 1]) for k in kfs}
 photo_cache = {}
@@ -1111,7 +1123,32 @@ for pi, P in enumerate(planes):
     cu = (ctr - P['origin']) @ P['u']; cv = (ctr - P['origin']) @ P['v']
     okp = (np.abs(nrm @ P['n']) > 0.35) & (dd < 0.15) & (cu >= -0.02) & (cu <= P['size'][0] + 0.02) & (cv >= -0.02) & (cv <= P['size'][1] + 0.02)
     b = okp & (dd < best_d); best_d[b] = dd[b]; best_plane[b] = pi
+# Each surface (with its AI and fine fill) in its own process; this one adds up what they found.
+def note(name, data):
+    (out / (name + '.tmp')).write_bytes(pickle.dumps(data)); (out / (name + '.tmp')).rename(out / name)
+def noted(name, pid):
+    """What a surface's process wrote; None if it stopped without writing it."""
+    while not (out / name).exists():
+        if pid in ended or os.waitpid(pid, os.WNOHANG)[0]:
+            ended.add(pid)
+            if not (out / name).exists(): return None
+        time.sleep(0.05)
+    data = pickle.loads((out / name).read_bytes()); (out / name).unlink(); return data
+kids = {}; ended = set(); MINE = None      # MINE: the one surface this process does (None: all of them)
+ghosts_before = {n: set(st) for n, st in ghost_extra.items()}
+if PAR:
+    for f in out.glob('part_*'): f.unlink()
+    sys.stdout.flush()
+    for pi in range(len(planes)):
+        kid = os.fork()
+        if not kid: MINE = pi; kids = {}; break
+        kids[pi] = kid
+    if MINE is not None:
+        def stopped(*e): traceback.print_exception(*e); sys.stdout.flush(); sys.stderr.flush(); os._exit(1)
+        sys.excepthook = stopped       # (never on into what the parent does)
 for pi, P in enumerate(planes):
+    if kids or MINE not in (None, pi): continue
+    np.random.seed(pi + 1)      # the same points whether the surfaces are done in turn or at once
     Wp, Hp = (P['size'] / PX).astype(int) + 1
     gu, gv = np.meshgrid((np.arange(Wp) + 0.5) * PX, (np.arange(Hp) + 0.5) * PX)
     P3 = P['origin'][None, None] + gu[..., None] * P['u'] + gv[..., None] * P['v']
@@ -1226,18 +1263,19 @@ for pi, P in enumerate(planes):
         seen = ~np.isnan(pc_col[:, 0])
         hidden = (R & front_staying).sum() / R.sum()
         seen = trust_photo(pc_col, img, cov_all, R)
-        if P['kind'] == 'floor': fill = floor_fill(img, CLEAN, R, L)
+        # (the floor gets one fill for all its patches, further down)
+        if P['kind'] == 'floor': fill = img
         elif by_piece: fill = coarse_fill(img, lit_near, R)
         else: fill = carry_in(img, cov_all, R) if a_m2 <= BIG_HOLE else coarse_fill(img, cov_all, R)
-        pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
-        fill[R] = np.where(seen[:, None], pf, fill[R])
-        # (behind a piece the scan round the gap is in its shadow and goes with it: matched to the plain wall only)
-        # (a floor gap is matched to the plain floor only: what lay round it, a blanket, would tint it)
-        fill = seam_match(fill, img, lit_near if by_piece else CLEAN if P['kind'] == 'floor' else cov_all, R)
+        if P['kind'] != 'floor':
+            pf = photo_fill(pc_col, seen, img, cov_all, R); seen = no_glare(pf, seen, img, cov_all, R)
+            fill[R] = np.where(seen[:, None], pf, fill[R])
+            # (behind a piece the scan round the gap is in its shadow and goes with it: matched to the plain wall only)
+            fill = seam_match(fill, img, lit_near if by_piece else cov_all, R)
         patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all & (pc < 0), 'seen': float(seen.mean()), 'scan': cov_all & (pc < 0), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
     if feet.any():
         print('floor: feet of the person scanning', round(float(feet.sum() * PX * PX), 2), 'm2 laid anew', flush=True)
-        patches.append({'name': 'hole__floor__feet', 'plane': P, 'R': feet, 'img': floor_fill(img, CLEAN, feet, L), 'cov': cov_all & (pc < 0), 'seen': 0.0, 'scan': cov_all & (pc < 0), 'depth': feet_depth})
+        patches.append({'name': 'hole__floor__feet', 'plane': P, 'R': feet, 'img': img, 'cov': cov_all & (pc < 0), 'seen': 0.0, 'scan': cov_all & (pc < 0), 'depth': feet_depth})
     # 2) the spot each piece leaves
     # the scan just around this surface (bumps and shards off it included), for what goes with each spot
     band_t = (best_plane == pi) & ~is_fill & (piece_of < 0)
@@ -1335,7 +1373,7 @@ for pi, P in enumerate(planes):
         # so the plain surface around is carried in instead
         pc_col = np.full((len(Pts), 3), np.nan, np.float32)
         seen = trust_photo(pc_col, img, surf, R)
-        if P['kind'] == 'floor': fill = floor_fill(img, CLEAN & surf & ~holes, R, L); pc_col[:] = np.nan; seen[:] = False
+        if P['kind'] == 'floor': fill = img; seen[:] = False
         else:
             # the wall left behind a piece: copied only from its plain parts (not the piece's colour smeared onto it)
             cs = lit & surf & ndimage.binary_dilation(R, iterations=25)
@@ -1344,9 +1382,10 @@ for pi, P in enumerate(planes):
             # part's marks along (a dark stain, the next piece's shadow)
             fill = wall_fill(img, surf & ~ndimage.binary_dilation(front_piece & ~R, iterations=2), R, CLEAN & surf)
             if fill is None: fill = coarse_fill(img, cs, R)
-        pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
-        fill[R] = np.where(seen[:, None], pf, fill[R])
-        fill = seam_match(fill, img, (CLEAN & surf) if P["kind"] == "floor" else surf, R)
+        if P['kind'] != 'floor':
+            pf = photo_fill(pc_col, seen, img, surf, R); seen = no_glare(pf, seen, img, surf, R)
+            fill[R] = np.where(seen[:, None], pf, fill[R])
+            fill = seam_match(fill, img, surf, R)
         spot_depth = surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT
         if P['kind'] != 'floor':
             # never out in front of the wall the scan shows behind the spot (the ring round a spot by a wardrobe can
@@ -1395,6 +1434,10 @@ for pi, P in enumerate(planes):
         if rl is not None:
             patches.append({'name': f"hole__{P['kind']}__relit", 'plane': P, 'R': rl['R'], 'img': rl['img'], 'cov': cov_all & (pc < 0), 'seen': 1.0, 'scan': cov_all & (pc < 0), 'depth': rl['depth']})
     print(P['kind'], 'done', len(patches), 'patches so far', round(time.time() - t0, 1), 's', flush=True)
+    # what hides with each piece here, for the walls standing inside the room (they need no colours)
+    if MINE is not None: note(f'part_ghosts_{pi}', {n: st - ghosts_before.get(n, set()) for n, st in ghost_extra.items()})
+for pi, kid in kids.items():
+    for n, st in (noted(f'part_ghosts_{pi}', kid) or {}).items(): ghost_extra.setdefault(n, set()).update(st)
 
 # ---- walls standing inside the outline (a bathroom's corner, a partition): no surface of the room's plan, so their
 # holes would show the far wall and floor behind them. Each is found from the scan itself and only its gaps are filled:
@@ -1512,7 +1555,9 @@ def standing_walls():
             patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': cov, 'seen': 0.0, 'scan': cov, 'depth': depth})
             print('  ', pid, 'took', round(float(R.sum() * PX * PX), 3), 'm2 of it', flush=True)
         print('standing wall', k, np.round(area[m].sum(), 2), 'm2', done, 'gaps filled', flush=True)
-try: standing_walls()
+try:
+    np.random.seed(99)
+    if MINE is None: standing_walls()
 except Exception as exc: print('standing walls failed, left as they are:', str(exc)[-300:], flush=True)  # noqa: BLE001
 
 # ---- GLB: one mesh per patch, cells of CELL px, textured with the patch's crop ----
@@ -1639,7 +1684,7 @@ def lama_take(kind, png):
             p['img'] = p['img'].copy(); p['img'][U] = f2[U]
 
 
-t_lama = time.time()
+t_lama = time.time(); asked = None
 print('LAMA app', os.environ.get('LAMA_APP'), [k for k, v in plane_src.items() if v[2]], flush=True)
 if os.environ.get('LAMA_EXPORT'):
     lam = Path(os.environ['LAMA_EXPORT']); lam.mkdir(parents=True, exist_ok=True)
@@ -1651,16 +1696,26 @@ elif os.environ.get('LAMA_IMPORT'):
     lam = Path(os.environ['LAMA_IMPORT'])
     for kind, _, _ in lama_items():
         if (lam / f'{kind}_filled.png').exists(): lama_take(kind, (lam / f'{kind}_filled.png').read_bytes())
-elif os.environ.get('LAMA_APP'):
-    try:
-        import modal
-        its = lama_items()
-        if its:
-            filled, meta = modal.Function.from_name(os.environ['LAMA_APP'], 'lama_fill').remote(its)
-            for kind, png in filled.items(): lama_take(kind, png)
-            print('AI fill', sorted(filled), meta, round(time.time() - t_lama, 1), 's', flush=True)
-    except Exception as exc:  # noqa: BLE001 - the rule fill stays
-        print('AI fill failed, rule fill kept:', str(exc)[-300:], flush=True)
+elif os.environ.get('LAMA_APP') and plane_src:
+    its = lama_items()
+    def ask(got={}):
+        try:
+            import modal
+            got['filled'] = modal.Function.from_name(os.environ['LAMA_APP'], 'lama_fill').remote(its) if its else ({}, {})
+        except Exception as exc:  # noqa: BLE001 - the rule fill stays
+            got['error'] = str(exc)[-300:]
+        return got
+    # (sent off now, put in once it is back: the fine fill's photo work needs none of it and goes on meanwhile)
+    from concurrent.futures import ThreadPoolExecutor
+    asked = ThreadPoolExecutor(1).submit(ask)
+def lama_in():
+    global asked
+    if asked is None: return
+    got = asked.result(); asked = None
+    if 'error' in got: print('AI fill failed, rule fill kept:', got['error'], flush=True); return
+    filled, meta = got['filled']
+    for kind, png in filled.items(): lama_take(kind, png)
+    if filled: print('AI fill', sorted(filled), meta, round(time.time() - t_lama, 1), 's', flush=True)
 
 # ---- fine fill: each patched surface again at PX / HI a pixel, the patched part laid with real pieces of that surface
 # copied from the photos (planks with their grain, tiles with their grout, plaster), not painted. Steps per surface:
@@ -1722,13 +1777,13 @@ def fine_plane(kind):
     # how well each photo sees each 1 cm cell
     # (only where the scan shows this surface: what photos show past the room or on top of things is not copied)
     want = ndimage.binary_dilation(plane_src[kind][1], iterations=2)[y0:y1, x0:x1].ravel() if kind in plane_src else np.ones(Hc * Wc, bool)
-    cand = []
-    for c in cams:
+    def seen_by(ci):
+        c = cams[ci]
         _, _, sc = cam_view(c, Pc, P['n'])
         sc = np.where(want, sc, 0)
         idx = np.nonzero(sc)[0]
-        if len(idx) < 200: continue
-        cand.append((c, idx, sc[idx] * photo_sharpness(c)))
+        return None if len(idx) < 200 else (idx, sc[idx] * photo_sharpness(c))
+    cand = [(c, *r_) for c, r_ in zip(cams, spread(seen_by, len(cams))) if r_]
     if not cand: return None
     N = Hc * Wc
     best = np.zeros(N, np.float32)
@@ -1775,10 +1830,10 @@ def fine_plane(kind):
     H, W = Hc * HI, Wc * HI
     img = np.zeros((H, W, 3), np.float32); have = np.zeros((H, W), bool)
     sub = (np.arange(HI) + 0.5) / HI
-    for j, k in enumerate(order):
-        c = cand[k][0]
+    def laid(j):
+        c = cand[order[j]][0]
         m = lab == j
-        if not m.any(): continue
+        if not m.any(): return None
         ring = ndimage.binary_dilation(m, iterations=6) & ~m
         cy_, cx_ = np.nonzero(m | ring)
         fy = (cy_[:, None, None] + sub[None, :, None]).repeat(HI, 2).reshape(-1)
@@ -1789,7 +1844,10 @@ def fine_plane(kind):
         u, v, sc = cam_view(c, P3, P['n'])
         ok = sc > 0
         col = np.zeros((len(P3), 3), np.float32); col[ok] = sample(c, u[ok], v[ok])
-        inm = m[hy // HI, hx // HI]
+        return hy.astype(np.int32), hx.astype(np.int32), ok, col, m[hy // HI, hx // HI]
+    for r_ in spread(laid, len(order)):
+        if r_ is None: continue
+        hy, hx, ok, col, inm = r_
         ov = ok & ~inm & have[hy, hx]
         gn = np.ones(3, np.float32)
         if ov.sum() > 200:
@@ -1800,9 +1858,11 @@ def fine_plane(kind):
     up = lambda a: np.repeat(np.repeat(a[y0:y1, x0:x1], HI, 0), HI, 1)
     hole = up(U)
     known = have & up(plane_src[kind][1] if kind in plane_src else ~U) & ~hole
-    base = (plane_src[kind][0] if kind in plane_src else mine[0]['img']).copy()
-    for p in mine: base[p['R']] = p['img'][p['R']]
-    return img, hole, known, np.clip(up(base), 0, 1), (y0, x0), len(np.unique(lab[lab >= 0]))
+    def base():      # the 1 cm fill, as it is when this is called
+        b = (plane_src[kind][0] if kind in plane_src else mine[0]['img']).copy()
+        for p in mine: b[p['R']] = p['img'][p['R']]
+        return np.clip(up(b), 0, 1)
+    return img, hole, known, base, (y0, x0), len(np.unique(lab[lab >= 0]))
 
 def fine_source(img, known):
     """The clean real surface: no speckle, nothing lying on it (light and colour near the surface's usual)."""
@@ -1872,24 +1932,24 @@ def fine_quilt(flat, hole, src, sq, B=128, ov=32, ncand=300, seed=0):
     ys, xs = np.where(hole)
     st = B - ov
     need = ndimage.binary_dilation(hole, iterations=4)
-    used = {}; placed = {}
+    used = {}; placed = {}; stack = np.stack(sq)
     for bi, by in enumerate(range(ys.min(), ys.max() + 1, st)):
         for bj, bx in enumerate(range(xs.min(), xs.max() + 1, st)):
             h = min(B, flat.shape[0] - by); w = min(B, flat.shape[1] - bx)
             if h < 8 or w < 8 or not need[by:by + h, bx:bx + w].any(): continue
             tgt = out[by:by + h, bx:bx + w]; fm = filled[by:by + h, bx:bx + w]
             near = [placed.get(q) for q in ((bi, bj - 1), (bi - 1, bj), (bi - 1, bj - 1), (bi - 1, bj + 1))]
-            cands = []
-            for _ in range(ncand):
-                e = int(rng.integers(len(sq))); E = sq[e]
-                if E.shape[0] < h or E.shape[1] < w: continue
-                ey, ex = int(rng.integers(0, E.shape[0] - h + 1)), int(rng.integers(0, E.shape[1] - w + 1))
-                # not the same piece of the same square as a block beside it (that is how a repeat shows)
-                if any(q and q[0] == e and abs(q[1] - ey) < B // 2 and abs(q[2] - ex) < B // 2 for q in near): continue
-                blk = E[ey:ey + h, ex:ex + w]
-                d = float(((blk[::2, ::2] - tgt[::2, ::2]) ** 2).sum(-1)[fm[::2, ::2]].mean()) if fm.any() else 0.0
-                key = (e, ey // 32, ex // 32)
-                cands.append((d * (1 + 0.35 * used.get(key, 0)), d, e, ey, ex, key))
+            # (all candidates at once, compared only where something is already laid)
+            cands = []; S_ = sq[0].shape[0]
+            if S_ >= h and S_ >= w:
+                es, eys, exs = rng.integers(len(sq), size=ncand), rng.integers(S_ - h + 1, size=ncand), rng.integers(S_ - w + 1, size=ncand)
+                fy, fx = np.nonzero(fm[::2, ::2]); fy, fx = 2 * fy, 2 * fx
+                ds = ((stack[es[:, None], eys[:, None] + fy, exs[:, None] + fx] - tgt[fy, fx]) ** 2).sum(-1).mean(1) if len(fy) else np.zeros(ncand)
+                for e, ey, ex, d in zip(es.tolist(), eys.tolist(), exs.tolist(), ds.tolist()):
+                    # not the same piece of the same square as a block beside it (that is how a repeat shows)
+                    if any(q and q[0] == e and abs(q[1] - ey) < B // 2 and abs(q[2] - ex) < B // 2 for q in near): continue
+                    key = (e, ey // 32, ex // 32)
+                    cands.append((d * (1 + 0.35 * used.get(key, 0)), d, e, ey, ex, key))
             if not cands:          # (every piece was the one beside it: take any)
                 e = int(rng.integers(len(sq))); E = sq[e]
                 ey, ex = int(rng.integers(0, E.shape[0] - h + 1)), int(rng.integers(0, E.shape[1] - w + 1))
@@ -1924,6 +1984,7 @@ if FINE:
                 fine_note[kind] = 'too little clean surface to copy: 1 cm fill kept'; continue
             B = S * 3 // 4
             q = fine_quilt(flatten(img), hole, src, sq, B=B, ov=B // 4)
+            lama_in(); base = base()
             lb = np.stack([ndimage.gaussian_filter(base[..., c], 12) for c in range(3)], -1)
             res = img.copy(); res[hole] = np.clip(q * 2 * lb, 0, 1)[hole]
             for p in patches:
@@ -1936,6 +1997,31 @@ if FINE:
         except Exception as exc:  # noqa: BLE001 - the 1 cm fill stays
             fine_note[kind] = f'failed, 1 cm fill kept: {exc}'
         print('fine fill', kind, fine_note.get(kind), flush=True)
+lama_in()
+
+# the surfaces' processes hand over their patches (each picture only round its patch), this one puts them together
+if MINE is not None:
+    for p in patches:
+        ys, xs = np.where(p['R'])
+        if not len(ys): continue
+        w = np.s_[max(ys.min() - 16, 0):ys.max() + 17, max(xs.min() - 16, 0):xs.max() + 17]
+        for k in ('img', 'depth'): p[k] = (p[k].shape, w, p[k][w].astype(np.float32))
+    note(f'part_{MINE}', {'patches': patches, 'plane_src': plane_src, 'backing': backing, 'ghosts': ghost_extra,
+                          'parts': piece_parts, 'fine': fine_note})
+    print('handed over', round(time.time() - t0, 1), 's', flush=True)
+    sys.stdout.flush(); os._exit(0)
+standing = patches; patches = [] if kids else patches
+for pi, kid in kids.items():
+    r_ = noted(f'part_{pi}', kid)
+    if r_ is None: raise RuntimeError(f"surface {planes[pi]['kind']} failed")
+    for p in r_['patches']:
+        for k in ('img', 'depth'):
+            if isinstance(p[k], tuple): shape, w, a = p[k]; p[k] = np.zeros(shape, np.float32); p[k][w] = a
+    patches += r_['patches']; plane_src.update(r_['plane_src']); backing.update(r_['backing']); fine_note.update(r_['fine'])
+    for n, st in r_['ghosts'].items(): ghost_extra.setdefault(n, set()).update(st)
+    for n, st in r_['parts'].items(): piece_parts.setdefault(n, set()).update(st)
+if kids: patches += standing; print('surfaces together', round(time.time() - t0, 1), 's', flush=True)
+np.random.seed(100)
 
 # A part of one piece (a chair's back against the wall) and the scan close round it stay when its neighbour moves: they
 # do not hide with the neighbour, and the neighbour's patch, a few mm in front of the wall, does not cover them.

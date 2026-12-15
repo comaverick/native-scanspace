@@ -4,16 +4,16 @@
  * no counts, the bar eases forward by elapsed time and stops short of the stage's end until the next stage arrives.
  */
 
-// Steps in order. Worker steps: download, prepare, depth, mesh, save. Phone steps: the rest. Each step's share of the
-// bar is its expected time for this scan, so the bar moves at about the same speed the whole way.
-const ORDER = ['upload', 'queued', 'download', 'prepare', 'depth', 'mesh', 'save', 'finish'];
+// Steps in order. Worker steps: download, prepare, depth, mesh, save, outlines, fill. Phone steps: the rest. Each step's
+// share of the bar is its expected time for this scan, so the bar moves at about the same speed the whole way.
+const ORDER = ['upload', 'queued', 'download', 'prepare', 'depth', 'mesh', 'save', 'finish', 'outlines', 'fill'];
 // Measured on the L4 worker (09385e1f, 13 Dec 2026): DA3 runs of 8 photos take about 8.5 s; keyframes go in runs
 // stepping 4, shape photos in runs of 8. The mesh step takes about 90 s plus 0.3 s per shape photo.
 const DA3_RUN_SEC = 8.5;
 const SHAPE_PHOTO_BYTES = 140 * 1024;
 const UPLOAD_BYTES_PER_SEC = 1.5 * 1024 * 1024;
 // Without any report from the worker (an older worker), the whole cloud part eases over about this long
-const CLOUD_ONLY_SEC = 240;
+const CLOUD_ONLY_SEC = 330;
 // Seconds without any worker report before the bar treats the worker as one that does not report
 const NO_REPORT_SEC = 75;
 
@@ -31,7 +31,10 @@ function expectedSeconds(sync) {
     depth: depthRuns * DA3_RUN_SEC,
     mesh: 90 + geo * 0.3,
     save: 6,
-    finish: 6
+    finish: 6,
+    // (the room's mesh is on the phone by now; its furniture and wall fills are not: the room opens after both)
+    outlines: 40,
+    fill: 60
   };
 }
 
@@ -84,7 +87,7 @@ export function estimateScanProgress(sync, now) {
     const cloudSec = Math.max(0, (now - (Number(sync?.cloudStartedAt) || started)) / 1000);
     const startValue = within('queued', ease(Math.min(cloudSec, NO_REPORT_SEC), expected.queued));
     if (cloudSec <= NO_REPORT_SEC) return result(startValue);
-    const [, b] = ranges.save;
+    const [, b] = ranges.fill;
     return result(startValue + (b - startValue) * ease(cloudSec - NO_REPORT_SEC, CLOUD_ONLY_SEC), 'cloud');
   }
   if (stage === 'depth' && total > 0) {
@@ -120,6 +123,10 @@ export function scanProgressLabel({ stage, done, total }, megabytesText = '') {
       return 'Saving your room…';
     case 'finish':
       return 'Downloading to your phone…';
+    case 'outlines':
+      return 'Finding your furniture…';
+    case 'fill':
+      return 'Cleaning up furniture and walls…';
     default:
       return 'Opening your room…';
   }

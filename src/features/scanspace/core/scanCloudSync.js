@@ -370,7 +370,9 @@ export async function fetchNewerStage2(room) {
     const { fields, complete } = await downloadStage2(folder, scanDir, done);
     if (!complete || !fields.holePatchesUri) return null;
     let mesh = null;
-    if (Number(done.triangleCount) !== sm.triangleCount) {
+    // (earlier app versions kept only a room's first 80 photo sections: those rooms get the whole mesh again)
+    const kept = sm.keyframes?.reduce((n, kf) => n + kf.indexCount / 3, 0) || 0;
+    if (Number(done.triangleCount) !== sm.triangleCount || kept < sm.triangleCount) {
       const manifest = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${scanId}/manifest_da3.json`, true)));
       if (manifest.triangleCount !== done.triangleCount || !sm.rawCaptureUri) return null;
       // (the separate jobs' results are fetched here, not waited for: everything is swapped in at once)

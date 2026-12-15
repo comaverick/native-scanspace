@@ -4,7 +4,7 @@ import * as Sharing from 'expo-sharing';
 import { Platform } from 'react-native';
 import { randomUuid } from '@/lib/crypto';
 import { storageGet, storageRemove, storageSet } from '@/lib/storage';
-import { clone, material, normalizeRoom, rectangle, surfaceAreas } from './core/domain';
+import { clone, material, normalizeRoom, rectangle, scannedPlacementValid, surfaceAreas } from './core/domain';
 import { sanitizeScanCustomization } from './core/finishCatalog';
 
 const DRAFT_KEY = 'scanspace:draft-v1';
@@ -244,6 +244,9 @@ function applyRoomFit(room, fit) {
     changed = true;
   }
   if (!changed) return room;
+  // (pieces cut in the old outline that stand outside the new one: they are cut again, they must not hold the walls)
+  fitted.placedProducts = (fitted.placedProducts || []).filter(o => o.kind !== 'scanned'
+    || (scannedPlacementValid(o, fitted.floorPolygon) && (o.position.y || 0) + o.dimensions.height <= fitted.ceilingHeight));
   try {
     normalizeRoom(fitted);
     return fitted;

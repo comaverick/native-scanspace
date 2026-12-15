@@ -4,12 +4,20 @@ import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
 import { trimCeilingFringe, trimScanShards } from './scanObjects';
 import { loadStage2Assets } from './stage2Assets';
+import { storageGet, storageRemove, storageSet } from '@/lib/storage';
 
 // Hole-filled walls/floor are paused: they repainted whole walls unlike the scan. The data still arrives; flip to show it.
 const SHOW_FILLED_SURFACES = false;
 // Smaller copies of each scan photo for surfaces seen from afar, so they stop looking grainy. Costs about a third
 // more texture memory (65 photos: ~400 MB -> ~540 MB); set false if a phone runs short.
 const SCAN_TEXTURE_MIPMAPS = true;
+
+// The small extra photos (756 x 1008, some 200 a room, a few triangles each) go without: ~600 MB would become ~800
+const MIPMAP_MIN_PIXELS = 1e6;
+// A whole cloud room needs ~1.1 GB of textures. A phone that twice did not get through its first seconds with one
+// (the app was closed for memory) loads it light from then on: the extra photos' parts in one plain colour.
+const UNFINISHED_KEY = 'scanspace.mesh-loads-unfinished:';
+const SETTLED_MS = 20000;
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
 
@@ -42,8 +50,9 @@ function loadKeyframeTexture(textureUri, width, height) {
   });
   tex.colorSpace = THREE.NoColorSpace;
   tex.flipY = false;
-  tex.generateMipmaps = SCAN_TEXTURE_MIPMAPS;
-  tex.minFilter = SCAN_TEXTURE_MIPMAPS ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  const mipmaps = SCAN_TEXTURE_MIPMAPS && (width || 0) * (height || 0) >= MIPMAP_MIN_PIXELS;
+  tex.generateMipmaps = mipmaps;
+  tex.minFilter = mipmaps ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.wrapS = THREE.ClampToEdgeWrapping;
   tex.wrapT = THREE.ClampToEdgeWrapping;
@@ -87,9 +96,24 @@ export async function loadScanMeshAssets(manifest) {
     const wallPlane = filledSurfaces.find(p => p.kind === 'wall');
     if (wallPlane) trimCeilingFringe(parsed.chunks, wallPlane.h);
 
+    let light = null;
+    const unfinishedKey = `${UNFINISHED_KEY}${manifest.meshUri}`;
+    let settled = null;
+    if (Platform.OS !== 'web' && manifest.cloudEnhanced && parsed.chunks.length > 80) {
+      const unfinished = Number(await storageGet(unfinishedKey)) || 0;
+      if (unfinished >= 2) {
+        light = new THREE.DataTexture(new Uint8Array([150, 150, 150, 255]), 1, 1);
+        light.needsUpdate = true;
+      } else {
+        await storageSet(unfinishedKey, String(unfinished + 1));
+        settled = setTimeout(() => void storageRemove(unfinishedKey), SETTLED_MS);
+      }
+    }
+
     const loadedChunks = [];
     for (const chunk of parsed.chunks) {
-      const texture = await loadKeyframeTexture(chunk.textureUri, chunk.width, chunk.height);
+      const small = chunk.width * chunk.height < MIPMAP_MIN_PIXELS;
+      const texture = light && small ? light : await loadKeyframeTexture(chunk.textureUri, chunk.width, chunk.height);
       if (!texture) continue;
       loadedChunks.push({
         ...chunk,
@@ -109,6 +133,11 @@ export async function loadScanMeshAssets(manifest) {
       filledSurfaces,
       stage2,
       dispose() {
+        // (left the room before it settled, the app still alive: not a failed load)
+        if (settled) {
+          clearTimeout(settled);
+          void storageRemove(unfinishedKey);
+        }
         stage2?.dispose();
         for (const c of loadedChunks) {
           c.texture?.dispose();

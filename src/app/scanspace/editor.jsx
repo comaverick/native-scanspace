@@ -206,11 +206,14 @@ export default function RoomEditorScreen() {
         const others = r.placedProducts.filter(o => o.kind !== 'scanned');
         const room = Math.max(0, 80 - others.length);
         // Cut again for a newer cloud result: a piece found in the same place stays where it was moved to
-        const earlier = new Map(r.placedProducts.filter(o => o.kind === 'scanned').map(o => [o.scanSourceId, o]));
+        // (a newer mesh numbers its pieces anew: found by where it stood and its size)
+        const earlier = r.placedProducts.filter(o => o.kind === 'scanned' && o.scanOrigin && isMovedFromScan(o));
+        const alike = (a, b) => Math.abs(a - b) <= Math.max(0.15, 0.25 * Math.max(a, b));
         const kept = objects.map(o => {
-          const old = earlier.get(o.scanSourceId);
-          if (!old?.scanOrigin || !o.scanOrigin || !isMovedFromScan(old)) return o;
-          if (Math.hypot(old.scanOrigin.x - o.scanOrigin.x, old.scanOrigin.z - o.scanOrigin.z) > 0.1) return o;
+          const at = o.scanOrigin && earlier.findIndex(e => Math.hypot(e.scanOrigin.x - o.scanOrigin.x, e.scanOrigin.z - o.scanOrigin.z) <= 0.2
+            && alike(e.dimensions.width, o.dimensions.width) && alike(e.dimensions.depth, o.dimensions.depth) && alike(e.dimensions.height, o.dimensions.height));
+          if (!(at >= 0)) return o;
+          const [old] = earlier.splice(at, 1);
           return { ...o, position: { ...o.position, x: old.position.x, z: old.position.z }, rotation: old.rotation };
         });
         const fitting = kept.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);

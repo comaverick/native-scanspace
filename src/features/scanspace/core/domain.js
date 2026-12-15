@@ -53,7 +53,8 @@ function sanitizeScanMesh(raw) {
   if (!raw || typeof raw !== 'object' || (raw.version !== 1 && raw.version !== 2)) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
   if (!meshUri || !Array.isArray(raw.keyframes) || raw.keyframes.length === 0) return null;
-  const keyframes = raw.keyframes.slice(0, 80).map((kf, idx) => {
+  // (the cloud mesh has one entry per photo it took colour from, ~300: a lower limit here drops parts of the room)
+  const keyframes = raw.keyframes.slice(0, 1000).map((kf, idx) => {
     if (!kf || typeof kf !== 'object') return null;
     const textureUri = sanitizeLocalUri(kf.textureUri);
     if (!textureUri) return null;
@@ -238,12 +239,15 @@ export function placementValid(item, polygon) {
 }
 
 /**
- * Furniture cut out of the scan may already reach a little into a wall, so it only needs its middle inside the room
- * and its corners no more than 30 cm outside.
+ * Furniture cut out of the scan may already reach into a wall (its box is larger than the piece): where it was scanned
+ * it always fits, else it would vanish from the room. Moved, it needs its middle inside and its corners no more than
+ * 50 cm outside.
  */
 export function scannedPlacementValid(item, polygon) {
-  if (!inside(item.position, polygon)) return false;
-  return footprint(item).every(p => inside(p, polygon) || polygon.some((a, i) => segmentDistance(p, a, polygon[(i + 1) % polygon.length]) <= 0.3));
+  const near = (p, m) => inside(p, polygon) || polygon.some((a, i) => segmentDistance(p, a, polygon[(i + 1) % polygon.length]) <= m);
+  const o = item.scanOrigin;
+  if (o && distance(item.position, o) < 0.01 && near(item.position, 0.5)) return true;
+  return inside(item.position, polygon) && footprint(item).every(p => near(p, 0.5));
 }
 
 export function walkable(p, room, radius = 0.18) {

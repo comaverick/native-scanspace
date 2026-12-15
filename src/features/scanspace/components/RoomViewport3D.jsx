@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 
@@ -2117,6 +2117,12 @@ export function RoomViewport3D({
         g.dragObjectMesh = roomGroupRef.current?.children.find(child => child.userData?.selectId === hitObj.id) || null;
         g.startRotation = hitObj.rotation || 0;
         g.meshStartRotY = g.dragObjectMesh ? g.dragObjectMesh.rotation.y : 0;
+        // small things that lay with it are shown going along
+        g.joined = (hitObj.kind === 'scanned' ? joinedPieces(hitObj, room.placedProducts) : []).map(item => ({
+          item,
+          from: hitObj,
+          mesh: roomGroupRef.current?.children.find(child => child.userData?.selectId === item.id)
+        })).filter(j => j.mesh);
         return;
       }
     }
@@ -2195,8 +2201,18 @@ export function RoomViewport3D({
         g.latestPos = candidatePos;
         if (g.dragObjectMesh) {
           g.dragObjectMesh.position.set(candidatePos.x, candidatePos.y, candidatePos.z);
+          showJoined();
         }
       }
+    }
+  }
+  function showJoined() {
+    const g = gestureRef.current;
+    if (!g.dragObjectMesh) return;
+    for (const { item, from, mesh } of g.joined || []) {
+      const at = carried(item, from, { position: g.dragObjectMesh.position, rotation: from.rotation + g.dragObjectMesh.rotation.y - g.meshStartRotY });
+      mesh.position.set(at.x, item.position.y, at.z);
+      mesh.rotation.y = at.rotation - item.scanOrigin.rotation;
     }
   }
   function endCanvasDrag(locationX, locationY) {
@@ -2246,6 +2262,7 @@ export function RoomViewport3D({
       d = Math.atan2(Math.sin(d), Math.cos(d));
       g.latestRot = g.twistBaseRot - d;
       if (g.dragObjectMesh) g.dragObjectMesh.rotation.y = g.twistBaseMeshRot - d;
+      showJoined();
       g.moved = true;
       return;
     }

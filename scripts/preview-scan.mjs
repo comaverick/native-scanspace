@@ -135,7 +135,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1316,17 +1316,22 @@ function renderPage(scanId, rooms = [], room = null) {
       pointerRay(e);
       const floorHit = new THREE.Vector3();
       if (!pieceRay.ray.intersectPlane(floorPlane, floorHit)) return;
+      const before = poseOf(piecesState.picked);
       piecesState.picked.position.x = floorHit.x + d.dx;
       piecesState.picked.position.z = floorHit.z + d.dz;
+      carryJoined(piecesState.items, piecesState.picked, before, piecesState.polygon);
       rebuildPieceGroup();
     });
     // Safety net while pieces have no real backs: a moved piece keeps its unseen side towards a wall
-    function backToWall(item) {
+    const poseOf = item => ({ position: { ...item.position }, rotation: item.rotation });
+    // (small things that lay together, a barbell's plates, go along)
+    function backToWall(item, before = item && poseOf(item)) {
       if (!item || !isMovedFromScan(item)) { rebuildPieceGroup(); return; }
       const next = keepBackToWall(item, piecesState.polygon);
       item.position.x = next.position.x;
       item.position.z = next.position.z;
       item.rotation = next.rotation;
+      carryJoined(piecesState.items, item, before, piecesState.polygon);
       rebuildPieceGroup();
     }
     window.scanBackToWall = backToWall;
@@ -1340,8 +1345,9 @@ function renderPage(scanId, rooms = [], room = null) {
     renderer.domElement.addEventListener('pointercancel', endPieceDrag);
     window.addEventListener('keydown', e => {
       if (!piecesState.on || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
+      const before = poseOf(piecesState.picked);
       piecesState.picked.rotation += e.shiftKey ? -Math.PI / 12 : Math.PI / 12;
-      backToWall(piecesState.picked);
+      backToWall(piecesState.picked, before);
     });
 
     for (const m of ['orbit', 'top', 'first']) {

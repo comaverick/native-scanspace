@@ -1911,6 +1911,92 @@ export function isMovedFromScan(item) {
   return Math.hypot(item.position.x - o.x, item.position.z - o.z) > 0.03 || Math.abs(item.rotation - o.rotation) > 0.02;
 }
 
+/** Small things lying close together (a barbell's plates) are handled as one: */
+const JOINED_MAX_HEIGHT = 0.5;
+const JOINED_MAX_SIDE = 0.7;
+const JOINED_GAP = 0.2;
+
+/** Distance between the footprints two pieces had in the scan, 0 when they overlap. */
+function scannedGap(a, b) {
+  const corners = item => [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => {
+    const { x, z, rotation } = item.scanOrigin;
+    const hw = u * item.dimensions.width / 2;
+    const hd = v * item.dimensions.depth / 2;
+    return { x: x + hw * Math.cos(rotation) + hd * Math.sin(rotation), z: z - hw * Math.sin(rotation) + hd * Math.cos(rotation) };
+  });
+  const [ca, cb] = [corners(a), corners(b)];
+  let best = Infinity;
+  for (const [from, to] of [[ca, cb], [cb, ca]]) {
+    if (from.some(p => insidePolygon(p.x, p.z, to))) return 0;
+    for (const p of from) best = Math.min(best, edgeDistance(p.x, p.z, to));
+  }
+  return best;
+}
+
+/**
+ * The other small pieces that lay with this one in the scan (each within JOINED_GAP of the next), and have not been
+ * moved apart from it since. They keep their own ids: only moves and turns are shared, so saved rooms and the cloud's
+ * patches stay as they are.
+ * @param pose where the piece stood before the change, when `item` already has it
+ */
+export function joinedPieces(item, items, pose = item) {
+  const small = o => o.scanOrigin && o.dimensions.height <= JOINED_MAX_HEIGHT && Math.max(o.dimensions.width, o.dimensions.depth) <= JOINED_MAX_SIDE;
+  if (!small(item)) return [];
+  const turn = pose.rotation - item.scanOrigin.rotation;
+  const still = items.filter(o => {
+    if (o.id === item.id || !small(o)) return false;
+    const at = carried({ position: o.scanOrigin, rotation: o.scanOrigin.rotation }, { position: item.scanOrigin, rotation: 0 }, { position: pose.position, rotation: turn });
+    return Math.hypot(at.x - o.position.x, at.z - o.position.z) < 0.03 && Math.abs(at.rotation - o.rotation) < 0.02;
+  });
+  const joined = [item];
+  for (let i = 0; i < joined.length; i++) {
+    for (const o of still) if (!joined.includes(o) && scannedGap(joined[i], o) <= JOINED_GAP) joined.push(o);
+  }
+  return joined.slice(1);
+}
+
+/** Where something lands when it goes along with a piece that went from one pose to another. */
+export function carried(thing, from, to) {
+  const turn = to.rotation - from.rotation;
+  const dx = thing.position.x - from.position.x;
+  const dz = thing.position.z - from.position.z;
+  return {
+    x: to.position.x + dx * Math.cos(turn) + dz * Math.sin(turn),
+    z: to.position.z - dx * Math.sin(turn) + dz * Math.cos(turn),
+    rotation: thing.rotation + turn
+  };
+}
+
+/**
+ * After `item` was moved or turned from `before`, takes the pieces joined to it along. Should one of them end up past a
+ * wall, they are all slid back in together. Changes `items` in place.
+ */
+export function carryJoined(items, item, before, polygon) {
+  const joined = joinedPieces(item, items, before);
+  for (const o of joined) {
+    const at = carried(o, before, item);
+    o.position = { ...o.position, x: at.x, z: at.z };
+    o.rotation = at.rotation;
+  }
+  if (!joined.length) return;
+  for (let pass = 0; pass < 4; pass++) {
+    const out = joined.find(o => !insidePolygon(o.position.x, o.position.z, polygon));
+    if (!out) return;
+    let best = null;
+    polygon.forEach((a, i) => {
+      const b = polygon[(i + 1) % polygon.length];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const t = Math.max(0, Math.min(1, ((out.position.x - a.x) * dx + (out.position.z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+      const x = a.x + t * dx - out.position.x;
+      const z = a.z + t * dz - out.position.z;
+      if (!best || Math.hypot(x, z) < best.d) best = { x, z, d: Math.hypot(x, z) };
+    });
+    const k = 1 + 0.1 / Math.max(best.d, 1e-6); // 10 cm inside the wall
+    for (const o of [item, ...joined]) o.position = { ...o.position, x: o.position.x + best.x * k, z: o.position.z + best.z * k };
+  }
+}
+
 /** A triangle this long for its area (longest edge squared over twice the area) is a sliver. */
 const SHARD_ASPECT = 10;
 const SHARD_PASSES = 3;

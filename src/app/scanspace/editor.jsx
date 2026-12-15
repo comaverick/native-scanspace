@@ -13,7 +13,7 @@ import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
-import { isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
+import { carryJoined, isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
@@ -25,6 +25,15 @@ function settleScannedPiece(room, target) {
   const next = keepBackToWall(target, room.floorPolygon);
   target.position = next.position;
   target.rotation = next.rotation;
+}
+
+/** Moves or turns one object; small scanned things that lay together (a barbell's plates) go along. */
+function changeObject(room, id, change) {
+  const target = room.placedProducts.find(o => o.id === id);
+  if (!target) return;
+  const before = { position: { ...target.position }, rotation: target.rotation };
+  change(target);
+  if (target.kind === 'scanned') carryJoined(room.placedProducts, target, before, room.floorPolygon);
 }
 
 const cloudPickupTried = new Set();
@@ -197,13 +206,12 @@ export default function RoomEditorScreen() {
   }
   function handleMoveObject(id, position, rotation) {
     safeEdit(r => {
-      const target = r.placedProducts.find(o => o.id === id);
-      if (target) {
+      changeObject(r, id, target => {
         target.position = position;
         // turned by hand (two-finger twist): kept as turned; only slid: its back stays towards a wall
         if (rotation !== undefined) target.rotation = rotation;
         else settleScannedPiece(r, target);
-      }
+      });
     });
   }
   function handleResetPieces() {
@@ -695,20 +703,18 @@ export default function RoomEditorScreen() {
                       </Text>
                       <View style={styles.stepperBtns}>
                         <Pressable onPress={() => safeEdit(r => {
-                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) {
+                  changeObject(r, selectedObject.id, target => {
                     target.position[axis] = Math.round((target.position[axis] - delta) * 100) / 100;
-                  }
+                  });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>
                           <Ionicons name="remove" size={16} color={colors.ink} />
                         </Pressable>
                         <Pressable onPress={() => safeEdit(r => {
-                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) {
+                  changeObject(r, selectedObject.id, target => {
                     target.position[axis] = Math.round((target.position[axis] + delta) * 100) / 100;
-                  }
+                  });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>
@@ -726,22 +732,20 @@ export default function RoomEditorScreen() {
                     </Text>
                     <View style={styles.stepperBtns}>
                       <Pressable onPress={() => safeEdit(r => {
-                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) {
+                  changeObject(r, selectedObject.id, target => {
                     target.rotation -= Math.PI / 12;
                     settleScannedPiece(r, target);
-                  }
+                  });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>
                         <Ionicons name="refresh-outline" size={15} color={colors.ink} />
                       </Pressable>
                       <Pressable onPress={() => safeEdit(r => {
-                  const target = r.placedProducts.find(o => o.id === selectedObject.id);
-                  if (target) {
+                  changeObject(r, selectedObject.id, target => {
                     target.rotation += Math.PI / 12;
                     settleScannedPiece(r, target);
-                  }
+                  });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
                 }]}>

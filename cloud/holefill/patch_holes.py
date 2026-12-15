@@ -987,6 +987,64 @@ def floor_scraps(P, pi, img, cov_all, CLEAN, depth_known, bu, bv, repb, nb):
         p.update(R=R, cov=surf, depth=surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT); got += int(m.sum())
     print('floor scraps', len(bits), 'bits', round(got * 1e-4, 2), 'm2 go with a piece', flush=True)
 
+# What a piece leaves on a wall: a part of it scanned flat against the wall (a chair's back on a curtain: the piece's own
+# colour, not the wall's, joined to its spot), and the black inside of a shelf, scanned as a sheet behind the wall.
+WALL_OFF = 0.10; WALL_BIT_M2 = 0.15; WALL_TOUCH = 0.08    # hue; size; share of its edge on the piece's spot
+DARK_BIT_M2 = 0.25; DARK_Y = 0.12; DARK_IN = 0.5          # size; light; share of its edge within the pieces' spots
+def wall_scraps(P, img, cov_all, d, depth_known):
+    mine = [p for p in patches if p['plane'] is P and p['name'].startswith('piece__')]
+    if not mine: return
+    U = np.zeros(cov_all.shape, bool)
+    for p in mine: U |= p['R']
+    ring = lambda m: ndimage.binary_dilation(m, iterations=3) & ~m
+    Hp, Wp = cov_all.shape
+    free = ~is_fill & (piece_of < 0) & (ghost_of < 0) & (d > -0.35) & (d < 0.15)
+    X, col, rp = sample_tris(free, spacing=0.008)
+    qu = ((X - P['origin']) @ P['u'] / PX).astype(int); qv = ((X - P['origin']) @ P['v'] / PX).astype(int)
+    ok = (qu >= 0) & (qu < Wp) & (qv >= 0) & (qv < Hp)
+    qu, qv, rp, Y = qu[ok], qv[ok], rp[ok], np.nan_to_num(col[ok] @ np.array([0.3, 0.59, 0.11]))
+    nq = np.bincount(rp, minlength=len(T))
+    hue = lambda c: c / (c.sum(-1, keepdims=True) + 0.02)
+    H = hue(ndimage.gaussian_filter(img, (1, 1, 0))); hq = hue(np.nan_to_num(col[ok]))
+    bits = []
+    for p in mine:
+        _, pcol, _ = sample_tris(piece_of == piece_ids.index(p['name'].split('__')[1]), spacing=0.02)
+        pcol = pcol[np.nan_to_num(pcol.sum(-1)) > 0.3]
+        zone = cov_all & ~U & ndimage.binary_dilation(p['R'], iterations=70)
+        if len(pcol) < 50 or zone.sum() < 500: continue
+        ph = hue(pcol[np.random.choice(len(pcol), min(len(pcol), 2000), replace=False)])
+        ref = np.median(H[zone], axis=0); off = zone & (np.abs(H - ref).max(-1) > WALL_OFF)
+        lab, n = ndimage.label(ndimage.binary_closing(off, iterations=4) & ~U)
+        for k in range(1, n + 1):
+            m = lab == k
+            if not 40 <= m.sum() <= WALL_BIT_M2 * 1e4: continue
+            r = ring(m)
+            if (r & p['R']).sum() < WALL_TOUCH * r.sum(): continue
+            h = H[m & off]; h = h[:: max(1, len(h) // 300)]
+            own = (np.abs(h[:, None] - ph[None]).max(-1) < 0.04).mean(1) > 0.03
+            if own.mean() >= 0.5: bits.append((p, ndimage.binary_fill_holes(ndimage.binary_dilation(m, iterations=2)), ref))
+    dark = np.zeros((Hp, Wp), bool); dark[qv[Y < DARK_Y], qu[Y < DARK_Y]] = True
+    light = np.zeros((Hp, Wp), bool); light[qv[Y >= DARK_Y], qu[Y >= DARK_Y]] = True
+    lab, n = ndimage.label(ndimage.binary_closing(dark, iterations=1) & ~U & ~light)
+    for k in range(1, n + 1):
+        m = lab == k
+        if not 40 <= m.sum() <= DARK_BIT_M2 * 1e4: continue
+        r = ring(m)
+        if (r & U).sum() < DARK_IN * r.sum(): continue
+        bits.append((max(mine, key=lambda p: (r & p['R']).sum()), ndimage.binary_dilation(m, iterations=2), None))
+    for p, m, ref in bits:
+        # (round a part, the single flecks of its colour too)
+        on_it = m[qv, qu] & (Y < 2 * DARK_Y) if ref is None else m[qv, qu] | (ndimage.binary_dilation(m, iterations=12)[qv, qu] & (np.abs(hq - ref).max(-1) > WALL_OFF) & (Y > 0.1))
+        take = (nq > 0) & (np.bincount(rp, weights=on_it, minlength=len(T)) >= 0.4 * nq)
+        if not take.any(): continue
+        ghost_extra.setdefault(piece_ids.index(p['name'].split('__')[1]), set()).update(np.where(take)[0].tolist())
+        tk = take[rp]; R = p['R'] | m; R[qv[tk], qu[tk]] = True
+        new = R & ~p['R']; surf = p['cov'] & ~R
+        im = p['img'].copy()
+        _, (iy, ix) = ndimage.distance_transform_edt(new, return_indices=True); im[new] = im[iy[new], ix[new]]
+        p.update(R=R, cov=surf, img=im, depth=surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT)
+        print('wall scrap', P['kind'], 'dark' if ref is None else 'part', round(m.sum() * 1e-4, 3), 'm2 with', p['name'], flush=True)
+
 backing = {}
 patches = []
 plane_dbg = {}; floor_dbg = None; plane_src = {}
@@ -1240,6 +1298,7 @@ for pi, P in enumerate(planes):
             # be the wardrobe's own side: the patch would float in the room)
             spot_depth = np.where(np.isfinite(behind), np.minimum(spot_depth, behind + LIFT), spot_depth)
         patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'scan': cov_all & (pc < 0), 'depth': spot_depth})
+    if P['kind'].startswith('wall'): wall_scraps(P, img, cov_all, d, depth_known)
     if P['kind'] == 'floor': floor_scraps(P, pi, img, cov_all, CLEAN, depth_known, bu, bv, repb, nb)
     if P['kind'] == 'floor':
         # one fill for the whole floor: the gaps and the spots overlap (all show once every piece is moved), and
@@ -1405,6 +1464,43 @@ items, listing = [], []
 # under a piece) as the mask; the filled image comes back into the patched pixels only (the scan stays as it is).
 #   LAMA_APP=<modal app>  in the cloud: the app's lama_fill GPU function; if it fails, the rule fill stays
 #   LAMA_EXPORT=<dir> / LAMA_IMPORT=<dir>  laptop tests (dir/<surface>.png, _hole.png out; _filled.png in)
+# A straight edge on a wall (a curtain's side) that runs into a spot from above: the AI fill loses it there and blends the
+# curtain into the wall. A strip of both sides of it is carried on down first, for the fill to follow.
+EDGE_STEP = 0.2; EDGE_LONG = 40; EDGE_SIDE = 6    # light; px of it seen above the spot; px each side
+EDGE_WIDE = 30     # px on both sides that keep the two lights (a fold of the curtain, a strip by a corner do not)
+def edge_guides(kind, img, mask):
+    Y = ndimage.gaussian_filter(np.nan_to_num(img) @ np.array([0.3, 0.59, 0.11]), (3, 1))
+    H, W = mask.shape; g = EDGE_SIDE; img, out, done = img.copy(), mask.copy(), []
+    step = np.zeros((H, W)); step[:, g:-g] = Y[:, 2 * g:] - Y[:, :-2 * g]
+    ok = ~mask & ~np.roll(mask, g, 1) & ~np.roll(mask, -g, 1)
+    strong = ok & (np.abs(step) > EDGE_STEP)
+    score = []
+    for x in range(2 * g, W - 2 * g):
+        col = mask[:, x - g:x + g + 1].any(1)
+        # the gap going down from the edge: its top, and the length of wall seen above it
+        low = np.where(col[: int(0.6 * H)])[0]
+        if not len(low): continue
+        v = low[0]
+        while v < H and col[v]: v += 1
+        if v - low[0] < 20 or v + EDGE_LONG >= H: continue
+        s = step[v:v + EDGE_LONG, x] * strong[v:v + EDGE_LONG, x]
+        if (np.sign(s) == np.sign(np.median(s))).mean() < 0.85 or np.median(s) == 0: continue
+        if x < EDGE_WIDE or x + EDGE_WIDE >= W: continue
+        far = [(Y[v:v + EDGE_LONG, a:b], ~mask[v:v + EDGE_LONG, a:b]) for a, b in ((x - EDGE_WIDE, x - EDGE_WIDE // 2), (x + EDGE_WIDE // 2, x + EDGE_WIDE))]
+        if any(m.mean() < 0.5 for _, m in far): continue
+        wide = np.median(far[1][0][far[1][1]]) - np.median(far[0][0][far[0][1]])
+        if wide * np.median(s) <= 0 or abs(wide) < EDGE_STEP: continue
+        score.append((abs(np.median(s)), x, low[0], v))
+    for a, x, v0, v in sorted(score, reverse=True):
+        if any(abs(x - q) < 4 * g for q in done): continue
+        done.append(x)
+        strip = np.median(img[v:v + 15, x - g:x + g + 1], axis=0)
+        rows = mask[v0:v, x - g:x + g + 1]
+        img[v0:v, x - g:x + g + 1] = np.where(rows[..., None], strip[None], img[v0:v, x - g:x + g + 1])
+        out[v0:v, x - g:x + g + 1] = False
+        print('edge carried down', kind, 'at', x, 'from', v, 'to', v0, 'step', round(float(a), 2), flush=True)
+    return img, out
+
 def lama_items():
     from PIL import Image
     import io
@@ -1415,6 +1511,7 @@ def lama_items():
             if p['plane']['kind'] == kind: U |= p['R']
         if not use or not U.any(): continue
         mask = U | ~real
+        if kind.startswith('wall'): img_k, mask = edge_guides(kind, img_k, mask)
         enc = lambda a: (lambda b: (Image.fromarray(a).save(b, 'PNG'), b.getvalue())[1])(io.BytesIO())
         items.append((kind, enc((np.clip(np.where(mask[..., None], 0.5, img_k), 0, 1) * 255).astype(np.uint8)), enc((mask * 255).astype(np.uint8))))
     return items

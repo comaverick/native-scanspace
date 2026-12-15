@@ -838,6 +838,30 @@ def marks_around(img, S, R, pc, plain=None, hue_only=False, reach=120):
     out |= ndimage.binary_dilation(R, iterations=2) & S   # the outline itself
     return ndimage.binary_closing(out, iterations=2)
 
+# The floor at the feet of the person scanning: a photo taken almost straight down shows their shoes and their shadow on
+# it, and no other photo has the spot clean (so it cannot be relit, it is laid anew like a gap). Such a photo colours
+# floor right under the camera and is clearly darker there than the floor round it from the other photos.
+FEET_NEAR = 0.4      # m: mean distance on the floor from the camera to what the photo colours
+FEET_DARK = 0.92     # of the light of the floor round it
+def feet_photos(P, on, X, col, rep):
+    """The floor triangles coloured from such a photo."""
+    lum = col @ np.array([0.299, 0.587, 0.114])
+    ph = TC[rep]; out = np.zeros(len(T), bool)
+    flat = ~np.isnan(lum) & (piece_of[rep] < 0)
+    for ci in np.unique(ph[flat]):
+        c = cam_of.get(kfs[ci]['textureFile'])
+        m = flat & (ph == ci)
+        if c is None or m.sum() < 400: continue
+        far = np.hypot(X[m, 0] - c['pos'][0], X[m, 2] - c['pos'][2]).mean()
+        if far > FEET_NEAR: continue
+        mid = X[m].mean(0)
+        near = flat & (ph != ci) & (np.hypot(X[:, 0] - mid[0], X[:, 2] - mid[2]) < 1.2)
+        if near.sum() < 400: continue
+        share = np.median(lum[m]) / max(np.median(lum[near]), 1e-3)
+        print('feet?', c['file'], 'distance', round(float(far), 2), 'light', round(float(share), 2), flush=True)
+        if share < FEET_DARK: out |= on & (TC == ci) & (piece_of < 0)
+    return out
+
 backing = {}
 patches = []
 ghost_extra = {}; plane_dbg = {}; floor_dbg = None; plane_src = {}
@@ -915,6 +939,18 @@ for pi, P in enumerate(planes):
 
     # 1) holes already there
     holes = inside & ~cov_all
+    # the photographer's feet: laid anew on top of the scan there, and nothing is copied from it
+    feet = np.zeros((Hp, Wp), bool)
+    if P['kind'] == 'floor':
+        ft = feet_photos(P, on, X[okp], col, rep)[rep]
+        if ft.any():
+            feet[pv[ft], pu[ft]] = True
+            feet = ndimage.binary_dilation(ndimage.binary_closing(feet, iterations=4), iterations=3) & inside
+            # (every bump of the scan there lies under the patch)
+            top = np.full((Hp, Wp), -np.inf); np.maximum.at(top, (pv, pu), ((X[okp] - P['origin']) @ P['n']))
+            top = ndimage.grey_dilation(top, size=5)
+            feet_depth = np.where(np.isfinite(top), top, surface_depth(depth_known, feet)) + LIFT
+            cov_all = cov_all & ~feet; lit = lit & ~feet
     S_floor = cov_all & (pc < 0) & inside
     CLEAN = clean_floor(img, S_floor, strict=P['kind'] == 'floor')   # the plain surface, once per plane: every fill copies only from here
     L = lattice(img, S_floor) if P['kind'] == 'floor' else None
@@ -961,6 +997,9 @@ for pi, P in enumerate(planes):
         # (a floor gap is matched to the plain floor only: what lay round it, a blanket, would tint it)
         fill = seam_match(fill, img, lit_near if by_piece else CLEAN if P['kind'] == 'floor' else cov_all, R)
         patches.append({'name': f"hole__{P['kind']}__{k}", 'plane': P, 'R': R, 'img': fill, 'cov': cov_all & (pc < 0), 'seen': float(seen.mean()), 'scan': cov_all & (pc < 0), 'depth': np.where(np.isfinite(behind), np.minimum(surface_depth(depth_known, R), behind - 0.004), surface_depth(depth_known, R))})
+    if feet.any():
+        print('floor: feet of the person scanning', round(float(feet.sum() * PX * PX), 2), 'm2 laid anew', flush=True)
+        patches.append({'name': 'hole__floor__feet', 'plane': P, 'R': feet, 'img': floor_fill(img, CLEAN, feet, L), 'cov': cov_all & (pc < 0), 'seen': 0.0, 'scan': cov_all & (pc < 0), 'depth': feet_depth})
     # 2) the spot each piece leaves
     # the scan just around this surface (bumps and shards off it included), for what goes with each spot
     band_t = (best_plane == pi) & ~is_fill & (piece_of < 0)

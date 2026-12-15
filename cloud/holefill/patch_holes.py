@@ -1117,17 +1117,18 @@ for pi, P in enumerate(planes):
             else: fillU = floor_fill(img, CLEAN & ~U, U, L)
             fillU = seam_match(fillU, img, CLEAN & ~U, U)
             for p in mine_p: p['img'] = fillU
-    # what the backing sheet needs (made after the AI fill): the deepest scanned point per pixel, and where the scan goes
-    # far behind this surface (a window recess, a view through a door): no sheet there
+    # what the backing sheet needs (made after the AI fill): the deepest scanned point per pixel, also where the scan
+    # goes far behind this surface (a window recess, a view through a door): the sheet goes back behind that too
     deep_t = (d < -0.30) & (d > -4.0) & ~is_fill
     Xd, _, _ = sample_tris(deep_t, spacing=0.03)
     ku = ((Xd - P['origin']) @ P['u'] / PX).astype(int); kv = ((Xd - P['origin']) @ P['v'] / PX).astype(int)
     okd = (ku >= 0) & (ku < Wp) & (kv >= 0) & (kv < Hp)
-    deep = np.zeros((Hp, Wp), bool); deep[kv[okd], ku[okd]] = True
+    deep = np.zeros((Hp, Wp)); np.minimum.at(deep, (kv[okd], ku[okd]), ((Xd - P['origin']) @ P['n'])[okd])
+    deep = ndimage.grey_erosion(deep, size=9)
     open_ = holes.copy()
     for p in patches:
         if p['plane'] is P: open_ &= ~p['R']        # (a gap left open on purpose: a doorway)
-    backing[P['kind']] = {'P': P, 'behind': behind, 'inside': inside, 'no': ndimage.binary_dilation(ndimage.binary_closing(deep, iterations=4), iterations=4) | ndimage.binary_opening(open_, iterations=5)}
+    backing[P['kind']] = {'P': P, 'behind': behind, 'inside': inside, 'deep': deep, 'no': ndimage.binary_opening(open_, iterations=5)}
     # 3) shadows that were there in only a few photos (the person scanning)
     if os.environ.get('RELIGHT', '0') in ('1', P['kind']):
         # (not right by a piece: photos from aside catch the piece's own colour there)
@@ -1566,6 +1567,7 @@ for p in patches:
 # Where a wall steps, or bits hide with a piece, the scan and the patches can leave a slit seen from aside: the sheet
 # shows through it as more wall or floor, never the empty space behind the room.
 BACK_CELL = 10       # pixels
+BACK_PAST = 0.3      # m
 for kind, b in backing.items():
     P = b['P']; Hp, Wp = b['inside'].shape
     src, cov, _ = plane_src[kind]
@@ -1580,7 +1582,7 @@ for kind, b in backing.items():
         q = np.full((Hc * BACK_CELL, Wc * BACK_CELL), fill, a.dtype); q[:Hp, :Wp] = a
         return q.reshape(Hc, BACK_CELL, Wc, BACK_CELL)
     cells = blocks(b['inside'], False).any((1, 3)) & ~blocks(b['no'], False).any((1, 3))
-    lev = blocks(np.where(np.isfinite(b['behind']), np.minimum(b['behind'], 0), 0.0), 0.0).min((1, 3))
+    lev = blocks(np.minimum(np.where(np.isfinite(b['behind']), np.minimum(b['behind'], 0), 0.0), b['deep']), 0.0).min((1, 3))
     for p in patches:
         if p['plane'] is P: lev = np.minimum(lev, blocks(np.where(p['R'], p['depth'], 0.0), 0.0).min((1, 3)))
     lev = ndimage.minimum_filter(lev, size=3) - 0.015
@@ -1593,12 +1595,26 @@ for kind, b in backing.items():
     gy, gx = np.where(vid == 0); vid[gy, gx] = np.arange(len(gy))
     uu, vv = np.minimum(gx * BACK_CELL, Wp), np.minimum(gy * BACK_CELL, Hp)
     pos = P['origin'][None] + (uu * PX)[:, None] * P['u'] + (vv * PX)[:, None] * P['v'] + P['n'] * vl[gy, gx][:, None]
+    if kind.startswith('wall'):
+        # a wall's sheet runs on a little below the floor and above the ceiling: no slit past their edges
+        pos = pos - np.where(gy == 0, BACK_PAST, 0.0)[:, None] * P['v'] + np.where(gy == Hc, BACK_PAST, 0.0)[:, None] * P['v']
     q = np.stack([vid[cy, cx], vid[cy, cx + 1], vid[cy + 1, cx + 1], vid[cy + 1, cx]], 1)
     idx = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
     t0n = np.cross(pos[idx[:, 1]] - pos[idx[:, 0]], pos[idx[:, 2]] - pos[idx[:, 0]])
     if np.median(t0n @ P['n']) < 0: idx = idx[:, ::-1]
+    uv = np.stack([uu / Wp, vv / Hp], 1)
+    # where the sheet's edge lies deep (a recess by a corner), a rim from it up to the surface: no view past its side
+    edge = np.concatenate([np.stack([vid[:-1, g], vid[1:, g]], 1) for g in (0, Wc)] + [np.stack([vid[g, :-1], vid[g, 1:]], 1) for g in (0, Hc)])
+    edge = edge[(edge >= 0).all(1)]
+    low = vl[gy, gx]; edge = edge[(low[edge] < -0.1).any(1)]
+    if len(edge):
+        rim = np.unique(edge); to = np.full(len(pos), -1); to[rim] = len(pos) + np.arange(len(rim))
+        a, b = edge[:, 0], edge[:, 1]
+        side = np.concatenate([np.stack([a, b, to[b]], 1), np.stack([a, to[b], to[a]], 1)])
+        pos = np.concatenate([pos, pos[rim] - P['n'] * low[rim][:, None]]); uv = np.concatenate([uv, uv[rim]])
+        idx = np.concatenate([idx, side, side[:, ::-1]])     # (seen from either side)
     buf = io.BytesIO(); Image.fromarray((np.clip(im, 0, 1) * 255).astype(np.uint8)).save(buf, 'JPEG', quality=80)
-    items.append({'name': f'hole__{kind}__backing', 'pos': pos, 'uv': np.stack([uu / Wp, vv / Hp], 1), 'idx': idx, 'jpeg': buf.getvalue()})
+    items.append({'name': f'hole__{kind}__backing', 'pos': pos, 'uv': uv, 'idx': idx, 'jpeg': buf.getvalue()})
     print('backing', kind, len(idx), 'triangles', flush=True)
 # ghost triangles per piece: hidden with the piece's spot once it moves
 ghost_sets = {}

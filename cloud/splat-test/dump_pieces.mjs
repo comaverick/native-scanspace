@@ -35,6 +35,12 @@ const out = found.objects.map(o => {
   // loose: bits dropped from the piece (spikes, sheets, specks): never drawn, in place or moved
   return { id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions, tris: flat(found.triangles.get(o.id) || []), underTris: flat(found.under.get(o.id) || []), looseTris: flat(found.loose?.get(o.id) || []) };
 });
+// the app also hides loose scraps that are no piece's (now and then a bit of good wall among them): filled behind too
+const flatAll = parts => parts.flatMap(p => Array.from(p.triangles, t => {
+  const I = parsed.chunks[p.chunk].indices;
+  return [p.chunk, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]];
+}));
+for (const [id, parts] of found.loose || []) if (!found.objects.some(o => o.id === id)) trimmed.push(...flatAll(parts));
 fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, trimmed, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
 console.log(out.map(o => `${o.id} ${o.tris.length} tris (+${o.underTris.length} under) ${JSON.stringify(o.dimensions)}`).join('\n'));
 if (process.env.UNDER) for (const o of found.objects) { const n = k => (found[k].get(o.id) || []).reduce((s, p) => s + p.triangles.length, 0); console.log('UNDER', o.id, 'own', n('triangles'), 'under', n('under')); }

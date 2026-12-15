@@ -179,18 +179,28 @@ def box_mesh(lo3, hi3, step=0.04):
             verts.append(v); faces.append(tri)
     return np.concatenate(verts), np.concatenate(faces)
 
-def seen_empty(X):
-    """Which room points the photos looked straight through: three or more saw something scanned well behind them."""
-    n = np.zeros(len(X), int)
+UNDER_OPEN = 0.3
+def seen_empty(X, own):
+    """Which room points the photos looked straight through: past the piece's own surface (own: points on it, dense),
+    on to something behind or to nothing at all, in three photos or more and more often than something else of the
+    room stood in the way. A wall just behind the piece counts too: seen under a desk, the desk is open there."""
+    n = np.zeros(len(X), int); blocked = np.zeros(len(X), int)
+    if len(own) > 150000: own = own[np.random.choice(len(own), 150000, replace=False)]
     for c in cams:
-        Q = X @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]; d = Q[:, 2]
-        fx, fy, cx, cy = c['K']
-        u = (fx * Q[:, 0] / np.maximum(d, 1e-3) + cx) / ZS; v = (fy * Q[:, 1] / np.maximum(d, 1e-3) + cy) / ZS
-        zb = c['zb']
-        ok = (d > 0.2) & (u >= 0) & (u < zb.shape[1]) & (v >= 0) & (v < zb.shape[0])
-        z = zb[v[ok].astype(int), u[ok].astype(int)]
-        n[np.where(ok)[0][(z < 50) & (z > d[ok] + 0.08)]] += 1
-    return n >= 3
+        fx, fy, cx, cy = c['K']; zb = c['zb']
+        def to(Y):
+            Q = Y @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]; d = Q[:, 2]
+            u = (fx * Q[:, 0] / np.maximum(d, 1e-3) + cx) / ZS; v = (fy * Q[:, 1] / np.maximum(d, 1e-3) + cy) / ZS
+            ok = (d > 0.2) & (u >= 0) & (u < zb.shape[1]) & (v >= 0) & (v < zb.shape[0])
+            return np.where(ok)[0], v[ok].astype(int), u[ok].astype(int), d[ok]
+        _, v, u, d = to(own)
+        zo = np.full(zb.shape, 99, np.float32); np.minimum.at(zo, (v, u), d); zo = ndimage.grey_erosion(zo, size=3)
+        i, v, u, d = to(X)
+        z, zp = zb[v, u], zo[v, u]
+        past = zp > d + 0.08                      # (not behind its own surface, nor part of it)
+        n[i[past & (z > d + 0.01)]] += 1
+        blocked[i[past & (z <= d + 0.01)]] += 1
+    return (n >= 3) & (n > blocked)
 
 entries = []
 for piece in info['pieces']:
@@ -256,7 +266,15 @@ for piece in info['pieces']:
         fill = foot[:, None, :] & (ys >= floor_k) & (ys <= top[:, None, :]) & ~occ
         ix = np.argwhere(fill); X = (ix + 0.5) * CELL + lo
         R = np.stack([X[:, 0] * np.cos(th) + X[:, 2] * np.sin(th) + o['x'], X[:, 1], -X[:, 0] * np.sin(th) + X[:, 2] * np.cos(th) + o['z']], 1)
-        solid = np.zeros_like(occ); solid[tuple(ix[~seen_empty(R)].T)] = True
+        empty = seen_empty(R, P)
+        solid = np.zeros_like(occ); solid[tuple(ix[~empty].T)] = True
+        # the space under a top (a desk's knee room): where the photos looked through a good part of it, the rest is
+        # open too (hidden by a chair or a drawer, not by a panel)
+        under = (has & (lowest * CELL + lo[1] > 0.3))[:, None, :] & (ys < lowest[:, None, :]) & fill
+        looked = np.zeros_like(occ); looked[tuple(ix[empty].T)] = True
+        share = (looked & under).sum() / max(1, under.sum())
+        print('  space under it looked through', round(float(share), 2))
+        if share > UNDER_OPEN: solid &= ~under
         solid = ndimage.binary_opening(solid, structure=np.ones((3, 3, 3), bool))
         # (a strip of it under a pole or a hanging edge is no body)
         lab, n = ndimage.label(solid.any(1))

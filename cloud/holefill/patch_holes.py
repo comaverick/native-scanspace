@@ -900,6 +900,30 @@ def marks_around(img, S, R, pc, plain=None, hue_only=False, reach=120):
     out |= ndimage.binary_dilation(R, iterations=2) & S   # the outline itself
     return ndimage.binary_closing(out, iterations=2)
 
+CREVICE = 14         # px
+CREVICE_DARK = 0.55  # of the light of the wall a little further out
+def rim_light(img, S, R):
+    """The light of the wall a little outside the spot R, carried to every pixel, and how far it was carried."""
+    near = ndimage.binary_dilation(R, iterations=CREVICE)
+    out = S & ndimage.binary_dilation(R, iterations=CREVICE + 25) & ~near
+    if not R.any() or out.sum() < 200: return None
+    Y = img @ np.array([0.3, 0.59, 0.11])
+    w = ndimage.gaussian_filter(out.astype(float), 6)
+    Ys = ndimage.gaussian_filter(Y * out, 6) / np.maximum(w, 1e-6)
+    d, (iy, ix) = ndimage.distance_transform_edt(~out, return_indices=True)
+    return Ys[iy, ix], d
+def with_crevice(img, S, R):
+    """The spot with the black shadow beside it: the narrow dark strip between a tall piece and the wall it stands
+    against, far darker than the wall just past it. Left there it is a torn black edge once the piece has moved."""
+    rl_ = rim_light(img, S, R)
+    if rl_ is None: return R
+    near = ndimage.binary_dilation(R, iterations=CREVICE)
+    dark = near & ~R & S & (img @ np.array([0.3, 0.59, 0.11]) < CREVICE_DARK * rl_[0]) & (rl_[1] < 2 * CREVICE)
+    dark = ndimage.binary_closing(dark, iterations=1) & ~R & S
+    lab, _ = ndimage.label(dark | R)
+    dark &= np.isin(lab, np.unique(lab[R]))
+    return R | (ndimage.binary_dilation(dark, iterations=2) & near)
+
 # The floor at the feet of the person scanning: a photo taken almost straight down shows their shoes and their shadow on
 # it, and no other photo has the spot clean (so it cannot be relit, it is laid anew like a gap). Such a photo colours
 # floor right under the camera and is clearly darker there than the floor round it from the other photos.
@@ -923,6 +947,45 @@ def feet_photos(P, on, X, col, rep):
         print('feet?', c['file'], 'distance', round(float(far), 2), 'light', round(float(share), 2), flush=True)
         if share < FEET_DARK: out |= on & (TC == ci) & (piece_of < 0)
     return out
+
+# What is left of things lying flat at a piece's edge (a mat's rim, a sheet of paper, a bag's corner) was scanned as
+# floor. Small bits of another colour than the floor that touch a piece's spot, and small islands between the spots with
+# no plain floor in them, go with that piece.
+FLOOR_OFF = 0.06     # how far off the floor's hue (share of red, green, blue)
+FLOOR_BIT_M2 = 0.06; FLOOR_TOUCH = 3; FLOOR_NEAR = 30    # px
+def floor_scraps(P, pi, img, cov_all, CLEAN, depth_known, bu, bv, repb, nb):
+    mine = [p for p in patches if p['plane'] is P and p['name'].startswith('piece__')]
+    if not mine or CLEAN.sum() < 500: return
+    U = np.zeros(cov_all.shape, bool)
+    for p in patches:
+        if p['plane'] is P: U |= p['R']
+    left = cov_all & ~U
+    hue = ndimage.gaussian_filter(img * left[..., None], (1, 1, 0)); hue = hue / (hue.sum(-1, keepdims=True) + 0.02)
+    ref = np.median(hue[CLEAN & left] if (CLEAN & left).sum() > 300 else hue[left], axis=0)
+    off = left & (np.abs(hue - ref).max(-1) > FLOOR_OFF)
+    off = ndimage.binary_closing(off, iterations=2) & left
+    dist = np.stack([ndimage.distance_transform_edt(~p['R']) for p in mine])
+    near, who = dist.min(0), dist.argmin(0)
+    bits = []
+    lab, n = ndimage.label(off)
+    for k in range(1, n + 1):
+        m = lab == k
+        if 8 <= m.sum() <= FLOOR_BIT_M2 * 1e4 and near[m].min() <= FLOOR_TOUCH: bits.append(m)
+    lab, n = ndimage.label(left)
+    for k in range(1, n + 1):
+        m = lab == k
+        if m.sum() <= FLOOR_BIT_M2 * 1e4 and near[m].min() <= FLOOR_NEAR and (CLEAN & m).sum() < 0.4 * m.sum(): bits.append(m)
+    got = 0
+    for m in bits:
+        p = mine[np.bincount(who[m & (near == near[m].min())]).argmax()]
+        m = ndimage.binary_dilation(m, iterations=2)
+        take = (nb > 0) & (np.bincount(repb, weights=m[bv, bu], minlength=len(T)) >= 0.5 * nb)
+        if not take.any(): continue
+        ghost_extra.setdefault(piece_ids.index(p['name'].split('__')[1]), set()).update(np.where(take)[0].tolist())
+        R = p['R'] | m; tk = take[repb]; R[bv[tk], bu[tk]] = True
+        surf = p['cov'] & ~R
+        p.update(R=R, cov=surf, depth=surface_depth(np.where(surf, depth_known, np.nan), R) + LIFT); got += int(m.sum())
+    print('floor scraps', len(bits), 'bits', round(got * 1e-4, 2), 'm2 go with a piece', flush=True)
 
 backing = {}
 patches = []
@@ -1080,6 +1143,15 @@ for pi, P in enumerate(planes):
     okb = (bu >= 0) & (bu < Wp) & (bv >= 0) & (bv < Hp)
     bu, bv, repb = bu[okb], bv[okb], repb[okb]
     nb = np.bincount(repb, minlength=len(T))
+    # by a wall: every bit of scan close to it, with its own colour (the black gap behind a wardrobe can stand a few
+    # centimetres before good wall: in the wall's picture the two are mixed)
+    side = None
+    if P['kind'].startswith('wall'):
+        Xs, cs_, reps = sample_tris(~is_fill & (piece_of < 0) & (ghost_of < 0) & (np.abs(d) < 0.15), spacing=0.01)
+        su = ((Xs - P['origin']) @ P['u'] / PX).astype(int); sv = ((Xs - P['origin']) @ P['v'] / PX).astype(int)
+        oks = (su >= 0) & (su < Wp) & (sv >= 0) & (sv < Hp) & ~np.isnan(cs_[:, 0])
+        su, sv, reps = su[oks], sv[oks], reps[oks]; sY = cs_[oks] @ np.array([0.3, 0.59, 0.11])
+        side = np.bincount(reps, minlength=len(T))
     for n, pid in enumerate(piece_ids):
         mine = pc == n
         # where the piece itself stands over this surface (floor: its footprint; wall: what is right in front)
@@ -1107,6 +1179,7 @@ for pi, P in enumerate(planes):
         near_foot = ndimage.binary_dilation(foot, iterations=SPOT_REACH)
         R = R & (foot | near_foot)
         R = inside & marks_around(img, cov_all, R, pc, CLEAN if P['kind'] == 'floor' else None, reach=SPOT_REACH)
+        if P['kind'].startswith('wall'): R = inside & with_crevice(img, cov_all, R)
         _st.append(round(R.sum()*1e-4,2))
         if lay is not None and lay.any():
             # a sheet or clothes spread from the piece: the lying thing itself (and a 2 px rim), no more
@@ -1122,6 +1195,15 @@ for pi, P in enumerate(planes):
             tk = take[repb]
             R[bv[tk], bu[tk]] = True
             ghost_extra.setdefault(n, set()).update(np.where(take)[0].tolist())
+        if side is not None:
+            rl_ = rim_light(img, cov_all, R)
+            if rl_ is not None:
+                by = ndimage.binary_dilation(R, iterations=CREVICE // 2)
+                black = (side > 0) & (np.bincount(reps, weights=by[sv, su] & (sY < CREVICE_DARK * rl_[0][sv, su]), minlength=len(T)) >= 0.6 * side)
+                if black.any():
+                    tk = black[reps]; add = np.zeros_like(R); add[sv[tk], su[tk]] = True
+                    R = R | (ndimage.binary_dilation(add, iterations=1) & inside)
+                    ghost_extra.setdefault(n, set()).update(np.where(black)[0].tolist())
         # whatever hides with this piece and has no other scanned surface at its place is patched too, however thin or
         # far from the footprint: else its spot is a see-through slit once the piece moves
         hides = piece_of == n
@@ -1158,6 +1240,7 @@ for pi, P in enumerate(planes):
             # be the wardrobe's own side: the patch would float in the room)
             spot_depth = np.where(np.isfinite(behind), np.minimum(spot_depth, behind + LIFT), spot_depth)
         patches.append({'name': f"piece__{pid}__{P['kind']}", 'plane': P, 'R': R, 'img': fill, 'cov': surf, 'seen': float(seen.mean()), 'scan': cov_all & (pc < 0), 'depth': spot_depth})
+    if P['kind'] == 'floor': floor_scraps(P, pi, img, cov_all, CLEAN, depth_known, bu, bv, repb, nb)
     if P['kind'] == 'floor':
         # one fill for the whole floor: the gaps and the spots overlap (all show once every piece is moved), and
         # different fills over each other flicker as a patchwork; drawn once, they agree wherever they overlap
@@ -1244,12 +1327,12 @@ def standing_walls():
         dist = (ctr - P['origin']) @ n
         stay = (piece_of < 0) & ~is_fill & (ghost_of < 0)
         def raster(sel):
-            X, col, _ = sample_tris(sel)
+            X, col, _ = sample_tris(sel, spacing=0.004)      # (dense: a sliver 1 cm wide is a gap too)
             pu = ((X - P['origin']) @ u / PX).astype(int); pv = ((X - P['origin']) @ P['v'] / PX).astype(int)
             ok = (pu >= 0) & (pu < Wp) & (pv >= 0) & (pv < Hp)
             return X[ok], col[ok], pu[ok], pv[ok]
         X, col, pu, pv = raster(stay & (np.abs(dist) < ON_PLANE) & (np.abs(nrm @ n) > 0.8))
-        cov = np.zeros((Hp, Wp), bool); cov[pv, pu] = True; cov = ndimage.binary_closing(cov, iterations=1) | cov
+        cov = np.zeros((Hp, Wp), bool); cov[pv, pu] = True
         cnt = np.zeros((Hp, Wp)); acc = np.zeros((Hp, Wp, 3)); dep = np.zeros((Hp, Wp)); dn = np.zeros((Hp, Wp))
         good = ~np.isnan(col[:, 0]); np.add.at(acc, (pv[good], pu[good]), col[good]); np.add.at(cnt, (pv[good], pu[good]), 1)
         np.add.at(dep, (pv, pu), (X - P['origin']) @ n); np.add.at(dn, (pv, pu), 1)
@@ -1257,7 +1340,7 @@ def standing_walls():
         _, (iy, ix) = ndimage.distance_transform_edt(cnt == 0, return_indices=True)
         img = (acc / np.maximum(cnt, 1)[..., None])[iy, ix]
         _, _, bu, bv = raster(stay & (dist > -0.35) & (dist < 0.1))
-        near = np.zeros((Hp, Wp), bool); near[bv, bu] = True; near = ndimage.binary_closing(near, iterations=1) | near
+        near = np.zeros((Hp, Wp), bool); near[bv, bu] = True
         # (a small bit just behind is a crease of the wall itself, not a recess)
         lab, _ = ndimage.label(near & ~cov); near &= cov | (np.bincount(lab.ravel())[lab] >= STAND_CREASE)
         def between(c):     # how wide the gap is at each pixel along a row
@@ -1266,10 +1349,14 @@ def standing_walls():
             r = np.minimum.accumulate(np.where(c, x, 10 ** 6)[:, ::-1], axis=1)[:, ::-1]
             return r - l
         holes = ~near & ((between(cov) <= STAND_GAP) | (between(cov.T).T <= STAND_GAP))
+        # the slivers the app's clean-up takes out of the wall itself, thinner than a pixel
+        _, _, fu, fv = raster(is_fill & (np.abs(dist) < ON_PLANE) & (np.abs(nrm @ n) > 0.8))
+        cut = np.zeros((Hp, Wp), bool); cut[fv, fu] = True
+        holes |= cut
         lab, nl = ndimage.label(holes); done = 0
         for j in range(1, nl + 1):
             R = lab == j; m2 = R.sum() * PX * PX
-            if m2 < 0.0004 or m2 > STAND_HOLE_M2: continue
+            if (m2 < 0.0002 and not (cut & R).any()) or m2 > STAND_HOLE_M2: continue
             if cov[ndimage.binary_dilation(R, iterations=2) & ~R].mean() < STAND_RIM: continue
             R = ndimage.binary_dilation(R, iterations=1)
             # the wall's colour carried straight across from the hole's rim (smoothed along it), with its grain
@@ -1364,10 +1451,12 @@ def lama_take(kind, png):
                     Y = np.array([0.299, 0.587, 0.114], np.float32)
                     ratio = np.clip((rule @ Y + 0.02) / (low(rule) @ Y + 0.02), 0.6, 1.5)
                     floor_mix[key] = np.clip(low(f2) * (1 + (ratio[..., None] - 1) * FLOOR_MIX_DETAIL), 0, 1).astype(np.float32)
-                mix = floor_mix[key]
-                p['img'] = p['img'].copy(); p['img'][R] = mix[R]
-            else:
-                p['img'] = p['img'].copy(); p['img'][R] = f2[R]
+                f2 = floor_mix[key]
+            # (the neighbours' patches too: this one's rim runs on over them, and would show there in the old fill)
+            U = np.zeros(R.shape, bool)
+            for q in patches:
+                if q['plane'] is p['plane']: U |= q['R']
+            p['img'] = p['img'].copy(); p['img'][U] = f2[U]
 
 
 t_lama = time.time()
@@ -1668,6 +1757,9 @@ if FINE:
             fine_note[kind] = f'failed, 1 cm fill kept: {exc}'
         print('fine fill', kind, fine_note.get(kind), flush=True)
 
+patched = {}
+for p in patches:
+    U = patched.setdefault(id(p['plane']), np.zeros(p['R'].shape, bool)); U |= p['R']
 for p in patches:
     P, R = p['plane'], p['R']
     # a cell is drawn if any of its pixels is in the patch, plus one cell under the surface's edge (no slivers)
@@ -1683,7 +1775,9 @@ for p in patches:
     # (the whole patch lies inside the crop, so its nearest patch pixel does too)
     # past the patch's edge its cells show the scanned surface's own colour where there is one (so the cell steps do
     # not show against the scan around), else the nearest patch colour
+    # (where another patch begins, its fill: the scan there may hide with a piece)
     Rc = R[py0:py1, px0:px1]; own = Rc | p['cov'][py0:py1, px0:px1]
+    if P['kind'] == 'floor': Rc = patched[id(P)][py0:py1, px0:px1]; own = own | Rc
     _, (iy, ix) = ndimage.distance_transform_edt(~own, return_indices=True)
     crop = p['img'][py0:py1, px0:px1][iy, ix]
     if 'hi' in p:

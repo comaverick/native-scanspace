@@ -9,7 +9,18 @@ const preview = JSON.parse(fs.readFileSync(path.join(dir, 'room-preview.json'), 
 const header = fs.existsSync(path.join(dir, 'header.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'header.json'), 'utf8')) : null;
 const manifest = preview.metadata.scanMesh;
 const parsed = parseScanMeshBinary(fs.readFileSync(path.join(dir, 'mesh.bin')), manifest);
+// what the app takes off the scan's torn edges before it draws it: gone on screen, so the hole fill must fill there
+const before = parsed.chunks.map(c => c.indices);
 trimScanShards(parsed.chunks);
+const trimmed = [];
+parsed.chunks.forEach((c, ci) => {
+  const A = before[ci], B = c.indices;
+  let j = 0;
+  for (let i = 0; i < A.length; i += 3) {
+    if (j < B.length && A[i] === B[j] && A[i + 1] === B[j + 1] && A[i + 2] === B[j + 2]) j += 3;
+    else trimmed.push([ci, A[i], A[i + 1], A[i + 2]]);
+  }
+});
 const ceilingHeight = Number(preview.ceiling_height_m || header?.ceilingHeight) || 2.6;
 const polygon = preview.metadata?.floorPolygon || header?.polygon || [];
 const labels = process.argv[4] ? JSON.parse(fs.readFileSync(process.argv[4], 'utf8')) : null;
@@ -24,7 +35,7 @@ const out = found.objects.map(o => {
   // loose: bits dropped from the piece (spikes, sheets, specks): never drawn, in place or moved
   return { id: o.id, scanOrigin: o.scanOrigin, dimensions: o.dimensions, tris: flat(found.triangles.get(o.id) || []), underTris: flat(found.under.get(o.id) || []), looseTris: flat(found.loose?.get(o.id) || []) };
 });
-fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
+fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, trimmed, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
 console.log(out.map(o => `${o.id} ${o.tris.length} tris (+${o.underTris.length} under) ${JSON.stringify(o.dimensions)}`).join('\n'));
 if (process.env.UNDER) for (const o of found.objects) { const n = k => (found[k].get(o.id) || []).reduce((s, p) => s + p.triangles.length, 0); console.log('UNDER', o.id, 'own', n('triangles'), 'under', n('under')); }
 if (process.env.LEFTOVERS) console.log('leftovers', JSON.stringify(found.leftovers.filter(l => l.tris > 300)));

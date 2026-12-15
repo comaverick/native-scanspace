@@ -76,6 +76,10 @@ for p in info['pieces']:
     for key in p.get('looseTris', []):
         g = lookup.get(tuple(int(x) for x in key))
         if g is not None: is_fill[g] = True
+# the torn edges the app trims off the scan before drawing it: not on screen either, so filled behind
+for key in info.get('trimmed', []):
+    g = lookup.get(tuple(int(x) for x in key))
+    if g is not None: is_fill[g] = True
 piece_of = np.full(len(T), -1)
 piece_ids = list(piece_tris)
 for n, pid in enumerate(piece_ids):
@@ -834,6 +838,7 @@ def marks_around(img, S, R, pc, plain=None, hue_only=False, reach=120):
     out |= ndimage.binary_dilation(R, iterations=2) & S   # the outline itself
     return ndimage.binary_closing(out, iterations=2)
 
+backing = {}
 patches = []
 ghost_extra = {}; plane_dbg = {}; floor_dbg = None; plane_src = {}
 # each triangle's own surface: the plane it lies closest to (facing along it, within the plane's extent), so a spot
@@ -1016,6 +1021,15 @@ for pi, P in enumerate(planes):
             tk = take[repb]
             R[bv[tk], bu[tk]] = True
             ghost_extra.setdefault(n, set()).update(np.where(take)[0].tolist())
+        # whatever hides with this piece and has no other scanned surface at its place is patched too, however thin or
+        # far from the footprint: else its spot is a see-through slit once the piece moves
+        hides = piece_of == n
+        if n in ghost_extra: hides[list(ghost_extra[n])] = True
+        hr = hides[rep]
+        gone = np.zeros((Hp, Wp), bool); gone[pv[hr], pu[hr]] = True
+        stays = np.zeros((Hp, Wp), bool); stays[pv[~hr], pu[~hr]] = True
+        gone = ndimage.binary_closing(gone, iterations=1) & inside & ~stays
+        if gone.any(): R = R | (ndimage.binary_dilation(gone, iterations=1) & inside)
         _st.append(round(R.sum()*1e-4,2)); _st.append(round((R & cov_all).sum()*1e-4,2))
         if os.environ.get('PATCH_STATS'): print('STAT', *_st, flush=True)
         surf = cov_all & ~R & (pc < 0)  # the surface left once the piece is gone
@@ -1064,8 +1078,19 @@ for pi, P in enumerate(planes):
             else: fillU = floor_fill(img, CLEAN & ~U, U, L)
             fillU = seam_match(fillU, img, CLEAN & ~U, U)
             for p in mine_p: p['img'] = fillU
+    # what the backing sheet needs (made after the AI fill): the deepest scanned point per pixel, and where the scan goes
+    # far behind this surface (a window recess, a view through a door): no sheet there
+    deep_t = (d < -0.30) & (d > -4.0) & ~is_fill
+    Xd, _, _ = sample_tris(deep_t, spacing=0.03)
+    ku = ((Xd - P['origin']) @ P['u'] / PX).astype(int); kv = ((Xd - P['origin']) @ P['v'] / PX).astype(int)
+    okd = (ku >= 0) & (ku < Wp) & (kv >= 0) & (kv < Hp)
+    deep = np.zeros((Hp, Wp), bool); deep[kv[okd], ku[okd]] = True
+    open_ = holes.copy()
+    for p in patches:
+        if p['plane'] is P: open_ &= ~p['R']        # (a gap left open on purpose: a doorway)
+    backing[P['kind']] = {'P': P, 'behind': behind, 'inside': inside, 'no': ndimage.binary_dilation(ndimage.binary_closing(deep, iterations=4), iterations=4) | ndimage.binary_opening(open_, iterations=5)}
     # 3) shadows that were there in only a few photos (the person scanning)
-    if os.environ.get('RELIGHT', '0') == '1':
+    if os.environ.get('RELIGHT', '0') in ('1', P['kind']):
         # (not right by a piece: photos from aside catch the piece's own colour there)
         rl = relight(P, img, cov_all & lit, pc, depth_known, P3)
         if rl is not None:
@@ -1235,9 +1260,12 @@ def fine_plane(kind):
     gv, gu = np.meshgrid(y0 + 0.5 + np.arange(Hc), x0 + 0.5 + np.arange(Wc), indexing='ij')
     Pc = P['origin'][None] + (gu.ravel() * PX)[:, None] * P['u'] + (gv.ravel() * PX)[:, None] * P['v']
     # how well each photo sees each 1 cm cell
+    # (only where the scan shows this surface: what photos show past the room or on top of things is not copied)
+    want = ndimage.binary_dilation(plane_src[kind][1], iterations=2)[y0:y1, x0:x1].ravel() if kind in plane_src else np.ones(Hc * Wc, bool)
     cand = []
     for c in cams:
         _, _, sc = cam_view(c, Pc, P['n'])
+        sc = np.where(want, sc, 0)
         idx = np.nonzero(sc)[0]
         if len(idx) < 200: continue
         cand.append((c, idx, sc[idx] * photo_sharpness(c)))
@@ -1495,6 +1523,44 @@ for p in patches:
     items.append({'name': p['name'], 'pos': pos, 'uv': uv, 'idx': idx, 'jpeg': buf.getvalue()})
     listing.append({'name': p['name'], 'area_m2': round(float(R.sum() * PX * PX), 3), 'photo_share': round(p['seen'], 2),
                     'over_scan_m2': round(float((R & p['scan']).sum() * PX * PX), 3)})
+# ---- backing: one coarse sheet per surface, just behind everything scanned or patched there and in its own colours.
+# Where a wall steps, or bits hide with a piece, the scan and the patches can leave a slit seen from aside: the sheet
+# shows through it as more wall or floor, never the empty space behind the room.
+BACK_CELL = 10       # pixels
+for kind, b in backing.items():
+    P = b['P']; Hp, Wp = b['inside'].shape
+    src, cov, _ = plane_src[kind]
+    im = src.copy(); have = cov.copy()
+    for p in patches:
+        if p['plane'] is P: im[p['R']] = p['img'][p['R']]; have |= p['R']
+    if have.sum() < 100: continue
+    _, (iy, ix) = ndimage.distance_transform_edt(~have, return_indices=True)
+    im = ndimage.gaussian_filter(im[iy, ix], (2, 2, 0))[::2, ::2]
+    Hc, Wc = -(-Hp // BACK_CELL), -(-Wp // BACK_CELL)
+    def blocks(a, fill):
+        q = np.full((Hc * BACK_CELL, Wc * BACK_CELL), fill, a.dtype); q[:Hp, :Wp] = a
+        return q.reshape(Hc, BACK_CELL, Wc, BACK_CELL)
+    cells = blocks(b['inside'], False).any((1, 3)) & ~blocks(b['no'], False).any((1, 3))
+    lev = blocks(np.where(np.isfinite(b['behind']), np.minimum(b['behind'], 0), 0.0), 0.0).min((1, 3))
+    for p in patches:
+        if p['plane'] is P: lev = np.minimum(lev, blocks(np.where(p['R'], p['depth'], 0.0), 0.0).min((1, 3)))
+    lev = ndimage.minimum_filter(lev, size=3) - 0.015
+    cy, cx = np.where(cells)
+    if not len(cy): continue
+    vl = np.pad(lev, ((1, 1), (1, 1)), mode='edge')
+    vl = np.minimum(np.minimum(vl[:-1, :-1], vl[1:, :-1]), np.minimum(vl[:-1, 1:], vl[1:, 1:]))   # per grid corner
+    vid = -np.ones((Hc + 1, Wc + 1), np.int64)
+    for a, c in ((0, 0), (1, 0), (0, 1), (1, 1)): vid[cy + a, cx + c] = 0
+    gy, gx = np.where(vid == 0); vid[gy, gx] = np.arange(len(gy))
+    uu, vv = np.minimum(gx * BACK_CELL, Wp), np.minimum(gy * BACK_CELL, Hp)
+    pos = P['origin'][None] + (uu * PX)[:, None] * P['u'] + (vv * PX)[:, None] * P['v'] + P['n'] * vl[gy, gx][:, None]
+    q = np.stack([vid[cy, cx], vid[cy, cx + 1], vid[cy + 1, cx + 1], vid[cy + 1, cx]], 1)
+    idx = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+    t0n = np.cross(pos[idx[:, 1]] - pos[idx[:, 0]], pos[idx[:, 2]] - pos[idx[:, 0]])
+    if np.median(t0n @ P['n']) < 0: idx = idx[:, ::-1]
+    buf = io.BytesIO(); Image.fromarray((np.clip(im, 0, 1) * 255).astype(np.uint8)).save(buf, 'JPEG', quality=80)
+    items.append({'name': f'hole__{kind}__backing', 'pos': pos, 'uv': np.stack([uu / Wp, vv / Hp], 1), 'idx': idx, 'jpeg': buf.getvalue()})
+    print('backing', kind, len(idx), 'triangles', flush=True)
 # ghost triangles per piece: hidden with the piece's spot once it moves
 ghost_sets = {}
 # (only what a patch was grown over is listed: the photo ghosts are in there, under their piece's spot)

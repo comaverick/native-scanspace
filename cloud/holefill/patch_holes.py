@@ -247,7 +247,36 @@ def scraps():
         if dist > SCRAP_REACH: continue
         ghost_of[tri] = piece; ghost_extra.setdefault(int(piece), set()).add(int(tri)); n += 1
     print('scraps', len(first), 'bits,', n, 'triangles go with a piece', flush=True)
+
+# A part of a piece its cut missed (the back of a tub): stands off every wall, the floor and the ceiling, is small,
+# touches the piece and lies close along it. It goes with the piece too.
+PART_M2 = 0.3; PART_LONG = 0.8    # m
+PART_TOUCH = 0.03; PART_REACH = 0.2    # m from the piece: its nearest point, and nearly all of it
+def missed_parts():
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    flat = np.zeros(len(T), bool)
+    for P in planes: flat |= (np.abs((ctr - P['origin']) @ P['n']) < 0.06) & (np.abs(nrm @ P['n']) > 0.7)
+    g = np.where((piece_of < 0) & ~is_fill & (ghost_of < 0) & ~flat)[0]
+    own = np.where(piece_of >= 0)[0]
+    if not len(g) or not len(own): return
+    _, w = np.unique(np.round(V[:, :3] / 0.002).astype(np.int64), axis=0, return_inverse=True)
+    t = w.ravel()[T[g]]; m = int(w.max()) + 1
+    e = np.concatenate([t[:, :2], t[:, 1:]])
+    _, lab = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(m, m)), directed=False)
+    _, lab = np.unique(lab[t[:, 0]], return_inverse=True)
+    size = np.bincount(lab, weights=area[g])
+    d, i = cKDTree(ctr[own]).query(ctr[g]); n = 0
+    for k in np.where((size < PART_M2) & (size > 1e-5))[0]:
+        m = lab == k; c = ctr[g[m]]
+        if np.linalg.norm(np.ptp(c, axis=0)) > PART_LONG or d[m].min() > PART_TOUCH or np.percentile(d[m], 90) > PART_REACH: continue
+        piece = int(np.bincount(piece_of[own[i[m]]]).argmax())
+        ghost_of[g[m]] = piece; ghost_extra.setdefault(piece, set()).update(int(x) for x in g[m]); n += 1
+        if size[k] > 0.01: print('  part of', piece_ids[piece], round(float(size[k]), 3), 'm2 at', c.mean(0).round(2), flush=True)
+    print('missed parts', n, 'go with a piece', flush=True)
 scraps()
+missed_parts()
 
 def photo_median(P3, n_in):
     """The lit colour of each 3D point over every photo that saw it unblocked (upper quarter of their light), and how

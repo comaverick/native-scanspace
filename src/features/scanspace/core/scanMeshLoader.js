@@ -14,9 +14,10 @@ const SCAN_TEXTURE_MIPMAPS = true;
 
 // The small extra photos (756 x 1008, some 200 a room, a few triangles each) go without: ~600 MB would become ~800
 const MIPMAP_MIN_PIXELS = 1e6;
-// A whole cloud room needs ~1.1 GB of textures. A phone that twice did not get through its first seconds with one
-// (the app was closed for memory) loads it light from then on: the extra photos' parts in one plain colour.
-const UNFINISHED_KEY = 'scanspace.mesh-loads-unfinished:';
+// A whole cloud room needed ~1.1 GB of textures; the viewer now cuts each photo to the part it uses (~280 MB). Kept as a
+// safety: a phone that twice did not get through its first seconds with one (the app was closed for memory) loads it
+// light from then on: the extra photos' parts in one plain colour. (v2: rooms marked before the cut get a fresh try)
+const UNFINISHED_KEY = 'scanspace.mesh-loads-unfinished-v2:';
 const SETTLED_MS = 20000;
 
 export { parseScanMeshBinary, SCAN_MESH_MAGIC } from './scanMeshBinary';
@@ -140,7 +141,9 @@ export async function loadScanMeshAssets(manifest) {
         }
         stage2?.dispose();
         for (const c of loadedChunks) {
-          c.texture?.dispose();
+          // (a photo cut down on the GPU lives in its render target)
+          if (c.renderTarget) c.renderTarget.dispose();
+          else c.texture?.dispose();
         }
         for (const p of filledSurfaces) p.texture?.dispose();
       }

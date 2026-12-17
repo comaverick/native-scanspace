@@ -11,6 +11,7 @@ import { distance, footprint, inside, placementValid, roomCenter, scannedPlaceme
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
+import { compactScanTextures } from '../core/scanTextureCompactor';
 
 const SCAN_VERTEX_SHADER = `
 precision highp float;
@@ -1133,6 +1134,8 @@ export function RoomViewport3D({
   const [glError, setGlError] = useState(false);
   const [pbrVersion, setPbrVersion] = useState(0);
   const [scanMeshVersion, setScanMeshVersion] = useState(0);
+  // The photo-textured room: 'loading' (read and cut down), 'ready', or 'failed' (the rough square preview shows)
+  const [scanLoad, setScanLoad] = useState('idle');
   const hasTexturedScan = Boolean(room.scanMesh?.meshUri && room.scanMesh?.keyframes?.length);
   const hasCapturedMesh = Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0;
   const hasAnyScan = hasTexturedScan || hasCapturedMesh;
@@ -1302,7 +1305,7 @@ export function RoomViewport3D({
     cam.extent = roomExtent;
     cam.ceilingHeight = room.ceilingHeight;
     cam.isDark = isDark;
-    cam.ghostForSurfels = showScanMesh && !hasTexturedScan && hasCapturedMesh;
+    cam.ghostForSurfels = showScanMesh && hasCapturedMesh && (!hasTexturedScan || scanLoad === 'failed');
     const hideAutoSurfs = Boolean(showScanMesh && hasTexturedScan);
     cam.showingTexturedScan = hideAutoSurfs;
     const roomKey = `${room.name}|${room.floorPolygon.map(p => `${p.x},${p.z}`).join(';')}`;
@@ -1354,7 +1357,7 @@ export function RoomViewport3D({
       const bg = showScanMesh && hasTexturedScan ? '#1d2226' : isDark ? '#1a2022' : '#edf0ef';
       sceneRef.current.background = new THREE.Color(bg);
     }
-  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, defaultEyeY, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh, onScannedObjects]);
+  }, [mode, center, roomExtent, room, defaultFpStart, defaultFpYaw, defaultEyeY, isDark, showScanMesh, hasTexturedScan, hasCapturedMesh, onScannedObjects, scanLoad]);
 
   // Load binary textured scan mesh + JPEG textures asynchronously
   useEffect(() => {
@@ -1365,14 +1368,33 @@ export function RoomViewport3D({
     if (prev) prev.dispose();
     const manifest = room.scanMesh;
     if (!manifest?.meshUri || !manifest?.keyframes?.length) {
+      setScanLoad('idle');
       return () => {
         active = false;
       };
     }
+    setScanLoad('loading');
     void loadScanMeshAssets(manifest).then(async assets => {
       if (!active) {
         assets?.dispose();
         return;
+      }
+      if (assets) {
+        // Each photo cut to the part the room uses, before any is drawn whole (a room's photos were ~1.1 GB on the GPU)
+        try {
+          let renderer = rendererRef.current;
+          for (let i = 0; !renderer && active && i < 600; i++) {
+            await new Promise(resolve => setTimeout(resolve, 50));
+            renderer = rendererRef.current;
+          }
+          if (renderer && active) await compactScanTextures(renderer, assets.chunks, () => !active);
+        } catch {
+          // drawn from the whole photos, as before
+        }
+        if (!active) {
+          assets.dispose();
+          return;
+        }
       }
       // Photo outlines from the cloud (optional): without them pieces are cut by shape alone
       let photoLabels = null;
@@ -1436,6 +1458,7 @@ export function RoomViewport3D({
           cam.fpPitch = -0.04;
         }
       }
+      setScanLoad(assets ? 'ready' : 'failed');
       setScanMeshVersion(v => v + 1);
     });
     return () => {
@@ -1526,7 +1549,8 @@ export function RoomViewport3D({
     scanShaderMatsRef.current = [];
 
     const showingTexturedScan = Boolean(showScanMesh && hasTexturedScan && scanMeshAssetsRef.current);
-    const ghostForSurfels = Boolean(showScanMesh && !showingTexturedScan && hasCapturedMesh);
+    // The rough square preview only stands in when there is no photo room, or it could not be loaded (not while it loads)
+    const ghostForSurfels = Boolean(showScanMesh && !showingTexturedScan && hasCapturedMesh && (!hasTexturedScan || scanLoad === 'failed'));
 
     // 1. Floor polygon: keep real photo-textured scanned floor by default in 3D Scan mode;
     // draw synthetic/1K PBR floor only when not in 3D Scan mode OR when user customized flooring
@@ -1855,7 +1879,7 @@ export function RoomViewport3D({
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
-  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized]);
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 
   // Clean up animation frame & GPU assets on unmount
   useEffect(() => {
@@ -2582,6 +2606,11 @@ export function RoomViewport3D({
         </GlassSurface>
       </View>
 
+      {showScanMesh && hasTexturedScan && (scanLoad === 'loading' || scanLoad === 'failed') && <View pointerEvents="none" style={styles.scanLoadBox}>
+          <Text style={styles.debugText}>
+            {scanLoad === 'loading' ? 'Loading the 3D room…' : 'The 3D room could not be loaded: showing a rough preview'}
+          </Text>
+        </View>}
       {debugOn && <View pointerEvents="none" style={[styles.debugBox, {
       top: topOffset + 44
     }]}>
@@ -2764,6 +2793,15 @@ const styles = StyleSheet.create({
     padding: 3,
     borderRadius: Radii.pill,
     gap: 2
+  },
+  scanLoadBox: {
+    position: 'absolute',
+    alignSelf: 'center',
+    top: '46%',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: 'rgba(0,0,0,0.55)'
   },
   debugBox: {
     position: 'absolute',

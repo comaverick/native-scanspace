@@ -33,7 +33,9 @@ WORDS = ['bed', 'mattress', 'chair', 'office chair', 'desk', 'table', 'cabinet',
          'plastic drawers', 'box', 'basket', 'suitcase', 'bag', 'trash can', 'pile of clothes', 'electric fan', 'bench',
          'bathtub', 'window', 'door', 'curtain']
 SEND = 1200          # size of a view sent to be outlined
-PER_CALL = 36        # views per GPU call
+PER_CALL = 10        # views per GPU call (~40 views: 4 GPUs at once, warmed by stage2_job)
+BOX_VIEWS = 5        # views per box-finding container
+HOW = {}             # how the boxes were found (for the report)
 
 
 def say(*a):
@@ -99,6 +101,37 @@ def prompts(C, l0, views, boxes):
         Image.fromarray(img).resize((SEND, SEND), Image.LANCZOS).save(f, 'JPEG', quality=90)
         J[k] = f.getvalue()
     return J, P, names
+
+
+def find_boxes(views):
+    """Grounding DINO boxes per view. With DINO_FN (a Modal function id: dino_boxes) the views are shared over several
+    containers at once (same model, same answers, a fraction of the time); else here, one after another."""
+    jpgs = {}
+    for k, (img, _) in views.items():
+        f = BytesIO()
+        Image.fromarray(img).save(f, 'JPEG', quality=92)   # (as the settings were found: on the saved pictures)
+        jpgs[k] = f.getvalue()
+    fn_id = os.environ.get('DINO_FN')
+    if fn_id:
+        try:
+            import modal
+            fn = modal.Function.from_id(fn_id)
+            K = sorted(jpgs)
+            calls = [fn.spawn([(k, jpgs[k]) for k in K[i:i + BOX_VIEWS]], WORDS, .15) for i in range(0, len(K), BOX_VIEWS)]
+            boxes = {}
+            for c in calls:
+                boxes.update({int(k): v for k, v in c.get(timeout=240).items()})
+            HOW['boxContainers'] = len(calls)
+            return boxes
+        except Exception as exc:  # noqa: BLE001 - here instead
+            say('shared box finding failed, here instead:', str(exc)[-300:])
+            HOW['boxesError'] = str(exc)[-200:]
+    import dino
+    boxes = {}
+    for k, b in jpgs.items():
+        r, _ = dino.ask(Image.open(BytesIO(b)), WORDS, .15)
+        boxes[k] = [(a, round(s, 3), b_.round(4).tolist()) for a, s, b_ in r]
+    return boxes
 
 
 def outline(J, P):
@@ -192,13 +225,7 @@ def main(W):
         R, P, names = pickle.load(open(cache, 'rb'))
     else:
         t = time.time()
-        import dino
-        boxes = {}
-        for k, (img, _) in views.items():
-            f = BytesIO()
-            Image.fromarray(img).save(f, 'JPEG', quality=92)   # (as the settings were found: on the saved pictures)
-            r, _ = dino.ask(Image.open(f), WORDS, .15)
-            boxes[k] = [(a, round(s, 3), b.round(4).tolist()) for a, s, b in r]
+        boxes = find_boxes(views)
         times['boxes'] = round(time.time() - t, 1)
         say(f'{sum(map(len, boxes.values()))} boxes, {times["boxes"]} s')
         J, P, names = prompts(C, l0, views, boxes)
@@ -255,6 +282,9 @@ def main(W):
     g['hide'] = [q for p in P_ for q in p.get('looseTris', [])] + base['trimmed']
     json.dump(g, open(W / 'regroup_new.json', 'w'))
     times['total'] = round(time.time() - t0, 1)
+    times['pieces'] = len(P_)
+    times.update(HOW)
+    json.dump(times, open(W / 'recognize_times.json', 'w'))
     say(f'recognize: {len(P_)} pieces (shape step {len(m.info["pieces"])}) {json.dumps(times)}')
     return times
 

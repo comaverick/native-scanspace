@@ -408,6 +408,8 @@ DEPTH_FIX = False
 # DINO boxes on CPU, SAM 2 outlines on the outline_photos GPUs, view consensus); the solid models are checked against
 # the scan, and stage2/regroup.json gives the app the piece list (pieces stand as solid models). Some 2-3 min more
 RECOGNIZE = False
+RECOGNIZE_BOX_CONTAINERS = 8   # the wide views (~40) shared over this many box finders, 5 each
+RECOGNIZE_OUTLINE_GPUS = 4     # and over this many outline GPUs, 10 each
 
 
 def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
@@ -685,13 +687,27 @@ if modal is not None:
                 lama_fill.spawn([])
             except Exception:  # noqa: BLE001 - only a head start
                 pass
+            if recognize:
+                # the box finders and the outline GPUs load their models while the mesh is read and the views drawn (~45 s)
+                try:
+                    for _ in range(RECOGNIZE_BOX_CONTAINERS):
+                        dino_boxes.spawn([], [], 0.0)
+                    outl = modal.Function.from_name(gpu_app, "outline_photos") if gpu_app else outline_photos
+                    for _ in range(RECOGNIZE_OUTLINE_GPUS):
+                        outl.spawn(None)
+                except Exception as exc:  # noqa: BLE001 - only a head start
+                    print("warm-up:", str(exc)[-200:], flush=True)
             tell("fill")
+            try:
+                dino_fn = dino_boxes.object_id if recognize else ""   # (by id: a `modal run` test app has no name)
+            except Exception:  # noqa: BLE001 - boxes found in this container
+                dino_fn = ""
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
                                   + (["--seam"] if seam else []) + (["--recognize"] if recognize else []), capture_output=True,
                                   text=True, timeout=880,
                                   env={**os.environ, "LAMA_APP": gpu_app or APP_NAME, "OUTLINE_APP": gpu_app or APP_NAME,
                                        "PATCH_CORES": str(STAGE2_CORES),
-                                       "DINO_THREADS": str(STAGE2_CORES), "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
+                                       "DINO_THREADS": str(STAGE2_CORES), "DINO_FN": dino_fn, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"
@@ -733,6 +749,26 @@ if modal is not None:
             if progress:
                 progress.close()
             shutil.rmtree(work, ignore_errors=True)
+
+    # Furniture boxes (Grounding DINO int8, CPU) for a few of recognize.py's wide views: the views are shared over several
+    # of these at once, so the second stage waits ~20 s for them instead of ~2.5 min. Same model as tested, same answers.
+    @app.function(image=stage2_image, cpu=8.0, memory=4096, timeout=300, scaledown_window=90, max_containers=12)
+    def dino_boxes(items, words, threshold):
+        sys.path.insert(0, "/opt/scanspace/cloud/recognize")
+        import dino
+        from io import BytesIO
+        from PIL import Image as _Image
+
+        if not items:   # (only loads the model, ahead of the views)
+            dino.sess()
+            time.sleep(2)   # (so the warm-up calls land on different containers)
+            return {}
+
+        out = {}
+        for k, b in items:
+            r, _ = dino.ask(_Image.open(BytesIO(b)), words, threshold)
+            out[k] = [(a, round(float(s), 3), [float(x) for x in np.asarray(bx).round(4)]) for a, s, bx in r]
+        return out
 
     @app.cls(
         image=image,

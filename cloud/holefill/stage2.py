@@ -116,6 +116,8 @@ recognized = False
 if '--recognize' in flags and report['steps'].get('pieces', {}).get('ok'):
     step('recognize', lambda: print(run([py, tools / 'recognize' / 'recognize.py', work])[-1500:]))
     recognized = report['steps']['recognize']['ok']
+    if (work / 'recognize_times.json').exists():
+        report['steps']['recognize']['times'] = json.loads((work / 'recognize_times.json').read_text())
     if not recognized and (work / 'pieces_shape.json').exists():
         shutil.copy(work / 'pieces_shape.json', work / 'pieces.json')   # (the shape step's pieces, as without it)
 jobs = {}

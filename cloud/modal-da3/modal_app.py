@@ -400,14 +400,14 @@ STAGE2_CORES = 8         # each wall, the floor and the ceiling on its own, besi
 OUTLINE_GPUS = 3         # GPUs the outlined photos are shared over
 OUTLINES_WARM_SEC = 50   # into the mesh step (about 95 s): the outlines' GPU starts loading its model
 PIECE_OUTLINES = True  # photo outlines that let the app cut merged pieces apart (separate GPU job, never blocks the scan)
-# Off until approved for the live app (a request can turn each on: body depthFix / recognize):
+# On for live scans since 2026-12-18 (a request can turn each off: body depthFix / recognize = false):
 # DEPTH_FIX: one scale per photo so overlapping photos agree (harmonize_depths.py), then no per-photo warp in the mesh
 # step, and the shape photos colour the mesh as much as the key photos (fewer doubled, confetti-like surfaces)
-DEPTH_FIX = False
+DEPTH_FIX = True
 # RECOGNIZE: the second stage finds the furniture again in wide pictures drawn from the scan (cloud/recognize: Grounding
 # DINO boxes on CPU, SAM 2 outlines on the outline_photos GPUs, view consensus); the solid models are checked against
 # the scan, and stage2/regroup.json gives the app the piece list (pieces stand as solid models). Some 2-3 min more
-RECOGNIZE = False
+RECOGNIZE = True
 RECOGNIZE_BOX_CONTAINERS = 8   # the wide views (~40) shared over this many box finders, 5 each
 RECOGNIZE_OUTLINE_GPUS = 4     # and over this many outline GPUs, 10 each
 

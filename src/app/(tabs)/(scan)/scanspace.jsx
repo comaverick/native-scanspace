@@ -102,6 +102,21 @@ export default function ScanSpaceHubScreen() {
     router.push('/scanspace/editor');
   }
 
+  // The newest scanned room: a scan not saved yet (the open draft) is the newest; else the saved scan room changed last.
+  // Opening it also fetches what the cloud has made of it since (newer pieces and solid furniture).
+  const scanRooms = savedSpaces.filter(s => s.kind === 'room' && s.room?.scanMesh)
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  const draftIsNewScan = Boolean(draft?.scanMesh?.rawCaptureUri)
+    && !scanRooms.some(s => s.room.scanMesh.rawCaptureUri === draft.scanMesh.rawCaptureUri);
+  const latestScan = draftIsNewScan ? { room: draft, id: null } : scanRooms[0] ? { room: scanRooms[0].room, id: scanRooms[0].id } : null;
+
+  function handleViewLatestScan() {
+    if (!latestScan) return;
+    setError('');
+    openRoom(latestScan.room, latestScan.id);
+    router.push('/scanspace/editor');
+  }
+
   function handleOpenSaved(space) {
     setError('');
     if (space.kind === 'room' && space.room) {
@@ -302,6 +317,13 @@ export default function ScanSpaceHubScreen() {
           haptics.tap();
           void handleOpenLaptopRoom(entry);
         }} />)}
+          </GroupedSection> : null}
+
+        {latestScan ? <GroupedSection header="Latest Scan" separatorInset={36}>
+            <ListRow sf="viewfinder" icon="scan-outline" title="View Latest Scan" subtitle={`${latestScan.room.name || 'Your room'} · newest pieces from the cloud`} chevron onPress={() => {
+          haptics.tap();
+          handleViewLatestScan();
+        }} />
           </GroupedSection> : null}
 
         {/* Continue Last Session */}

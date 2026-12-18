@@ -583,8 +583,8 @@ if modal is not None:
         modal.Image.debian_slim(python_version="3.11")
         .apt_install("curl", "ca-certificates")
         .run_commands("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*")
-        .pip_install("numpy", "scipy", "pillow", "scikit-image", "requests", "opencv-python-headless", "onnxruntime", "tokenizers",
-                     "huggingface_hub")
+        .pip_install("numpy", "scipy", "pillow", "scikit-image", "requests", "opencv-python-headless", "onnxruntime==1.31.0",
+                     "tokenizers==0.23.3", "huggingface_hub")   # (as tested; later tokenizers dropped Tokenizer.encode)
         # Grounding DINO tiny (int8 ONNX, ~200 MB) for the furniture recognition, in the image
         .run_commands("python -c \"from huggingface_hub import hf_hub_download as d; r='onnx-community/grounding-dino-tiny-ONNX'; "
                       "[d(r, f, local_dir='/opt/dino') for f in ('onnx/model_int8.onnx', 'tokenizer.json')]\" "
@@ -640,7 +640,7 @@ if modal is not None:
                   secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
                    out_folder: str = "", seam: bool = False, labels_path: str = "", outlines_call: str = "",
-                   progress_id: str = "", recognize: bool = RECOGNIZE):
+                   progress_id: str = "", recognize: bool = RECOGNIZE, gpu_app: str = ""):
         # seam leveling off by default: it recoloured 2-4% of what is on screen with nothing moved (the scan is kept as
         # scanned); seam=True still runs it
         """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet, with seam=True),
@@ -689,7 +689,8 @@ if modal is not None:
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
                                   + (["--seam"] if seam else []) + (["--recognize"] if recognize else []), capture_output=True,
                                   text=True, timeout=880,
-                                  env={**os.environ, "LAMA_APP": APP_NAME, "OUTLINE_APP": APP_NAME, "PATCH_CORES": str(STAGE2_CORES),
+                                  env={**os.environ, "LAMA_APP": gpu_app or APP_NAME, "OUTLINE_APP": gpu_app or APP_NAME,
+                                       "PATCH_CORES": str(STAGE2_CORES),
                                        "DINO_THREADS": str(STAGE2_CORES), "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
@@ -1313,9 +1314,10 @@ if modal is not None:
 
 if modal is not None:
     @app.local_entrypoint()
-    def stage2test(scan_id: str, folder: str = "speedtest", recognize: bool = False):
+    def stage2test(scan_id: str, folder: str = "speedtest", recognize: bool = False, gpu_app: str = "scanspace-da3"):
         """Times the second stage on the {folder} mesh (from speedtest); writes only under {scan_id}/{folder}/stage2/.
-        recognize: the furniture recognition for this run."""
+        recognize: the furniture recognition for this run. gpu_app: the deployed app whose lama_fill and outline_photos
+        it calls (a `modal run` app cannot be looked up by name; those two functions only answer, they keep nothing)."""
         import urllib.request
 
         req = urllib.request.Request(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/{folder}/manifest_da3.json",
@@ -1323,5 +1325,6 @@ if modal is not None:
         man = json.loads(urllib.request.urlopen(req, timeout=60).read())
         t0 = time.time()
         r = stage2_job.remote(scan_id, f"{scan_id}/raw_scan.scraw", DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_KEY, man,
-                              out_folder=f"{scan_id}/{folder}", seam=True, labels_path=f"{scan_id}/photo_labels.json", recognize=recognize)
+                              out_folder=f"{scan_id}/{folder}", seam=True, labels_path=f"{scan_id}/photo_labels.json", recognize=recognize,
+                              gpu_app=gpu_app)
         print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))

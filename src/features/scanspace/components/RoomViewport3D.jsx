@@ -1243,6 +1243,29 @@ export function RoomViewport3D({
     showingTexturedScan: false
   });
 
+  // Keys held down (web, with a keyboard): W/A/S/D, the arrows, Q/E, Shift
+  const keysRef = useRef(new Set());
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return undefined;
+    const MOVE = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight']);
+    const typing = el => !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ''));
+    const down = e => {
+      if (!MOVE.has(e.code) || e.ctrlKey || e.metaKey || e.altKey || typing(e.target)) return;
+      keysRef.current.add(e.code);
+      if (e.code.startsWith('Arrow')) e.preventDefault();
+    };
+    const up = e => keysRef.current.delete(e.code);
+    const clear = () => keysRef.current.clear();
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', clear);
+    };
+  }, []);
+
   // Gesture tracking ref
   const gestureRef = useRef({
     startX: 0,
@@ -1932,6 +1955,39 @@ export function RoomViewport3D({
         const nowMs = Date.now();
         const dt = state.lastFrameMs ? Math.min(0.05, (nowMs - state.lastFrameMs) / 1000) : 0.016;
         state.lastFrameMs = nowMs;
+        // keyboard (web): held keys move the view every frame, so it is drawn while they are down
+        const keys = keysRef.current;
+        if (keys.size) {
+          dirtyUntilRef.current = Math.max(dirtyUntilRef.current, nowMs + 300);
+          const k = c => (keys.has(c) ? 1 : 0);
+          const fwd = k('KeyW') - k('KeyS') + (state.mode === 'first' ? k('ArrowUp') - k('ArrowDown') : 0);
+          const side = k('KeyD') - k('KeyA');
+          const turn = k('KeyE') - k('KeyQ') + k('ArrowRight') - k('ArrowLeft');
+          const fast = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2 : 1;
+          if (state.mode === 'first') {
+            const m = Math.hypot(side, fwd) || 1;
+            state.joyX = side / m;
+            state.joyY = fwd / m;
+            state.joyBoost = fast;
+            state.fpTargetYaw -= turn * 1.8 * dt;
+          } else {
+            // dollhouse and top down: W/S/A/D (and the arrows, from above) move the view, Q/E (arrows in the dollhouse) turn it
+            const yaw = state.mode === 'top' ? 0 : state.orbitYaw;
+            const f = fwd + (state.mode === 'top' ? k('ArrowUp') - k('ArrowDown') : 0);
+            const s = side + (state.mode === 'top' ? k('ArrowRight') - k('ArrowLeft') : 0);
+            const step = 2.2 * fast * dt;
+            const lim = Math.max(1.5, state.extent * 0.6);
+            state.panX = Math.max(-lim, Math.min(lim, (state.panX || 0) + (Math.cos(yaw) * s - Math.sin(yaw) * f) * step));
+            state.panZ = Math.max(-lim, Math.min(lim, (state.panZ || 0) + (-Math.sin(yaw) * s - Math.cos(yaw) * f) * step));
+            if (state.mode !== 'top') state.orbitYaw -= (k('KeyE') - k('KeyQ') + k('ArrowRight') - k('ArrowLeft')) * 1.6 * dt;
+          }
+        } else if (state.joyBoost) {
+          state.joyX = 0;
+          state.joyY = 0;
+          state.joyBoost = 0;
+        }
+        const viewX = state.centerX + (state.panX || 0);
+        const viewZ = state.centerZ + (state.panZ || 0);
         const w = gl.drawingBufferWidth || 1;
         const h = Math.max(1, gl.drawingBufferHeight || 1);
         if (w !== lastW || h !== lastH) {
@@ -1947,8 +2003,8 @@ export function RoomViewport3D({
           oCam.right = half * currentAspect;
           oCam.top = half;
           oCam.bottom = -half;
-          oCam.position.set(state.centerX, 20, state.centerZ + 0.001);
-          oCam.lookAt(state.centerX, 0, state.centerZ);
+          oCam.position.set(viewX, 20, viewZ + 0.001);
+          oCam.lookAt(viewX, 0, viewZ);
           oCam.updateProjectionMatrix();
           activeCamera = oCam;
           wallCutawayEntriesRef.current.forEach(entry => {
@@ -1962,7 +2018,7 @@ export function RoomViewport3D({
             const curve = norm * norm;
             const ux = state.joyX / jMag;
             const uz = state.joyY / jMag;
-            const speed = 2.15 * curve * dt;
+            const speed = 2.15 * curve * dt * (state.joyBoost || 1);
             const dx = (Math.cos(state.fpTargetYaw) * ux - Math.sin(state.fpTargetYaw) * uz) * speed;
             const dz = (-Math.sin(state.fpTargetYaw) * ux - Math.cos(state.fpTargetYaw) * uz) * speed;
             const stepped = clampWalkStep(
@@ -2003,8 +2059,8 @@ export function RoomViewport3D({
           pCam.aspect = currentAspect;
           const radius = Math.max(4.4, state.extent * 1.38) * state.orbitDist;
           const targetY = state.ceilingHeight * 0.36;
-          pCam.position.set(state.centerX + radius * Math.cos(state.orbitPitch) * Math.sin(state.orbitYaw), targetY + radius * Math.sin(state.orbitPitch), state.centerZ + radius * Math.cos(state.orbitPitch) * Math.cos(state.orbitYaw));
-          pCam.lookAt(state.centerX, targetY, state.centerZ);
+          pCam.position.set(viewX + radius * Math.cos(state.orbitPitch) * Math.sin(state.orbitYaw), targetY + radius * Math.sin(state.orbitPitch), viewZ + radius * Math.cos(state.orbitPitch) * Math.cos(state.orbitYaw));
+          pCam.lookAt(viewX, targetY, viewZ);
           pCam.updateProjectionMatrix();
           activeCamera = pCam;
 
@@ -2403,6 +2459,8 @@ export function RoomViewport3D({
     cam.fpPitch = -0.06;
     cam.joyX = 0;
     cam.joyY = 0;
+    cam.panX = 0;
+    cam.panZ = 0;
     joyTouchIdRef.current = null;
     lookTouchIdRef.current = null;
     elevTouchIdRef.current = null;

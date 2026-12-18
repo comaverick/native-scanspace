@@ -354,6 +354,14 @@ async function downloadStage2(folder, scanDir, done) {
       pieces.push({ id: e.id, uri });
     }
     if (pieces.length) out.rebuiltPieces = pieces;
+    // the cloud's own piece list (found in wide pictures of the scan), which the solid models were checked against
+    if (files.includes('regroup.json')) {
+      const uri = `${scanDir}/da3_regroup${tag}.json`;
+      await new File(uri).write(await downloadStorageBinary(`${folder}/regroup.json`, true));
+      out.regroupUri = uri;
+    } else if (pieces.length || out.holePatchesUri) {
+      out.regroupUri = ''; // (a newer result without one: the phone cuts the pieces itself)
+    }
     complete = true;
   } catch {
     // whatever arrived is used; the rest keeps the plain look

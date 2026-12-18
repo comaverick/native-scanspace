@@ -117,6 +117,8 @@ function sanitizeScanMesh(raw) {
       // simplified pieces
       ...(sanitizeLocalUri(raw.segmentMeshUri) ? { segmentMeshUri: sanitizeLocalUri(raw.segmentMeshUri) } : {}),
       ...(sanitizeLocalUri(raw.holePatchesUri) ? { holePatchesUri: sanitizeLocalUri(raw.holePatchesUri) } : {}),
+      // the cloud's own piece list (regroup.json): with it the pieces stand as their solid models
+      ...(sanitizeLocalUri(raw.regroupUri) ? { regroupUri: sanitizeLocalUri(raw.regroupUri) } : {}),
       // when the cloud made the second stage; piecesStamp: set when a newer one replaced it, the pieces are cut again
       ...(Number(raw.stage2Stamp) > 0 ? { stage2Stamp: Math.round(Number(raw.stage2Stamp)) } : {}),
       ...(Number(raw.piecesStamp) > 0 ? { piecesStamp: Math.round(Number(raw.piecesStamp)) } : {}),

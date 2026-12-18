@@ -8,10 +8,11 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, wallFacingSides } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { compactScanTextures } from '../core/scanTextureCompactor';
+import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
 const SCAN_VERTEX_SHADER = `
 precision highp float;
@@ -475,56 +476,6 @@ function pickTriangles(indices, triangles) {
   return out;
 }
 
-/** How much of a piece's depth its closed back keeps: a thin relief of the piece itself, not a flat panel. */
-const BACK_RELIEF_SHARE = 0.08;
-
-/**
- * Closes the sides the camera never saw with a thin, flattened copy of the piece pressed against that side, in the
- * piece's own photo colours. It has the piece's outline, so no grey box shows around it.
- */
-function buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials) {
-  const group = new THREE.Group();
-  const o = item.scanOrigin;
-  const c = Math.cos(o.rotation);
-  const sn = Math.sin(o.rotation);
-  const { width, depth } = item.dimensions;
-  for (const side of sides) {
-    const plane = side.sign * ((side.axis === 'x' ? width : depth) / 2 - 0.005);
-    for (const part of parts) {
-      const source = chunkGeometries[part.chunk];
-      const mat = chunkMaterials[part.chunk];
-      if (!source || !mat) continue;
-      const indices = pickTriangles(source.userData.allIndices, part.triangles);
-      const src = source.attributes.position.array;
-      const pos = new Float32Array(src);
-      for (const v of indices) {
-        const dx = src[v * 3] - o.x;
-        const dz = src[v * 3 + 2] - o.z;
-        let u = dx * c - dz * sn;
-        let w = dx * sn + dz * c;
-        if (side.axis === 'x') u = plane + (u - plane) * BACK_RELIEF_SHARE;
-        else w = plane + (w - plane) * BACK_RELIEF_SHARE;
-        pos[v * 3] = o.x + u * c + w * sn;
-        pos[v * 3 + 2] = o.z - u * sn + w * c;
-      }
-      const geo = new THREE.BufferGeometry();
-      for (const name of Object.keys(source.attributes)) {
-        geo.setAttribute(name, name === 'position' ? new THREE.BufferAttribute(pos, 3) : source.attributes[name]);
-      }
-      geo.setIndex(new THREE.BufferAttribute(indices, 1));
-      // Seen from behind, so both faces
-      const backMat = mat.side === THREE.DoubleSide ? mat : mat.clone();
-      if (backMat !== mat) backMat.side = THREE.DoubleSide;
-      const mesh = new THREE.Mesh(geo, backMat);
-      mesh.userData = {
-        selectId: item.id
-      };
-      group.add(mesh);
-    }
-  }
-  return group;
-}
-
 /** Soft shadow on the floor under a moved scanned piece (in its group, so it follows the piece). */
 function buildContactShadow(item) {
   const { width, depth } = item.dimensions;
@@ -539,10 +490,11 @@ function buildContactShadow(item) {
   plane.rotation.set(-Math.PI / 2, item.scanOrigin.rotation, 0);
   plane.position.y = 0.006;
   plane.renderOrder = 2;
+  plane.userData.isShadow = true;
   return plane;
 }
 
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null) {
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
@@ -553,9 +505,10 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   const inner = new THREE.Group();
   inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
   outer.add(inner);
-  // Once moved, the cloud's simplified closed model of the piece (when it has arrived) stands in for its scanned
-  // triangles, which are open where the piece met the wall and the floor
-  const useRebuilt = !!rebuilt?.length && isMovedFromScan(item);
+  // The cloud's solid model of the piece (only given with the cloud's own piece list, which checked that it looks
+  // like its scan) is shown in place and when moved alike: moving a piece never changes how it looks. The scanned
+  // parts the model lost (thin bars, a top board) are drawn with it
+  const useRebuilt = !!rebuilt?.length;
   if (useRebuilt) {
     // already in the piece's own frame at true size, placed at its scanned spot
     const frame = new THREE.Group();
@@ -568,7 +521,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     }
     inner.add(frame);
   }
-  for (const part of useRebuilt ? [] : parts) {
+  for (const part of useRebuilt ? extra || [] : parts) {
     const source = chunkGeometries[part.chunk];
     const mat = chunkMaterials[part.chunk];
     if (!source || !mat) continue;
@@ -583,12 +536,8 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     };
     inner.add(mesh);
   }
-  // At its scanned place the wall hides the open side; once moved, close it
-  if (isMovedFromScan(item)) {
-    const sides = useRebuilt ? [] : wallFacingSides(item, polygon);
-    if (sides.length) inner.add(buildScannedBackRelief(item, sides, parts, chunkGeometries, chunkMaterials));
-    outer.add(buildContactShadow(item));
-  }
+  // (no made-up back once moved: the piece looks as it did in its place)
+  if (isMovedFromScan(item)) outer.add(buildContactShadow(item));
   if (isSelected) {
     const { width, height, depth } = item.dimensions;
     const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)), new THREE.LineBasicMaterial({
@@ -1222,6 +1171,11 @@ export function RoomViewport3D({
   const perspCamRef = useRef(null);
   const orthoCamRef = useRef(null);
   const rafRef = useRef(null);
+  // The room is drawn again only when something changed (the camera, a touch, the scene): a still room costs no drawing
+  const dirtyUntilRef = useRef(0);
+  const markDirty = (ms = 600) => {
+    dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + ms);
+  };
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
   const scanMeshAssetsRef = useRef(null);
@@ -1297,6 +1251,7 @@ export function RoomViewport3D({
   // Sync scalar props into camera ref via effect (React Compiler safe)
   useEffect(() => {
     const cam = cameraStateRef.current;
+    dirtyUntilRef.current = Date.now() + 1500;
     roomRef.current = room;
     onScannedObjectsRef.current = onScannedObjects;
     cam.mode = mode;
@@ -1409,6 +1364,19 @@ export function RoomViewport3D({
           return;
         }
       }
+      // The cloud's own piece list (found in wide pictures of the scan; solid models checked against the scan)
+      let regroup = null;
+      if (assets && manifest.cloudEnhanced && manifest.regroupUri) {
+        try {
+          regroup = JSON.parse(await new File(manifest.regroupUri).text());
+        } catch {
+          regroup = null;
+        }
+        if (!active) {
+          assets.dispose();
+          return;
+        }
+      }
       scanMeshAssetsRef.current = assets;
       // Only the cloud mesh is clean enough to cut into pieces; the phone mesh's walls are too wavy
       if (assets && manifest.cloudEnhanced) {
@@ -1416,11 +1384,17 @@ export function RoomViewport3D({
           const cached = scanSplitCacheRef.current;
           // (the second stage's evened-colour mesh has the same triangles: the pieces keep their source and places)
           const meshKey = manifest.segmentMeshUri || manifest.meshUri;
-          const source = `${meshKey}${photoLabels ? '#photo' : ''}${manifest.piecesStamp ? `@${manifest.piecesStamp}` : ''}`;
+          const source = `${meshKey}${photoLabels ? '#photo' : ''}${regroup ? '#regroup' : ''}${manifest.piecesStamp ? `@${manifest.piecesStamp}` : ''}`;
           const cut = manifest.pieceCut || roomRef.current;
-          const found = cached?.source === source
-            ? cached.found
-            : segmentScanObjects(assets.chunks, cut.floorPolygon, cut.ceilingHeight, photoLabels);
+          let found = cached?.source === source ? cached.found : null;
+          if (!found) {
+            found = segmentScanObjects(assets.chunks, cut.floorPolygon, cut.ceilingHeight, photoLabels);
+            if (regroup) {
+              // furniture stands as solid models: bits of wall dropped from a piece stay, or the wall has holes
+              keepWallBits(found, assets.chunks);
+              applyRegroup(found, assets.chunks, regroup);
+            }
+          }
           scanSplitCacheRef.current = {
             source,
             found
@@ -1429,7 +1403,11 @@ export function RoomViewport3D({
             source,
             triangles: found.triangles,
             under: found.under,
-            loose: found.loose
+            loose: found.loose,
+            extra: found.extra || null,
+            solid: !!regroup,
+            polygon: cut.floorPolygon,
+            outline: null
           };
           onScannedObjectsRef.current?.(found.objects, source);
         } catch {
@@ -1468,6 +1446,7 @@ export function RoomViewport3D({
 
   // Update 16x2 wall paint palette & sheen texture reactively without geometry rebuild
   useEffect(() => {
+    dirtyUntilRef.current = Date.now() + 1500;
     const data = paletteDataRef.current;
     for (let i = 0; i < 16; i++) {
       const wall = room.walls[i];
@@ -1870,8 +1849,9 @@ export function RoomViewport3D({
         room.placedProducts.forEach(item => {
           const parts = item.kind === 'scanned' ? scanObjects.triangles.get(item.scanSourceId) : null;
           if (!parts) return;
-          const rebuilt = scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null;
-          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt);
+          // (solid models only with the cloud's own piece list: older rooms' models were not checked against the scan)
+          const rebuilt = scanObjects.solid ? scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null : null;
+          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null);
           piece.renderOrder = 1;
           roomGroup.add(piece);
         });
@@ -1879,6 +1859,7 @@ export function RoomViewport3D({
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
+    dirtyUntilRef.current = Date.now() + 1500;
   }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 
   // Clean up animation frame & GPU assets on unmount
@@ -2030,6 +2011,12 @@ export function RoomViewport3D({
             }
           });
         }
+        // same view and nothing changed: nothing to draw (and once a second anyway, for what loads in the background)
+        activeCamera.updateMatrixWorld();
+        const view = activeCamera.matrixWorld.elements.join() + activeCamera.projectionMatrix.elements.join();
+        if (view === state.lastView && nowMs > dirtyUntilRef.current && nowMs - (state.lastDrawMs || 0) < 1000) return;
+        state.lastView = view;
+        state.lastDrawMs = nowMs;
         renderer.render(scene, activeCamera);
         const st = statsRef.current;
         st.frames += 1;
@@ -2118,6 +2105,7 @@ export function RoomViewport3D({
     return null;
   }
   function beginCanvasDrag(pageX, pageY, locationX, locationY) {
+    markDirty();
     const g = gestureRef.current;
     g.startX = pageX;
     g.startY = pageY;
@@ -2127,6 +2115,7 @@ export function RoomViewport3D({
     g.latestPos = null;
     g.latestRot = null;
     g.twistId = null;
+    g.walls = null;
     g.lastPageX = pageX;
     g.lastPageY = pageY;
     // a piece under the finger is moved (top-down view always, the other views with Pieces on); else the camera turns
@@ -2148,6 +2137,7 @@ export function RoomViewport3D({
           from: hitObj,
           mesh: roomGroupRef.current?.children.find(child => child.userData?.selectId === item.id)
         })).filter(j => j.mesh);
+        g.walls = hitObj.kind === 'scanned' ? startWallStop(hitObj) : null;
         return;
       }
     }
@@ -2160,6 +2150,7 @@ export function RoomViewport3D({
     }
   }
   function updateCanvasDrag(pageX, pageY, locationX, locationY) {
+    markDirty();
     const g = gestureRef.current;
     const dx = pageX - g.startX;
     const dy = pageY - g.startY;
@@ -2174,6 +2165,48 @@ export function RoomViewport3D({
     } else if (mode === 'first') {
       cameraStateRef.current.fpTargetYaw = g.startYaw - dx * 0.0055;
       cameraStateRef.current.fpTargetPitch = Math.max(-0.92, Math.min(0.92, g.startPitch - dy * 0.0045));
+    }
+  }
+  // The walls a dragged scanned piece stops at: the scan's outline with each wall where its scanned surface is (worked
+  // out once per cut), and the piece's outline on the floor (from what is drawn of it) with what lies with it
+  function startWallStop(hitObj) {
+    const so = scanObjectsRef.current;
+    const chunks = scanMeshAssetsRef.current?.chunks;
+    if (!so || !chunks || !so.polygon?.length) return null;
+    try {
+      if (!so.outline) so.outline = dragOutline(so.polygon, chunks, so);
+      const meshOf = id => roomGroupRef.current?.children.find(child => child.userData?.selectId === id);
+      const v = new THREE.Vector3();
+      const outline = o => {
+        const outer = meshOf(o.id);
+        const P = [];
+        if (outer) {
+          outer.updateMatrixWorld(true);
+          const back = outer.matrixWorld.clone().invert();
+          outer.traverse(m => {
+            if (!m.isMesh || m.userData?.isShadow || !m.geometry?.attributes?.position) return;
+            const pos = m.geometry.attributes.position;
+            const M = back.clone().multiply(m.matrixWorld);
+            const idx = m.geometry.index ? m.geometry.index.array : null;
+            const n = idx ? idx.length : pos.count;
+            const step = Math.max(1, Math.floor(n / 6000));
+            for (let i = 0; i < n; i += step) {
+              const k = idx ? idx[i] : i;
+              if (k >= pos.count) continue;
+              v.fromBufferAttribute(pos, k).applyMatrix4(M);
+              P.push([v.x, v.z]);
+            }
+          });
+        }
+        return outlineOf(P, o);
+      };
+      // (copies: the room's own pieces change only when the piece is let go)
+      const items = room.placedProducts.map(o => ({ ...o, position: { ...o.position } }));
+      const item = items.find(o => o.id === hitObj.id);
+      const check = roomCheck(item, items, outline, so.outline);
+      return { check, poly: so.outline, from: { position: { ...item.position }, rotation: item.rotation }, start: new Map(check.parts.map(([o]) => [o.id, { ...o, position: { ...o.position } }])) };
+    } catch {
+      return null;
     }
   }
   function dragObjectTo(locationX, locationY) {
@@ -2213,6 +2246,27 @@ export function RoomViewport3D({
           nextZ = Math.round(best.z * 100) / 100;
         }
       }
+      if (g.walls) {
+        // a scanned piece goes where the finger goes and stops at the walls (what lies with it too)
+        const w = g.walls;
+        const item = w.check.parts[0][0];
+        const before = { position: { ...item.position }, rotation: item.rotation };
+        item.position = { ...item.position, x: nextX, z: nextZ };
+        for (const [o] of w.check.parts.slice(1)) {
+          const at = carried(w.start.get(o.id), w.from, item);
+          o.position = { ...o.position, x: at.x, z: at.z };
+        }
+        keepInRoom(item, before, w.check, Math.hypot(item.position.x - w.from.position.x, item.position.z - w.from.position.z), w.poly);
+        g.latestPos = { ...obj.position, x: item.position.x, z: item.position.z };
+        if (g.dragObjectMesh) {
+          g.dragObjectMesh.position.set(g.latestPos.x, g.latestPos.y, g.latestPos.z);
+          for (const { item: j, mesh } of g.joined || []) {
+            const o = w.check.parts.find(([q]) => q.id === j.id)?.[0];
+            if (o) mesh.position.set(o.position.x, j.position.y, o.position.z);
+          }
+        }
+        return;
+      }
       const candidatePos = {
         ...obj.position,
         x: nextX,
@@ -2241,6 +2295,7 @@ export function RoomViewport3D({
     }
   }
   function endCanvasDrag(locationX, locationY) {
+    markDirty();
     const g = gestureRef.current;
     if (g.dragObjectId && (g.latestPos || g.latestRot !== null)) {
       const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
@@ -2286,6 +2341,7 @@ export function RoomViewport3D({
       let d = Math.atan2(t2.pageY - touch.pageY, t2.pageX - touch.pageX) - g.twistStart;
       d = Math.atan2(Math.sin(d), Math.cos(d));
       g.latestRot = g.twistBaseRot - d;
+      markDirty();
       if (g.dragObjectMesh) g.dragObjectMesh.rotation.y = g.twistBaseMeshRot - d;
       showJoined();
       g.moved = true;

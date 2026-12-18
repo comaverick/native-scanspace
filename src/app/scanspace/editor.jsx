@@ -13,19 +13,11 @@ import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { fetchNewerStage2, pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
-import { carryJoined, isMovedFromScan, keepBackToWall } from '@/features/scanspace/core/scanObjects';
+import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
 import { computeReservedStockMap, useReservationsStore } from '@/store/reservationsStore';
-
-/** A scanned piece's unseen back stays towards a wall wherever it is moved (it has no real back to show yet). */
-function settleScannedPiece(room, target) {
-  if (target.kind !== 'scanned' || !target.scanOrigin || !isMovedFromScan(target)) return;
-  const next = keepBackToWall(target, room.floorPolygon);
-  target.position = next.position;
-  target.rotation = next.rotation;
-}
 
 /** Moves or turns one object; small scanned things that lay together (a barbell's plates) go along. */
 function changeObject(room, id, change) {
@@ -229,9 +221,8 @@ export default function RoomEditorScreen() {
     safeEdit(r => {
       changeObject(r, id, target => {
         target.position = position;
-        // turned by hand (two-finger twist): kept as turned; only slid: its back stays towards a wall
+        // it stays where it was let go (the 3D view already stopped it at the walls), turned as it was turned
         if (rotation !== undefined) target.rotation = rotation;
-        else settleScannedPiece(r, target);
       });
     });
   }
@@ -755,7 +746,6 @@ export default function RoomEditorScreen() {
                       <Pressable onPress={() => safeEdit(r => {
                   changeObject(r, selectedObject.id, target => {
                     target.rotation -= Math.PI / 12;
-                    settleScannedPiece(r, target);
                   });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background
@@ -765,7 +755,6 @@ export default function RoomEditorScreen() {
                       <Pressable onPress={() => safeEdit(r => {
                   changeObject(r, selectedObject.id, target => {
                     target.rotation += Math.PI / 12;
-                    settleScannedPiece(r, target);
                   });
                 })} style={[styles.miniStep, {
                   backgroundColor: colors.background

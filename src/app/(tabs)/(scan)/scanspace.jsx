@@ -10,6 +10,7 @@ import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
 import { Radii, Spacing, Type } from '@/constants/theme';
 import { detectIPhoneScanCapabilities } from '@/features/scanspace/core/iphoneMath';
+import { listLaptopRooms, openLaptopRoom } from '@/features/scanspace/core/laptopRooms';
 import { exportJsonFile, formatBytes, parseImportedScanSpaceJson, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -42,6 +43,27 @@ export default function ScanSpaceHubScreen() {
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // (web build on the laptop only: the rooms the laptop viewer shows)
+  const [laptopRooms, setLaptopRooms] = useState([]);
+  useEffect(() => {
+    let active = true;
+    void listLaptopRooms().then(rooms => {
+      if (active) setLaptopRooms(rooms);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleOpenLaptopRoom(entry) {
+    setError('');
+    try {
+      openRoom(await openLaptopRoom(entry.key, entry.name), null);
+      router.push('/scanspace/editor');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'This room could not be opened.');
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -274,6 +296,13 @@ export default function ScanSpaceHubScreen() {
             </View>
           </PressableScale>
         </View>
+
+        {laptopRooms.length > 0 ? <GroupedSection header="Laptop Rooms" footer="The rooms of the laptop viewer, opened as the phone opens a cloud room." separatorInset={36}>
+            {laptopRooms.map(entry => <ListRow key={entry.key} sf="viewfinder" icon="scan-outline" title={entry.name} subtitle="Cloud scan · laptop files" chevron onPress={() => {
+          haptics.tap();
+          void handleOpenLaptopRoom(entry);
+        }} />)}
+          </GroupedSection> : null}
 
         {/* Continue Last Session */}
         {draft ? <GroupedSection header="Recent Draft" separatorInset={36}>

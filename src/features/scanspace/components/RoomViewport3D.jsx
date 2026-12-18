@@ -14,6 +14,16 @@ import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
+/** A small file of the room (a downloaded file; on the web, one the dev server serves) */
+async function readText(uri) {
+  if (Platform.OS === 'web') {
+    const resp = await fetch(uri);
+    if (!resp.ok) throw new Error(`${resp.status}`);
+    return resp.text();
+  }
+  return new File(uri).text();
+}
+
 const SCAN_VERTEX_SHADER = `
 precision highp float;
 attribute float aPaintMask;
@@ -1355,7 +1365,7 @@ export function RoomViewport3D({
       let photoLabels = null;
       if (assets && manifest.cloudEnhanced && manifest.photoLabelsUri) {
         try {
-          photoLabels = JSON.parse(await new File(manifest.photoLabelsUri).text());
+          photoLabels = JSON.parse(await readText(manifest.photoLabelsUri));
         } catch {
           photoLabels = null;
         }
@@ -1368,7 +1378,7 @@ export function RoomViewport3D({
       let regroup = null;
       if (assets && manifest.cloudEnhanced && manifest.regroupUri) {
         try {
-          regroup = JSON.parse(await new File(manifest.regroupUri).text());
+          regroup = JSON.parse(await readText(manifest.regroupUri));
         } catch {
           regroup = null;
         }

@@ -4,11 +4,15 @@ From a finished capture (raw_scan.scraw, optional raw_geo.scraw, mesh_da3.bin + 
 outline job made it, photo_labels.json) this lays the scan out the way the laptop tools read it, then runs:
   seam_level.py      colour steps where the scan's photos meet evened out (rewrites mesh.bin)      [--seam]
   dump_pieces.mjs    the furniture pieces, cut with the app's own code (same ids as the app)
+  recognize.py       the furniture found again in wide pictures drawn from the scan (GPU outlines), the pieces the
+                     rest takes; regroup.json for the app and viewer                                    [--recognize]
   simplify_pieces.py clean, closed furniture pieces for moving (rebuilt/<id>.glb + pieces.json)
   patch_holes.py     hole patches on the floor, walls and ceiling (holefill/patches.glb + .json)
+  fit_check.py       with --recognize: a solid model that does not look like its scan is not used, and the scanned
+                     bits a model lost are drawn with it (regroup.json)
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
 
-usage: stage2.py <work dir> <tools dir> [--seam] [--no-pieces] [--no-holes]
+usage: stage2.py <work dir> <tools dir> [--seam] [--recognize] [--no-pieces] [--no-holes]
   tools dir holds holefill/*.py, splat-test/*.{py,mjs} and src/features/scanspace/core/*.js (repo layout)
 """
 import json, os, shutil, struct, subprocess, sys, time
@@ -108,13 +112,24 @@ labels = work / 'photo_labels.json'
 step('pieces', lambda: run(['node', tools / 'splat-test' / 'dump_pieces.mjs', scan, work / 'pieces.json']
                            + ([labels] if labels.exists() else [])))
 # the simplified pieces and the hole patches need nothing from each other: both at once, on their own cores
+recognized = False
+if '--recognize' in flags and report['steps'].get('pieces', {}).get('ok'):
+    step('recognize', lambda: print(run([py, tools / 'recognize' / 'recognize.py', work])[-1500:]))
+    recognized = report['steps']['recognize']['ok']
+    if not recognized and (work / 'pieces_shape.json').exists():
+        shutil.copy(work / 'pieces_shape.json', work / 'pieces.json')   # (the shape step's pieces, as without it)
 jobs = {}
+env = {}
 if '--no-pieces' not in flags and report['steps'].get('pieces', {}).get('ok'):
-    jobs['simplify_pieces'] = [py, tools / 'splat-test' / 'simplify_pieces.py', scan, work / 'pieces.json', '0.02', work / 'cameras.json']
+    # (recognized pieces: models a little finer, and photos must agree with the scanned colour, as the viewer's were made)
+    jobs['simplify_pieces'] = [py, tools / 'splat-test' / 'simplify_pieces.py', scan, work / 'pieces.json', '0.015' if recognized else '0.02', work / 'cameras.json']
+    if recognized:
+        env['simplify_pieces'] = {'PIECE_TEX_MATCH': '1'}
 if '--no-holes' not in flags and report['steps'].get('pieces', {}).get('ok'):
     jobs['patch_holes'] = [py, tools / 'holefill' / 'patch_holes.py', scan, work / 'pieces.json', work / 'cameras.json']
 t_par = time.time()
-procs = {k: (time.time(), subprocess.Popen([str(c) for c in v], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for k, v in jobs.items()}
+procs = {k: (time.time(), subprocess.Popen([str(c) for c in v], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                          env={**os.environ, **env.get(k, {})})) for k, v in jobs.items()}
 for k, (t0, pr) in procs.items():
     out, _ = pr.communicate(timeout=900)
     report['steps'][k] = {'ok': pr.returncode == 0, 'sec': round(time.time() - t0, 1)}
@@ -125,6 +140,14 @@ for k, (t0, pr) in procs.items():
     if marks: report['steps'][k]['times'] = ' | '.join(marks)[-900:]
     print(k, report['steps'][k], flush=True)
 # a part of a piece the cut left on the wall (a chair's back), found by the hole patches: into the piece's model
+def fit_check():
+    rb = scan / 'rebuilt'
+    out = run([py, tools / 'recognize' / 'fit_check.py', work, work / 'pieces.json', rb, work / 'regroup_new.json', work / 'regroup.json', rb / 'pieces.json.n'])
+    (rb / 'pieces.json').replace(rb / 'pieces_all.json')
+    (rb / 'pieces.json.n').replace(rb / 'pieces.json')
+    print(out[-1500:])
+if recognized and report['steps'].get('simplify_pieces', {}).get('ok'):
+    step('fit_check', fit_check)
 if all(report['steps'].get(k, {}).get('ok') for k in ('simplify_pieces', 'patch_holes')):
     step('piece_parts', lambda: run([py, tools / 'holefill' / 'piece_parts.py', scan, work / 'pieces.json', scan / 'holefill' / 'patches.json']))
 report['sec'] = round(time.time() - t_all, 1)

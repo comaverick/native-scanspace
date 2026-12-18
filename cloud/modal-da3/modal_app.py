@@ -400,6 +400,14 @@ STAGE2_CORES = 8         # each wall, the floor and the ceiling on its own, besi
 OUTLINE_GPUS = 3         # GPUs the outlined photos are shared over
 OUTLINES_WARM_SEC = 50   # into the mesh step (about 95 s): the outlines' GPU starts loading its model
 PIECE_OUTLINES = True  # photo outlines that let the app cut merged pieces apart (separate GPU job, never blocks the scan)
+# Off until approved for the live app (a request can turn each on: body depthFix / recognize):
+# DEPTH_FIX: one scale per photo so overlapping photos agree (harmonize_depths.py), then no per-photo warp in the mesh
+# step, and the shape photos colour the mesh as much as the key photos (fewer doubled, confetti-like surfaces)
+DEPTH_FIX = False
+# RECOGNIZE: the second stage finds the furniture again in wide pictures drawn from the scan (cloud/recognize: Grounding
+# DINO boxes on CPU, SAM 2 outlines on the outline_photos GPUs, view consensus); the solid models are checked against
+# the scan, and stage2/regroup.json gives the app the piece list (pieces stand as solid models). Some 2-3 min more
+RECOGNIZE = False
 
 
 def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
@@ -542,6 +550,7 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "harmonize_depths.py"), "/opt/scanspace/harmonize_depths.py")
     )
 
     def _warm_sam():
@@ -574,7 +583,13 @@ if modal is not None:
         modal.Image.debian_slim(python_version="3.11")
         .apt_install("curl", "ca-certificates")
         .run_commands("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*")
-        .pip_install("numpy", "scipy", "pillow", "scikit-image", "requests")
+        .pip_install("numpy", "scipy", "pillow", "scikit-image", "requests", "opencv-python-headless", "onnxruntime", "tokenizers",
+                     "huggingface_hub")
+        # Grounding DINO tiny (int8 ONNX, ~200 MB) for the furniture recognition, in the image
+        .run_commands("python -c \"from huggingface_hub import hf_hub_download as d; r='onnx-community/grounding-dino-tiny-ONNX'; "
+                      "[d(r, f, local_dir='/opt/dino') for f in ('onnx/model_int8.onnx', 'tokenizer.json')]\" "
+                      "&& mv /opt/dino/onnx/model_int8.onnx /opt/dino/model_int8.onnx")
+        .env({"DINO_DIR": "/opt/dino"})
         .run_commands("mkdir -p /opt/scanspace/src && echo '{\"type\":\"module\"}' > /opt/scanspace/src/package.json"
                       " && mkdir -p /opt/scanspace/cloud/splat-test && echo '{\"type\":\"module\"}' > /opt/scanspace/cloud/splat-test/package.json")
         .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/src/features/scanspace/core/scanObjects.js")
@@ -585,6 +600,7 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "patch_holes.py"), "/opt/scanspace/cloud/holefill/patch_holes.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "piece_parts.py"), "/opt/scanspace/cloud/holefill/piece_parts.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
+        .add_local_dir(str(REPO_ROOT / "cloud" / "recognize"), "/opt/scanspace/cloud/recognize", ignore=["__pycache__"])
     )
 
     # The AI fill (LaMa) of the walls, ceiling and the floors with little real floor to copy: patch_holes.py (second
@@ -624,7 +640,7 @@ if modal is not None:
                   secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
                    out_folder: str = "", seam: bool = False, labels_path: str = "", outlines_call: str = "",
-                   progress_id: str = ""):
+                   progress_id: str = "", recognize: bool = RECOGNIZE):
         # seam leveling off by default: it recoloured 2-4% of what is on screen with nothing moved (the scan is kept as
         # scanned); seam=True still runs it
         """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet, with seam=True),
@@ -671,9 +687,10 @@ if modal is not None:
                 pass
             tell("fill")
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
-                                  + (["--seam"] if seam else []), capture_output=True, text=True, timeout=880,
-                                  env={**os.environ, "LAMA_APP": APP_NAME, "PATCH_CORES": str(STAGE2_CORES),
-                                       "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
+                                  + (["--seam"] if seam else []) + (["--recognize"] if recognize else []), capture_output=True,
+                                  text=True, timeout=880,
+                                  env={**os.environ, "LAMA_APP": APP_NAME, "OUTLINE_APP": APP_NAME, "PATCH_CORES": str(STAGE2_CORES),
+                                       "DINO_THREADS": str(STAGE2_CORES), "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"
@@ -682,6 +699,9 @@ if modal is not None:
                 uploads.append(("mesh_sl.bin", scan / "mesh.bin", "application/octet-stream"))
             if (scan / "holefill" / "patches.glb").exists():
                 uploads.append(("patches.glb", scan / "holefill" / "patches.glb", "model/gltf-binary"))
+            # the piece list the app takes (with recognize): the solid models stand in place
+            if recognize and report["steps"].get("fit_check", {}).get("ok") and (work / "regroup.json").exists():
+                uploads.append(("regroup.json", work / "regroup.json", "application/json"))
             rebuilt = []
             if (scan / "rebuilt" / "pieces.json").exists():
                 for e in json.loads((scan / "rebuilt" / "pieces.json").read_text()):
@@ -946,6 +966,7 @@ if modal is not None:
                 # Shape photos from new phone builds, beside the raw scan. Optional: older scans have none.
                 geo = None
                 geo_path = None
+                geo_bytes = None
                 if body.get("geometryPhotos", True) is not False:
                     geo_bytes = fetch_geo_bundle(supabase_url, headers, scan_id)
                     if geo_bytes:
@@ -966,6 +987,18 @@ if modal is not None:
                 timings["depth"] = round(da3_ms / 1000, 1)
                 t_mesh = time.time()
 
+                depth_fix = body.get("depthFix", DEPTH_FIX) is True
+                if depth_fix:
+                    t_h = time.time()
+                    try:
+                        sys.path.insert(0, "/opt/scanspace")
+                        import harmonize_depths
+                        depths_flat = harmonize_depths.harmonize(raw_bytes, geo_bytes if geo else None, depths_flat, offsets, dims_out,
+                                                                 geo["indices"] if geo else [])
+                    except Exception as exc:  # noqa: BLE001 - the depths as they were
+                        print("harmonize failed:", str(exc)[-300:], flush=True)
+                        depth_fix = False
+                    timings["harmonize"] = round(time.time() - t_h, 1)
                 depths_bin_path = os.path.join(work_dir, "depths.f32")
                 meta_path = os.path.join(work_dir, "depths_meta.json")
                 depths_flat.astype("<f4", copy=False).tofile(depths_bin_path)
@@ -1025,7 +1058,8 @@ if modal is not None:
                     text=True,
                     timeout=480,
                     # Opt-in for tests: fineFactor 4 runs the furniture pass at 1.25 cm
-                    env={**os.environ, "SCANSPACE_FINE_FACTOR": "4" if body.get("fineFactor") == 4 else "2"},
+                    env={**os.environ, "SCANSPACE_FINE_FACTOR": "4" if body.get("fineFactor") == 4 else "2",
+                         **({"SCANSPACE_DA3_ALIGN": "0", "SCANSPACE_GEO_TEXTURE_WEIGHT": "1"} if depth_fix else {})},
                 )
                 if proc.returncode != 0:
                     return {
@@ -1074,19 +1108,23 @@ if modal is not None:
                     import gzip
 
                     depth_obj_path = f"{scan_id}/da3_depths.f16.gz"
-                    requests.post(
+                    up_depths = requests.post(
                         f"{supabase_url}/storage/v1/object/scan-captures/{depth_obj_path}",
                         headers={**headers, "Content-Type": "application/gzip", "x-upsert": "true"},
                         data=gzip.compress(depths_flat.astype("<f2").tobytes(), compresslevel=6),
                         timeout=90,
                     )
+                    if not up_depths.ok:
+                        return {"ok": False, "error": f"Failed to upload {depth_obj_path} ({up_depths.status_code})"}
                     with open(meta_path, "rb") as f:
-                        requests.post(
+                        up_meta = requests.post(
                             f"{supabase_url}/storage/v1/object/scan-captures/{scan_id}/da3_depths_meta.json",
                             headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
                             data=f.read(),
                             timeout=30,
                         )
+                    if not up_meta.ok:
+                        return {"ok": False, "error": f"Failed to upload da3_depths_meta.json ({up_meta.status_code})"}
 
                 # Filled walls, floor and ceiling for behind the scan, from a separate CPU job. Never fails the scan: without
                 # them the app keeps its plain backing. body.filledSurfaces = False skips them for one call.
@@ -1118,7 +1156,7 @@ if modal is not None:
                     try:
                         stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder,
                                          labels_path=labels_path if outlines_call else "", outlines_call=outlines_call,
-                                         progress_id=progress.progress_id)
+                                         progress_id=progress.progress_id, recognize=body.get("recognize", RECOGNIZE) is True)
                         # The app looks for {folder}/stage2.json until it appears (it is uploaded last)
                         manifest["stage2"] = {"folder": f"{out_folder}/stage2", "pending": True, "since": since}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
@@ -1254,8 +1292,10 @@ if modal is not None:
 
 if modal is not None:
     @app.local_entrypoint()
-    def speedtest(scan_id: str, runners: int = DA3_RUNNERS, warm: bool = False, keep_inputs: bool = False):
-        """Times the whole cloud step on an uploaded scan; writes only under {scan_id}/speedtest/."""
+    def speedtest(scan_id: str, runners: int = DA3_RUNNERS, warm: bool = False, keep_inputs: bool = False,
+                  save_depths: bool = False, depth_fix: bool = False, folder: str = "speedtest"):
+        """Times the whole cloud step on an uploaded scan; writes only under {scan_id}/{folder}/ (and with
+        save_depths, {scan_id}/da3_depths.f16.gz and da3_depths_meta.json). depth_fix: the depth fix for this run."""
         t0 = time.time()
         w = DA3Worker()
         if warm:
@@ -1264,23 +1304,24 @@ if modal is not None:
                 DA3Runner().warm.spawn()
             time.sleep(25)
             t0 = time.time()
-        r = w.process.remote({"scanId": scan_id, "outFolder": f"{scan_id}/speedtest", "runners": runners,
+        r = w.process.remote({"scanId": scan_id, "outFolder": f"{scan_id}/{folder}", "runners": runners,
                               "pieceOutlines": False, "filledSurfaces": False, "stage2": False,
-                              "keepMeshInputs": keep_inputs})
+                              "keepMeshInputs": keep_inputs, "saveDepths": save_depths, "depthFix": depth_fix})
         r.pop("manifest", None)
         print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))
 
 
 if modal is not None:
     @app.local_entrypoint()
-    def stage2test(scan_id: str):
-        """Times the second stage on the speedtest mesh; writes only under {scan_id}/speedtest/stage2/."""
+    def stage2test(scan_id: str, folder: str = "speedtest", recognize: bool = False):
+        """Times the second stage on the {folder} mesh (from speedtest); writes only under {scan_id}/{folder}/stage2/.
+        recognize: the furniture recognition for this run."""
         import urllib.request
 
-        req = urllib.request.Request(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/speedtest/manifest_da3.json",
+        req = urllib.request.Request(f"{DEFAULT_SUPABASE_URL}/storage/v1/object/scan-captures/{scan_id}/{folder}/manifest_da3.json",
                                      headers={"apikey": DEFAULT_SUPABASE_KEY, "Authorization": f"Bearer {DEFAULT_SUPABASE_KEY}"})
         man = json.loads(urllib.request.urlopen(req, timeout=60).read())
         t0 = time.time()
         r = stage2_job.remote(scan_id, f"{scan_id}/raw_scan.scraw", DEFAULT_SUPABASE_URL, DEFAULT_SUPABASE_KEY, man,
-                              out_folder=f"{scan_id}/speedtest", seam=True, labels_path=f"{scan_id}/photo_labels.json")
+                              out_folder=f"{scan_id}/{folder}", seam=True, labels_path=f"{scan_id}/photo_labels.json", recognize=recognize)
         print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))

@@ -510,6 +510,12 @@ export function alignAllKeyframes(keyframes, filtered, walls, floorY, maxWallY) 
   let alignedDepths = rawDepths.map(d => new Float32Array(d));
 
   const beforeStats = measureAlignmentStats(keyframes, alignedPoints, alignedDepths, validMasks, floorY);
+  // SCANSPACE_DA3_ALIGN=0 (cloud depth fix): the depths were already made to agree photo to photo (one scale per photo,
+  // harmonize_depths.py), so no per-photo warp: it bent good walls where photos overlap
+  if (process.env.SCANSPACE_DA3_ALIGN === '0') {
+    console.error('[Alignment] skipped', JSON.stringify({ before: beforeStats }));
+    return keyframes.map((kf, k) => ({ kf, depths: alignedDepths[k], points: alignedPoints[k], validMask: filtered[k].validMask, weightScale: 1.0 }));
+  }
 
   // Stage 0: Strict flat floor anchors (only keyframes with crisp flat floor views, IQR < 0.15)
   const floorAnchor = new Float64Array(kCount);

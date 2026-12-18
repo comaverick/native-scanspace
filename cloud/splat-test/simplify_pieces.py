@@ -12,8 +12,27 @@ from skimage.measure import marching_cubes
 scan = Path(sys.argv[1]); info = json.loads(Path(sys.argv[2]).read_text())
 CELL = float(sys.argv[3]) if len(sys.argv) > 3 else 0.02
 CAMS = json.loads(Path(sys.argv[4]).read_text()) if len(sys.argv) > 4 else None
+import os
+GOOD = float(os.environ.get('PIECE_TEX_GOOD', '0.6'))
+SMOOTH_PASSES = int(os.environ.get('PIECE_TEX_SMOOTH', '6'))
+LEVEL = os.environ.get('PIECE_TEX_LEVEL', '1') != '0'
+# PIECE_TEX_MATCH=1: photos must agree with the colour scanned at the same spot (no wall photo on a dumbbell), and each
+# photo is evened out to the room's own brightness there, smoothly over MATCH_R metres. Off by default.
+MATCH = os.environ.get('PIECE_TEX_MATCH', '0') == '1'
+MATCH_R = float(os.environ.get('PIECE_TEX_MATCH_R', '0.12'))
+REF = {}        # the piece being made: its scanned points and colours, in the room frame
+_small = {}
+def photo_small(f):
+    if f not in _small:
+        im = Image.open(scan / f).convert('RGB'); im.draft('RGB', (im.size[0] // 4, im.size[1] // 4))
+        _small[f] = np.asarray(im.resize((max(1, im.size[0] // 4), max(1, im.size[1] // 4)), Image.BOX))
+    return _small[f]
+_photos = {}
+def photo(f):
+    if f not in _photos: _photos[f] = np.asarray(Image.open(scan / f).convert('RGB'))
+    return _photos[f]
 import io
-out = scan / 'rebuilt'; out.mkdir(exist_ok=True)
+out = Path(os.environ['PIECE_OUT']) if os.environ.get('PIECE_OUT') else scan / 'rebuilt'; out.mkdir(exist_ok=True)
 mb = open(scan / 'mesh.bin', 'rb').read()
 _, ver, nv, ni = struct.unpack('<4I', mb[:16])
 fpv = 11 if ver == 2 else 8
@@ -115,7 +134,9 @@ if CAMS:
         zb = np.full((H, W), np.inf, np.float32)
         np.minimum.at(zb, (v[inb].astype(int), u[inb].astype(int)), X[ok][inb, 2])
         zb = ndimage.grey_erosion(np.where(np.isfinite(zb), zb, 99), size=3)  # point gaps
-        cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'zb': zb, 'pos': c2w[:3, 3]})
+        # photo pixels per metre at 1 m: the photo file's own size, not the camera's (shape photos are smaller)
+        with Image.open(scan / f['file']) as im_: ppm = f['K'][0] * im_.size[0] / f['w']
+        cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'zb': zb, 'pos': c2w[:3, 3], 'ppm': ppm})
     print(len(cams), 'photos for texturing', flush=True)
 
 def photo_parts(vr, faces, fallback_col):
@@ -123,7 +144,20 @@ def photo_parts(vr, faces, fallback_col):
     A, B, Cc = vr[faces[:, 0]], vr[faces[:, 1]], vr[faces[:, 2]]
     ctr = (A + B + Cc) / 3
     nrm = np.cross(B - A, Cc - A); nrm /= np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-12
-    best = np.full(len(faces), -1); bscore = np.zeros(len(faces))
+    # Every photo's score for every face: square on and close up, counted in photo pixels per metre (a sharper, bigger
+    # photo of the same spot wins), 0 where the photo does not see the face
+    S = np.zeros((len(faces), len(cams)), np.float32)
+    if MATCH:
+        dd, ii = REF['tree'].query(ctr, k=24)
+        w_ = 1 / (dd + 0.01); ref_col = (REF['C'][ii] * w_[..., None]).sum(1) / w_.sum(1, keepdims=True)
+        ref_dist = dd[:, 0]
+        from scipy.sparse import csr_matrix
+        kk = min(48, len(ctr)); dn, jn = cKDTree(ctr).query(ctr, k=kk)
+        NEAR = csr_matrix((np.exp(-(dn / 0.07) ** 2).ravel(), (np.repeat(np.arange(len(ctr)), kk), jn.ravel())), shape=(len(ctr), len(ctr)))
+        # where the scan's own colours change a lot within those 10 cm (print, a screen, small things on a desk) an
+        # average says little about a photo: there it counts for less
+        one_ = np.asarray(NEAR.sum(1)).reshape(-1, 1); mu_ = (NEAR @ ref_col) / one_
+        sd_ = np.sqrt(np.maximum((NEAR @ ref_col ** 2) / one_ - mu_ ** 2, 0)).mean(1); TRUST = np.exp(-(sd_ / 0.12) ** 2)
     for k, c in enumerate(cams):
         X = ctr @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
         d = X[:, 2]
@@ -134,9 +168,119 @@ def photo_parts(vr, faces, fallback_col):
         zb = c['zb']
         zi = np.clip((v / ZS).astype(int), 0, zb.shape[0] - 1); zj = np.clip((u / ZS).astype(int), 0, zb.shape[1] - 1)
         ok &= d < zb[zi, zj] + 0.10
-        sc = np.where(ok, cosang ** 2 / np.maximum(dist, 0.6), 0)
-        better = sc > bscore * 1.15  # stay with the photo already chosen unless clearly better: fewer seams
-        best = np.where(better, k, best); bscore = np.where(better, sc, bscore)
+        S[:, k] = np.where(ok, cosang ** 2 * c['ppm'] / np.maximum(dist, 0.6), 0)
+        if MATCH and ok.any():
+            im = photo_small(c['file']); i = np.where(ok)[0]
+            pu = np.clip((u[i] / c['w'] * im.shape[1]).astype(int), 0, im.shape[1] - 1); pv = np.clip((v[i] / c['h'] * im.shape[0]).astype(int), 0, im.shape[0] - 1)
+            got = np.clip(im[pv, pu] / 255.0 * np.array(gains.get(c['file'], [1, 1, 1])), 0, 1)
+            # compared as averages over some 10 cm, so print and edges that sit a little off do not count against a
+            # photo; brightness may differ between photos, so hue counts in full and brightness at half
+            f1 = np.zeros((len(faces), 7)); f1[i, :3] = got; f1[i, 3:6] = ref_col[i]; f1[i, 6] = 1
+            m1 = (NEAR @ f1)[i]; df = (m1[:, :3] - m1[:, 3:6]) / np.maximum(m1[:, 6:], 1e-6)
+            dl = df.mean(1); off = np.abs(df - dl[:, None]).max(1) + 0.5 * np.abs(dl)
+            S[i, k] *= (np.where(off > 0.10, np.exp(-((off - 0.10) / 0.08) ** 2), 1) + 0.02) ** TRUST[i]
+            bl = np.zeros(len(faces)); bl[i] = im[pv, pu].min(1) > 248      # mostly blown-out white round here: last choice
+            S[i, k] *= np.where((NEAR @ bl)[i] / np.maximum(m1[:, 6], 1e-6) > 0.6, 0.3, 1)
+    seen = S.max(1) > 0
+    best = np.full(len(faces), -1)
+    # Few photos per piece, each over a large area: photos are taken in order of how much of the piece they show well,
+    # and a face takes the first one that shows it at least GOOD of its best: one photo for a whole side instead of
+    # a different photo every few centimetres (the confetti)
+    good = S >= GOOD * S.max(1, keepdims=True)
+    left = seen.copy()
+    while left.any():
+        k = int(np.argmax((S * (good & left[:, None])).sum(0)))
+        take = left & good[:, k]
+        if not take.any(): break
+        best[take] = k; left &= ~take
+    # then neighbouring faces vote, so islands of one photo inside another's area join it
+    ef = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
+    fid = np.tile(np.arange(len(faces)), 3)
+    key = ef[:, 0].astype(np.int64) * (len(vr) + 1) + ef[:, 1]
+    o = np.argsort(key, kind='stable'); ks, fs = key[o], fid[o]
+    same = ks[1:] == ks[:-1]
+    pa, pb = fs[:-1][same], fs[1:][same]
+    nf = len(cams) + 1
+    for _ in range(SMOOTH_PASSES):
+        # (face, neighbour's photo) pairs and how many neighbours share that photo
+        pairs = np.concatenate([np.stack([pa, best[pb]], 1), np.stack([pb, best[pa]], 1)])
+        pairs = pairs[pairs[:, 1] >= 0]
+        if not len(pairs): break
+        uk, cnt = np.unique(pairs[:, 0].astype(np.int64) * nf + pairs[:, 1], return_counts=True)
+        f_, k_ = uk // nf, uk % nf
+        # a neighbour's photo counts only where it still shows this face fairly well
+        ok = S[f_, k_] >= 0.35 * S[f_].max(1)
+        f_, k_, cnt = f_[ok], k_[ok], cnt[ok]
+        own = np.zeros(len(faces), int)
+        m = k_ == best[f_]
+        own[f_[m]] = cnt[m]
+        o = np.lexsort((cnt, f_))                      # per face, the photo most neighbours have comes last
+        f_, k_, cnt = f_[o], k_[o], cnt[o]
+        last = np.r_[f_[1:] != f_[:-1], True]
+        f_, k_, cnt = f_[last], k_[last], cnt[last]
+        switch = (cnt >= 2) & (cnt > own[f_])
+        if not switch.any(): break
+        best[f_[switch]] = k_[switch]
+    # Colour levelling: where two photos meet, both are sampled at the same spot; each photo then gets one gain per
+    # colour channel (least squares on the log colour, pulled towards 1) so the step at the seam mostly goes away
+    level = {}
+    face_gain = None
+    if MATCH and (best >= 0).any():
+        lr = np.zeros((len(faces), 3)); wt = np.zeros(len(faces))
+        for k in np.unique(best[best >= 0]):
+            c = cams[k]; i = np.where(best == k)[0]; im = photo_small(c['file'])
+            Q = ctr[i] @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]; fx, fy, cx, cy = c['K']
+            pu = np.clip(((fx * Q[:, 0] / Q[:, 2] + cx) / c['w'] * im.shape[1]).astype(int), 0, im.shape[1] - 1)
+            pv = np.clip(((fy * Q[:, 1] / Q[:, 2] + cy) / c['h'] * im.shape[0]).astype(int), 0, im.shape[0] - 1)
+            got = np.clip(im[pv, pu] / 255.0 * np.array(gains.get(c['file'], [1, 1, 1])), 0.02, 1)
+            # averages over the neighbourhood first, ratio after: detail that is a little off does not turn into a gain
+            t_ = cKDTree(ctr[i]); dd, nn_ = t_.query(ctr[i], k=min(96, len(i)), distance_upper_bound=MATCH_R * 2)
+            dd, nn_ = dd.reshape(len(i), -1), nn_.reshape(len(i), -1)
+            w_ = np.where(np.isfinite(dd), np.exp(-(dd / MATCH_R) ** 2), 0) * np.where(nn_ < len(i), 1, 0); nn_ = np.where(nn_ < len(i), nn_, 0)
+            w_ = w_ * np.exp(-(ref_dist[i][nn_] / 0.05) ** 2) + 1e-9
+            a_ = (got[nn_] * w_[..., None]).sum(1) / w_.sum(1, keepdims=True); b_ = (np.clip(ref_col[i], 0.02, 1)[nn_] * w_[..., None]).sum(1) / w_.sum(1, keepdims=True)
+            g_ = np.log(b_ / a_)
+            m_ = g_.mean(1, keepdims=True)
+            lr[i] = np.clip(m_, -0.7, 0.7) + np.clip(g_ - m_, -0.15, 0.15)
+        face_gain = np.exp(lr)
+    if LEVEL and not MATCH:
+        m = (best[pa] >= 0) & (best[pb] >= 0) & (best[pa] != best[pb])
+        ea, eb = pa[m], pb[m]
+        if len(ea):
+            if len(ea) > 20000:
+                pick = np.random.default_rng(0).choice(len(ea), 20000, replace=False); ea, eb = ea[pick], eb[pick]
+            P = (ctr[ea] + ctr[eb]) / 2
+            def sample(k, X):
+                c = cams[k]
+                Q = X @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
+                fx, fy, cx, cy = c['K']
+                im = photo(c['file'])
+                u = (fx * Q[:, 0] / np.maximum(Q[:, 2], 1e-3) + cx) * im.shape[1] / c['w']
+                v = (fy * Q[:, 1] / np.maximum(Q[:, 2], 1e-3) + cy) * im.shape[0] / c['h']
+                ui = np.clip(u.astype(int), 2, im.shape[1] - 3); vi = np.clip(v.astype(int), 2, im.shape[0] - 3)
+                acc = np.zeros((len(X), 3))
+                for dy in (-2, 0, 2):
+                    for dx in (-2, 0, 2): acc += im[vi + dy, ui + dx].astype(np.float64)
+                return acc / 9 * np.array(gains.get(c['file'], [1, 1, 1]))
+            ka, kb = best[ea], best[eb]
+            ca, cb = np.zeros((len(ea), 3)), np.zeros((len(ea), 3))
+            for k in np.unique(np.r_[ka, kb]):
+                sa, sb = ka == k, kb == k
+                if sa.any(): ca[sa] = sample(k, P[sa])
+                if sb.any(): cb[sb] = sample(k, P[sb])
+            ok = (ca.min(1) > 8) & (cb.min(1) > 8) & (ca.max(1) < 250) & (cb.max(1) < 250)
+            ks = np.unique(np.r_[ka[ok], kb[ok]]); col = {k: i for i, k in enumerate(ks)}
+            if ok.sum() >= 10 and len(ks) > 1:
+                from scipy.sparse import coo_matrix, vstack, identity
+                from scipy.sparse.linalg import lsqr
+                n = ok.sum(); ia = np.array([col[k] for k in ka[ok]]); ib = np.array([col[k] for k in kb[ok]])
+                A = coo_matrix((np.r_[np.ones(n), -np.ones(n)], (np.r_[np.arange(n), np.arange(n)], np.r_[ia, ib])), shape=(n, len(ks)))
+                # each seam sample counts once; the pull to 1 is worth about 30 samples per photo
+                A = vstack([A, identity(len(ks)) * np.sqrt(30.0)]).tocsr()
+                for ch in range(3):
+                    rhs = np.r_[np.log(cb[ok, ch]) - np.log(ca[ok, ch]), np.zeros(len(ks))]
+                    g = lsqr(A, rhs)[0]
+                    for k, i in col.items(): level.setdefault(k, np.ones(3))[ch] = np.exp(np.clip(g[i], -0.4, 0.4))
     parts = []
     for k in np.unique(best[best >= 0]):
         c = cams[k]; fi = faces[best == k]
@@ -149,7 +293,19 @@ def photo_parts(vr, faces, fallback_col):
         u, v = u * sx, v * sy
         x0, y0 = max(0, int(u.min()) - 4), max(0, int(v.min()) - 4)
         x1, y1 = min(im.size[0], int(u.max()) + 5), min(im.size[1], int(v.max()) + 5)
-        crop = np.asarray(im.crop((x0, y0, x1, y1))).astype(np.float32) * np.array(gains.get(c['file'], [1, 1, 1]))
+        crop = np.asarray(im.crop((x0, y0, x1, y1))).astype(np.float32) * np.array(gains.get(c['file'], [1, 1, 1])) * level.get(k, np.ones(3))
+        if face_gain is not None:
+            # the faces' gains spread over the photo, smoothly, on an 8 px grid
+            fk = np.where(best == k)[0]; cu = (u[inv.reshape(-1, 3)].mean(1) - x0) / 8; cv_ = (v[inv.reshape(-1, 3)].mean(1) - y0) / 8
+            gh, gw = (y1 - y0) // 8 + 2, (x1 - x0) // 8 + 2
+            num = np.zeros((gh, gw, 3)); den = np.zeros((gh, gw)); gi = np.clip(cv_.astype(int), 0, gh - 1), np.clip(cu.astype(int), 0, gw - 1)
+            np.add.at(num, gi, face_gain[fk]); np.add.at(den, gi, 1)
+            tot_n, tot_d = np.zeros_like(num), np.zeros_like(den)
+            for sg, ww in ((1.5, 1.0), (5, 1e-3), (20, 1e-6)):
+                tot_n += ww * np.stack([ndimage.gaussian_filter(num[..., q], sg) for q in range(3)], -1); tot_d += ww * ndimage.gaussian_filter(den, sg)
+            field_ = np.where(tot_d[..., None] > 1e-12, tot_n / np.maximum(tot_d, 1e-12)[..., None], face_gain[fk].mean(0))
+            yy, xx = np.mgrid[0:crop.shape[0], 0:crop.shape[1]]
+            crop = crop * np.stack([ndimage.map_coordinates(field_[..., q], [yy / 8 - 0.5, xx / 8 - 0.5], order=1, mode='nearest') for q in range(3)], -1)
         buf = io.BytesIO(); Image.fromarray(np.clip(crop, 0, 255).astype(np.uint8)).save(buf, 'JPEG', quality=88)
         uv = np.stack([(u - x0) / (x1 - x0), (v - y0) / (y1 - y0)], 1)
         parts.append({'vid': vid, 'idx': inv.reshape(-1, 3), 'uv': uv, 'jpeg': buf.getvalue()})
@@ -203,7 +359,9 @@ def seen_empty(X, own):
     return (n >= 3) & (n > blocked)
 
 entries = []
+CELL0 = CELL
 for piece in info['pieces']:
+    CELL = piece.get('cell', CELL0)      # (a re-cut piece may ask for a finer grid, and to be kept open: 'shape')
     o, d = piece['scanOrigin'], piece['dimensions']
     P, C = samples(piece)
     th = o.get('rotation', 0) or 0
@@ -241,7 +399,7 @@ for piece in info['pieces']:
     # thickened so thin parts (legs, a top, a shelf) survive the smoothing
     # tall things on legs are racks and shelves: open, not a solid body (a bed or a table is low)
     tall_legs = legs and d['height'] > 1.0
-    open_frame = (not legs and raised > 0.3) or tall_legs
+    open_frame = (not legs and raised > 0.3) or tall_legs or piece.get('shape') == 'open'
     if open_frame: legs = False
     if open_frame:
         occ = ndimage.binary_closing(occ, structure=np.ones((3, 3, 3), bool)) | occ
@@ -290,7 +448,7 @@ for piece in info['pieces']:
         flat_top = np.abs(tops - np.median(tops)).mean() * CELL < 0.1
         # Closed only: nearly every column of a cabinet, bin or closed box starts at the floor. A desk or table with
         # open space under it (some columns start well above the floor) keeps its real shape.
-        if fill > 0.8 and flat_top and raised < 0.1:
+        if fill > 0.8 and flat_top and raised < 0.1 and piece.get('shape') != 'open':
             box = (np.array([ii.min(), floor_k, kk.min()]) * CELL + lo, (np.array([ii.max() + 1, np.percentile(tops, 90) + 1, kk.max() + 1])) * CELL + lo)
     # drop loose bits
     lab, n = ndimage.label(occ)
@@ -350,6 +508,10 @@ for piece in info['pieces']:
         nrm = np.cross(vr[faces[:, 1]] - vr[faces[:, 0]], vr[faces[:, 2]] - vr[faces[:, 0]])
         outward = ((vr[faces].mean(1) - vr.mean(0)) * nrm).sum(1).mean()
         if outward < 0: faces = faces[:, ::-1]
+        if MATCH:
+            sub_ = np.random.default_rng(0).choice(len(L), min(len(L), 150000), replace=False); Ls = L[sub_]
+            REF['C'] = C[sub_]
+            REF['tree'] = cKDTree(np.stack([Ls[:, 0] * np.cos(th) + Ls[:, 2] * np.sin(th) + o['x'], Ls[:, 1], -Ls[:, 0] * np.sin(th) + Ls[:, 2] * np.cos(th) + o['z']], 1))
         parts, seen = photo_parts(vr, faces, col)
         for part in parts: part['pos'] = verts[part.pop('vid')]
         glb(out / f, parts)

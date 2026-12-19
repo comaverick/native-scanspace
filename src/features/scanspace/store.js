@@ -214,6 +214,16 @@ export async function exportJsonFile(fileName, contents) {
   });
 }
 
+/**
+ * Saved rooms hold full paths to their scan files, and iOS may give the app's folder a new id when the app is updated
+ * (the files move along, the saved paths do not): points them at the folder the app has now.
+ */
+function withCurrentAppFolder(json) {
+  if (Platform.OS !== 'ios') return json;
+  const now = /\/Containers\/Data\/Application\/([0-9a-f-]{36})\//i.exec(Paths.document.uri)?.[1];
+  return now ? json.replace(/(\/Containers\/Data\/Application\/)[0-9a-f-]{36}(?=\/)/gi, `$1${now}`) : json;
+}
+
 function persistSpaces(spaces) {
   void storageSet(SAVED_SPACES_KEY, JSON.stringify(spaces));
 }
@@ -274,14 +284,14 @@ export const useScanSpaceStore = create((set, get) => ({
     let savedSpaces = [];
     try {
       const rawDraft = await storageGet(DRAFT_KEY);
-      if (rawDraft) draft = normalizeRoom(JSON.parse(rawDraft));
+      if (rawDraft) draft = normalizeRoom(JSON.parse(withCurrentAppFolder(rawDraft)));
     } catch {
       draft = null;
     }
     try {
       const rawSaved = await storageGet(SAVED_SPACES_KEY);
       if (rawSaved) {
-        const parsed = JSON.parse(rawSaved);
+        const parsed = JSON.parse(withCurrentAppFolder(rawSaved));
         if (Array.isArray(parsed)) savedSpaces = parsed;
       }
     } catch {

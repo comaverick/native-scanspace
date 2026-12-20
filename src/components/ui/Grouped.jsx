@@ -6,8 +6,8 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 
 /**
  * Native iOS Inset Grouped section (UITableView.Style.insetGrouped).
- * Wraps rows inside a crisp continuous-corner white / #1C1C1E card over
- * #F2F2F7 / #000000 canvas with inset hairlines and Apple-style headers/footers.
+ * Wraps rows inside a crisp continuous-corner surface card with aligned
+ * quiet monochrome icons and inset hairlines.
  */
 export function GroupedSection({
   header,
@@ -29,7 +29,7 @@ export function GroupedSection({
     }]}>
         {rows.map((row, index) => {
         const hasIcon = Boolean(row.props?.sf || row.props?.icon);
-        const inset = row.props?.separatorInset ?? separatorInset ?? (hasIcon ? 58 : 16);
+        const inset = row.props?.separatorInset ?? separatorInset ?? (hasIcon ? 48 : 16);
         return <Fragment key={row.key ?? index}>
               {index > 0 && <View style={[styles.separator, {
             marginLeft: inset,
@@ -46,14 +46,13 @@ export function GroupedSection({
 }
 
 /**
- * Native iOS Inset Grouped List Row with optional tinted 30x30 squircle icon badge,
- * press-highlight fill, tabular value, checkmark, and disclosure chevron.
+ * Clean iOS Inset Grouped List Row with aligned 20px quiet monochrome icon column,
+ * press highlight, tabular trailing value, checkmark, and disclosure chevron.
  */
 export function ListRow({
   sf,
   icon,
   iconColor,
-  iconBg,
   leading,
   title,
   subtitle,
@@ -69,15 +68,12 @@ export function ListRow({
   const {
     colors
   } = useShopTheme();
-  const resolvedIconColor = iconColor || (destructive ? colors.danger : colors.ink);
-  const resolvedIconBg = iconBg || (destructive ? colors.dangerSoft : iconColor === colors.accent ? colors.accentSoft : colors.fill);
+  const resolvedIconColor = iconColor || (destructive ? colors.danger : colors.muted);
 
   const content = <>
       {leading}
-      {sf || icon ? <View style={[styles.iconBadge, {
-      backgroundColor: resolvedIconBg
-    }]}>
-          <Icon sf={sf} ion={icon} size={16} weight="medium" color={resolvedIconColor} />
+      {sf || icon ? <View style={styles.iconCol}>
+          <Icon sf={sf} ion={icon} size={18} strokeWidth={1.5} color={resolvedIconColor} />
         </View> : null}
       <View style={styles.rowText}>
         <Text style={[Type.body, styles.rowTitle, {
@@ -97,8 +93,8 @@ export function ListRow({
           {value}
         </Text> : null}
       {trailing}
-      {checked ? <Icon sf="checkmark" ion="checkmark" size={17} weight="semibold" color={colors.accent} /> : null}
-      {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={13} weight="semibold" color={colors.tertiary} /> : null}
+      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.9} color={colors.accent} /> : null}
+      {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.6} color={colors.tertiary} /> : null}
     </>;
 
   if (!onPress) {
@@ -118,7 +114,7 @@ export function ListRow({
     </Pressable>;
 }
 
-/** Apple Store / App Store section heading with optional inline disclosure link. */
+/** Section heading with optional inline disclosure link. */
 export function SectionHeading({
   title,
   subtitle,
@@ -148,7 +144,7 @@ export function SectionHeading({
         fontFamily: Fonts.sansMedium,
         fontWeight: '500'
       }]}>{actionLabel}</Text>
-          <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="semibold" color={colors.accent} />
+          <Icon sf="chevron.right" ion="chevron-forward" size={13} strokeWidth={1.75} color={colors.accent} />
         </Pressable> : null}
     </View>;
 }
@@ -168,7 +164,7 @@ export function EmptyState({
       <View style={[styles.emptyGlyph, {
       backgroundColor: colors.fill
     }]}>
-        <Icon sf={sf} ion={icon} size={28} weight="medium" color={colors.tertiary} />
+        <Icon sf={sf} ion={icon} size={24} strokeWidth={1.5} color={colors.muted} />
       </View>
       <Text style={[Type.title3, {
       color: colors.ink,
@@ -213,11 +209,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: Spacing.md
   },
-  iconBadge: {
-    width: 30,
-    height: 30,
-    borderRadius: 8,
-    borderCurve: 'continuous',
+  iconCol: {
+    width: 20,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -251,8 +244,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.xl
   },
   emptyGlyph: {
-    width: 60,
-    height: 60,
+    width: 56,
+    height: 56,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center',

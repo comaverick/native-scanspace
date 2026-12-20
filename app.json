@@ -20,7 +20,7 @@
     "android": {
       "package": "com.anchorhardware.scanspace",
       "adaptiveIcon": {
-        "backgroundColor": "#FDFDFD",
+        "backgroundColor": "#0F2D5E",
         "foregroundImage": "./assets/store/multirays-mark.png"
       },
       "predictiveBackGestureEnabled": false
@@ -34,9 +34,9 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#FDFDFD",
+          "backgroundColor": "#0F2D5E",
           "image": "./assets/store/multirays-mark.png",
-          "imageWidth": 120
+          "imageWidth": 132
         }
       ],
       "expo-sharing",

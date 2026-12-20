@@ -1,7 +1,7 @@
 import React from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Stack } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import { Contrast, Moon, Search, ShoppingBag, Sun } from 'lucide-react-native';
 import BrightnessAutoIcon from '@expo/material-symbols/brightness_auto.xml';
 import ContrastIcon from '@expo/material-symbols/contrast.xml';
 import DarkModeIcon from '@expo/material-symbols/dark_mode.xml';
@@ -27,9 +27,11 @@ export function HeaderActions({
   showAppearance = true,
   showSearch = false,
   onSearchPress,
+  left,
   webLeft,
   extra
 }) {
+  const leftContent = left ?? webLeft;
   const {
     colors
   } = useShopTheme();
@@ -52,12 +54,12 @@ export function HeaderActions({
       const next = appearance === 'system' ? 'light' : appearance === 'light' ? 'dark' : 'system';
       selectAppearance(next);
     };
-    const webAppearanceIcon = appearance === 'light' ? 'sunny-outline' : appearance === 'dark' ? 'moon-outline' : 'contrast-outline';
+    const AppearanceGlyph = appearance === 'light' ? Sun : appearance === 'dark' ? Moon : Contrast;
     return <Stack.Screen options={{
-      ...(webLeft ? {
+      ...(leftContent ? {
         title: 'Multirays',
         headerTitle: () => null,
-        headerLeft: () => <View style={styles.webLeftWrap}>{webLeft}</View>
+        headerLeft: () => <View style={styles.webLeftWrap}>{leftContent}</View>
       } : {}),
       headerRight: () => <View style={styles.webRow}>
             {showSearch && onSearchPress ? <Pressable onPress={onSearchPress} accessibilityRole="search" accessibilityLabel="Search catalog" style={({
@@ -65,21 +67,21 @@ export function HeaderActions({
         }) => [styles.webIconBtn, pressed && {
           opacity: 0.55
         }]}>
-                <Ionicons name="search-outline" size={20} color={colors.muted} />
+                <Search size={19} color={colors.muted} strokeWidth={1.6} />
               </Pressable> : null}
             {showAppearance && <Pressable onPress={cycleAppearance} accessibilityLabel="Switch appearance" style={({
           pressed
         }) => [styles.webIconBtn, pressed && {
           opacity: 0.55
         }]}>
-                <Ionicons name={webAppearanceIcon} size={20} color={colors.muted} />
+                <AppearanceGlyph size={19} color={colors.muted} strokeWidth={1.6} />
               </Pressable>}
             <Pressable onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`} style={({
           pressed
         }) => [styles.webBagBtn, pressed && {
           opacity: 0.6
         }]}>
-              <Ionicons name="bag-outline" size={20} color={colors.ink} />
+              <ShoppingBag size={19} color={colors.ink} strokeWidth={1.6} />
               {cartCount > 0 ? <View style={[styles.webBadge, {
             backgroundColor: colors.accent
           }]}>
@@ -98,33 +100,53 @@ export function HeaderActions({
   const appearanceSf = appearance === 'light' ? 'sun.max' : appearance === 'dark' ? 'moon' : 'circle.lefthalf.filled';
   const appearanceMd = appearance === 'light' ? LightModeIcon : appearance === 'dark' ? DarkModeIcon : ContrastIcon;
 
-  return <Stack.Toolbar placement="right" tintColor={colors.ink}>
-      {extra}
-      {showAppearance && <Stack.Toolbar.Menu icon={process.env.EXPO_OS === 'ios' ? appearanceSf : appearanceMd} accessibilityLabel="Appearance">
-          <Stack.Toolbar.Menu inline title="Appearance">
-            <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'iphone' : BrightnessAutoIcon} isOn={appearance === 'system'} onPress={() => selectAppearance('system')}>
-              System
-            </Stack.Toolbar.MenuAction>
-            <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'sun.max' : LightModeIcon} isOn={appearance === 'light'} onPress={() => selectAppearance('light')}>
-              Light
-            </Stack.Toolbar.MenuAction>
-            <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'moon' : DarkModeIcon} isOn={appearance === 'dark'} onPress={() => selectAppearance('dark')}>
-              Dark
-            </Stack.Toolbar.MenuAction>
-          </Stack.Toolbar.Menu>
-        </Stack.Toolbar.Menu>}
-      <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'bag' : ShoppingCartIcon} onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`}>
-        {cartCount > 0 ? <Stack.Toolbar.Badge style={{
-        backgroundColor: colors.accent,
-        color: colors.onAccent
-      }}>{cartCount > 99 ? '99+' : String(cartCount)}</Stack.Toolbar.Badge> : null}
-      </Stack.Toolbar.Button>
-    </Stack.Toolbar>;
+  return <>
+      {leftContent ? <Stack.Screen options={{
+        title: '',
+        headerLargeTitleEnabled: false,
+        headerLargeTitle: false,
+        ...(Platform.OS === 'android' ? {
+          headerTitle: () => null,
+          headerLeft: () => <View style={styles.nativeLeftWrap}>{leftContent}</View>
+        } : {})
+      }} /> : null}
+      {leftContent && Platform.OS === 'ios' ? <Stack.Toolbar placement="left">
+          <Stack.Toolbar.View hidesSharedBackground>
+            {leftContent}
+          </Stack.Toolbar.View>
+        </Stack.Toolbar> : null}
+      <Stack.Toolbar placement="right" tintColor={colors.ink}>
+        {extra}
+        {showAppearance && <Stack.Toolbar.Menu icon={process.env.EXPO_OS === 'ios' ? appearanceSf : appearanceMd} accessibilityLabel="Appearance">
+            <Stack.Toolbar.Menu inline title="Appearance">
+              <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'iphone' : BrightnessAutoIcon} isOn={appearance === 'system'} onPress={() => selectAppearance('system')}>
+                System
+              </Stack.Toolbar.MenuAction>
+              <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'sun.max' : LightModeIcon} isOn={appearance === 'light'} onPress={() => selectAppearance('light')}>
+                Light
+              </Stack.Toolbar.MenuAction>
+              <Stack.Toolbar.MenuAction icon={process.env.EXPO_OS === 'ios' ? 'moon' : DarkModeIcon} isOn={appearance === 'dark'} onPress={() => selectAppearance('dark')}>
+                Dark
+              </Stack.Toolbar.MenuAction>
+            </Stack.Toolbar.Menu>
+          </Stack.Toolbar.Menu>}
+        <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'bag' : ShoppingCartIcon} onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`}>
+          {cartCount > 0 ? <Stack.Toolbar.Badge style={{
+          backgroundColor: colors.accent,
+          color: colors.onAccent
+        }}>{cartCount > 99 ? '99+' : String(cartCount)}</Stack.Toolbar.Badge> : null}
+        </Stack.Toolbar.Button>
+      </Stack.Toolbar>
+    </>;
 }
 
 const styles = StyleSheet.create({
   webLeftWrap: {
     marginLeft: 20,
+    justifyContent: 'center'
+  },
+  nativeLeftWrap: {
+    marginLeft: 4,
     justifyContent: 'center'
   },
   webRow: {

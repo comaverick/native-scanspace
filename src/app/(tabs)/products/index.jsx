@@ -105,15 +105,11 @@ export default function ProductsScreen() {
               </Pressable> : null}
           </View> : null}
 
-        {/* iOS Inset Grouped Store Selector */}
+        {/* Quiet Monochrome Store Selector */}
         <PressableScale haptic scaleTo={0.99} onPress={() => setBranchModalOpen(true)} style={[styles.branchBar, {
         backgroundColor: colors.surface
       }]}>
-          <View style={[styles.branchIconBadge, {
-          backgroundColor: colors.accentSoft
-        }]}>
-            <Icon sf="mappin.and.ellipse" ion="location" size={14} weight="semibold" color={colors.accent} />
-          </View>
+          <Icon sf="mappin.and.ellipse" ion="location" size={16} strokeWidth={1.5} color={colors.muted} />
           <Text style={[Type.footnote, {
           color: colors.muted
         }]}>Pickup</Text>
@@ -123,11 +119,11 @@ export default function ProductsScreen() {
             {selectedBranch ? selectedBranch.name : 'All Branches'}
           </Text>
           {selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
-          color: colors.accent
+          color: colors.muted
         }]}>
               {selectedBranch.code}
             </Text> : null}
-          <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="semibold" color={colors.tertiary} />
+          <Icon sf="chevron.right" ion="chevron-forward" size={13} strokeWidth={1.6} color={colors.tertiary} />
         </PressableScale>
 
         {/* iOS Capsule Category Filter Strip */}
@@ -260,20 +256,12 @@ const styles = StyleSheet.create({
   },
   branchBar: {
     height: 46,
-    paddingHorizontal: Spacing.md,
+    paddingHorizontal: Spacing.lg,
     borderRadius: 14,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.sm
-  },
-  branchIconBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center'
   },
   branchValue: {
     fontFamily: Fonts.sansSemi,

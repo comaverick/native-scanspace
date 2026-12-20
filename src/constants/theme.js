@@ -4,7 +4,7 @@ import { Platform } from 'react-native';
  * Multirays — Native iOS Human Interface Guidelines palette.
  * Uses iOS systemGroupedBackground (#F2F2F7 / #000000) with crisp elevated
  * grouped cards (#FFFFFF / #1C1C1E), native Apple semantic accents,
- * and Multirays copper-orange tint.
+ * and Multirays Deep Architectural Navy & Brushed Brass identity.
  */
 export const ShopColors = {
   light: {
@@ -17,10 +17,12 @@ export const ShopColors = {
     muted: '#636366',
     tertiary: '#8E8E93',
     line: 'rgba(60, 60, 67, 0.12)',
-    accent: '#C2410C',
-    accentHover: '#9A3412',
-    accentSoft: 'rgba(194, 65, 12, 0.11)',
+    accent: '#12356B',
+    accentHover: '#0B244B',
+    accentSoft: 'rgba(18, 53, 107, 0.09)',
     onAccent: '#FFFFFF',
+    brandNavy: '#0F2D5E',
+    brandBrass: '#DDB259',
     glass: 'rgba(249, 249, 251, 0.94)',
     glassBorder: 'rgba(60, 60, 67, 0.12)',
     overlay: 'rgba(0, 0, 0, 0.32)',
@@ -43,10 +45,12 @@ export const ShopColors = {
     muted: '#AEAEB2',
     tertiary: '#8E8E93',
     line: 'rgba(84, 84, 88, 0.45)',
-    accent: '#FF8A4C',
-    accentHover: '#FFA16E',
-    accentSoft: 'rgba(255, 138, 76, 0.16)',
-    onAccent: '#140B06',
+    accent: '#7BA7E8',
+    accentHover: '#94B9EE',
+    accentSoft: 'rgba(123, 167, 232, 0.16)',
+    onAccent: '#0B1526',
+    brandNavy: '#0F2D5E',
+    brandBrass: '#DDB259',
     glass: 'rgba(28, 28, 30, 0.94)',
     glassBorder: 'rgba(84, 84, 88, 0.45)',
     overlay: 'rgba(0, 0, 0, 0.62)',
@@ -107,11 +111,11 @@ export const Type = {
   largeTitle: { fontFamily: Fonts.sansBold, fontSize: 30, lineHeight: 36, fontWeight: '700', letterSpacing: -0.5 },
   title1: { fontFamily: Fonts.sansBold, fontSize: 22, lineHeight: 28, fontWeight: '700', letterSpacing: -0.35 },
   title2: { fontFamily: Fonts.sansSemi, fontSize: 19, lineHeight: 24, fontWeight: '600', letterSpacing: -0.3 },
-  title3: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.2 },
-  headline: { fontFamily: Fonts.sansSemi, fontSize: 15, lineHeight: 21, fontWeight: '600', letterSpacing: -0.15 },
-  body: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 22, fontWeight: '400', letterSpacing: -0.1 },
-  callout: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 21, fontWeight: '400', letterSpacing: -0.1 },
-  subhead: { fontFamily: Fonts.sans, fontSize: 14, lineHeight: 20, fontWeight: '400', letterSpacing: -0.05 },
+  title3: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.15 },
+  headline: { fontFamily: Fonts.sansSemi, fontSize: 15, lineHeight: 21, fontWeight: '600', letterSpacing: 0 },
+  body: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 22, fontWeight: '400', letterSpacing: 0 },
+  callout: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 21, fontWeight: '400', letterSpacing: 0 },
+  subhead: { fontFamily: Fonts.sans, fontSize: 14, lineHeight: 20, fontWeight: '400', letterSpacing: 0 },
   footnote: { fontFamily: Fonts.sans, fontSize: 13, lineHeight: 18, fontWeight: '400', letterSpacing: 0 },
   caption: { fontFamily: Fonts.sans, fontSize: 12, lineHeight: 16, fontWeight: '400', letterSpacing: 0 },
   caption2: { fontFamily: Fonts.sansSemi, fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0 },

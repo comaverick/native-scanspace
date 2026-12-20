@@ -54,8 +54,8 @@ export function QuickAddButton({
     onPress?.();
   }
 
-  const idleBg = variant === 'floating' ? isDark ? 'rgba(28, 28, 30, 0.90)' : 'rgba(255, 255, 255, 0.94)' : colors.accentSoft;
-  const idleIcon = colors.accent;
+  const idleBg = variant === 'floating' ? isDark ? 'rgba(28, 28, 30, 0.90)' : 'rgba(255, 255, 255, 0.94)' : colors.fill;
+  const idleIcon = colors.ink;
 
   return <AnimatedPressable disabled={disabled} onPress={handlePress} accessibilityRole="button" accessibilityLabel={disabled ? 'Out of stock' : accessibilityLabel} hitSlop={8} style={[styles.btn, animStyle, {
     width: size,
@@ -63,7 +63,7 @@ export function QuickAddButton({
     borderRadius: Radii.pill,
     backgroundColor: disabled ? colors.fill : added ? colors.success : idleBg
   }, variant === 'floating' && !added && !isDark && styles.floatingShadow]}>
-      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={15} weight="bold" color={disabled ? colors.tertiary : added ? '#ffffff' : idleIcon} />
+      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={15} strokeWidth={1.75} color={disabled ? colors.tertiary : added ? '#ffffff' : idleIcon} />
     </AnimatedPressable>;
 }
 

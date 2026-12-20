@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import { ShoppingBag } from 'lucide-react-native';
 import ShareIcon from '@expo/material-symbols/share.xml';
 import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -100,7 +100,7 @@ export default function ProductDetailsScreen() {
     }) => [styles.webCartBtn, {
       opacity: pressed ? 0.6 : 1
     }]}>
-          <Ionicons name="bag-outline" size={20} color={colors.ink} />
+          <ShoppingBag size={19} color={colors.ink} strokeWidth={1.6} />
           {cartCount > 0 && <View style={[styles.webBadge, {
         backgroundColor: colors.accent
       }]}>
@@ -226,8 +226,8 @@ export default function ProductDetailsScreen() {
 
         {/* Branch Availability */}
         <GroupedSection header="Branch Pickup" footer="Reserve online and pay at pickup. Final prices are verified at the cashier.">
-          <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? selectedBranch.address : 'Select a branch to check stock'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
-          color: colors.accent
+          <ListRow sf="mappin.and.ellipse" icon="location-outline" title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? selectedBranch.address : 'Select a branch to check stock'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
+          color: colors.muted
         }]}>{selectedBranch.code}</Text> : null} chevron onPress={() => {
           haptics.tap();
           setBranchModalOpen(true);
@@ -248,7 +248,7 @@ export default function ProductDetailsScreen() {
 
         {/* ScanSpace 3D Preview */}
         {product.scanSpace?.enabled ? <GroupedSection header="3D Room Preview">
-            <ListRow sf="viewfinder" icon="scan-outline" iconColor={colors.accent} title="Preview in ScanSpace" subtitle={`Try this ${product.scanSpace.materialType === 'object' ? 'item at real 3D scale' : 'finish on your walls or floor'}`} chevron onPress={() => {
+            <ListRow sf="viewfinder" icon="scan-outline" title="Preview in ScanSpace" subtitle={`Try this ${product.scanSpace.materialType === 'object' ? 'item at real 3D scale' : 'finish on your walls or floor'}`} chevron onPress={() => {
           haptics.tap();
           router.push('/scanspace');
         }} />
@@ -273,9 +273,9 @@ export default function ProductDetailsScreen() {
 
         {/* Guarantees */}
         <GroupedSection header="Guarantees">
-          <ListRow sf="storefront.fill" icon="storefront-outline" iconColor={colors.accent} title="Branch Pickup" subtitle="Inspect your order directly at the store counter" />
-          <ListRow sf="clock.fill" icon="time-outline" iconColor={colors.accent} title="Two-Hour Hold" subtitle="Lock in available stock online and pay in store" />
-          <ListRow sf="checkmark.shield.fill" icon="shield-checkmark-outline" iconColor={colors.accent} title="Trade-Tested Quality" subtitle="Authentic hardware backed by store warranty" />
+          <ListRow sf="storefront.fill" icon="storefront-outline" title="Branch Pickup" subtitle="Inspect your order directly at the store counter" />
+          <ListRow sf="clock.fill" icon="time-outline" title="Two-Hour Hold" subtitle="Lock in available stock online and pay in store" />
+          <ListRow sf="checkmark.shield.fill" icon="shield-checkmark-outline" title="Trade-Tested Quality" subtitle="Authentic hardware backed by store warranty" />
         </GroupedSection>
 
         {/* Related Products */}

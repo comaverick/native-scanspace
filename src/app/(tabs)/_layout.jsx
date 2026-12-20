@@ -2,7 +2,7 @@ import React from 'react';
 import { DynamicColorIOS, Platform, StyleSheet } from 'react-native';
 import { Tabs } from 'expo-router';
 import { NativeTabs } from 'expo-router/native-tabs';
-import { Ionicons } from '@expo/vector-icons';
+import { House, LayoutGrid, Scan, ShoppingBag } from 'lucide-react-native';
 import { MiniCartAccessory } from '@/components/MiniCartAccessory';
 import { ShopColors } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -54,20 +54,21 @@ export default function TabsLayout() {
         tabBarIcon: ({
           color,
           focused
-        }) => <Ionicons name={focused ? 'home' : 'home-outline'} size={20} color={color} />
+        }) => <House size={20} color={color} strokeWidth={focused ? 1.9 : 1.5} />
       }} />
         <Tabs.Screen name="products" options={{
         title: 'Products',
         tabBarIcon: ({
           color,
           focused
-        }) => <Ionicons name={focused ? 'grid' : 'grid-outline'} size={20} color={color} />
+        }) => <LayoutGrid size={20} color={color} strokeWidth={focused ? 1.9 : 1.5} />
       }} />
         <Tabs.Screen name="(scan)" options={{
         title: 'ScanSpace',
         tabBarIcon: ({
-          color
-        }) => <Ionicons name="scan-outline" size={20} color={color} />
+          color,
+          focused
+        }) => <Scan size={20} color={color} strokeWidth={focused ? 1.9 : 1.5} />
       }} />
         <Tabs.Screen name="reservations" options={{
         title: 'Pickups',
@@ -81,7 +82,7 @@ export default function TabsLayout() {
         tabBarIcon: ({
           color,
           focused
-        }) => <Ionicons name={focused ? 'bag' : 'bag-outline'} size={20} color={color} />
+        }) => <ShoppingBag size={20} color={color} strokeWidth={focused ? 1.9 : 1.5} />
       }} />
       </Tabs>;
   }

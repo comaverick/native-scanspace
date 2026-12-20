@@ -61,7 +61,7 @@ export function BranchPickerModal({
             </GroupedSection> : null}
 
           <GroupedSection header="Store Locations" footer="Stock counts and pickup holds update immediately for your selected branch.">
-            {STORE_BRANCHES.map(branch => <ListRow key={branch._id} sf="mappin.and.ellipse" icon="location-outline" iconColor={selectedBranchId === branch._id ? colors.accent : colors.muted} title={branch.name} subtitle={`${branch.address}\n${branch.phone}`} trailing={<Text style={[Type.caption, Type.tabular, {
+            {STORE_BRANCHES.map(branch => <ListRow key={branch._id} sf="mappin.and.ellipse" icon="location-outline" title={branch.name} subtitle={`${branch.address}\n${branch.phone}`} trailing={<Text style={[Type.caption, Type.tabular, {
             color: selectedBranchId === branch._id ? colors.accent : colors.muted,
             fontFamily: Fonts.sansSemi
           }]}>{branch.code}</Text>} checked={selectedBranchId === branch._id} onPress={() => pick(branch._id)} />)}

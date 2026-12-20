@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Image, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { router, Stack } from 'expo-router';
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { router } from 'expo-router';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { BrandLogo } from '@/components/BrandLogo';
-import { CategoryIcon, getCategoryTint } from '@/components/CategoryIcon';
+import { CategoryIcon } from '@/components/CategoryIcon';
 import { HeaderActions } from '@/components/HeaderActions';
 import { ProductVisual } from '@/components/ProductVisual';
 import { GroupedSection, ListRow, SectionHeading } from '@/components/ui/Grouped';
@@ -31,7 +31,7 @@ function shortFloorName(name) {
   return name.replace(/\s*·.*$/i, '').trim();
 }
 
-/** Apple HIG Tinted Capsule Button ("+ Add" / "Add to Bag") */
+/** Calm neutral capsule button ("+ Add" / "Add to Bag") keeping chrome quiet */
 function TintedAddButton({
   disabled,
   added,
@@ -45,12 +45,12 @@ function TintedAddButton({
   return <Pressable disabled={disabled} onPress={onPress} accessibilityRole="button" accessibilityLabel={disabled ? 'Out of stock' : label} style={({
     pressed
   }) => [styles.addPill, compact && styles.addPillCompact, {
-    backgroundColor: disabled ? colors.fill : added ? colors.success : colors.accentSoft,
+    backgroundColor: disabled ? colors.fill : added ? colors.success : colors.fill,
     opacity: disabled ? 0.5 : pressed ? 0.72 : 1
   }]}>
-      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={13} weight="bold" color={disabled ? colors.tertiary : added ? '#ffffff' : colors.accent} />
+      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={13} strokeWidth={1.75} color={disabled ? colors.tertiary : added ? '#ffffff' : colors.ink} />
       <Text style={[styles.addPillText, {
-      color: disabled ? colors.tertiary : added ? '#ffffff' : colors.accent
+      color: disabled ? colors.tertiary : added ? '#ffffff' : colors.ink
     }]} numberOfLines={1}>
         {disabled ? 'Out of Stock' : added ? 'Added' : label}
       </Text>
@@ -59,8 +59,7 @@ function TintedAddButton({
 
 export default function HomeScreen() {
   const {
-    colors,
-    isDark
+    colors
   } = useShopTheme();
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
@@ -151,8 +150,7 @@ export default function HomeScreen() {
   }
 
   return <>
-      {Platform.OS !== 'web' ? <Stack.Title large>Multirays</Stack.Title> : null}
-      <HeaderActions webLeft={<BrandLogo width={108} />} />
+      <HeaderActions left={<BrandLogo width={118} />} />
 
       <ScrollView style={[styles.screen, {
       backgroundColor: colors.background
@@ -174,10 +172,8 @@ export default function HomeScreen() {
           <PressableScale haptic scaleTo={0.99} onPress={() => setBranchModalOpen(true)} style={[styles.branchCard, {
           backgroundColor: colors.surface
         }]}>
-            <View style={[styles.branchIconBadge, {
-            backgroundColor: colors.accentSoft
-          }]}>
-              <Icon sf="mappin.and.ellipse" ion="location" size={14} weight="semibold" color={colors.accent} />
+            <View style={styles.branchIconCol}>
+              <Icon sf="mappin.and.ellipse" ion="location" size={18} strokeWidth={1.5} color={colors.muted} />
             </View>
             <View style={styles.branchCopy}>
               <Text style={[Type.caption, {
@@ -193,7 +189,7 @@ export default function HomeScreen() {
               <Text style={[Type.footnote, styles.changeLabel, {
               color: colors.accent
             }]}>Change</Text>
-              <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="semibold" color={colors.tertiary} />
+              <Icon sf="chevron.right" ion="chevron-forward" size={13} strokeWidth={1.7} color={colors.tertiary} />
             </View>
           </PressableScale>
         </View>
@@ -202,10 +198,8 @@ export default function HomeScreen() {
         {activePickup ? <PressableScale haptic scaleTo={0.99} onPress={() => router.push('/reservations')} style={[styles.activePickup, {
         backgroundColor: colors.surface
       }]}>
-            <View style={[styles.activeIconBadge, {
-          backgroundColor: colors.successSoft
-        }]}>
-              <Icon sf="bag.fill.badge.checkmark" ion="checkmark-circle" size={16} color={colors.success} />
+            <View style={styles.branchIconCol}>
+              <Icon sf="bag.fill.badge.checkmark" ion="checkmark-circle" size={18} strokeWidth={1.6} color={colors.success} />
             </View>
             <View style={styles.activePickupCopy}>
               <Text style={[Type.subhead, {
@@ -221,35 +215,28 @@ export default function HomeScreen() {
                 {activePickup.branch.name} · Tap for receipt
               </Text>
             </View>
-            <Icon sf="chevron.right" ion="chevron-forward" size={13} weight="semibold" color={colors.tertiary} />
+            <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.6} color={colors.tertiary} />
           </PressableScale> : null}
 
-        {/* iOS Category Squircle Tiles with Tinted SF Symbol Badges */}
+        {/* Single-Layer Quiet Monochrome Category Tiles */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryScroll} style={styles.bleedHorizontal}>
-          {categories.map(category => {
-          const tint = getCategoryTint(category, isDark);
-          return <PressableScale key={category} haptic scaleTo={0.96} onPress={() => router.push({
-            pathname: '/products',
-            params: {
-              category
-            }
-          })} style={styles.catTile}>
-                <View style={[styles.catSquircle, {
-              backgroundColor: colors.surface
-            }]}>
-                  <View style={[styles.catTintBubble, {
-                backgroundColor: tint.background
-              }]}>
-                    <CategoryIcon category={category} size={20} color={tint.color} />
-                  </View>
-                </View>
-                <Text style={[Type.caption, styles.catLabel, {
-              color: colors.ink
-            }]} numberOfLines={1}>
-                  {category}
-                </Text>
-              </PressableScale>;
-        })}
+          {categories.map(category => <PressableScale key={category} haptic scaleTo={0.96} onPress={() => router.push({
+          pathname: '/products',
+          params: {
+            category
+          }
+        })} style={styles.catTile}>
+              <View style={[styles.catSquircle, {
+            backgroundColor: colors.surface
+          }]}>
+                <CategoryIcon category={category} size={22} color={colors.ink} strokeWidth={1.5} />
+              </View>
+              <Text style={[Type.caption, styles.catLabel, {
+            color: colors.muted
+          }]} numberOfLines={1}>
+                {category}
+              </Text>
+            </PressableScale>)}
         </ScrollView>
 
         {/* Compact Apple-Store-Style Promo Card */}
@@ -453,11 +440,11 @@ export default function HomeScreen() {
       }]}>
           <View style={styles.scanCopy}>
             <View style={[styles.scanBadge, {
-            backgroundColor: colors.accentSoft
+            backgroundColor: colors.fill
           }]}>
-              <Icon sf="viewfinder" ion="scan" size={12} weight="semibold" color={colors.accent} />
+              <Icon sf="viewfinder" ion="scan" size={12} strokeWidth={1.6} color={colors.muted} />
               <Text style={[styles.scanBadgeText, {
-              color: colors.accent
+              color: colors.muted
             }]}>ScanSpace 3D</Text>
             </View>
             <Text style={[Type.title3, {
@@ -484,14 +471,14 @@ export default function HomeScreen() {
 
         {/* Native iOS Inset Grouped Card — How Branch Pickup Works */}
         <GroupedSection header="How Branch Pickup Works">
-          <ListRow sf="bag.badge.plus" icon="bag-add-outline" iconColor={colors.accent} title="Add items to bag" subtitle="Check live stock at your chosen branch" />
-          <ListRow sf="clock.fill" icon="time-outline" iconColor={colors.accent} title="Pick a pickup time" subtitle="Free 2-hour hold with no account required" />
-          <ListRow sf="storefront.fill" icon="storefront-outline" iconColor={colors.accent} title="Pay at the counter" subtitle="Inspect your order directly in store" />
+          <ListRow sf="bag.badge.plus" icon="bag-add-outline" title="Add items to bag" subtitle="Check live stock at your chosen branch" />
+          <ListRow sf="clock.fill" icon="time-outline" title="Pick a pickup time" subtitle="Free 2-hour hold with no account required" />
+          <ListRow sf="storefront.fill" icon="storefront-outline" title="Pay at the counter" subtitle="Inspect your order directly in store" />
         </GroupedSection>
 
         {/* Subtle Brand Sign-Off */}
         <View style={styles.signOff}>
-          <BrandLogo width={96} />
+          <BrandLogo width={102} />
           <Text style={[Type.caption, {
           color: colors.tertiary
         }]}>
@@ -527,19 +514,16 @@ const styles = StyleSheet.create({
     gap: Spacing.sm
   },
   branchCard: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: 10,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: 12,
     borderRadius: 14,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.sm
+    gap: Spacing.md
   },
-  branchIconBadge: {
-    width: 30,
-    height: 30,
-    borderRadius: 8,
-    borderCurve: 'continuous',
+  branchIconCol: {
+    width: 20,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -561,21 +545,13 @@ const styles = StyleSheet.create({
     fontWeight: '500'
   },
   activePickup: {
-    paddingHorizontal: Spacing.md,
+    paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md,
     borderRadius: 14,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.sm
-  },
-  activeIconBadge: {
-    width: 32,
-    height: 32,
-    borderRadius: 8,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center'
+    gap: Spacing.md
   },
   activePickupCopy: {
     flex: 1,
@@ -591,20 +567,12 @@ const styles = StyleSheet.create({
   catTile: {
     width: 76,
     alignItems: 'center',
-    gap: 6
+    gap: 8
   },
   catSquircle: {
-    width: 58,
-    height: 58,
+    width: 56,
+    height: 56,
     borderRadius: 16,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  catTintBubble: {
-    width: 38,
-    height: 38,
-    borderRadius: 11,
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center'
@@ -628,7 +596,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between'
   },
   promoTag: {
-    color: '#FF8A4C',
+    color: '#DDB259',
     fontFamily: Fonts.sansSemi,
     fontWeight: '600',
     fontSize: 12,

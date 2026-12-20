@@ -1,71 +1,111 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import Svg, { Polygon } from 'react-native-svg';
+import Svg, { Circle, Polygon, Rect } from 'react-native-svg';
 import { Fonts } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 
-const LEFT_M = '12,84 12,36 23.5,36 47.2,64.5 47.2,83 23.5,55 23.5,84';
-const RIGHT_M = '88,84 88,36 76.5,36 52.8,64.5 52.8,83 76.5,55 76.5,84';
-const RAYS = [
-  '37.55,48.53 22.14,28.79 27.38,25.12 40.66,46.35',
-  '42.38,45.48 32.72,19.17 39.01,17.18 46.19,44.28',
-  '47.9,44 46.5,14 53.5,14 52.1,44',
-  '53.81,44.28 60.99,17.18 67.28,19.17 57.62,45.48',
-  '59.34,46.35 72.62,25.12 77.86,28.79 62.45,48.53'
+const CARDINAL_RAYS = [
+  '69.32,43.43 81.39,40.73 92.50,50.00 81.39,59.27 69.32,56.57',
+  '56.57,69.32 59.27,81.39 50.00,92.50 40.73,81.39 43.43,69.32',
+  '30.68,56.57 18.61,59.27 7.50,50.00 18.61,40.73 30.68,43.43',
+  '43.43,30.68 40.73,18.61 50.00,7.50 59.27,18.61 56.57,30.68'
 ];
 
+const DIAGONAL_RAYS = [
+  '68.03,59.29 83.67,70.97 70.97,83.67 59.29,68.03',
+  '40.71,68.03 29.03,83.67 16.33,70.97 31.97,59.29',
+  '31.97,40.71 16.33,29.03 29.03,16.33 40.71,31.97',
+  '59.29,31.97 70.97,16.33 83.67,29.03 68.03,40.71'
+];
+
+const CENTER_M =
+  '35.90,62.17 35.90,37.83 42.08,37.83 50.00,50.19 57.92,37.83 64.10,37.83 64.10,62.17 58.50,62.17 58.50,47.68 51.35,58.50 48.65,58.50 41.50,47.68 41.50,62.17';
+
+/**
+ * Modernized Multirays 8-ray sun + geometric "M" emblem.
+ * Honors the company's original 8-ray sun and centered M in a restrained
+ * Deep Architectural Navy squircle badge with Brushed Brass rays.
+ */
 export function BrandMark({
   size = 28,
-  inkColor,
-  accentColor,
+  bgColor,
+  sunColor,
   style
 }) {
-  const {
-    colors
-  } = useShopTheme();
-  const ink = inkColor || colors.ink;
-  const accent = accentColor || colors.accent;
-  return <Svg width={size} height={Math.round(size * (70 / 76))} viewBox="12 14 76 70" style={style}>
-      <Polygon points={LEFT_M} fill={ink} />
-      <Polygon points={RIGHT_M} fill={ink} />
-      {RAYS.map((points, index) => <Polygon key={index} points={points} fill={accent} />)}
-    </Svg>;
+  const { colors, isDark } = useShopTheme();
+  const navy = bgColor || colors.brandNavy || '#0F2D5E';
+  const brass = sunColor || colors.brandBrass || '#DDB259';
+
+  return (
+    <Svg width={size} height={size} viewBox="0 0 100 100" style={style}>
+      <Rect
+        x="1"
+        y="1"
+        width="98"
+        height="98"
+        rx="23"
+        ry="23"
+        fill={navy}
+        stroke={isDark ? 'rgba(255, 255, 255, 0.16)' : 'none'}
+        strokeWidth={isDark ? '2' : '0'}
+      />
+      {CARDINAL_RAYS.map((points, index) => (
+        <Polygon key={`c-${index}`} points={points} fill={brass} />
+      ))}
+      {DIAGONAL_RAYS.map((points, index) => (
+        <Polygon key={`d-${index}`} points={points} fill={brass} />
+      ))}
+      <Circle cx="50" cy="50" r="25.31" fill={brass} />
+      <Polygon points={CENTER_M} fill={navy} />
+    </Svg>
+  );
 }
 
 export function BrandLogo({
-  width = 152,
+  width = 120,
   style
 }) {
-  const {
-    colors
-  } = useShopTheme();
-  const markSize = Math.max(18, Math.round(width * 0.25));
-  const fontSize = Math.max(11, Math.round(width * 0.125));
-  const gap = Math.max(6, Math.round(width * 0.055));
-  return <View accessible accessibilityRole="image" accessibilityLabel="Multirays" style={[styles.row, {
-    gap
-  }, style]}>
+  const { colors } = useShopTheme();
+  const markSize = Math.max(22, Math.round(width * 0.24));
+  const fontSize = Math.max(14, Math.round(width * 0.155));
+  const gap = Math.max(7, Math.round(width * 0.068));
+
+  return (
+    <View
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel="Multirays"
+      style={[styles.row, { gap, minHeight: Math.max(markSize, 28) }, style]}
+    >
       <BrandMark size={markSize} />
-      <Text style={[styles.wordmark, {
-      color: colors.ink,
-      fontSize,
-      lineHeight: Math.round(fontSize * 1.15),
-      letterSpacing: Math.max(1, width * 0.011)
-    }]} numberOfLines={1}>
-        MULTIRAYS
+      <Text
+        style={[
+          styles.wordmark,
+          {
+            color: colors.ink,
+            fontSize,
+            lineHeight: Math.round(fontSize * 1.15)
+          }
+        ]}
+        numberOfLines={1}
+      >
+        Multirays
       </Text>
-    </View>;
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start'
+    alignSelf: 'flex-start',
+    flexShrink: 0,
+    paddingVertical: 2
   },
   wordmark: {
     fontFamily: Fonts.sansBold,
     fontWeight: '700',
-    marginTop: 1
+    letterSpacing: -0.4
   }
 });

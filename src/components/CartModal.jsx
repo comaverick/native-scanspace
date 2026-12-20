@@ -235,8 +235,8 @@ export function CartModal() {
             <ScrollView contentContainerStyle={styles.bodyContent} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
               {/* Pickup Branch */}
               <GroupedSection header="Pickup Branch" footer="Available stock is held at your chosen branch once reserved.">
-                <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? `${selectedBranch.address} · ${selectedBranch.phone}` : 'Required to check stock and reserve'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
-              color: colors.accent
+                <ListRow sf="mappin.and.ellipse" icon="location-outline" title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? `${selectedBranch.address} · ${selectedBranch.phone}` : 'Required to check stock and reserve'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
+              color: colors.muted
             }]}>{selectedBranch.code}</Text> : null} chevron onPress={() => {
               haptics.tap();
               setBranchPickerOpen(true);

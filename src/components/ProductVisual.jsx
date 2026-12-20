@@ -165,7 +165,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(20, 19, 17, 0.72)',
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 6
+    borderRadius: 8
   },
   materialTagText: {
     color: '#f2eee7',

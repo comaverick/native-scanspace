@@ -146,8 +146,8 @@ export const STORE_PRODUCTS = [{
   sku: 'MLR-PNT-WW4',
   brand: 'Multirays Coat',
   category: 'Paint',
-  description: 'Gallon-size low-VOC Warm White matte interior paint for living rooms and bedrooms. Fast recoat in 2 hours with superior hiding power.',
-  unit: 'gallon',
+  description: '4-liter low-VOC Warm White matte interior paint for living rooms and bedrooms. Fast recoat in 2 hours with superior hiding power.',
+  unit: 'can',
   sellingPrice: 980,
   localImage: paintImg,
   branchStock: {
@@ -173,7 +173,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Calming botanical sage matte acrylic wall finish. Odorless formula ideal for bedrooms, home offices, and accent walls.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1040,
   branchStock: {
     'branch-makati': 20,
@@ -223,7 +223,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Soft coastal blue with a wipeable eggshell lustre tailored for hallways, nurseries, and sunlit living spaces.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1090,
   branchStock: {
     'branch-makati': 16,
@@ -248,7 +248,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Warm earthen clay pigment that adds depth to feature walls and dining rooms with rich matte coverage.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1120,
   branchStock: {
     'branch-makati': 14,
@@ -273,7 +273,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Moisture-resistant satin sheen in soft sandstone neutral — great for kitchens, baths, and trim.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1150,
   branchStock: {
     'branch-makati': 18,
@@ -298,7 +298,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Architectural deep evergreen matte finish designed for dramatic study walls and modern millwork.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1180,
   branchStock: {
     'branch-makati': 12,
@@ -323,7 +323,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Scuff-resistant charcoal slate satin finish formulated for high-traffic interiors and architectural contrast.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 1190,
   branchStock: {
     'branch-makati': 11,
@@ -348,7 +348,7 @@ export const STORE_PRODUCTS = [{
   brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Crisp non-yellowing pure white matte latex paint for bright ceilings and clean architectural walls.',
-  unit: 'gallon',
+  unit: 'can',
   sellingPrice: 920,
   branchStock: {
     'branch-makati': 50,

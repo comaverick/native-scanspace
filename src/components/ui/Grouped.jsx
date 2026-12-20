@@ -93,8 +93,8 @@ export function ListRow({
           {value}
         </Text> : null}
       {trailing}
-      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.9} color={colors.accent} /> : null}
-      {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.6} color={colors.tertiary} /> : null}
+      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.75} color={colors.accent} /> : null}
+      {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.tertiary} /> : null}
     </>;
 
   if (!onPress) {
@@ -144,7 +144,7 @@ export function SectionHeading({
         fontFamily: Fonts.sansMedium,
         fontWeight: '500'
       }]}>{actionLabel}</Text>
-          <Icon sf="chevron.right" ion="chevron-forward" size={13} strokeWidth={1.75} color={colors.accent} />
+          <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.accent} />
         </Pressable> : null}
     </View>;
 }
@@ -202,7 +202,7 @@ const styles = StyleSheet.create({
     height: StyleSheet.hairlineWidth
   },
   row: {
-    minHeight: 50,
+    minHeight: 52,
     paddingHorizontal: Spacing.lg,
     paddingVertical: Spacing.md,
     flexDirection: 'row',
@@ -216,7 +216,7 @@ const styles = StyleSheet.create({
   },
   rowText: {
     flex: 1,
-    gap: 2
+    gap: Spacing.xs
   },
   rowTitle: {
     fontFamily: Fonts.sansMedium,
@@ -229,13 +229,12 @@ const styles = StyleSheet.create({
   },
   headingCopy: {
     flex: 1,
-    gap: 2
+    gap: Spacing.xs
   },
   actionWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
-    paddingBottom: 2
+    gap: Spacing.xs
   },
   empty: {
     alignItems: 'center',

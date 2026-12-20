@@ -1,14 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated';
-import { Type } from '@/constants/theme';
+import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { Fonts, Motion, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 
-const SPRING = { damping: 22, stiffness: 320, mass: 0.7 };
+const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
 /**
- * iOS-style UISegmentedControl with a spring-animated sliding pill thumb.
+ * Authentic iOS UISegmentedControl with 2px inset sliding pill thumb
+ * and crisp ease-out motion.
  */
 export function SegmentedControl({
   segments,
@@ -27,7 +28,10 @@ export function SegmentedControl({
 
   useEffect(() => {
     if (segWidth > 0) {
-      translateX.set(withSpring(selectedIndex * segWidth, SPRING));
+      translateX.set(withTiming(selectedIndex * segWidth, {
+        duration: Motion.normal,
+        easing: EASE_OUT
+      }));
     }
   }, [selectedIndex, segWidth, translateX]);
 
@@ -42,7 +46,7 @@ export function SegmentedControl({
   }, style]}>
       {segWidth > 0 && <Animated.View pointerEvents="none" style={[styles.thumb, thumbStyle, {
       width: segWidth,
-      backgroundColor: isDark ? '#3a3a3c' : '#ffffff'
+      backgroundColor: isDark ? '#636366' : '#FFFFFF'
     }, !isDark && styles.thumbShadow]} />}
       {segments.map((label, index) => {
       const active = index === selectedIndex;
@@ -54,10 +58,11 @@ export function SegmentedControl({
       }} accessibilityRole="tab" accessibilityState={{
         selected: active
       }} style={styles.segment}>
-            <Text style={[styles.label, {
+            <Text style={[styles.label, Type.tabular, {
           color: colors.ink,
+          fontFamily: active ? Fonts.sansSemi : Fonts.sansMedium,
           fontWeight: active ? '600' : '500',
-          opacity: active ? 1 : 0.78
+          opacity: active ? 1 : 0.72
         }]} numberOfLines={1}>
               {label}
             </Text>
@@ -96,7 +101,9 @@ const styles = StyleSheet.create({
     android: {
       elevation: 2
     },
-    default: {}
+    default: {
+      boxShadow: '0 1px 3px rgba(0, 0, 0, 0.12)'
+    }
   }),
   segment: {
     flex: 1,
@@ -105,6 +112,7 @@ const styles = StyleSheet.create({
     zIndex: 1
   },
   label: {
-    ...Type.footnote
+    fontSize: 13,
+    lineHeight: 18
   }
 });

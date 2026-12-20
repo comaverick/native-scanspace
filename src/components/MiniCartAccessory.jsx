@@ -2,15 +2,15 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { NativeTabs } from 'expo-router/native-tabs';
 import { Icon } from '@/components/ui/Icon';
-import { Type } from '@/constants/theme';
+import { Spacing, Type } from '@/constants/theme';
 import { formatPrice, getBranchById } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useReservationCart } from '@/store/cartStore';
 
 /**
- * Minimal iOS 26 NativeTabs.BottomAccessory mini-cart bar.
- * Sits transparently inside UIKit's native Liquid Glass pill above the tab bar.
+ * Calm iOS 26 NativeTabs.BottomAccessory mini-cart bar.
+ * Sits cleanly inside UIKit's native Liquid Glass pill above the tab bar.
  */
 export function MiniCartAccessory() {
   const placement = NativeTabs.BottomAccessory.usePlacement();
@@ -37,7 +37,7 @@ export function MiniCartAccessory() {
       opacity: 0.65
     }]}>
         <Icon sf="bag.fill" ion="bag" size={14} color={colors.accent} />
-        <Text style={[styles.inlineText, {
+        <Text style={[styles.inlineText, Type.tabular, {
         color: colors.ink
       }]} numberOfLines={1}>
           {count} · {formatPrice(total)}
@@ -53,7 +53,7 @@ export function MiniCartAccessory() {
       <Icon sf="bag.fill" ion="bag" size={18} color={colors.accent} />
 
       <View style={styles.copy}>
-        <Text style={[styles.title, {
+        <Text style={[styles.title, Type.tabular, {
         color: colors.ink
       }]} numberOfLines={1}>
           {count} {count === 1 ? 'item' : 'items'} · {formatPrice(total)}
@@ -61,7 +61,7 @@ export function MiniCartAccessory() {
         <Text style={[styles.subtitle, {
         color: colors.muted
       }]} numberOfLines={1}>
-          {branch ? branch.name : 'Tap to review cart'}
+          {branch ? `${branch.name} · ${branch.code}` : 'Tap to review cart'}
         </Text>
       </View>
 
@@ -69,7 +69,7 @@ export function MiniCartAccessory() {
         <Text style={[styles.actionText, {
         color: colors.accent
       }]}>Review</Text>
-        <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="semibold" color={colors.accent} />
+        <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="medium" color={colors.accent} />
       </View>
     </Pressable>;
 }
@@ -79,17 +79,17 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    gap: 12
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.sm,
+    gap: Spacing.md
   },
   copy: {
     flex: 1,
-    gap: 1
+    gap: 2
   },
   title: {
     ...Type.subhead,
-    fontWeight: '600'
+    fontWeight: '500'
   },
   subtitle: {
     ...Type.caption
@@ -97,22 +97,22 @@ const styles = StyleSheet.create({
   action: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3
+    gap: 4
   },
   actionText: {
     ...Type.subhead,
-    fontWeight: '600'
+    fontWeight: '500'
   },
   inlineRow: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 10,
-    gap: 6
+    paddingHorizontal: Spacing.md,
+    gap: Spacing.sm
   },
   inlineText: {
     ...Type.footnote,
-    fontWeight: '600'
+    fontWeight: '500'
   }
 });

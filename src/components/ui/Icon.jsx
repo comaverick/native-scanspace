@@ -5,7 +5,7 @@ import { SymbolView } from 'expo-symbols';
 
 /**
  * Renders an authentic Apple SF Symbol on iOS (supporting hierarchical rendering,
- * weights and SF Symbol animations) and falls back cleanly to Ionicons elsewhere.
+ * weights, scale, and SF Symbol animations) and falls back to refined Ionicons elsewhere.
  */
 export function Icon({
   sf,
@@ -13,12 +13,14 @@ export function Icon({
   size = 20,
   color,
   weight = 'medium',
-  type = 'monochrome',
+  type = 'hierarchical',
+  scale = 'medium',
+  colors,
   animationSpec,
   style
 }) {
   if (Platform.OS === 'ios' && sf) {
-    return <SymbolView name={sf} size={size} tintColor={color} weight={weight} type={type} resizeMode="scaleAspectFit" animationSpec={animationSpec} style={[{
+    return <SymbolView name={sf} size={size} tintColor={color} colors={colors} weight={weight} type={type} scale={scale} resizeMode="scaleAspectFit" animationSpec={animationSpec} style={[{
       width: size,
       height: size
     }, style]} fallback={<Ionicons name={ion || 'ellipse-outline'} size={size} color={color} style={style} />} />;

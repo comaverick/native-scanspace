@@ -1,9 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Platform } from 'react-native';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import { useFonts } from 'expo-font';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold } from '@expo-google-fonts/inter';
 import { CartModal } from '@/components/CartModal';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useScanSpaceStore } from '@/features/scanspace/store';
@@ -57,7 +59,13 @@ function RootNavigator() {
         headerBlurEffect: isIOS && !hasLiquidGlass ? 'systemChromeMaterial' : undefined,
         headerShadowVisible: false,
         headerBackButtonDisplayMode: 'minimal',
-        headerTintColor: colors.accent,
+        headerTintColor: colors.ink,
+        headerTitleStyle: isIOS ? undefined : {
+          color: colors.ink,
+          fontFamily: 'Inter_600SemiBold',
+          fontWeight: '600',
+          fontSize: 17
+        },
         headerStyle: isIOS ? undefined : {
           backgroundColor: colors.background
         }
@@ -85,11 +93,27 @@ export default function RootLayout() {
   const hydrateCart = useReservationCart(s => s.hydrate);
   const hydrateReservations = useReservationsStore(s => s.hydrate);
   const hydrateScanSpace = useScanSpaceStore(s => s.hydrate);
+  const [storesReady, setStoresReady] = useState(false);
+
+  const [fontsLoaded, fontError] = useFonts({
+    Inter_400Regular,
+    Inter_500Medium,
+    Inter_600SemiBold,
+    Inter_700Bold
+  });
+
   useEffect(() => {
     Promise.all([hydrateAppearance(), hydrateCart(), hydrateReservations(), hydrateScanSpace()]).finally(() => {
-      void SplashScreen.hideAsync();
+      setStoresReady(true);
     });
   }, [hydrateAppearance, hydrateCart, hydrateReservations, hydrateScanSpace]);
+
+  useEffect(() => {
+    if (storesReady && (fontsLoaded || fontError)) {
+      void SplashScreen.hideAsync();
+    }
+  }, [storesReady, fontsLoaded, fontError]);
+
   return <SafeAreaProvider>
       <RootNavigator />
     </SafeAreaProvider>;

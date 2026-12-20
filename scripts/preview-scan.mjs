@@ -42,7 +42,7 @@ function renderPage(scanId, rooms = [], room = null) {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>ScanSpace Local Debug Viewer — ${scanId}</title>
+  <title>${room ? room.label : `ScanSpace Local Debug Viewer — ${scanId}`}</title>
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; overflow: hidden; background: #16181d; color: #f3f4f6; font-family: system-ui, -apple-system, sans-serif; }
@@ -89,6 +89,7 @@ function renderPage(scanId, rooms = [], room = null) {
   </script>
 </head>
 <body>
+  ${room ? `<div style="position:fixed;bottom:22px;left:50%;transform:translateX(-50%);white-space:nowrap;z-index:20;font:700 28px/1 system-ui,sans-serif;color:#fff;text-shadow:0 2px 8px #000;pointer-events:none">${room.label}<span id="solid-tag" style="font:600 14px system-ui,sans-serif;margin-left:10px"></span></div>` : ''}
   <div class="hud">
     ${rooms.length ? `<div class="pill">${rooms.map(r => `<button data-room="${r.key}"${r.key === room?.key ? ' class="active"' : ''}>${r.label}</button>`).join('')}</div>` : ''}
     <div class="pill mode-pill">
@@ -104,7 +105,7 @@ function renderPage(scanId, rooms = [], room = null) {
       <button id="btn-reload" class="hud-extra">Reload Mesh</button>
       <button id="btn-pieces" class="hud-extra" title="Cut the furniture out as pieces: drag one on the floor, R turns the picked one">Pieces</button>
       <button id="btn-hud" title="Clean HUD (H)">HUD</button>
-      <span id="info" class="hud-extra">Loading ${scanId}...</span>
+      <span id="info" class="hud-extra">Loading ${room ? room.label : scanId}...</span>
     </div>
   </div>
   <div class="walk-controls" id="walk-controls">
@@ -135,7 +136,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -272,8 +273,9 @@ function renderPage(scanId, rooms = [], room = null) {
     }
 
     const container = document.getElementById('canvas');
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    window.scanRenderer = renderer;
+    renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
     renderer.setSize(window.innerWidth, window.innerHeight);
     container.appendChild(renderer.domElement);
 
@@ -900,6 +902,262 @@ function renderPage(scanId, rooms = [], room = null) {
       }
     }
 
+    function scanMaterial(tex, feather) {
+      const mat = new THREE.ShaderMaterial({
+        uniforms: {
+          uMap: { value: tex },
+          uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) },
+          uFeather: { value: feather ? 1.0 : 0.0 }
+        },
+        vertexShader: SCAN_VERTEX_SHADER,
+        fragmentShader: SCAN_FRAGMENT_SHADER,
+        wireframe,
+        transparent: !!feather,
+        side: mode === 'first' ? THREE.DoubleSide : THREE.FrontSide
+      });
+      materials.push(mat);
+      return mat;
+    }
+
+    // The room in a few draws: every photo (scan, hole patches, solid models) is cut to the bits its triangles use, the
+    // bits are packed into a few big pictures, and all triangles on one picture are drawn at once. A room was some 1,300
+    // draws and 1.4 GB of pictures. ?fast=0 draws it the old way, photo by photo.
+    const PACK_PAD = 4;        // pixels kept round each bit, for the smoothing and the two smaller copies
+    const PACK_MAX_SIDE = 1024;
+    // sizes kept of each big picture: one, as sharp as the photos (?copies=3 keeps two smaller ones too: a little softer)
+    const SCAN_COPIES = Number(new URLSearchParams(location.search).get('copies') || 1);
+    function jpegSize(b) {
+      for (let at = 2; at + 9 < b.length;) {
+        if (b[at] !== 0xff) return null;
+        const k = b[at + 1];
+        if (k >= 0xc0 && k <= 0xcf && k !== 0xc4 && k !== 0xc8 && k !== 0xcc) return [(b[at + 7] << 8) | b[at + 8], (b[at + 5] << 8) | b[at + 6]];
+        at += 2 + ((b[at + 2] << 8) | b[at + 3]);
+      }
+      return null;
+    }
+    // items: { width, height, open(): Promise<ImageBitmap>, uvs, tris (vertex numbers) } -> each gets packedUv and page (per vertex)
+    async function packPhotos(items, colorSpace, copies) {   // copies: how many sizes to keep of each picture
+      const side = Math.min(4096, renderer.capabilities.maxTextureSize);
+      const rects = [];
+      for (const it of items) {
+        const n = it.uvs.length / 2, up = new Int32Array(n).map((_, i) => i);
+        const root = v => { while (up[v] !== v) v = up[v] = up[up[v]]; return v; };
+        for (let i = 0; i < it.tris.length; i += 3) { const a = root(it.tris[i]); up[root(it.tris[i + 1])] = a; up[root(it.tris[i + 2])] = a; }
+        it.packedUv = new Float32Array(it.uvs.length);
+        it.page = new Uint8Array(n);
+        it.rects = new Map();
+        it.rectOf = new Array(n);
+        for (const v of new Set(it.tris)) {
+          const k = root(v), x = Math.min(1, Math.max(0, it.uvs[v * 2])) * it.width, y = Math.min(1, Math.max(0, it.uvs[v * 2 + 1])) * it.height;
+          let q = it.rects.get(k);
+          if (!q) { it.rects.set(k, q = { x0: x, y0: y, x1: x, y1: y }); rects.push(q); }
+          q.x0 = Math.min(q.x0, x); q.x1 = Math.max(q.x1, x); q.y0 = Math.min(q.y0, y); q.y1 = Math.max(q.y1, y);
+          it.rectOf[v] = q;
+        }
+      }
+      const up4 = x => Math.ceil(x / 4) * 4;
+      for (const q of rects) {
+        q.x0 = Math.floor(q.x0) - PACK_PAD; q.y0 = Math.floor(q.y0) - PACK_PAD;
+        q.sw = Math.ceil(q.x1) + PACK_PAD - q.x0; q.sh = Math.ceil(q.y1) + PACK_PAD - q.y0;
+        const s = Math.min(1, PACK_MAX_SIDE / Math.max(q.sw, q.sh));
+        q.w = s < 1 ? Math.round(q.sw * s) : q.sw; q.h = s < 1 ? Math.round(q.sh * s) : q.sh;
+      }
+      rects.sort((a, b) => b.h - a.h);
+      const heights = [0];
+      let x = 0, y = 0, row = 0;
+      for (const q of rects) {
+        if (x + q.w > side) { x = 0; y += row; row = 0; }
+        if (y + q.h > side) { heights.push(0); x = 0; y = 0; row = 0; }
+        q.page = heights.length - 1; q.dx = x; q.dy = y;
+        x += up4(q.w); row = Math.max(row, up4(q.h));
+        heights[q.page] = Math.max(heights[q.page], y + row);
+      }
+      const canvases = heights.map(h => { const c = new OffscreenCanvas(side, Math.min(side, Math.max(4, h))); c.ctx = c.getContext('2d', { willReadFrequently: true, alpha: false }); return c; });
+      for (const it of items) {
+        for (let v = 0; v < it.rectOf.length; v++) {
+          const q = it.rectOf[v];
+          if (!q) continue;
+          const px = Math.min(1, Math.max(0, it.uvs[v * 2])) * it.width, py = Math.min(1, Math.max(0, it.uvs[v * 2 + 1])) * it.height;
+          it.page[v] = q.page;
+          it.packedUv[v * 2] = (q.dx + (px - q.x0) * q.w / q.sw) / side;
+          it.packedUv[v * 2 + 1] = (q.dy + (py - q.y0) * q.h / q.sh) / canvases[q.page].height;
+        }
+      }
+      let next = 0;
+      await Promise.all(Array.from({ length: 4 }, async () => {
+        while (next < items.length) {
+          const it = items[next++];
+          if (!it.rects.size) continue;
+          const bmp = await it.open();
+          if (!bmp) continue;
+          for (const q of it.rects.values()) {
+            const c = canvases[q.page].ctx;
+            // at the photo's own edge there is nothing beyond: its border colours are spread outward first
+            const ix = Math.max(0, q.x0), iy = Math.max(0, q.y0), iw = Math.min(it.width, q.x0 + q.sw) - ix, ih = Math.min(it.height, q.y0 + q.sh) - iy;
+            if (iw < q.sw || ih < q.sh) c.drawImage(bmp, ix, iy, iw, ih, q.dx, q.dy, q.w, q.h);
+            c.drawImage(bmp, ix, iy, iw, ih, q.dx + (ix - q.x0) * q.w / q.sw, q.dy + (iy - q.y0) * q.h / q.sh, iw * q.w / q.sw, ih * q.h / q.sh);
+          }
+          bmp.close?.();
+        }
+      }));
+      for (const it of items) { it.rects = null; it.rectOf = null; }
+      return canvases.map(c0 => {
+        const levels = [c0];
+        for (let k = 1; k < copies; k++) {
+          const a = levels[k - 1], c = new OffscreenCanvas(a.width / 2, a.height / 2);
+          c.getContext('2d', { willReadFrequently: true, alpha: false }).drawImage(a, 0, 0, c.width, c.height);
+          levels.push(c);
+        }
+        const tex = new THREE.Texture(c0);
+        if (copies > 1) tex.mipmaps = levels;
+        tex.colorSpace = colorSpace;
+        tex.flipY = false;
+        tex.generateMipmaps = false;
+        tex.minFilter = copies > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        renderer.initTexture(tex);
+        tex.userData.mb = levels.reduce((s, c) => s + c.width * c.height * 4, 0) / 1048576;
+        for (const c of levels) { c.width = 1; c.height = 1; }   // on the GPU now
+        return tex;
+      });
+    }
+
+    // The scan's own triangles: one shared set of corners, one index list per big picture
+    let roomGroup = null;
+    const packed = { parts: new Map(), pages: null, base: null, vertPage: null, has: null, busy: false };
+    function drawnParts(item) {   // the scanned triangles drawn with a piece
+      return (hasModel(item) ? piecesState.found.extra?.get(item.scanSourceId) : piecesState.found.triangles.get(item.scanSourceId)) || [];
+    }
+    function pageIndex(lists) {   // [[chunk, its vertex numbers]] -> one index list per page
+      const out = packed.pages.map(() => []);
+      for (const [ci, I] of lists) {
+        const b = packed.base[ci], P = packed.vertPage[ci];
+        for (let i = 0; i < I.length; i += 3) out[P[I[i]]].push(b + I[i], b + I[i + 1], b + I[i + 2]);
+      }
+      return out;
+    }
+    async function packScan() {
+      packed.busy = true;
+      const chunks = piecesState.chunks, items = [];
+      const used = chunks.map((c, ci) => meshGroup.children[ci].userData.holeFill ? [] : [...meshGroup.children[ci].geometry.index.array]);
+      if (piecesState.on && piecesState.found) for (const it of piecesState.items) for (const part of drawnParts(it)) {
+        if (!meshGroup.children[part.chunk].userData.holeFill) for (const v of pickTriangles(chunks[part.chunk].indices, [...part.triangles])) used[part.chunk].push(v);
+      }
+      await Promise.all(chunks.map(async (c, ci) => {
+        if (!used[ci].length) return;
+        const r = await fetch('/scan/' + c.textureFile);
+        if (!r.ok) return;
+        const blob = await r.blob(), size = jpegSize(new Uint8Array(await blob.arrayBuffer()));
+        if (size) items[ci] = { width: size[0], height: size[1], uvs: c.uvs, tris: used[ci], open: () => createImageBitmap(blob, { colorSpaceConversion: 'none' }).catch(() => null) };
+      }));
+      const texs = await packPhotos(items.filter(Boolean), THREE.NoColorSpace, SCAN_COPIES);
+      const total = chunks.reduce((s, c) => s + c.positions.length / 3, 0);
+      const A = { position: [3], uv: [2], normal: [3], aVertGain: [3] };
+      for (const k in A) A[k].push(new Float32Array(total * A[k][0]));
+      packed.base = []; packed.vertPage = []; packed.has = [];
+      let at = 0;
+      chunks.forEach((c, ci) => {
+        const g = meshGroup.children[ci].geometry;
+        packed.base.push(at);
+        packed.vertPage.push(items[ci]?.page || new Uint8Array(c.positions.length / 3));
+        const has = new Uint8Array(c.positions.length / 3);
+        if (items[ci]) for (const v of used[ci]) has[v] = 1;
+        packed.has.push(has);
+        A.position[1].set(c.positions, at * 3);
+        A.uv[1].set(items[ci]?.packedUv || c.uvs, at * 2);
+        A.normal[1].set(g.attributes.normal.array, at * 3);
+        A.aVertGain[1].set(c.vertGains, at * 3);
+        at += c.positions.length / 3;
+      });
+      const attrs = Object.entries(A).map(([k, [n, a]]) => [k, new THREE.BufferAttribute(a, n)]);
+      for (const p of packed.pages || []) { roomGroup.remove(p.mesh); p.tex.dispose(); materials = materials.filter(m => m !== p.mesh.material); }
+      packed.pages = texs.map(tex => {
+        const geo = new THREE.BufferGeometry();
+        for (const [k, a] of attrs) geo.setAttribute(k, a);
+        const mesh = new THREE.Mesh(geo, scanMaterial(tex, false));
+        roomGroup.add(mesh);
+        return { tex, mesh };
+      });
+      packed.busy = false;
+      packed.parts.clear();
+      refreshPacked();
+    }
+    function refreshPacked() {
+      if (!packed.pages || packed.busy) return;
+      const lists = [];
+      let missing = false;
+      const check = (ci, I) => { const h = packed.has[ci]; for (let i = 0; i < I.length; i++) if (!h[I[i]]) { missing = true; return; } };
+      meshGroup.children.forEach((m, ci) => { if (!m.userData.holeFill) { lists.push([ci, m.geometry.index.array]); check(ci, m.geometry.index.array); } });
+      if (missing) { packScan().then(() => { if (piecesState.group) rebuildPieceGroup(); }); return; }   // (furniture shown as scanned again)
+      pageIndex(lists).forEach((l, n) => { const g = packed.pages[n].mesh.geometry; g.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1)); g.computeBoundingSphere(); });
+      dirty(500);
+    }
+    // .glb scenes -> for each, one mesh per group name and big picture
+    async function packModels(scenes) {
+      const items = [], plain = scenes.map(() => []);
+      scenes.forEach(({ scene: s, groupOf, side }, si) => {
+        s.updateMatrixWorld(true);
+        s.traverse(m => {
+          if (!m.isMesh) return;
+          const g = m.geometry.clone().applyMatrix4(m.matrixWorld), map = m.material.map;
+          if (!map || !g.attributes.uv) { plain[si].push(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: !!g.attributes.color, side }))); return; }
+          let top = m; while (top.parent && top.parent !== s) top = top.parent;
+          items.push({ si, group: groupOf(top.name || m.name), width: map.image.width, height: map.image.height, open: async () => map.image, uvs: g.attributes.uv.array, tris: g.index.array, pos: g.attributes.position.array });
+        });
+      });
+      const texs = await packPhotos(items, THREE.SRGBColorSpace, SCAN_COPIES);
+      const mats = new Map();
+      return scenes.map(({ side }, si) => {
+        const out = new THREE.Group(), sets = new Map();
+        for (const m of plain[si]) { m.userData.packed = true; out.add(m); }
+        for (const it of items) if (it.si === si) for (let i = 0; i < it.tris.length; i += 3) {
+          const page = it.page[it.tris[i]], key = it.group + '|' + page;
+          let q = sets.get(key);
+          if (!q) sets.set(key, q = { name: it.group, page, pos: [], uv: [], idx: [], seen: new Map() });
+          let seen = q.seen.get(it);
+          if (!seen) q.seen.set(it, seen = new Map());
+          for (let k = 0; k < 3; k++) {
+            const v = it.tris[i + k];
+            let n = seen.get(v);
+            if (n === undefined) { seen.set(v, n = q.pos.length / 3); q.pos.push(it.pos[v * 3], it.pos[v * 3 + 1], it.pos[v * 3 + 2]); q.uv.push(it.packedUv[v * 2], it.packedUv[v * 2 + 1]); }
+            q.idx.push(n);
+          }
+        }
+        for (const q of sets.values()) {
+          const g = new THREE.BufferGeometry();
+          g.setAttribute('position', new THREE.Float32BufferAttribute(q.pos, 3));
+          g.setAttribute('uv', new THREE.Float32BufferAttribute(q.uv, 2));
+          g.setIndex(q.idx);
+          const mk = q.page + '|' + side;
+          if (!mats.has(mk)) mats.set(mk, new THREE.MeshBasicMaterial({ map: texs[q.page], side }));
+          const m = new THREE.Mesh(g, mats.get(mk));
+          m.name = q.name;
+          m.userData.packed = true;
+          out.add(m);
+        }
+        return out;
+      });
+    }
+    async function packRoom() {
+      const until = performance.now() + 60000;
+      while (!(piecesState.modelsDone && piecesState.holesDone && piecesState.found) && performance.now() < until) await new Promise(res => setTimeout(res, 50));
+      const ids = Object.keys(piecesState.rebuilt), raw = piecesState.rawHoles;
+      const scenes = ids.map(id => ({ scene: piecesState.rebuilt[id].scene, groupOf: () => 'model', side: THREE.DoubleSide }));
+      if (raw) scenes.push({ scene: raw, groupOf: n => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? 'hole__' + a : kind + '__' + a + '__' + b; }, side: THREE.FrontSide });
+      const done = await packModels(scenes);
+      ids.forEach((id, i) => { piecesState.rebuilt[id].scene = done[i]; });
+      await packScan();
+      if (raw) showHoles(done[done.length - 1]);
+      piecesState.rawHoles = null;
+      rebuildPieceGroup();
+      if (solidTag && SOLID_IN_PLACE) solidTag.textContent = 'solid furniture';
+      window.scanSolidReady = true;
+      dirty(1000);
+    }
+    let dirtyUntil = 0;
+    function dirty(ms) { dirtyUntil = Math.max(dirtyUntil, performance.now() + ms); }
+
     async function loadScan() {
       const [metaResp, headerResp] = await Promise.all([
         fetch('/scan/room-preview.json?t=' + Date.now()),
@@ -931,9 +1189,12 @@ function renderPage(scanId, rooms = [], room = null) {
       piecesState.feather = filledSurfaces;
       rebuildBackingShell(header, manifest.wallBaseColors, ceilingHeight, parsed.chunks);
 
+      if (FAST && roomGroup) { location.reload(); return; }
       scene.remove(meshGroup);
       meshGroup = new THREE.Group();
-      window.scanMeshGroup = meshGroup;
+      roomGroup = new THREE.Group();
+      roomGroup.add(meshGroup);
+      window.scanMeshGroup = roomGroup;
       window.THREE_ = THREE;
       materials = [];
       const texLoader = new THREE.TextureLoader();
@@ -944,6 +1205,8 @@ function renderPage(scanId, rooms = [], room = null) {
         let tex;
         if (file === 'hole_fill.jpg') {
           tex = holeFillTex;
+        } else if (FAST) {
+          tex = null;
         } else {
           tex = texLoader.load('/scan/' + file + '?t=' + Date.now());
           tex.flipY = false;
@@ -962,25 +1225,15 @@ function renderPage(scanId, rooms = [], room = null) {
         geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
         geo.computeVertexNormals();
 
-        const mat = new THREE.ShaderMaterial({
-          uniforms: {
-            uMap: { value: tex },
-            uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) },
-            uFeather: { value: filledSurfaces ? 1.0 : 0.0 }
-          },
-          vertexShader: SCAN_VERTEX_SHADER,
-          fragmentShader: SCAN_FRAGMENT_SHADER,
-          wireframe,
-          transparent: filledSurfaces,
-          side: mode === 'first' ? THREE.DoubleSide : THREE.FrontSide
-        });
-        materials.push(mat);
+        const mat = scanMaterial(tex, filledSurfaces);
         const chunkMesh = new THREE.Mesh(geo, mat);
         chunkMesh.userData.allIndices = chunk.indices;
         chunkMesh.userData.holeFill = file === 'hole_fill.jpg';
+        if (FAST) chunkMesh.visible = chunkMesh.userData.holeFill;   // drawn by the packed room instead
         meshGroup.add(chunkMesh);
       }
-      scene.add(meshGroup);
+      scene.add(roomGroup);
+      if (FAST) packRoom();
       loadHolePatches();
       piecesState.chunks = parsed.chunks;
       piecesState.polygon = preview.metadata?.floorPolygon || header?.polygon || [];
@@ -988,11 +1241,21 @@ function renderPage(scanId, rooms = [], room = null) {
       applyPieces();
       applyModeCamera();
       document.getElementById('info').textContent =
-        \`\${preview.room_name} · \${parsed.chunks.length} chunks · \${Math.round(parsed.totalIndices / 3).toLocaleString()} tris\`;
+        \`\${preview.room_name ? preview.room_name + ' · ' : ''}\${parsed.chunks.length} photos · \${Math.round(parsed.totalIndices / 3).toLocaleString()} tris\`;
     }
 
     // Furniture pieces, cut out with the app's own code (src/features/scanspace/core/scanObjects.js)
-    const piecesState = { rebuilt: {}, backs: true, on: false, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
+    // Furniture standing where it was scanned shows its solid rebuilt model (rebuilt/<id>.glb), not the scanned
+    // triangles, which on clutter are shards of many photos. ?solid=0 (or ?rebuilt=0) shows the scanned ones again.
+    // Pieces start on, since only they swap the model in; the Pieces button then shows the boxes and allows dragging.
+    const viewerParams = new URLSearchParams(location.search);
+    const SOLID_IN_PLACE = viewerParams.get('solid') !== '0' && viewerParams.get('rebuilt') !== '0';
+    const FAST = viewerParams.get('fast') !== '0' && viewerParams.get('filled') !== '1';
+    const solidTag = document.getElementById('solid-tag');
+    if (solidTag) solidTag.textContent = SOLID_IN_PLACE ? 'solid furniture' : 'furniture as scanned';
+    // A moved piece looks exactly as it did standing in its place: no other model, no made-up back. ?swap=1: as before
+    const SWAP_ON_MOVE = viewerParams.get('swap') === '1';
+    const piecesState = { edit: !SOLID_IN_PLACE, rebuilt: {}, backs: SWAP_ON_MOVE, on: SOLID_IN_PLACE, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
     const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
     function pickTriangles(indices, list) {
       const out = new Uint16Array(list.length * 3);
@@ -1004,21 +1267,35 @@ function renderPage(scanId, rooms = [], room = null) {
       // photo outlines (SAM 2 test) hand triangles from one piece to another: rebuilt/assign.json
       const ra = await fetch('/scan/rebuilt/assign.json').catch(() => null);
       if (ra && ra.ok && new URLSearchParams(location.search).get('assign') !== '0') piecesState.assign = await ra.json();
+      // pieces cut again on the laptop (chair apart from the desk): rebuilt/regroup.json. ?regroup=0 turns it off
+      const rg = await fetch('/scan/rebuilt/regroup.json').catch(() => null);
+      if (rg && rg.ok && viewerParams.get('regroup') !== '0') { const j = await rg.json(); piecesState.regroup = j.pieces; piecesState.regroupHide = j.hide || []; }
       // object labels from photo outlines: segmentScanObjects cuts pieces that hold two outlined objects. ?photo=0 turns off
       const rp = await fetch('/scan/rebuilt/photo_labels.json').catch(() => null);
       if (rp && rp.ok && new URLSearchParams(location.search).get('photo') !== '0') piecesState.photoLabels = await rp.json();
-      if (new URLSearchParams(location.search).get('rebuilt') === '0') return;  // ?rebuilt=0 shows the pieces as scanned
+      if (piecesState.found && (piecesState.regroup || piecesState.photoLabels)) { piecesState.found = null; holeGhosts = null; applyPieces(); }
+      if (new URLSearchParams(location.search).get('rebuilt') === '0') { piecesState.modelsDone = true; return; }  // ?rebuilt=0 shows the pieces as scanned
       const r = await fetch('/scan/rebuilt/pieces.json').catch(() => null);
-      if (!r || !r.ok) return;
-      const list = await r.json();
+      const list = r && r.ok ? await r.json() : [];
+      if (!list.length) { piecesState.modelsDone = true; return; }
       const loader = new GLTFLoader();
+      let left = list.length;
+      const loaded = () => {
+        left--;
+        if (solidTag && SOLID_IN_PLACE) solidTag.textContent = left > 0 ? 'loading solid furniture ' + (list.length - left) + ' of ' + list.length : 'solid furniture';
+        if (left <= 0) piecesState.modelsDone = true;
+        if (!FAST) window.scanSolidReady = left <= 0;
+      };
+      if (solidTag && SOLID_IN_PLACE) solidTag.textContent = 'loading solid furniture 0 of ' + list.length;
       for (const e of list) {
         loader.load('/scan/rebuilt/' + e.file, gltf => {
           piecesState.rebuilt[e.id] = { ...e, scene: gltf.scene };
-          if (piecesState.group) rebuildPieceGroup();
-        });
+          if (piecesState.group && !FAST) rebuildPieceGroup();
+          loaded();
+        }, undefined, loaded);
       }
     })();
+    function hasModel(item) { return (SOLID_IN_PLACE || (SWAP_ON_MOVE && isMovedFromScan(item))) && !!piecesState.rebuilt[item.scanSourceId]; }
     // The rebuilt model, turned so the side the photo saw faces where the camera stood, sized into the piece's box
     function rebuiltModel(item) {
       const e = piecesState.rebuilt[item.scanSourceId];
@@ -1026,7 +1303,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const o = item.scanOrigin;
       const model = e.scene.clone(true);
       model.traverse(m => {
-        if (!m.isMesh) return;
+        if (!m.isMesh || m.userData.packed) return;
         // plain unlit texture, like the scan itself (the export marks it metallic, which renders black without an environment)
         const map = m.material.map;
         if (map) map.colorSpace = THREE.SRGBColorSpace;
@@ -1073,12 +1350,28 @@ function renderPage(scanId, rooms = [], room = null) {
       const inner = new THREE.Group();
       inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
       outer.add(inner);
-      const rebuilt = isMovedFromScan(item) ? rebuiltModel(item) : null;
+      const rebuilt = hasModel(item) ? rebuiltModel(item) : null;
       if (rebuilt) {
         rebuilt.traverse(m => { m.userData.piece = outer; });
         inner.add(rebuilt);
       }
-      for (const part of rebuilt ? [] : piecesState.found.triangles.get(item.scanSourceId) || []) {
+      if (FAST && packed.pages) {
+        const key = item.scanSourceId + (rebuilt ? '' : '|scan');
+        let parts = packed.parts.get(key);
+        if (!parts) {
+          parts = [];
+          pageIndex(drawnParts(item).map(p => [p.chunk, pickTriangles(piecesState.chunks[p.chunk].indices, [...p.triangles])])).forEach((l, n) => {
+            if (!l.length) return;
+            const geo = new THREE.BufferGeometry();
+            const all = packed.pages[n].mesh.geometry.attributes;
+            for (const name of Object.keys(all)) geo.setAttribute(name, all[name]);
+            geo.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1));
+            parts.push([geo, packed.pages[n].mesh.material]);
+          });
+          packed.parts.set(key, parts);
+        }
+        for (const [geo, mat] of parts) { const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.userData.piece = outer; inner.add(mesh); }
+      } else if (!FAST) for (const part of rebuilt ? piecesState.found.extra?.get(item.scanSourceId) || [] : piecesState.found.triangles.get(item.scanSourceId) || []) {
         const src = meshGroup.children[part.chunk];
         if (!src) continue;
         const geo = new THREE.BufferGeometry();
@@ -1094,7 +1387,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)),
         new THREE.LineBasicMaterial({ color: piecesState.picked === item ? '#ffffff' : PIECE_COLORS[n % PIECE_COLORS.length] }));
       box.position.y = height / 2;
-      frame.add(box);
+      if (piecesState.edit) frame.add(box);
       // An invisible box, so pressing anywhere inside the outline grabs the piece
       const grab = new THREE.Mesh(new THREE.BoxGeometry(width, height, depth), new THREE.MeshBasicMaterial({ visible: false }));
       grab.position.y = height / 2;
@@ -1117,10 +1410,11 @@ function renderPage(scanId, rooms = [], room = null) {
         const o = item.scanOrigin, c = Math.cos(o.rotation), sn = Math.sin(o.rotation);
         for (const side of wallFacingSides(item, piecesState.polygon)) {
           const plane = side.sign * ((side.axis === 'x' ? width : depth) / 2 - 0.005);
-          for (const part of piecesState.found.triangles.get(item.scanSourceId) || []) {
-            const src = meshGroup.children[part.chunk];
-            if (!src) continue;
-            const idx = pickTriangles(src.userData.allIndices, part.triangles);
+          const own = piecesState.found.triangles.get(item.scanSourceId) || [];
+          const flat = !FAST ? own.map(part => [meshGroup.children[part.chunk], part]) : !packed.pages ? [] : pageIndex(own.map(q => [q.chunk, pickTriangles(piecesState.chunks[q.chunk].indices, [...q.triangles])])).map((l, n) => [packed.pages[n].mesh, l]);
+          for (const [src, part] of flat) {
+            if (!src || part.length === 0) continue;
+            const idx = FAST ? Uint32Array.from(part) : pickTriangles(src.userData.allIndices, part.triangles);
             const sp = src.geometry.attributes.position.array, pos = new Float32Array(sp);
             for (const v of idx) {
               const dx = sp[v * 3] - o.x, dz = sp[v * 3 + 2] - o.z;
@@ -1152,16 +1446,21 @@ function renderPage(scanId, rooms = [], room = null) {
     function loadHolePatches() {
       fetch('/scan/holefill/patches.json?t=' + Date.now()).then(r => r.ok ? r.json() : null).then(j => { holeGhostList = j?.ghosts || {}; holeGhosts = null; }).catch(() => {});
       if (holesGroup) { scene.remove(holesGroup); holesGroup = null; }
-      if (new URLSearchParams(location.search).get('holes') === '0') return;
+      if (new URLSearchParams(location.search).get('holes') === '0') { piecesState.holesDone = true; return; }
       new GLTFLoader().load('/scan/holefill/patches.glb?t=' + Date.now(), gltf => {
-        holesGroup = gltf.scene;
+        if (FAST) { piecesState.rawHoles = gltf.scene; piecesState.holesDone = true; } else showHoles(gltf.scene);
+      }, undefined, () => { piecesState.holesDone = true; });
+    }
+    function showHoles(group) {
+        holesGroup = group;
         window.scanHoles = holesGroup;
         holesGroup.traverse(m => {
           if (!m.isMesh) return;
+          m.userData.isBackingShell = true;
+          if (m.userData.packed) return;
           // front side only: from outside the room (dollhouse view) a patch is not drawn, like the scanned wall around it
           m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.FrontSide });
           if (m.material.map) m.material.map.colorSpace = THREE.SRGBColorSpace;
-          m.userData.isBackingShell = true;
         });
         scene.add(holesGroup);
         showBacking = false;
@@ -1170,11 +1469,13 @@ function renderPage(scanId, rooms = [], room = null) {
         document.getElementById('btn-backing').classList.toggle('active', false);
         for (const m of meshGroup.children) if (m.userData.holeFill) m.visible = false;
         updateHolePatches();
-      }, undefined, () => {});
     }
+    // ?spots=1 (test): scraps of wall and floor behind a solid piece go before it moves. Off: it opens holes in the walls
+    const CLEAN_SPOTS = SOLID_IN_PLACE && viewerParams.get('spots') === '1';
+    const spotClean = id => CLEAN_SPOTS && piecesState.on && !!piecesState.rebuilt[id];
     function updateHolePatches() {
       if (!holesGroup) return;
-      const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it)).map(it => it.scanSourceId));
+      const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it) || spotClean(it.scanSourceId)).map(it => it.scanSourceId));
       for (const node of holesGroup.children) {
         const [kind, id] = node.name.split('__');
         node.visible = kind === 'hole' || (kind === 'piece' && moved.has(id));
@@ -1188,7 +1489,7 @@ function renderPage(scanId, rooms = [], room = null) {
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
       if (piecesState.found && piecesState.cutKey !== undefined) {
-        const key = [...piecesState.found.under.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it))).join();
+        const key = [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it))).join();
         if (key !== piecesState.cutKey) { piecesState.cutKey = undefined; applyPieces(); return; }
       }
       if (piecesState.group) scene.remove(piecesState.group);
@@ -1201,9 +1502,52 @@ function renderPage(scanId, rooms = [], room = null) {
       for (const m of meshGroup.children) {
         if (m.userData.allIndices) m.geometry.setIndex(new THREE.BufferAttribute(m.userData.allIndices, 1));
       }
-      if (!piecesState.on || !piecesState.chunks.length) return;
+      if (!piecesState.on || !piecesState.chunks.length) { refreshPacked(); return; }
       if (!piecesState.found) {
+        packed.parts.clear();
         piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight, piecesState.photoLabels || null);
+        // bits dropped from a piece that share an edge with the room's own surface are that surface: while the furniture
+        // stands in place they stay, or the wall has small holes. ?wallbits=0 hides them as before
+        if (SOLID_IN_PLACE && piecesState.found.loose && viewerParams.get('wallbits') !== '0') {
+          const gone = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
+          for (const m of [piecesState.found.triangles, piecesState.found.loose]) for (const parts of m.values()) for (const p of parts) for (const t of p.triangles) gone[p.chunk][t] = 1;
+          const room = piecesState.chunks.map((c, ci) => { const v = new Uint8Array(c.positions.length / 3); gone[ci].forEach((g, t) => { if (!g) for (let k = 0; k < 3; k++) v[c.indices[t * 3 + k]] = 1; }); return v; });
+          for (let pass = 0; pass < 3; pass++) for (const [id, parts] of piecesState.found.loose) {
+            piecesState.found.loose.set(id, parts.map(part => {
+              const I = piecesState.chunks[part.chunk].indices, v = room[part.chunk], back = [];
+              const triangles = part.triangles.filter(t => { const n = v[I[t * 3]] + v[I[t * 3 + 1]] + v[I[t * 3 + 2]]; if (n >= 2) back.push(t); return n < 2; });
+              for (const t of back) for (let k = 0; k < 3; k++) v[I[t * 3 + k]] = 1;
+              return { ...part, triangles };
+            }));
+          }
+        }
+        if (piecesState.regroup) {
+          const lookup = new Map();
+          const num = c => { if (!lookup.has(c)) { const m = new Map(), I = piecesState.chunks[c].indices; for (let t = 0; t < I.length / 3; t++) m.set(I[t * 3] + ',' + I[t * 3 + 1] + ',' + I[t * 3 + 2], t); lookup.set(c, m); } return lookup.get(c); };
+          const found = piecesState.found;
+          found.objects = found.objects.filter(o => piecesState.regroup[o.id] !== null);
+          const grouped = tris => {
+            const by = new Map();
+            for (const [c, a, b, d] of tris) { const t = piecesState.chunks[c] ? num(c).get(a + ',' + b + ',' + d) : undefined; if (t === undefined) continue; if (!by.has(c)) by.set(c, []); by.get(c).push(t); }
+            return [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+          };
+          if (SOLID_IN_PLACE && found.loose) found.loose.set('__regroup_hide__', grouped(piecesState.regroupHide));
+          for (const [id, g] of Object.entries(piecesState.regroup)) {
+            if (!g) { found.triangles.delete(id); continue; }
+            let o = found.objects.find(q => q.id === id);
+            // a new piece cut off a scanned one (a chair that was one with its table)
+            const src = !o && g.from ? found.objects.find(q => q.id === g.from) : null;
+            if (src) { o = { ...src, id, scanSourceId: id, name: src.name + ' b', scanOrigin: { ...src.scanOrigin }, position: { ...src.position } }; found.objects.push(o); }
+            if (!o) continue;
+            o.scanOrigin = { ...o.scanOrigin, ...g.scanOrigin };
+            o.position = { ...o.position, x: g.scanOrigin.x, z: g.scanOrigin.z };
+            o.rotation = g.scanOrigin.rotation;
+            o.dimensions = { ...o.dimensions, ...g.dimensions };
+            found.triangles.set(id, grouped(g.tris));
+            // scanned parts its solid model lost (thin bars, a top board): drawn with the model. ?extra=0 turns it off
+            if (g.extra?.length && viewerParams.get('extra') !== '0') (found.extra ||= new Map()).set(id, grouped(g.extra));
+          }
+        }
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
         // photo-outline labels by position: each triangle of the two pieces goes to the piece of the nearest labelled point
         const A = piecesState.assign;
@@ -1244,7 +1588,7 @@ function renderPage(scanId, rooms = [], room = null) {
         }
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
-      const isLeft = id => !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it));
+      const isLeft = id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it));
       const leftSpots = [...piecesState.found.under.keys()].filter(isLeft);
       // ghosts (holefill/patches.json): wall and floor coloured from photos with the piece in front go with its spot
       if (!holeGhosts) {
@@ -1280,13 +1624,15 @@ function renderPage(scanId, rooms = [], room = null) {
         });
         scanEdgeFade(present).forEach((f, ci) => meshGroup.children[ci]?.geometry.setAttribute('aFade', new THREE.BufferAttribute(f, 1)));
       }
+      refreshPacked();
       rebuildPieceGroup();
       piecesState.cutKey = leftSpots.join();
-      document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;
+      if (piecesState.edit) document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;
     }
     document.getElementById('btn-pieces').addEventListener('click', e => {
-      piecesState.on = !piecesState.on;
-      e.currentTarget.classList.toggle('active', piecesState.on);
+      if (SOLID_IN_PLACE) piecesState.edit = !piecesState.edit;
+      else piecesState.on = !piecesState.on;
+      e.currentTarget.classList.toggle('active', SOLID_IN_PLACE ? piecesState.edit : piecesState.on);
       applyPieces();
     });
     const pieceRay = new THREE.Raycaster();
@@ -1296,15 +1642,17 @@ function renderPage(scanId, rooms = [], room = null) {
       pieceRay.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), camera);
     }
     renderer.domElement.addEventListener('pointerdown', e => {
-      if (!piecesState.on || !piecesState.group) return;
+      if (!piecesState.on || !piecesState.edit || !piecesState.group) return;
       pointerRay(e);
       const hit = pieceRay.intersectObjects(piecesState.group.children, true).find(h => h.object.userData.piece);
       if (!hit) return;
       const item = hit.object.userData.piece.userData.item;
+      piecesState.picked = item;
+      // the plane at the height that was grabbed, so the piece stays under the pointer
+      floorPlane.constant = SNAP_TO_WALL ? 0 : -hit.point.y;
       const floorHit = new THREE.Vector3();
       pieceRay.ray.intersectPlane(floorPlane, floorHit);
-      piecesState.picked = item;
-      piecesState.drag = { id: e.pointerId, dx: item.position.x - floorHit.x, dz: item.position.z - floorHit.z };
+      piecesState.drag = { id: e.pointerId, dx: item.position.x - floorHit.x, dz: item.position.z - floorHit.z, sx: e.clientX, sy: e.clientY, dist: hit.distance, from: poseOf(item), room: roomCheck(item) };
       controls.enabled = false;
       renderer.domElement.setPointerCapture(e.pointerId);
       rebuildPieceGroup();
@@ -1314,19 +1662,173 @@ function renderPage(scanId, rooms = [], room = null) {
       const d = piecesState.drag;
       if (!d || e.pointerId !== d.id) return;
       pointerRay(e);
-      const floorHit = new THREE.Vector3();
-      if (!pieceRay.ray.intersectPlane(floorPlane, floorHit)) return;
-      const before = poseOf(piecesState.picked);
-      piecesState.picked.position.x = floorHit.x + d.dx;
-      piecesState.picked.position.z = floorHit.z + d.dz;
-      carryJoined(piecesState.items, piecesState.picked, before, piecesState.polygon);
+      d.x = e.clientX; d.y = e.clientY;
+      const item = piecesState.picked, before = poseOf(item), floorHit = new THREE.Vector3();
+      if (mode === 'first' && !SNAP_TO_WALL) {
+        // standing in the room the floor is seen almost edge on: sideways follows the pointer, up and down is away and closer
+        const k = 2 * d.dist * Math.tan(camera.fov * Math.PI / 360) / renderer.domElement.clientHeight;
+        const f = camera.getWorldDirection(new THREE.Vector3()).setY(0).normalize(), r = (e.clientX - d.sx) * k, a = Math.max((d.sy - e.clientY) * k * 2, Math.min(0, 0.8 - d.dist));   // (not past where you stand)
+        item.position.x = d.from.position.x - f.z * r + f.x * a;
+        item.position.z = d.from.position.z + f.x * r + f.z * a;
+      } else {
+        if (!pieceRay.ray.intersectPlane(floorPlane, floorHit)) return;
+        item.position.x = floorHit.x + d.dx;
+        item.position.z = floorHit.z + d.dz;
+      }
+      carryJoined(piecesState.items, item, before, SNAP_TO_WALL ? piecesState.polygon : ANYWHERE);
+      if (!SNAP_TO_WALL) keepInRoom(item, before, d.room, Math.hypot(item.position.x - d.from.position.x, item.position.z - d.from.position.z));
       rebuildPieceGroup();
     });
-    // Safety net while pieces have no real backs: a moved piece keeps its unseen side towards a wall
+    // A dragged piece goes where the pointer goes and stops at the walls. ?snap=1 is the old way: no stop at the walls,
+    // and on letting go it turned its back to the nearest wall and went flush against it from up to a metre away
+    const SNAP_TO_WALL = viewerParams.get('snap') === '1';
+    const ANYWHERE = [{ x: -1e4, z: -1e4 }, { x: 1e4, z: -1e4 }, { x: 1e4, z: 1e4 }, { x: -1e4, z: 1e4 }];
+    // The room's outline for dragging: the scan's own outline, with each wall where its scanned surface is (they lean in by
+    // up to some 15 cm), and without a corner that lies behind a scanned inner wall (the outline has only the outer walls)
+    function dragOutline() {
+      const base = piecesState.polygon, found = piecesState.found;
+      if (piecesState.outline?.found === found && piecesState.outline.base === base) return piecesState.outline.poly;
+      const n = base.length, area = base.reduce((s, a, i) => s + a.x * base[(i + 1) % n].z - base[(i + 1) % n].x * a.z, 0);
+      const poly0 = area > 0 ? base : [...base].reverse();
+      const edges = poly0.map((a, i) => { const b = poly0[(i + 1) % n], L = Math.hypot(b.x - a.x, b.z - a.z) || 1, ux = (b.x - a.x) / L, uz = (b.z - a.z) / L; return { a, ux, uz, nx: -uz, nz: ux, L, at: [] }; });   // n points into the room
+      const own = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
+      for (const m of [found.triangles, found.loose, found.extra]) if (m) for (const parts of m.values()) for (const q of parts) for (const i of q.triangles) own[q.chunk][i] = 1;
+      const S = [];   // samples of the room's own surface (x, y, z), about every 4 cm
+      piecesState.chunks.forEach((ch, ci) => {
+        const P = ch.positions, I = ch.indices;
+        for (let i = 0; i < I.length / 3; i++) {
+          if (own[ci][i]) continue;
+          const [A, B, C] = [0, 1, 2].map(k => I[i * 3 + k] * 3), ux = P[B] - P[A], uy = P[B + 1] - P[A + 1], uz = P[B + 2] - P[A + 2], vx = P[C] - P[A], vy = P[C + 1] - P[A + 1], vz = P[C + 2] - P[A + 2];
+          const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, two = Math.hypot(nx, ny, nz);
+          if (!two) continue;
+          const x = P[A] + (ux + vx) / 3, y = P[A + 1] + (uy + vy) / 3, z = P[A + 2] + (uz + vz) / 3;
+          if (y > 0.1 && y < 1.9) for (const e of edges) {
+            const d = (x - e.a.x) * e.nx + (z - e.a.z) * e.nz, s = (x - e.a.x) * e.ux + (z - e.a.z) * e.uz;
+            if (Math.abs(d) < 0.2 && s > 0 && s < e.L && Math.abs(nx * e.nx + nz * e.nz) > 0.7 * two) e.at.push([d, two]);
+          }
+          const k = Math.max(1, Math.ceil(Math.max(Math.hypot(ux, uy, uz), Math.hypot(vx, vy, vz)) / 0.04));
+          for (let a = 0; a < k; a++) for (let b = 0; a + b < k; b++) { const f = (a + 0.33) / k, g = (b + 0.33) / k; S.push(P[A] + ux * f + vx * g, P[A + 1] + uy * f + vy * g, P[A + 2] + uz * f + vz * g); }
+        }
+      });
+      for (const e of edges) {   // where three quarters of the wall's surface is behind
+        e.at.sort((a, b) => a[0] - b[0]);
+        const all = e.at.reduce((s, q) => s + q[1], 0);
+        let sum = 0;
+        e.inset = all < 0.5 ? 0 : Math.max(0, e.at.find(q => (sum += q[1]) >= all * 0.75)[0]);
+      }
+      const corner = edges.map((e, i) => {   // where edge i-1 and edge i meet once both moved in
+        const f = edges[(i + n - 1) % n], cross = f.ux * e.uz - f.uz * e.ux;
+        if (Math.abs(cross) < 0.1) return { x: e.a.x + e.nx * e.inset, z: e.a.z + e.nz * e.inset };
+        const px = e.a.x + e.nx * e.inset - f.a.x - f.nx * f.inset, pz = e.a.z + e.nz * e.inset - f.a.z - f.nz * f.inset, k = (px * e.uz - pz * e.ux) / cross;
+        return { x: f.a.x + f.nx * f.inset + f.ux * k, z: f.a.z + f.nz * f.inset + f.uz * k };
+      });
+      const CELL = 0.05, poly = [];
+      corner.forEach((c, i) => {
+        const e = edges[i], f = edges[(i + n - 1) % n], W = Math.floor(e.L / CELL), H = Math.floor(f.L / CELL);
+        const cut = Math.abs(e.ux * f.ux + e.uz * f.uz) < 0.2 && cutCorner();
+        if (!cut) { poly.push(c); return; }
+        const at = (a, b) => ({ x: c.x + e.ux * a - f.ux * b, z: c.z + e.uz * a - f.uz * b });
+        poly.push(at(0, cut[1]), at(cut[0], cut[1]), at(cut[0], 0));
+        // The biggest rectangle in this corner with nothing scanned in it, if scanned walls stand along both its inner sides
+        function cutCorner() {
+          const hit = new Uint8Array(W * H), tall = new Uint8Array(W * H);
+          for (let s = 0; s < S.length; s += 3) {
+            const dx = S[s] - c.x, dz = S[s + 2] - c.z, a = Math.floor((dx * e.ux + dz * e.uz) / CELL), b = Math.floor(-(dx * f.ux + dz * f.uz) / CELL);
+            if (a < 0 || b < 0 || a >= W || b >= H) continue;
+            hit[b * W + a] = 1;
+            if (S[s + 1] > 0.1 && S[s + 1] < 1.9) tall[b * W + a] |= 1 << Math.floor((S[s + 1] - 0.1) / 0.3);
+          }
+          const sum = new Int32Array((W + 1) * (H + 1));
+          for (let b = 0; b < H; b++) for (let a = 0; a < W; a++) sum[(b + 1) * (W + 1) + a + 1] = hit[b * W + a] + sum[b * (W + 1) + a + 1] + sum[(b + 1) * (W + 1) + a] - sum[b * (W + 1) + a];
+          let best = null;
+          for (let b = 8; b <= H; b++) for (let a = 8; a <= W; a++) if ((!best || a * b > best[0] * best[1]) && sum[b * (W + 1) + a] <= a * b * 0.01) best = [a, b];
+          piecesState.cuts = (piecesState.cuts || []).concat([{ corner: i, best }]);
+          if (!best) return null;
+          const bits = v => { let k = 0; for (; v; v >>= 1) k += v & 1; return k; };
+          // a wall: surface at half of the heights or more, up to 20 cm past the side; its place is the middle one
+          const side = (len, depth, cell) => {
+            const found = [];
+            for (let s = 0; s < len; s++) { let v = 0, first = -1; for (let d = -2; d < 4; d++) if (depth + d >= 0) { const q = cell(s, depth + d); if (q) { v |= q; if (first < 0 && bits(v) >= 3) first = depth + d; } } if (first >= 0) found.push(first); }
+            found.sort((x, y) => x - y);
+            return { part: found.length / len, at: (found[found.length >> 1] + 1) * CELL };
+          };
+          const A = side(best[1], best[0], (s, d) => d < W ? tall[s * W + d] : 0), B = side(best[0], best[1], (s, d) => d < H ? tall[d * W + s] : 0);
+          piecesState.cuts.at(-1).walls = [A, B];
+          return A.part >= 0.5 && B.part >= 0.5 ? [A.at, B.at] : null;
+        }
+      });
+      piecesState.outline = { found, base, poly, inset: edges.map(e => e.inset) };
+      return poly;
+    }
+    // Where a floor point is past the walls: the way back in, its length, and which wall. null inside the room
+    function pastWall(x, z, poly) {
+      let inside = false, best = null;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[j], b = poly[i], dx = b.x - a.x, dz = b.z - a.z;
+        if ((a.z > z) !== (b.z > z) && x < a.x + dx * (z - a.z) / dz) inside = !inside;
+        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+        const px = a.x + t * dx - x, pz = a.z + t * dz - z, d = Math.hypot(px, pz);
+        if (!best || d < best.d) best = { x: px, z: pz, d, wall: i };
+      }
+      return inside || best.d < 1e-6 ? null : best;
+    }
+    // Outline on the floor of what is drawn of a piece (its box if nothing is), in its own frame, a point every 3 cm
+    function footprint(item) {
+      const outer = piecesState.group.children.find(g => g.userData.item === item), P = [], v = new THREE.Vector3();
+      outer.updateMatrixWorld(true);
+      const back = outer.matrixWorld.clone().invert();
+      outer.traverse(m => {
+        if (!m.isMesh || !m.userData.piece || !m.material.visible) return;
+        const pos = m.geometry.attributes.position, M = back.clone().multiply(m.matrixWorld);
+        for (const i of m.geometry.index ? new Set(m.geometry.index.array) : pos.array.keys()) if (i < pos.count) { v.fromBufferAttribute(pos, i).applyMatrix4(M); P.push([v.x, v.z]); }
+      });
+      if (!P.length) {
+        const r = item.scanOrigin.rotation, c = Math.cos(r), s = Math.sin(r), w = item.dimensions.width / 2, h = item.dimensions.depth / 2;
+        for (const [a, b] of [[-w, -h], [w, -h], [w, h], [-w, h]]) P.push([a * c + b * s, b * c - a * s]);
+      }
+      P.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      const half = L => { const h = []; for (const p of L) { while (h.length > 1 && (h.at(-1)[0] - h.at(-2)[0]) * (p[1] - h.at(-2)[1]) - (h.at(-1)[1] - h.at(-2)[1]) * (p[0] - h.at(-2)[0]) <= 0) h.pop(); h.push(p); } h.pop(); return h; };
+      const H = [...half(P), ...half(P.reverse())], out = [];
+      H.forEach((a, i) => { const b = H[(i + 1) % H.length], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.03)); for (let k = 0; k < n; k++) out.push([a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n]); });
+      return out;
+    }
+    // The piece with the small things that go along, and how far each wall already cuts into them
+    function roomCheck(item) {
+      const parts = [item, ...joinedPieces(item, piecesState.items)].map(o => [o, footprint(o)]), over = {};
+      for (const [x, z] of onFloor(parts)) { const p = pastWall(x, z, dragOutline()); if (p) over[p.wall] = Math.max(over[p.wall] || 0, p.d); }
+      return { parts, over };
+    }
+    function onFloor(parts) {
+      return parts.flatMap(([o, F]) => { const r = o.rotation - o.scanOrigin.rotation, c = Math.cos(r), s = Math.sin(r); return F.map(([a, b]) => [o.position.x + a * c + b * s, o.position.z + b * c - a * s]); });
+    }
+    // Slides a moved piece back until all of it is inside the walls. One that was scanned into a wall comes out of it as
+    // it is moved (by as much as it was moved), without a jump
+    function keepInRoom(item, before, room, moved) {
+      const poly = dragOutline();
+      if (!(poly?.length > 2)) return;
+      const shift = (x, z) => { for (const [o] of room.parts) o.position = { ...o.position, x: o.position.x + x, z: o.position.z + z }; };
+      const c = pastWall(item.position.x, item.position.z, poly);
+      if (c) shift(c.x, c.z);
+      for (let pass = 0; pass < 60; pass++) {
+        let worst = null;
+        for (const [x, z] of onFloor(room.parts)) {
+          const p = pastWall(x, z, poly), by = p ? p.d - Math.max(0, (room.over[p.wall] || 0) - moved) : 0;
+          if (by > 0.001 && (!worst || by > worst.by)) worst = { ...p, by };
+        }
+        if (!worst) return;
+        const k = (worst.by + 0.0005) / worst.d;
+        shift(worst.x * k, worst.z * k);
+      }
+      // no room for it there: it stays where it was
+      const now = poseOf(item);
+      item.position = { ...before.position };
+      item.rotation = before.rotation;
+      for (const [o] of room.parts.slice(1)) { const at = carried(o, now, before); o.position = { ...o.position, x: at.x, z: at.z }; o.rotation = at.rotation; }
+    }
     const poseOf = item => ({ position: { ...item.position }, rotation: item.rotation });
     // (small things that lay together, a barbell's plates, go along)
     function backToWall(item, before = item && poseOf(item)) {
-      if (!item || !isMovedFromScan(item)) { rebuildPieceGroup(); return; }
+      if (!item || !isMovedFromScan(item) || !SNAP_TO_WALL) { rebuildPieceGroup(); return; }
       const next = keepBackToWall(item, piecesState.polygon);
       item.position.x = next.position.x;
       item.position.z = next.position.z;
@@ -1335,6 +1837,7 @@ function renderPage(scanId, rooms = [], room = null) {
       rebuildPieceGroup();
     }
     window.scanBackToWall = backToWall;
+    window.scanOutline = dragOutline;
     function endPieceDrag(e) {
       if (!piecesState.drag || e.pointerId !== piecesState.drag.id) return;
       piecesState.drag = null;
@@ -1344,10 +1847,14 @@ function renderPage(scanId, rooms = [], room = null) {
     renderer.domElement.addEventListener('pointerup', endPieceDrag);
     renderer.domElement.addEventListener('pointercancel', endPieceDrag);
     window.addEventListener('keydown', e => {
-      if (!piecesState.on || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
-      const before = poseOf(piecesState.picked);
+      if (!piecesState.on || !piecesState.edit || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
+      const before = poseOf(piecesState.picked), room = roomCheck(piecesState.picked);
       piecesState.picked.rotation += e.shiftKey ? -Math.PI / 12 : Math.PI / 12;
-      backToWall(piecesState.picked, before);
+      if (SNAP_TO_WALL) { backToWall(piecesState.picked, before); return; }
+      carryJoined(piecesState.items, piecesState.picked, before, ANYWHERE);
+      keepInRoom(piecesState.picked, before, { parts: room.parts, over: {} }, 0);
+      if (piecesState.drag) Object.assign(piecesState.drag, { sx: piecesState.drag.x ?? piecesState.drag.sx, sy: piecesState.drag.y ?? piecesState.drag.sy, from: poseOf(piecesState.picked), room: roomCheck(piecesState.picked) });   // (turned while held)
+      rebuildPieceGroup();
     });
 
     for (const m of ['orbit', 'top', 'first']) {
@@ -1510,11 +2017,21 @@ function renderPage(scanId, rooms = [], room = null) {
 
     function animate() {
       requestAnimationFrame(animate);
-      frame();
+      frame(true);
+    }
+    // a still picture is not drawn again and again: only while the view moves, just after input or loading, and twice a
+    // second in case something else changed
+    for (const e of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'keydown', 'keyup', 'click', 'resize', 'focus']) window.addEventListener(e, ev => { if (e !== 'pointermove' || ev.buttons) dirty(400); }, { capture: true, passive: true });
+    const lastView = { key: '', at: 0 };
+    function needsDraw() {
+      const now = performance.now();
+      const key = camera.position.toArray().map(x => x.toFixed(4)).join() + camera.quaternion.toArray().map(x => x.toFixed(5)).join() + camera.fov + camera.aspect;
+      if (!FAST || key !== lastView.key || now < dirtyUntil || now - lastView.at > 500) { lastView.key = key; lastView.at = now; return true; }
+      return false;
     }
     // one frame on demand, so scripted screenshots work while the tab is in the background
     window.scanFrame = () => frame();
-    function frame() {
+    function frame(ifNeeded) {
       updateHolePatches();
       const nowMs = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (nowMs - fpState.lastMs) / 1000));
@@ -1564,7 +2081,7 @@ function renderPage(scanId, rooms = [], room = null) {
       } else {
         controls.update();
       }
-      renderer.render(scene, camera);
+      if (!ifNeeded || needsDraw()) renderer.render(scene, camera);
     }
     loadScan();
     animate();
@@ -1574,7 +2091,9 @@ function renderPage(scanId, rooms = [], room = null) {
     // has changed on disk (and has stopped changing)
     document.querySelectorAll('[data-room]').forEach(b => b.addEventListener('click', () => {
       document.cookie = 'scanRoom=' + b.dataset.room + '; path=/; max-age=31536000; SameSite=Lax';
-      location.href = '/';
+      const next = new URLSearchParams(location.search);
+      next.set('room', b.dataset.room);
+      location.href = '/?' + next;
     }));
     let shown = '${room.version}', last = shown;
     setInterval(async () => {
@@ -1593,13 +2112,13 @@ function renderHtml(scanId, rooms, room) {
   return room ? html.replaceAll("'/scan/", `'/scan/${room.key}/`) : html;
 }
 
-// SCAN_PREVIEW_ROOMS="New room=<dir>;First room=<dir>" (dirs under .scan-debug): one address with a room switcher
+// SCAN_PREVIEW_ROOMS="New room=<dir>;first:First room=<dir>" (an optional short ?room= key before the name; dirs under .scan-debug): one address with a room switcher
 function roomsFromEnv() {
   return (process.env.SCAN_PREVIEW_ROOMS || '').split(';').filter(Boolean).map(entry => {
     const at = entry.indexOf('=');
-    const label = entry.slice(0, at).trim();
+    const [, short, label] = /^(?:([a-z0-9-]+):)?(.*)$/.exec(entry.slice(0, at).trim());
     const scanId = entry.slice(at + 1).trim();
-    return { key: label.toLowerCase().replace(/[^a-z0-9]+/g, '-'), label, scanId, dir: path.resolve(process.cwd(), '.scan-debug', scanId) };
+    return { key: short || label.toLowerCase().replace(/[^a-z0-9]+/g, '-'), label, scanId, dir: path.resolve(process.cwd(), '.scan-debug', scanId) };
   });
 }
 
@@ -1631,9 +2150,12 @@ async function main() {
       const pathname = decodeURIComponent(reqUrl.pathname);
 
       if (pathname === '/' || pathname === '/index.html') {
-        res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store' });
+        // ?room=<key> picks the room and is remembered; the cookie is shared by every port on 127.0.0.1
+        const asked = rooms.find(r => r.key === reqUrl.searchParams.get('room'));
         const saved = /(?:^|;\s*)scanRoom=([^;]+)/.exec(req.headers.cookie || '')?.[1];
-        const room = rooms.find(r => r.key === saved) || rooms[0] || null;
+        const room = asked || rooms.find(r => r.key === saved) || rooms[0] || null;
+        res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store',
+          ...(asked ? { 'Set-Cookie': `scanRoom=${asked.key}; Path=/; Max-Age=31536000; SameSite=Lax` } : {}) });
         res.end(renderHtml(room?.scanId || scanId, rooms, room && { ...room, version: await roomVersion(room) }));
         return;
       }

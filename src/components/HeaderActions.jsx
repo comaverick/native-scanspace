@@ -7,7 +7,7 @@ import ContrastIcon from '@expo/material-symbols/contrast.xml';
 import DarkModeIcon from '@expo/material-symbols/dark_mode.xml';
 import LightModeIcon from '@expo/material-symbols/light_mode.xml';
 import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
-import { Radii } from '@/constants/theme';
+import { Fonts, Radii, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useStoreAppearance } from '@/store/appearanceStore';
@@ -19,13 +19,15 @@ function useCartCount() {
 }
 
 /**
- * Native Liquid Glass right-hand header toolbar shared across tab screens:
- * - Native pull-down appearance menu (System / Light / Dark)
- * - Cart button with live badge count
- * Falls back to headerRight buttons on Web.
+ * Quiet right-hand header toolbar shared across tab screens:
+ * - Native pull-down appearance menu (System / Light / Dark) + bag on iOS/Android
+ * - Clean borderless icon triggers on Web (no repetitive icon boxes)
  */
 export function HeaderActions({
   showAppearance = true,
+  showSearch = false,
+  onSearchPress,
+  webLeft,
   extra
 }) {
   const {
@@ -52,23 +54,42 @@ export function HeaderActions({
     };
     const webAppearanceIcon = appearance === 'light' ? 'sunny-outline' : appearance === 'dark' ? 'moon-outline' : 'contrast-outline';
     return <Stack.Screen options={{
+      ...(webLeft ? {
+        title: 'Multirays',
+        headerTitle: () => null,
+        headerLeft: () => <View style={styles.webLeftWrap}>{webLeft}</View>
+      } : {}),
       headerRight: () => <View style={styles.webRow}>
-            {showAppearance && <Pressable onPress={cycleAppearance} accessibilityLabel="Switch appearance" style={[styles.webBtn, {
-          backgroundColor: colors.fill
+            {showSearch && onSearchPress ? <Pressable onPress={onSearchPress} accessibilityRole="search" accessibilityLabel="Search catalog" style={({
+          pressed
+        }) => [styles.webIconBtn, pressed && {
+          opacity: 0.55
         }]}>
-                <Ionicons name={webAppearanceIcon} size={19} color={colors.ink} />
+                <Ionicons name="search-outline" size={20} color={colors.muted} />
+              </Pressable> : null}
+            {showAppearance && <Pressable onPress={cycleAppearance} accessibilityLabel="Switch appearance" style={({
+          pressed
+        }) => [styles.webIconBtn, pressed && {
+          opacity: 0.55
+        }]}>
+                <Ionicons name={webAppearanceIcon} size={20} color={colors.muted} />
               </Pressable>}
-            <Pressable onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`} style={[styles.webBtn, {
-          backgroundColor: colors.fill
+            <Pressable onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`} style={({
+          pressed
+        }) => [styles.webBagBtn, pressed && {
+          opacity: 0.6
         }]}>
-              <Ionicons name="cart-outline" size={20} color={colors.ink} />
-              {cartCount > 0 && <View style={[styles.webBadge, {
+              <Ionicons name="bag-outline" size={20} color={colors.ink} />
+              {cartCount > 0 ? <View style={[styles.webBadge, {
             backgroundColor: colors.accent
           }]}>
-                  <Text style={[styles.webBadgeText, {
-              color: colors.onAccent
-            }]}>{cartCount > 99 ? '99+' : cartCount}</Text>
-                </View>}
+                  <Text style={[styles.webBadgeText, Type.tabular, {
+              color: colors.onAccent,
+              fontFamily: Fonts.sansBold
+            }]}>
+                    {cartCount > 99 ? '99+' : cartCount}
+                  </Text>
+                </View> : null}
             </Pressable>
           </View>
     }} />;
@@ -92,7 +113,7 @@ export function HeaderActions({
             </Stack.Toolbar.MenuAction>
           </Stack.Toolbar.Menu>
         </Stack.Toolbar.Menu>}
-      <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'cart' : ShoppingCartIcon} onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`}>
+      <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'bag' : ShoppingCartIcon} onPress={openCart} accessibilityLabel={`Reservation cart, ${cartCount} items`}>
         {cartCount > 0 ? <Stack.Toolbar.Badge style={{
         backgroundColor: colors.accent,
         color: colors.onAccent
@@ -102,25 +123,37 @@ export function HeaderActions({
 }
 
 const styles = StyleSheet.create({
+  webLeftWrap: {
+    marginLeft: 20,
+    justifyContent: 'center'
+  },
   webRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    marginRight: 8
+    gap: 4,
+    marginRight: 12
   },
-  webBtn: {
+  webIconBtn: {
     width: 36,
     height: 36,
-    borderRadius: Radii.pill,
+    borderRadius: Radii.chip,
     alignItems: 'center',
     justifyContent: 'center'
   },
+  webBagBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: Radii.chip,
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative'
+  },
   webBadge: {
     position: 'absolute',
-    top: -2,
-    right: -2,
-    minWidth: 17,
-    height: 17,
+    top: 2,
+    right: 0,
+    minWidth: 16,
+    height: 16,
     borderRadius: Radii.pill,
     paddingHorizontal: 4,
     alignItems: 'center',
@@ -128,6 +161,7 @@ const styles = StyleSheet.create({
   },
   webBadgeText: {
     fontSize: 10,
+    lineHeight: 12,
     fontWeight: '700'
   }
 });

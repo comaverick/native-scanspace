@@ -9,7 +9,7 @@ import { ReservationReceiptCard } from '@/components/ReservationReceiptCard';
 import { EmptyState, GroupedSection, ListRow } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
-import { Radii, Spacing, Type } from '@/constants/theme';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { formatPrice, getBranchById, getCatalogForBranch } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -101,7 +101,7 @@ export function CartModal() {
       clear();
       return;
     }
-    Alert.alert('Clear Cart?', 'Remove all items from your reservation cart?', [{
+    Alert.alert('Clear Bag?', 'Remove all items from your reservation bag?', [{
       text: 'Cancel',
       style: 'cancel'
     }, {
@@ -157,35 +157,37 @@ export function CartModal() {
   return <Modal visible={open} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeCart}>
       <KeyboardAvoidingView style={[styles.shell, {
       backgroundColor: colors.background,
-      paddingTop: Platform.OS === 'ios' ? 10 : insets.top
+      paddingTop: Platform.OS === 'ios' ? 8 : insets.top
     }]} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         {Platform.OS === 'ios' && <View style={[styles.grabber, {
         backgroundColor: colors.fillStrong
       }]} />}
 
-        {/* Minimal Native Sheet Header */}
-        <View style={[styles.navBar, {
-        borderBottomColor: colors.line
-      }]}>
+        {/* Native iOS Sheet Header with Circular Dismiss Button */}
+        <View style={styles.navBar}>
           <View style={styles.navSide}>
             {!confirmation && items.length > 0 ? <Pressable onPress={promptClear} hitSlop={10}>
                 <Text style={[Type.subhead, {
               color: colors.danger,
-              fontWeight: '500'
+              fontFamily: Fonts.sansMedium
             }]}>Clear</Text>
               </Pressable> : null}
           </View>
-          <Text style={[Type.headline, {
+          <Text style={[Type.title3, {
           color: colors.ink
         }]}>
-            {confirmation ? 'Reserved' : 'Reservation Cart'}
+            {confirmation ? 'Reserved' : 'Bag'}
           </Text>
-          <Pressable onPress={closeCart} hitSlop={10} style={[styles.navSide, styles.navRight]}>
-            <Text style={[Type.subhead, {
-            color: colors.accent,
-            fontWeight: '600'
-          }]}>Done</Text>
-          </Pressable>
+          <View style={[styles.navSide, styles.navRight]}>
+            <Pressable onPress={closeCart} hitSlop={10} accessibilityRole="button" accessibilityLabel="Close" style={({
+            pressed
+          }) => [styles.closeCircle, {
+            backgroundColor: colors.fill,
+            opacity: pressed ? 0.65 : 1
+          }]}>
+              <Icon sf="xmark" ion="close" size={14} weight="bold" color={colors.muted} />
+            </Pressable>
+          </View>
         </View>
 
         {confirmation ? <>
@@ -196,7 +198,7 @@ export function CartModal() {
               color: colors.ink,
               textAlign: 'center'
             }]}>
-                  Your Items Are Reserved
+                  Items Reserved
                 </Text>
                 <Text style={[Type.subhead, {
               color: colors.muted,
@@ -211,7 +213,7 @@ export function CartModal() {
             </ScrollView>
 
             <View style={[styles.footer, {
-          backgroundColor: colors.background,
+          backgroundColor: colors.surface,
           borderTopColor: colors.line,
           paddingBottom: Math.max(insets.bottom, 16)
         }]}>
@@ -225,15 +227,17 @@ export function CartModal() {
               <Pressable onPress={continueShopping} style={styles.secondaryBtn}>
                 <Text style={[Type.subhead, {
               color: colors.accent,
-              fontWeight: '600'
+              fontFamily: Fonts.sansSemi
             }]}>Continue Shopping</Text>
               </Pressable>
             </View>
           </> : items.length > 0 ? <>
             <ScrollView contentContainerStyle={styles.bodyContent} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
               {/* Pickup Branch */}
-              <GroupedSection header="Pickup Branch" footer="Available stock is held at your chosen branch once reserved." separatorInset={36}>
-                <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? `${selectedBranch.address} · ${selectedBranch.phone}` : 'Required to check stock and reserve'} value={selectedBranch?.code} chevron onPress={() => {
+              <GroupedSection header="Pickup Branch" footer="Available stock is held at your chosen branch once reserved.">
+                <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? `${selectedBranch.address} · ${selectedBranch.phone}` : 'Required to check stock and reserve'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
+              color: colors.accent
+            }]}>{selectedBranch.code}</Text> : null} chevron onPress={() => {
               haptics.tap();
               setBranchPickerOpen(true);
             }} />
@@ -248,14 +252,14 @@ export function CartModal() {
               </GroupedSection>
 
               {/* Cart Items */}
-              <GroupedSection header={`Items · ${items.length}`} separatorInset={72}>
+              <GroupedSection header={`Items (${items.length})`} separatorInset={88}>
                 {lines.map(item => {
               const atMax = item.quantity >= 9999 || item.available !== null && item.quantity >= item.available;
               return <View key={item.productId} style={styles.cartRow}>
                       <View style={[styles.thumb, {
                   backgroundColor: colors.imageBackdrop
                 }]}>
-                        {item.product ? <ProductVisual product={item.product} size={28} /> : <Icon sf="cube" ion="cube-outline" size={22} color={colors.muted} />}
+                        {item.product ? <ProductVisual product={item.product} size={28} /> : <Icon sf="shippingbox" ion="cube-outline" size={20} color={colors.muted} />}
                       </View>
 
                       <View style={styles.itemCopy}>
@@ -264,40 +268,47 @@ export function CartModal() {
                   }]} numberOfLines={2}>
                           {item.product?.name || item.name}
                         </Text>
-                        <Text style={[Type.caption, {
+                        <Text style={[Type.caption, Type.tabular, {
                     color: colors.muted
                   }]}>
                           {formatPrice(item.unitPrice)} / {item.product?.unit || item.unit || 'unit'}
                         </Text>
-                        {item.available !== null ? <Text style={[Type.caption, {
+                        {item.available !== null ? <Text style={[Type.caption, Type.tabular, {
                     color: item.issue ? colors.danger : colors.success,
-                    fontWeight: '500'
+                    fontFamily: Fonts.sansMedium
                   }]}>
                             {!item.product ? 'No longer available' : item.available === 0 ? 'Out of stock at this branch' : item.issue ? `Only ${item.available} available` : `${item.available} in stock`}
                           </Text> : null}
 
                         <View style={styles.itemControls}>
-                          <View style={[styles.qtyPill, {
-                      backgroundColor: colors.surface
+                          {/* Native iOS UIStepper-style Control */}
+                          <View style={[styles.stepper, {
+                      backgroundColor: colors.fill
                     }]}>
                             <Pressable onPress={() => {
                         haptics.select();
                         changeQuantity(item.productId, item.quantity - 1);
-                      }} accessibilityLabel={`Decrease quantity of ${item.name}`} style={styles.qtyBtn}>
+                      }} accessibilityLabel={`Decrease quantity of ${item.name}`} style={styles.stepBtn}>
                               <Icon sf={item.quantity === 1 ? 'trash' : 'minus'} ion={item.quantity === 1 ? 'trash-outline' : 'remove'} size={13} color={item.quantity === 1 ? colors.danger : colors.ink} />
                             </Pressable>
-                            <Text style={[Type.subhead, styles.qtyNum, {
+                            <View style={[styles.stepDiv, {
+                        backgroundColor: colors.line
+                      }]} />
+                            <Text style={[Type.footnote, Type.tabular, styles.stepNum, {
                         color: colors.ink
                       }]}>{item.quantity}</Text>
+                            <View style={[styles.stepDiv, {
+                        backgroundColor: colors.line
+                      }]} />
                             <Pressable disabled={atMax} onPress={() => {
                         haptics.select();
                         changeQuantity(item.productId, item.quantity + 1);
-                      }} accessibilityLabel={`Increase quantity of ${item.name}`} style={styles.qtyBtn}>
+                      }} accessibilityLabel={`Increase quantity of ${item.name}`} style={styles.stepBtn}>
                               <Icon sf="plus" ion="add" size={13} color={atMax ? colors.tertiary : colors.ink} />
                             </Pressable>
                           </View>
 
-                          <Text style={[Type.subhead, styles.itemTotal, {
+                          <Text style={[Type.subhead, Type.tabular, styles.itemTotal, {
                       color: colors.ink
                     }]}>
                             {formatPrice(item.total)}
@@ -309,7 +320,7 @@ export function CartModal() {
                   haptics.warning();
                   changeQuantity(item.productId, 0);
                 }} hitSlop={8} accessibilityLabel={`Remove ${item.name}`} style={styles.removeBtn}>
-                        <Icon sf="xmark" ion="close" size={15} color={colors.tertiary} />
+                        <Icon sf="xmark.circle.fill" ion="close-circle" size={18} color={colors.tertiary} />
                       </Pressable>
                     </View>;
             })}
@@ -319,7 +330,7 @@ export function CartModal() {
               <GroupedSection header="Pickup Details" footer="Reservations are saved on this device — no sign-in required.">
                 <View style={styles.inputRow}>
                   <Text style={[Type.subhead, styles.inputLabel, {
-                color: colors.muted
+                color: colors.ink
               }]}>Name</Text>
                   <TextInput style={[Type.body, styles.inputField, {
                 color: colors.ink
@@ -330,7 +341,7 @@ export function CartModal() {
                 </View>
                 <View style={styles.inputRow}>
                   <Text style={[Type.subhead, styles.inputLabel, {
-                color: colors.muted
+                color: colors.ink
               }]}>Phone</Text>
                   <TextInput style={[Type.body, styles.inputField, {
                 color: colors.ink
@@ -339,22 +350,22 @@ export function CartModal() {
               </GroupedSection>
             </ScrollView>
 
-            {/* Clean Bottom Checkout Bar */}
+            {/* Bottom Checkout Bar */}
             <View style={[styles.footer, {
-          backgroundColor: colors.background,
+          backgroundColor: colors.surface,
           borderTopColor: colors.line,
           paddingBottom: Math.max(insets.bottom, 16)
         }]}>
               <View style={styles.totalRow}>
-                <View>
-                  <Text style={[Type.caption, {
+                <View style={styles.totalLabelWrap}>
+                  <Text style={[Type.footnote, {
                 color: colors.muted
               }]}>Estimated Total</Text>
                   <Text style={[Type.caption, {
                 color: colors.tertiary
               }]}>Pay at branch pickup</Text>
                 </View>
-                <Text style={[Type.title2, {
+                <Text style={[Type.title2, Type.tabular, {
               color: colors.ink
             }]}>{formatPrice(total)}</Text>
               </View>
@@ -364,7 +375,7 @@ export function CartModal() {
           }]}>
                   <Text style={[Type.footnote, {
               color: colors.danger,
-              fontWeight: '500'
+              fontFamily: Fonts.sansMedium
             }]}>{error}</Text>
                 </View>}
 
@@ -379,10 +390,10 @@ export function CartModal() {
               </PressableScale>
             </View>
           </> : <View style={styles.emptyWrap}>
-            <EmptyState sf="bag" icon="bag-outline" title="Your Cart Is Empty" message="Browse tools, paint, and supplies to reserve stock at your branch." action={<View style={styles.emptyActions}>
+            <EmptyState sf="bag" icon="bag-outline" title="Your Bag Is Empty" message="Browse tools, paint, and supplies to hold stock at your branch." action={<View style={styles.emptyActions}>
                   <PressableScale haptic onPress={continueShopping} style={[styles.primaryBtn, {
             backgroundColor: colors.accent,
-            paddingHorizontal: 28
+            paddingHorizontal: Spacing.xxl
           }]}>
                     <Text style={[Type.headline, {
               color: colors.onAccent
@@ -391,7 +402,7 @@ export function CartModal() {
                   <Pressable onPress={viewReservations} style={styles.secondaryBtn}>
                     <Text style={[Type.subhead, {
               color: colors.accent,
-              fontWeight: '600'
+              fontFamily: Fonts.sansSemi
             }]}>View Pickups</Text>
                   </Pressable>
                 </View>} />
@@ -412,34 +423,42 @@ const styles = StyleSheet.create({
   grabber: {
     alignSelf: 'center',
     width: 36,
-    height: 4,
+    height: 5,
     borderRadius: Radii.pill,
-    marginBottom: 6
+    marginBottom: 4
   },
   navBar: {
-    height: 48,
-    paddingHorizontal: Spacing.xl,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    height: 54,
+    paddingHorizontal: Spacing.lg,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between'
   },
   navSide: {
-    width: 68
+    width: 60
   },
   navRight: {
     alignItems: 'flex-end'
   },
+  closeCircle: {
+    width: 30,
+    height: 30,
+    borderRadius: Radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
   bodyContent: {
-    padding: Spacing.xl,
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.sm,
     paddingBottom: 32,
-    gap: 26
+    gap: Spacing.xl
   },
   cartRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    paddingVertical: 14,
-    gap: 12
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md,
+    gap: Spacing.md
   },
   thumb: {
     width: 60,
@@ -455,33 +474,41 @@ const styles = StyleSheet.create({
     gap: 3
   },
   itemName: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   itemControls: {
-    marginTop: 8,
+    marginTop: Spacing.xs,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8
+    gap: Spacing.sm
   },
-  qtyPill: {
-    height: 32,
-    borderRadius: Radii.pill,
+  stepper: {
+    height: 30,
+    borderRadius: 8,
+    borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center'
   },
-  qtyBtn: {
-    width: 32,
-    height: 32,
+  stepBtn: {
+    width: 30,
+    height: 30,
     alignItems: 'center',
     justifyContent: 'center'
   },
-  qtyNum: {
-    minWidth: 24,
+  stepDiv: {
+    width: StyleSheet.hairlineWidth,
+    height: 14
+  },
+  stepNum: {
+    minWidth: 26,
     textAlign: 'center',
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   itemTotal: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   removeBtn: {
@@ -489,43 +516,50 @@ const styles = StyleSheet.create({
   },
   inputRow: {
     minHeight: 48,
+    paddingHorizontal: Spacing.lg,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12
+    gap: Spacing.md
   },
   inputLabel: {
-    width: 64
+    width: 60,
+    fontFamily: Fonts.sansMedium
   },
   inputField: {
     flex: 1,
-    paddingVertical: 12
+    paddingVertical: Spacing.md,
+    outlineStyle: 'none'
   },
   footer: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: Spacing.xl,
-    paddingTop: 14,
-    gap: 10
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.md,
+    gap: Spacing.md
   },
   totalRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between'
   },
+  totalLabelWrap: {
+    gap: 2
+  },
   errorBanner: {
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.sm,
     borderRadius: Radii.chip,
     borderCurve: 'continuous'
   },
   primaryBtn: {
-    height: 48,
-    borderRadius: Radii.pill,
+    height: 50,
+    borderRadius: 14,
+    borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 20
+    paddingHorizontal: Spacing.xl
   },
   secondaryBtn: {
-    height: 38,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -534,13 +568,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center'
   },
   emptyActions: {
-    marginTop: 10,
-    gap: 6,
+    marginTop: Spacing.sm,
+    gap: Spacing.sm,
     alignItems: 'center'
   },
   confirmHero: {
     alignItems: 'center',
-    gap: 8,
-    paddingVertical: 6
+    gap: Spacing.sm,
+    paddingVertical: Spacing.sm
   }
 });

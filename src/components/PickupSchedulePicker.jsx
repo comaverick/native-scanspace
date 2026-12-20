@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Radii, Spacing, Type } from '@/constants/theme';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { formatPhilippineDateLabel, formatTime12h, getUpcomingPhilippineDates, pickupError } from '@/lib/pickupSchedule';
@@ -22,7 +22,7 @@ export function PickupSchedulePicker({
   return <View style={styles.container}>
       <Text style={[Type.caption, styles.fieldLabel, {
       color: colors.muted
-    }]}>Date</Text>
+    }]}>Pickup Date</Text>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
         {upcomingDates.map(d => {
         const selected = date === d;
@@ -30,10 +30,10 @@ export function PickupSchedulePicker({
           haptics.select();
           onChange(d, time);
         }} style={[styles.chip, {
-          backgroundColor: selected ? colors.ink : colors.surface
+          backgroundColor: selected ? colors.accent : colors.fill
         }]}>
               <Text style={[Type.footnote, styles.chipText, {
-            color: selected ? colors.background : colors.ink
+            color: selected ? colors.onAccent : colors.ink
           }]}>
                 {formatPhilippineDateLabel(d, now)}
               </Text>
@@ -43,9 +43,9 @@ export function PickupSchedulePicker({
 
       <Text style={[Type.caption, styles.fieldLabel, {
       color: colors.muted,
-      marginTop: 6
+      marginTop: Spacing.xs
     }]}>
-        Time (store hours · PH time)
+        Pickup Time (Store hours · PH time)
       </Text>
       <View style={styles.timeGrid}>
         {TIME_SLOTS.map(slot => {
@@ -55,10 +55,10 @@ export function PickupSchedulePicker({
           haptics.select();
           onChange(date || upcomingDates[0], slot);
         }} style={[styles.timeChip, {
-          backgroundColor: selected ? colors.accent : colors.surface,
+          backgroundColor: selected ? colors.accent : colors.fill,
           opacity: disabled ? 0.35 : 1
         }]}>
-              <Text style={[Type.caption, styles.timeChipText, {
+              <Text style={[Type.caption, Type.tabular, styles.timeChipText, {
             color: selected ? colors.onAccent : colors.ink
           }]}>
                 {formatTime12h(slot)}
@@ -72,7 +72,7 @@ export function PickupSchedulePicker({
     }]}>
           <Text style={[Type.footnote, {
         color: colors.danger,
-        fontWeight: '500'
+        fontFamily: Fonts.sansMedium
       }]}>{error}</Text>
         </View>}
     </View>;
@@ -80,29 +80,31 @@ export function PickupSchedulePicker({
 
 const styles = StyleSheet.create({
   container: {
-    paddingVertical: Spacing.md,
-    gap: 10
+    padding: Spacing.lg,
+    gap: Spacing.sm
   },
   fieldLabel: {
+    fontFamily: Fonts.sansMedium,
     fontWeight: '500'
   },
   chipsRow: {
-    gap: 8
+    gap: Spacing.sm
   },
   chip: {
-    height: 35,
-    paddingHorizontal: 14,
+    height: 34,
+    paddingHorizontal: Spacing.md,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'
   },
   chipText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   timeGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8
+    gap: Spacing.sm
   },
   timeChip: {
     width: '31.2%',
@@ -113,6 +115,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center'
   },
   timeChipText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   errorBox: {

@@ -1,6 +1,8 @@
 import React from 'react';
-import { DynamicColorIOS, Platform } from 'react-native';
+import { DynamicColorIOS, Platform, StyleSheet } from 'react-native';
+import { Tabs } from 'expo-router';
 import { NativeTabs } from 'expo-router/native-tabs';
+import { Ionicons } from '@expo/vector-icons';
 import { MiniCartAccessory } from '@/components/MiniCartAccessory';
 import { ShopColors } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -15,6 +17,74 @@ export default function TabsLayout() {
   const reservations = useReservationsStore(s => s.records);
   const cartCount = draft?.items?.reduce((total, item) => total + Number(item.quantity || 0), 0) || 0;
   const activeReservationsCount = reservations.filter(isReservationHeld).length;
+
+  if (Platform.OS === 'web') {
+    return <Tabs screenOptions={{
+      headerShown: false,
+      sceneStyle: {
+        backgroundColor: colors.background
+      },
+      tabBarActiveTintColor: colors.accent,
+      tabBarInactiveTintColor: colors.muted,
+      tabBarStyle: {
+        height: 64,
+        paddingTop: 4,
+        paddingBottom: 8,
+        backgroundColor: colors.tabBarBg,
+        backdropFilter: 'blur(20px)',
+        WebkitBackdropFilter: 'blur(20px)',
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: colors.line
+      },
+      tabBarIconStyle: {
+        height: 22,
+        marginTop: 2
+      },
+      tabBarLabelStyle: {
+        fontFamily: 'Inter_500Medium',
+        fontSize: 10,
+        lineHeight: 13,
+        fontWeight: '500',
+        letterSpacing: 0,
+        marginBottom: 4
+      }
+    }}>
+        <Tabs.Screen name="(home)" options={{
+        title: 'Home',
+        tabBarIcon: ({
+          color,
+          focused
+        }) => <Ionicons name={focused ? 'home' : 'home-outline'} size={20} color={color} />
+      }} />
+        <Tabs.Screen name="products" options={{
+        title: 'Products',
+        tabBarIcon: ({
+          color,
+          focused
+        }) => <Ionicons name={focused ? 'grid' : 'grid-outline'} size={20} color={color} />
+      }} />
+        <Tabs.Screen name="(scan)" options={{
+        title: 'ScanSpace',
+        tabBarIcon: ({
+          color
+        }) => <Ionicons name="scan-outline" size={20} color={color} />
+      }} />
+        <Tabs.Screen name="reservations" options={{
+        title: 'Pickups',
+        tabBarBadge: activeReservationsCount > 0 ? activeReservationsCount : undefined,
+        tabBarBadgeStyle: {
+          backgroundColor: colors.accent,
+          color: colors.onAccent,
+          fontSize: 10,
+          fontWeight: '600'
+        },
+        tabBarIcon: ({
+          color,
+          focused
+        }) => <Ionicons name={focused ? 'bag' : 'bag-outline'} size={20} color={color} />
+      }} />
+      </Tabs>;
+  }
 
   const tintColor = Platform.OS === 'ios' ? DynamicColorIOS({
     light: ShopColors.light.accent,

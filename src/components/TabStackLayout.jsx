@@ -5,9 +5,9 @@ import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 
 /**
- * Shared native Stack navigator used inside every NativeTabs tab.
+ * Shared native Stack navigator used inside every tab.
  * Gives iOS large-title headers that collapse on scroll with native Liquid Glass
- * (iOS 26+) or translucent chrome blur (iOS 16.4–18), and clean Material headers on Android.
+ * (iOS 26+) or translucent chrome blur (iOS 16.4–18), and calm architectural headers on Android/Web.
  */
 export function TabStackLayout({
   initialRouteName,
@@ -29,10 +29,12 @@ export function TabStackLayout({
     headerStyle: isIOS ? undefined : {
       backgroundColor: colors.background
     },
-    headerTintColor: colors.accent,
+    headerTintColor: isIOS ? colors.accent : colors.ink,
     headerTitleStyle: isIOS ? undefined : {
       color: colors.ink,
-      fontWeight: '700'
+      fontFamily: 'Inter_600SemiBold',
+      fontWeight: '600',
+      fontSize: 18
     },
     contentStyle: {
       backgroundColor: colors.background

@@ -13,7 +13,7 @@ try {
 export const hasLiquidGlass = glassSupported;
 
 /**
- * Liquid Glass surface on iOS 26+, with a translucent material fallback elsewhere.
+ * Liquid Glass surface on iOS 26+, with a solid-enough architectural surface + hairline fallback elsewhere.
  * Never animate `opacity` on this view or its parents (Apple guidance); toggle instead.
  */
 export function GlassSurface({
@@ -28,7 +28,8 @@ export function GlassSurface({
 }) {
   const {
     colors,
-    scheme
+    scheme,
+    isDark
   } = useShopTheme();
   if (glassSupported) {
     return <GlassView {...rest} glassEffectStyle={glassStyle} isInteractive={interactive} tintColor={tintColor} colorScheme={colorScheme || scheme} style={[styles.base, style]}>
@@ -39,7 +40,7 @@ export function GlassSurface({
     backgroundColor: fallbackColor || colors.glass,
     borderColor: colors.glassBorder,
     borderWidth: StyleSheet.hairlineWidth
-  }, styles.fallbackShadow, style]}>
+  }, !isDark && styles.lightShadow, style]}>
       {children}
     </View>;
 }
@@ -49,10 +50,10 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     borderCurve: 'continuous'
   },
-  fallbackShadow: Platform.select({
+  lightShadow: Platform.select({
     ios: {
-      shadowColor: '#000',
-      shadowOpacity: 0.12,
+      shadowColor: '#1b1917',
+      shadowOpacity: 0.06,
       shadowRadius: 16,
       shadowOffset: {
         width: 0,
@@ -60,8 +61,10 @@ const styles = StyleSheet.create({
       }
     },
     android: {
-      elevation: 6
+      elevation: 4
     },
-    default: {}
+    default: {
+      boxShadow: '0 8px 24px rgba(27, 25, 23, 0.06)'
+    }
   })
 });

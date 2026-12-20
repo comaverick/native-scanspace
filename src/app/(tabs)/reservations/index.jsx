@@ -7,7 +7,7 @@ import { EmptyState } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import { Radii, Spacing, Type } from '@/constants/theme';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { isReservationHeld, useReservationsStore } from '@/store/reservationsStore';
@@ -93,7 +93,7 @@ export default function ReservationsScreen() {
           color: colors.success
         }]}>{message}</Text>
             <Pressable onPress={() => setMessage('')} hitSlop={8}>
-              <Icon sf="xmark" ion="close" size={14} color={colors.success} />
+              <Icon sf="xmark.circle.fill" ion="close-circle" size={16} color={colors.success} />
             </Pressable>
           </View>}
 
@@ -105,7 +105,7 @@ export default function ReservationsScreen() {
               pressed
             }) => [styles.cancelBtn, {
               borderTopColor: colors.line,
-              opacity: pressed ? 0.5 : 1
+              opacity: pressed ? 0.55 : 1
             }]}>
                       <Text style={[Type.subhead, styles.cancelBtnText, {
                 color: colors.danger
@@ -115,7 +115,7 @@ export default function ReservationsScreen() {
                     </Pressable> : null}
                 </ReservationReceiptCard>;
         })}
-          </View> : <EmptyState sf={segment === 0 ? 'bag' : 'clock'} icon={segment === 0 ? 'bag-handle-outline' : 'time-outline'} title={segment === 0 ? 'No Active Pickups' : 'No Past Reservations'} message={segment === 0 ? 'Reserve tools and supplies from your cart to lock in branch stock.' : 'Cancelled and expired reservation receipts will appear here.'} action={segment === 0 ? <PressableScale haptic onPress={() => router.push('/products')} style={[styles.primaryBtn, {
+          </View> : <EmptyState sf={segment === 0 ? 'bag' : 'clock'} icon={segment === 0 ? 'bag-handle-outline' : 'time-outline'} title={segment === 0 ? 'No Active Pickups' : 'No Past Reservations'} message={segment === 0 ? 'Reserve tools and supplies from your bag to hold branch stock.' : 'Cancelled and expired reservation receipts appear here.'} action={segment === 0 ? <PressableScale haptic onPress={() => router.push('/products')} style={[styles.primaryBtn, {
         backgroundColor: colors.accent
       }]}>
                 <Text style={[Type.subhead, styles.primaryBtnText, {
@@ -123,8 +123,8 @@ export default function ReservationsScreen() {
         }]}>Browse Products</Text>
               </PressableScale> : null} />}
 
-        <Text style={[Type.footnote, {
-        color: colors.muted
+        <Text style={[Type.footnote, styles.policyText, {
+        color: colors.tertiary
       }]}>
           Holds expire two hours after your scheduled pickup time. Show your pickup reference at the branch counter to collect and pay.
         </Text>
@@ -137,45 +137,51 @@ const styles = StyleSheet.create({
     flex: 1
   },
   content: {
-    paddingHorizontal: Spacing.xl,
+    paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
-    paddingBottom: 60,
-    gap: 18
+    paddingBottom: 48,
+    gap: Spacing.lg
   },
   feedbackBanner: {
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    borderRadius: Radii.field,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.md,
+    borderRadius: 12,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 9
+    gap: Spacing.sm
   },
   feedbackText: {
+    fontFamily: Fonts.sansMedium,
     fontWeight: '500',
     flex: 1
   },
   list: {
-    gap: 16
+    gap: Spacing.lg
   },
   cancelBtn: {
-    marginTop: 4,
-    paddingTop: 14,
+    marginTop: Spacing.xs,
+    paddingTop: Spacing.md,
     borderTopWidth: StyleSheet.hairlineWidth,
     alignItems: 'center'
   },
   cancelBtnText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   primaryBtn: {
-    marginTop: 8,
+    marginTop: Spacing.sm,
     height: 44,
-    paddingHorizontal: 22,
+    paddingHorizontal: Spacing.xl,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'
   },
   primaryBtnText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
+  },
+  policyText: {
+    paddingHorizontal: Spacing.xs
   }
 });

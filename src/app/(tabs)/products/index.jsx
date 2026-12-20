@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { HeaderActions } from '@/components/HeaderActions';
@@ -8,7 +8,7 @@ import { EmptyState } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
 import { QuickAddButton } from '@/components/ui/QuickAddButton';
-import { Radii, Spacing, Type } from '@/constants/theme';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { formatPrice, getBranchById, getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -21,6 +21,7 @@ export default function ProductsScreen() {
     colors
   } = useShopTheme();
   const searchRef = useRef(null);
+  const webSearchRef = useRef(null);
 
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
@@ -43,11 +44,14 @@ export default function ProductsScreen() {
     }
   }
 
-  // When arriving from Home's search bar, smoothly focus the native header search bar.
   useEffect(() => {
     if (!params.focusSearch) return;
     const timer = setTimeout(() => {
-      searchRef.current?.focus?.();
+      if (Platform.OS === 'web') {
+        webSearchRef.current?.focus?.();
+      } else {
+        searchRef.current?.focus?.();
+      }
     }, 180);
     return () => clearTimeout(timer);
   }, [params.focusSearch]);
@@ -83,34 +87,50 @@ export default function ProductsScreen() {
   return <>
       <Stack.Title large>Products</Stack.Title>
       <HeaderActions />
-      <Stack.SearchBar ref={searchRef} placement="automatic" placeholder="Search products, brands, SKUs…" hideWhenScrolling={false} tintColor={colors.accent} onChangeText={event => setQuery(event.nativeEvent.text)} onCancelButtonPress={() => setQuery('')} />
+      {Platform.OS !== 'web' ? <Stack.SearchBar ref={searchRef} placement="automatic" placeholder="Search" hideWhenScrolling={false} tintColor={colors.accent} onChangeText={event => setQuery(event.nativeEvent.text)} onCancelButtonPress={() => setQuery('')} /> : null}
 
       <ScrollView style={[styles.screen, {
       backgroundColor: colors.background
     }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        {/* Quiet Apple-Store-style Branch Selector Bar */}
-        <Pressable onPress={() => {
-        haptics.tap();
-        setBranchModalOpen(true);
-      }} style={({
-        pressed
-      }) => [styles.branchBar, {
-        borderBottomColor: colors.line,
-        opacity: pressed ? 0.6 : 1
+        {/* Native iOS-style UISearchBar for Web */}
+        {Platform.OS === 'web' ? <View style={[styles.webSearchField, {
+        backgroundColor: colors.fill
       }]}>
-          <Icon sf="mappin.and.ellipse" ion="location-outline" size={16} color={colors.accent} />
-          <Text style={[Type.subhead, {
+            <Icon sf="magnifyingglass" ion="search" size={16} color={colors.tertiary} />
+            <TextInput ref={webSearchRef} value={query} onChangeText={setQuery} placeholder="Search drills, paint, tiles, SKUs" placeholderTextColor={colors.tertiary} style={[Type.callout, styles.webSearchInput, {
+          color: colors.ink
+        }]} />
+            {query.length > 0 ? <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
+                <Icon sf="xmark.circle.fill" ion="close-circle" size={16} color={colors.tertiary} />
+              </Pressable> : null}
+          </View> : null}
+
+        {/* iOS Inset Grouped Store Selector */}
+        <PressableScale haptic scaleTo={0.99} onPress={() => setBranchModalOpen(true)} style={[styles.branchBar, {
+        backgroundColor: colors.surface
+      }]}>
+          <View style={[styles.branchIconBadge, {
+          backgroundColor: colors.accentSoft
+        }]}>
+            <Icon sf="mappin.and.ellipse" ion="location" size={14} weight="semibold" color={colors.accent} />
+          </View>
+          <Text style={[Type.footnote, {
           color: colors.muted
-        }]}>Pickup:</Text>
+        }]}>Pickup</Text>
           <Text style={[Type.subhead, styles.branchValue, {
           color: colors.ink
         }]} numberOfLines={1}>
-            {selectedBranch ? `${selectedBranch.name} (${selectedBranch.code})` : 'All Branches'}
+            {selectedBranch ? selectedBranch.name : 'All Branches'}
           </Text>
-          <Icon sf="chevron.down" ion="chevron-down" size={12} weight="semibold" color={colors.muted} />
-        </Pressable>
+          {selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
+          color: colors.accent
+        }]}>
+              {selectedBranch.code}
+            </Text> : null}
+          <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="semibold" color={colors.tertiary} />
+        </PressableScale>
 
-        {/* Minimal Category Strip */}
+        {/* iOS Capsule Category Filter Strip */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryRow} style={styles.bleedHorizontal}>
           {['All', ...categories].map(category => {
           const selected = activeCategory === category;
@@ -120,10 +140,10 @@ export default function ProductsScreen() {
           }} accessibilityRole="tab" accessibilityState={{
             selected
           }} style={[styles.chip, {
-            backgroundColor: selected ? colors.ink : colors.surface
+            backgroundColor: selected ? colors.accent : colors.surface
           }]}>
                 <Text style={[Type.footnote, styles.chipText, {
-              color: selected ? colors.background : colors.muted
+              color: selected ? colors.onAccent : colors.ink
             }]}>
                   {category === 'All' ? 'All' : category}
                 </Text>
@@ -131,9 +151,9 @@ export default function ProductsScreen() {
         })}
         </ScrollView>
 
-        {/* Quiet Count & Clear */}
+        {/* Results Meta */}
         <View style={styles.metaRow}>
-          <Text style={[Type.footnote, {
+          <Text style={[Type.footnote, Type.tabular, {
           color: colors.muted
         }]}>
             {visibleProducts.length} {visibleProducts.length === 1 ? 'product' : 'products'}
@@ -146,19 +166,19 @@ export default function ProductsScreen() {
             </Pressable> : null}
         </View>
 
-        {/* Airy 2-Column Visual Product Grid (ScrollView keeps iOS 26 minimize-on-scroll working) */}
+        {/* 2-Column iOS Card Grid */}
         {visibleProducts.length > 0 ? <View style={styles.grid}>
             {visibleProducts.map(product => {
           const outOfStock = Boolean(branchId && product.availableQuantity === 0);
           const stockColor = !branchId ? colors.tertiary : outOfStock ? colors.danger : colors.success;
           const stockText = !branchId ? 'Select branch' : outOfStock ? 'Out of stock' : `${product.availableQuantity} in stock`;
-          return <View key={product._id} style={styles.card}>
-                  <PressableScale haptic scaleTo={0.97} onPress={() => router.push(`/product/${product._id}`)} style={[styles.imageStage, {
-              backgroundColor: colors.imageBackdrop
-            }]}>
+          return <View key={product._id} style={[styles.card, {
+            backgroundColor: colors.surface
+          }]}>
+                  <PressableScale haptic scaleTo={0.98} onPress={() => router.push(`/product/${product._id}`)} style={styles.imageStage}>
                     <ProductVisual product={product} size={52} />
                     <View style={styles.quickAddCorner}>
-                      <QuickAddButton variant="floating" size={32} disabled={outOfStock} onPress={() => handleQuickAdd(product)} accessibilityLabel={`Add ${product.name} to cart`} />
+                      <QuickAddButton variant="floating" size={32} disabled={outOfStock} onPress={() => handleQuickAdd(product)} accessibilityLabel={`Add ${product.name} to bag`} />
                     </View>
                   </PressableScale>
 
@@ -177,20 +197,20 @@ export default function ProductsScreen() {
                       {product.name}
                     </Text>
                     <View style={styles.priceLine}>
-                      <Text style={[Type.callout, styles.price, {
+                      <Text style={[Type.body, Type.tabular, styles.price, {
                   color: colors.ink
                 }]}>
                         {formatPrice(product.sellingPrice)}
                       </Text>
                       <Text style={[Type.caption, {
-                  color: colors.muted
+                  color: colors.tertiary
                 }]}>/ {product.unit}</Text>
                     </View>
                     <View style={styles.stockLine}>
                       <View style={[styles.stockDot, {
                   backgroundColor: stockColor
                 }]} />
-                      <Text style={[Type.caption, {
+                      <Text style={[Type.caption, Type.tabular, {
                   color: outOfStock ? colors.danger : colors.muted
                 }]} numberOfLines={1}>
                         {stockText}
@@ -199,11 +219,12 @@ export default function ProductsScreen() {
                   </Pressable>
                 </View>;
         })}
-          </View> : <EmptyState sf="magnifyingglass" icon="search-outline" title="No Products Found" message="Try a different search term or browse all categories." action={<PressableScale haptic onPress={resetFilters} style={[styles.emptyBtn, {
-        backgroundColor: colors.ink
+          </View> : <EmptyState sf="magnifyingglass" icon="search-outline" title="No Products Found" message="Try another search term or view all categories." action={<PressableScale haptic onPress={resetFilters} style={[styles.emptyBtn, {
+        backgroundColor: colors.accent
       }]}>
                 <Text style={[Type.subhead, {
-          color: colors.background,
+          color: colors.onAccent,
+          fontFamily: Fonts.sansSemi,
           fontWeight: '600'
         }]}>Show All Products</Text>
               </PressableScale>} />}
@@ -218,28 +239,53 @@ const styles = StyleSheet.create({
     flex: 1
   },
   content: {
-    paddingHorizontal: Spacing.xl,
-    paddingTop: Spacing.xs,
-    paddingBottom: 60,
-    gap: 16
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.sm,
+    paddingBottom: 48,
+    gap: Spacing.md
   },
-  branchBar: {
-    paddingVertical: 11,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+  webSearchField: {
+    height: 38,
+    paddingHorizontal: Spacing.md,
+    borderRadius: 12,
+    borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6
+    gap: Spacing.sm
+  },
+  webSearchInput: {
+    flex: 1,
+    paddingVertical: Spacing.xs,
+    outlineStyle: 'none'
+  },
+  branchBar: {
+    height: 46,
+    paddingHorizontal: Spacing.md,
+    borderRadius: 14,
+    borderCurve: 'continuous',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm
+  },
+  branchIconBadge: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    borderCurve: 'continuous',
+    alignItems: 'center',
+    justifyContent: 'center'
   },
   branchValue: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600',
     flex: 1
   },
   bleedHorizontal: {
-    marginHorizontal: -Spacing.xl
+    marginHorizontal: -Spacing.lg
   },
   categoryRow: {
-    paddingHorizontal: Spacing.xl,
-    gap: 8
+    paddingHorizontal: Spacing.lg,
+    gap: Spacing.sm
   },
   chip: {
     height: 34,
@@ -249,59 +295,65 @@ const styles = StyleSheet.create({
     justifyContent: 'center'
   },
   chipText: {
-    fontWeight: '600'
+    fontFamily: Fonts.sansMedium,
+    fontWeight: '500'
   },
   metaRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between'
+    justifyContent: 'space-between',
+    paddingHorizontal: 2
   },
   resetText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   grid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    rowGap: 24
+    rowGap: Spacing.md
   },
   card: {
-    width: '47.8%',
-    gap: 10
+    width: '48.2%',
+    borderRadius: Radii.card,
+    borderCurve: 'continuous',
+    overflow: 'hidden'
   },
   imageStage: {
     aspectRatio: 1,
-    borderRadius: Radii.cardSm,
-    borderCurve: 'continuous',
     overflow: 'hidden',
     position: 'relative'
   },
   quickAddCorner: {
     position: 'absolute',
-    right: 9,
-    bottom: 9
+    right: Spacing.sm,
+    bottom: Spacing.sm
   },
   cardCopy: {
-    gap: 3,
-    paddingHorizontal: 2
+    padding: Spacing.md,
+    gap: 3
   },
   productName: {
-    fontWeight: '600'
+    fontFamily: Fonts.sansMedium,
+    fontWeight: '500',
+    minHeight: 38
   },
   priceLine: {
     flexDirection: 'row',
     alignItems: 'baseline',
-    gap: 4,
+    gap: Spacing.xs,
     marginTop: 2
   },
   price: {
+    fontFamily: Fonts.sansBold,
     fontWeight: '700'
   },
   stockLine: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    marginTop: 1
+    marginTop: 2
   },
   stockDot: {
     width: 6,
@@ -309,9 +361,9 @@ const styles = StyleSheet.create({
     borderRadius: Radii.pill
   },
   emptyBtn: {
-    marginTop: 8,
+    marginTop: Spacing.sm,
     height: 44,
-    paddingHorizontal: 22,
+    paddingHorizontal: Spacing.xl,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'

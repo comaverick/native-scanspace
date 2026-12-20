@@ -36,34 +36,36 @@ export function ReservationReceiptCard({
   const held = isReservationHeld(reservation);
   const displayStatus = ['ACTIVE', 'READY_FOR_PICKUP'].includes(reservation.status) && !held ? 'EXPIRED' : reservation.status;
   const statusColor = held ? colors.success : displayStatus === 'EXPIRED' ? colors.warning : colors.muted;
+  const statusBg = held ? colors.successSoft : displayStatus === 'EXPIRED' ? colors.warningSoft : colors.fill;
 
   return <View style={[styles.card, {
     backgroundColor: colors.surface
   }]}>
-      {/* Quiet Status & Pay Note */}
+      {/* iOS Wallet-Style Status Pill & Payment Terms */}
       <View style={styles.topRow}>
-        <View style={styles.statusRow}>
+        <View style={[styles.statusPill, {
+        backgroundColor: statusBg
+      }]}>
           <View style={[styles.statusDot, {
           backgroundColor: statusColor
         }]} />
-          <Text style={[Type.footnote, styles.statusText, {
+          <Text style={[Type.caption2, {
           color: statusColor
         }]}>
             {STATUS_LABELS[displayStatus] || displayStatus}
           </Text>
         </View>
         <Text style={[Type.caption, {
-        color: colors.muted
+        color: colors.tertiary
       }]}>Pay at Pickup</Text>
       </View>
 
-      {/* Monospace Pickup Reference */}
+      {/* Pickup Reference */}
       <View style={styles.refBlock}>
-        <Text style={[Type.caption2, {
-        color: colors.muted,
-        letterSpacing: 0.6
-      }]}>PICKUP REFERENCE</Text>
-        <Text selectable style={[styles.refNumber, {
+        <Text style={[Type.caption, {
+        color: colors.muted
+      }]}>Pickup Reference</Text>
+        <Text selectable style={[styles.refNumber, Type.tabular, {
         color: colors.ink,
         fontFamily: Fonts.mono
       }]}>
@@ -76,9 +78,16 @@ export function ReservationReceiptCard({
       borderTopColor: colors.line
     }]}>
         <View style={styles.detailLine}>
-          <Text style={[Type.caption, {
-          color: colors.muted
-        }]}>Branch</Text>
+          <View style={styles.branchHeading}>
+            <Text style={[Type.caption, {
+            color: colors.muted
+          }]}>Branch</Text>
+            {reservation.branch.code ? <Text style={[Type.caption2, Type.tabular, {
+            color: colors.accent
+          }]}>
+                {reservation.branch.code}
+              </Text> : null}
+          </View>
           <Text style={[Type.subhead, styles.detailValue, {
           color: colors.ink
         }]}>{reservation.branch.name}</Text>
@@ -104,7 +113,7 @@ export function ReservationReceiptCard({
             <Text style={[Type.caption, {
             color: colors.muted
           }]}>Scheduled</Text>
-            <Text style={[Type.footnote, styles.detailValue, {
+            <Text style={[Type.footnote, Type.tabular, styles.detailValue, {
             color: colors.ink
           }]}>
               {formatPickupDeadline(reservation.pickupAt)}
@@ -114,7 +123,7 @@ export function ReservationReceiptCard({
             <Text style={[Type.caption, {
             color: colors.muted
           }]}>Hold Expires</Text>
-            <Text style={[Type.footnote, styles.detailValue, {
+            <Text style={[Type.footnote, Type.tabular, styles.detailValue, {
             color: held ? colors.accent : colors.muted
           }]}>
               {formatPickupDeadline(reservation.expiresAt)}
@@ -131,20 +140,17 @@ export function ReservationReceiptCard({
         borderTopWidth: StyleSheet.hairlineWidth,
         borderTopColor: colors.line
       }]}>
-            <View style={{
-          flex: 1,
-          gap: 2
-        }}>
+            <View style={styles.itemMeta}>
               <Text style={[Type.subhead, styles.itemName, {
             color: colors.ink
           }]}>{item.name}</Text>
-              <Text style={[Type.caption, {
+              <Text style={[Type.caption, Type.tabular, {
             color: colors.muted
           }]}>
                 {item.quantity} × {formatPrice(item.unitPrice)} / {item.unit || 'unit'}
               </Text>
             </View>
-            <Text style={[Type.subhead, styles.itemTotal, {
+            <Text style={[Type.subhead, Type.tabular, styles.itemTotal, {
           color: colors.ink
         }]}>
               {formatPrice(item.total)}
@@ -159,7 +165,7 @@ export function ReservationReceiptCard({
         <Text style={[Type.subhead, {
         color: colors.muted
       }]}>Estimated Total</Text>
-        <Text style={[Type.title3, styles.totalValue, {
+        <Text style={[Type.title3, Type.tabular, styles.totalValue, {
         color: colors.ink
       }]}>
           {formatPrice(reservation.total)}
@@ -172,18 +178,21 @@ export function ReservationReceiptCard({
 
 const styles = StyleSheet.create({
   card: {
-    borderRadius: Radii.card,
+    borderRadius: 18,
     borderCurve: 'continuous',
     padding: Spacing.xl,
-    gap: 14
+    gap: Spacing.lg
   },
   topRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 12
+    gap: Spacing.md
   },
-  statusRow: {
+  statusPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: Radii.pill,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6
@@ -193,31 +202,36 @@ const styles = StyleSheet.create({
     height: 7,
     borderRadius: Radii.pill
   },
-  statusText: {
-    fontWeight: '600'
-  },
   refBlock: {
-    gap: 3
+    gap: 4
   },
   refNumber: {
     fontSize: 20,
-    fontWeight: '700',
-    letterSpacing: 0.4
+    lineHeight: 26,
+    fontWeight: '600',
+    letterSpacing: 0.3
   },
   detailsBlock: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 14,
-    gap: 12
+    paddingTop: Spacing.lg,
+    gap: Spacing.md
   },
   detailLine: {
     gap: 2
   },
+  branchHeading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm
+  },
   detailValue: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   metaSplit: {
     flexDirection: 'row',
-    gap: 12
+    gap: Spacing.md
   },
   metaCol: {
     flex: 1,
@@ -227,26 +241,33 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth
   },
   itemRow: {
-    paddingVertical: 11,
+    paddingVertical: Spacing.md,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 12
+    gap: Spacing.md
+  },
+  itemMeta: {
+    flex: 1,
+    gap: 2
   },
   itemName: {
-    fontWeight: '600'
+    fontFamily: Fonts.sansMedium,
+    fontWeight: '500'
   },
   itemTotal: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   totalRow: {
     borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 13,
+    paddingTop: Spacing.md,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center'
   },
   totalValue: {
+    fontFamily: Fonts.sansBold,
     fontWeight: '700'
   }
 });

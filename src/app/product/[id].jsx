@@ -7,12 +7,12 @@ import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { ProductVisual } from '@/components/ProductVisual';
-import { GlassSurface } from '@/components/ui/GlassSurface';
+import { GlassSurface, hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { EmptyState, GroupedSection, ListRow, SectionHeading } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
 import { QuickAddButton } from '@/components/ui/QuickAddButton';
-import { Radii, Spacing, Type } from '@/constants/theme';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { formatPrice, getBranchById, getCatalogForBranch, getProductById } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -83,7 +83,7 @@ export default function ProductDetailsScreen() {
     try {
       await Share.share({
         title: product.name,
-        message: `${product.name} (${product.sku}) — ${formatPrice(product.sellingPrice)} / ${product.unit} at Anchor Hardware`
+        message: `${product.name} (${product.sku}) — ${formatPrice(product.sellingPrice)} / ${product.unit} at Multirays`
       });
     } catch {
       // Share cancelled
@@ -95,24 +95,26 @@ export default function ProductDetailsScreen() {
     headerRight: () => <Pressable onPress={() => {
       haptics.tap();
       showCart();
-    }} style={[styles.webCartBtn, {
-      backgroundColor: colors.fill
+    }} style={({
+      pressed
+    }) => [styles.webCartBtn, {
+      opacity: pressed ? 0.6 : 1
     }]}>
-          <Ionicons name="cart-outline" size={20} color={colors.ink} />
+          <Ionicons name="bag-outline" size={20} color={colors.ink} />
           {cartCount > 0 && <View style={[styles.webBadge, {
         backgroundColor: colors.accent
       }]}>
-              <Text style={[styles.webBadgeText, {
+              <Text style={[styles.webBadgeText, Type.tabular, {
           color: colors.onAccent
         }]}>{cartCount}</Text>
             </View>}
         </Pressable>
   }} /> : <Stack.Toolbar placement="right" tintColor={colors.ink}>
       {product ? <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'square.and.arrow.up' : ShareIcon} onPress={() => void handleShare()} accessibilityLabel="Share product" /> : null}
-      <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'cart' : ShoppingCartIcon} onPress={() => {
+      <Stack.Toolbar.Button icon={process.env.EXPO_OS === 'ios' ? 'bag' : ShoppingCartIcon} onPress={() => {
       haptics.tap();
       showCart();
-    }} accessibilityLabel={`Open reservation cart, ${cartCount} items`}>
+    }} accessibilityLabel={`Open bag, ${cartCount} items`}>
         {cartCount > 0 ? <Stack.Toolbar.Badge style={{
         backgroundColor: colors.accent,
         color: colors.onAccent
@@ -127,10 +129,11 @@ export default function ProductDetailsScreen() {
         backgroundColor: colors.background
       }]}>
           <EmptyState sf="magnifyingglass" icon="search-outline" title="Product Not Found" message="This item is unavailable or no longer listed in the catalog." action={<PressableScale haptic onPress={() => router.back()} style={[styles.notFoundBtn, {
-          backgroundColor: colors.ink
+          backgroundColor: colors.accent
         }]}>
                 <Text style={[Type.subhead, {
-            color: colors.background,
+            color: colors.onAccent,
+            fontFamily: Fonts.sansSemi,
             fontWeight: '600'
           }]}>Back to Catalog</Text>
               </PressableScale>} />
@@ -141,35 +144,78 @@ export default function ProductDetailsScreen() {
   const stockColor = !branchId ? colors.tertiary : isOutOfStock ? colors.danger : colors.success;
   const lineTotal = product.sellingPrice * quantity;
 
+  const dockInner = <>
+      <View style={[styles.stepper, {
+      backgroundColor: colors.fill
+    }]}>
+        <Pressable onPress={() => adjustQty(-1)} disabled={quantity <= 1 || isOutOfStock} accessibilityLabel="Decrease quantity" style={styles.stepBtn}>
+          <Icon sf="minus" ion="remove" size={14} weight="semibold" color={quantity <= 1 || isOutOfStock ? colors.tertiary : colors.ink} />
+        </Pressable>
+        <View style={[styles.stepDiv, {
+        backgroundColor: colors.line
+      }]} />
+        <Text style={[Type.subhead, Type.tabular, styles.stepNum, {
+        color: colors.ink
+      }]}>{quantity}</Text>
+        <View style={[styles.stepDiv, {
+        backgroundColor: colors.line
+      }]} />
+        <Pressable onPress={() => adjustQty(1)} disabled={isOutOfStock || quantity >= maxQty} accessibilityLabel="Increase quantity" style={styles.stepBtn}>
+          <Icon sf="plus" ion="add" size={14} weight="semibold" color={isOutOfStock || quantity >= maxQty ? colors.tertiary : colors.ink} />
+        </Pressable>
+      </View>
+
+      <PressableScale disabled={isOutOfStock} onPress={handleAddToCart} style={[styles.addBtn, {
+      backgroundColor: isOutOfStock ? colors.fill : addedFeedback ? colors.success : colors.accent
+    }]}>
+        <Icon sf={addedFeedback ? 'checkmark' : 'bag.badge.plus'} ion={addedFeedback ? 'checkmark' : 'bag-add-outline'} size={16} weight="semibold" color={isOutOfStock ? colors.muted : addedFeedback ? '#ffffff' : colors.onAccent} />
+        <Text style={[Type.subhead, Type.tabular, styles.addBtnText, {
+        color: isOutOfStock ? colors.muted : addedFeedback ? '#ffffff' : colors.onAccent
+      }]} numberOfLines={1}>
+          {addedFeedback ? 'Added to Bag' : isOutOfStock ? 'Out of Stock' : `Add · ${formatPrice(lineTotal)}`}
+        </Text>
+      </PressableScale>
+    </>;
+
   return <View style={[styles.screen, {
     backgroundColor: colors.background
   }]}>
       {headerToolbar}
 
       <ScrollView style={styles.scroll} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, {
-      paddingBottom: Math.max(insets.bottom, 16) + 108
+      paddingBottom: Math.max(insets.bottom, 16) + 96
     }]} showsVerticalScrollIndicator={false}>
-        {/* Clean Visual Stage */}
+        {/* Product Photo Card */}
         <View style={[styles.stage, {
-        backgroundColor: colors.imageBackdrop
+        backgroundColor: colors.surface
       }]}>
-          <ProductVisual product={product} size={104} />
+          <ProductVisual product={product} size={96} />
         </View>
 
-        {/* Quiet Editorial Title & Price */}
-        <View style={styles.titleBlock}>
-          <Text style={[Type.footnote, {
-          color: colors.muted
-        }]}>
-            {[product.brand, product.category, product.sku].filter(Boolean).join(' · ')}
-          </Text>
+        {/* Title & Price Card */}
+        <View style={[styles.titleCard, {
+        backgroundColor: colors.surface
+      }]}>
+          <View style={styles.metaLine}>
+            <Text style={[Type.footnote, {
+            color: colors.muted
+          }]} numberOfLines={1}>
+              {[product.brand, product.category].filter(Boolean).join(' · ')}
+            </Text>
+            <Text style={[Type.caption, Type.tabular, {
+            color: colors.tertiary,
+            fontFamily: Fonts.sansMedium
+          }]}>
+              {product.sku}
+            </Text>
+          </View>
 
-          <Text style={[Type.title2, {
+          <Text style={[Type.title1, {
           color: colors.ink
         }]}>{product.name}</Text>
 
           <View style={styles.priceRow}>
-            <Text style={[Type.title1, {
+            <Text style={[styles.priceValue, Type.tabular, {
             color: colors.ink
           }]}>{formatPrice(product.sellingPrice)}</Text>
             <Text style={[Type.subhead, {
@@ -179,8 +225,10 @@ export default function ProductDetailsScreen() {
         </View>
 
         {/* Branch Availability */}
-        <GroupedSection header="Branch Pickup" footer="Reserve online and pay at pickup. Final prices are verified at the cashier." separatorInset={36}>
-          <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? selectedBranch.address : 'Select a branch to check stock'} value={selectedBranch?.code} chevron onPress={() => {
+        <GroupedSection header="Branch Pickup" footer="Reserve online and pay at pickup. Final prices are verified at the cashier.">
+          <ListRow sf="mappin.and.ellipse" icon="location-outline" iconColor={colors.accent} title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? selectedBranch.address : 'Select a branch to check stock'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
+          color: colors.accent
+        }]}>{selectedBranch.code}</Text> : null} chevron onPress={() => {
           haptics.tap();
           setBranchModalOpen(true);
         }} />
@@ -188,9 +236,9 @@ export default function ProductDetailsScreen() {
             <View style={[styles.stockDot, {
             backgroundColor: stockColor
           }]} />
-            <Text style={[Type.subhead, {
+            <Text style={[Type.subhead, Type.tabular, {
             color: !branchId ? colors.muted : isOutOfStock ? colors.danger : colors.ink,
-            fontWeight: '500',
+            fontFamily: Fonts.sansMedium,
             flex: 1
           }]}>
               {!branchId ? 'Select a branch to see pickup availability' : isOutOfStock ? `Out of stock at ${selectedBranch?.code}` : `${product.availableQuantity} available for pickup today`}
@@ -199,37 +247,35 @@ export default function ProductDetailsScreen() {
         </GroupedSection>
 
         {/* ScanSpace 3D Preview */}
-        {product.scanSpace?.enabled ? <GroupedSection header="3D Room Preview" separatorInset={36}>
-            <ListRow sf="viewfinder" icon="scan-outline" title="Preview in ScanSpace" subtitle={`Try this ${product.scanSpace.materialType === 'object' ? 'item at real 3D scale' : 'finish on your walls or floor'}.`} chevron onPress={() => {
+        {product.scanSpace?.enabled ? <GroupedSection header="3D Room Preview">
+            <ListRow sf="viewfinder" icon="scan-outline" iconColor={colors.accent} title="Preview in ScanSpace" subtitle={`Try this ${product.scanSpace.materialType === 'object' ? 'item at real 3D scale' : 'finish on your walls or floor'}`} chevron onPress={() => {
           haptics.tap();
           router.push('/scanspace');
         }} />
           </GroupedSection> : null}
 
         {/* Description */}
-        <View style={styles.proseSection}>
-          <Text style={[Type.caption2, styles.sectionLabel, {
-          color: colors.muted
-        }]}>DESCRIPTION</Text>
-          <Text style={[Type.callout, {
-          color: colors.ink,
-          lineHeight: 23
-        }]}>{product.description}</Text>
-        </View>
+        <GroupedSection header="Description">
+          <View style={styles.proseBody}>
+            <Text style={[Type.body, {
+            color: colors.ink
+          }]}>{product.description}</Text>
+          </View>
+        </GroupedSection>
 
         {/* Specifications */}
         <GroupedSection header="Specifications">
-          <ListRow title="Brand" value={product.brand || 'Anchor Hardware'} />
+          <ListRow title="Brand" value={product.brand || 'Multirays'} />
           <ListRow title="SKU" value={product.sku} />
           <ListRow title="Category" value={product.category} />
           <ListRow title="Unit" value={product.unit} />
         </GroupedSection>
 
-        {/* Assurances — Quiet Monochrome Icons */}
-        <GroupedSection header="Guarantees" separatorInset={36}>
-          <ListRow sf="storefront" icon="storefront-outline" title="Branch Pickup" subtitle="Inspect your order directly at the store counter." />
-          <ListRow sf="clock" icon="time-outline" title="Two-Hour Hold" subtitle="Lock in available stock online and pay in store." />
-          <ListRow sf="checkmark.shield" icon="shield-checkmark-outline" title="Trade-Tested Quality" subtitle="Authentic hardware backed by store warranty." />
+        {/* Guarantees */}
+        <GroupedSection header="Guarantees">
+          <ListRow sf="storefront.fill" icon="storefront-outline" iconColor={colors.accent} title="Branch Pickup" subtitle="Inspect your order directly at the store counter" />
+          <ListRow sf="clock.fill" icon="time-outline" iconColor={colors.accent} title="Two-Hour Hold" subtitle="Lock in available stock online and pay in store" />
+          <ListRow sf="checkmark.shield.fill" icon="shield-checkmark-outline" iconColor={colors.accent} title="Trade-Tested Quality" subtitle="Authentic hardware backed by store warranty" />
         </GroupedSection>
 
         {/* Related Products */}
@@ -238,18 +284,18 @@ export default function ProductDetailsScreen() {
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.relatedScroll} style={styles.bleedHorizontal}>
               {relatedProducts.map(item => {
             const relOut = Boolean(branchId && item.availableQuantity === 0);
-            return <View key={item._id} style={styles.relatedCard}>
-                    <PressableScale haptic scaleTo={0.97} onPress={() => router.push(`/product/${item._id}`)} style={[styles.relatedThumb, {
-                backgroundColor: colors.imageBackdrop
-              }]}>
-                      <ProductVisual product={item} size={42} />
+            return <View key={item._id} style={[styles.relatedCard, {
+              backgroundColor: colors.surface
+            }]}>
+                    <PressableScale haptic scaleTo={0.98} onPress={() => router.push(`/product/${item._id}`)} style={styles.relatedThumb}>
+                      <ProductVisual product={item} size={44} />
                       <View style={styles.quickAddCorner}>
                         <QuickAddButton variant="floating" size={30} disabled={relOut} onPress={() => addItem({
                     id: item._id,
                     name: item.name,
                     price: item.sellingPrice,
                     unit: item.unit
-                  }, 1, false)} accessibilityLabel={`Add ${item.name} to cart`} />
+                  }, 1, false)} accessibilityLabel={`Add ${item.name} to bag`} />
                       </View>
                     </PressableScale>
                     <Pressable onPress={() => router.push(`/product/${item._id}`)} style={styles.relatedCopy}>
@@ -258,7 +304,7 @@ export default function ProductDetailsScreen() {
                 }]} numberOfLines={2}>
                         {item.name}
                       </Text>
-                      <Text style={[Type.subhead, styles.relatedPrice, {
+                      <Text style={[Type.subhead, Type.tabular, styles.relatedPrice, {
                   color: colors.ink
                 }]}>
                         {formatPrice(item.sellingPrice)}
@@ -270,36 +316,18 @@ export default function ProductDetailsScreen() {
           </View> : null}
       </ScrollView>
 
-      {/* Floating Liquid Glass Bottom Action Bar */}
-      <View pointerEvents="box-none" style={[styles.dockWrap, {
+      {/* Bottom Action Bar */}
+      <View pointerEvents="box-none" style={[styles.dockWrap, !hasLiquidGlass && [styles.dockSolidWrap, {
+      backgroundColor: colors.surface,
+      borderTopColor: colors.line
+    }], {
       paddingBottom: Math.max(insets.bottom, 14)
     }]}>
-        <GlassSurface style={styles.dock} glassStyle="regular">
-          <View style={[styles.stepper, {
-          backgroundColor: colors.fill
-        }]}>
-            <Pressable onPress={() => adjustQty(-1)} disabled={quantity <= 1 || isOutOfStock} accessibilityLabel="Decrease quantity" style={styles.stepBtn}>
-              <Icon sf="minus" ion="remove" size={14} weight="semibold" color={quantity <= 1 || isOutOfStock ? colors.tertiary : colors.ink} />
-            </Pressable>
-            <Text style={[Type.headline, styles.stepNum, {
-            color: colors.ink
-          }]}>{quantity}</Text>
-            <Pressable onPress={() => adjustQty(1)} disabled={isOutOfStock || quantity >= maxQty} accessibilityLabel="Increase quantity" style={styles.stepBtn}>
-              <Icon sf="plus" ion="add" size={14} weight="semibold" color={isOutOfStock || quantity >= maxQty ? colors.tertiary : colors.ink} />
-            </Pressable>
-          </View>
-
-          <PressableScale disabled={isOutOfStock} onPress={handleAddToCart} style={[styles.addBtn, {
-          backgroundColor: isOutOfStock ? colors.fill : addedFeedback ? colors.success : colors.accent
-        }]}>
-            <Icon sf={addedFeedback ? 'checkmark' : 'bag.badge.plus'} ion={addedFeedback ? 'checkmark' : 'bag-add-outline'} size={16} weight="semibold" color={isOutOfStock ? colors.muted : addedFeedback ? '#ffffff' : colors.onAccent} />
-            <Text style={[Type.subhead, styles.addBtnText, {
-            color: isOutOfStock ? colors.muted : addedFeedback ? '#ffffff' : colors.onAccent
-          }]} numberOfLines={1}>
-              {addedFeedback ? 'Added' : isOutOfStock ? 'Out of Stock' : `Add · ${formatPrice(lineTotal)}`}
-            </Text>
-          </PressableScale>
-        </GlassSurface>
+        {hasLiquidGlass ? <GlassSurface style={styles.dock} glassStyle="regular">
+            {dockInner}
+          </GlassSurface> : <View style={styles.dockSolidRow}>
+            {dockInner}
+          </View>}
       </View>
 
       <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} onSelect={setBranchId} onClose={() => setBranchModalOpen(false)} />
@@ -314,122 +342,154 @@ const styles = StyleSheet.create({
     flex: 1
   },
   content: {
-    paddingHorizontal: Spacing.xl,
+    paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
-    gap: 24
+    gap: Spacing.lg
   },
   stage: {
-    aspectRatio: 1.12,
-    borderRadius: Radii.card,
+    aspectRatio: 1,
+    borderRadius: Radii.panel,
     borderCurve: 'continuous',
     overflow: 'hidden'
   },
-  titleBlock: {
-    gap: 6
+  titleCard: {
+    padding: Spacing.lg,
+    borderRadius: Radii.card,
+    borderCurve: 'continuous',
+    gap: Spacing.xs
+  },
+  metaLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.md
   },
   priceRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
-    gap: 6,
+    gap: Spacing.xs,
     marginTop: 4
+  },
+  priceValue: {
+    fontFamily: Fonts.sansBold,
+    fontSize: 24,
+    lineHeight: 30,
+    fontWeight: '700',
+    letterSpacing: -0.35
   },
   stockRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingVertical: 13
+    gap: Spacing.md,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: Spacing.md
   },
   stockDot: {
     width: 8,
     height: 8,
     borderRadius: Radii.pill
   },
-  proseSection: {
-    gap: 8
-  },
-  sectionLabel: {
-    letterSpacing: 0.6,
-    fontWeight: '600'
+  proseBody: {
+    padding: Spacing.lg
   },
   relatedSection: {
-    gap: 14
+    gap: Spacing.md
   },
   bleedHorizontal: {
-    marginHorizontal: -Spacing.xl
+    marginHorizontal: -Spacing.lg
   },
   relatedScroll: {
-    paddingHorizontal: Spacing.xl,
-    gap: 12
+    paddingHorizontal: Spacing.lg,
+    gap: Spacing.md
   },
   relatedCard: {
     width: 152,
-    gap: 8
+    borderRadius: Radii.card,
+    borderCurve: 'continuous',
+    overflow: 'hidden'
   },
   relatedThumb: {
     width: 152,
     height: 152,
-    borderRadius: Radii.cardSm,
-    borderCurve: 'continuous',
     overflow: 'hidden',
     position: 'relative'
   },
   quickAddCorner: {
     position: 'absolute',
-    right: 8,
-    bottom: 8
+    right: Spacing.sm,
+    bottom: Spacing.sm
   },
   relatedCopy: {
-    gap: 2,
-    paddingHorizontal: 2
+    padding: Spacing.md,
+    gap: 4
   },
   relatedName: {
-    fontWeight: '600'
+    fontFamily: Fonts.sansMedium,
+    fontWeight: '500',
+    minHeight: 34
   },
   relatedPrice: {
-    fontWeight: '600'
+    fontFamily: Fonts.sansBold,
+    fontWeight: '700'
   },
   dockWrap: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    paddingHorizontal: Spacing.xl
+    paddingHorizontal: Spacing.lg
+  },
+  dockSolidWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: Spacing.md
+  },
+  dockSolidRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm
   },
   dock: {
     borderRadius: Radii.pill,
-    padding: 7,
+    padding: 8,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10
+    gap: Spacing.sm
   },
   stepper: {
-    height: 44,
+    height: 46,
     borderRadius: Radii.pill,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 2
+    paddingHorizontal: 4
   },
   stepBtn: {
-    width: 36,
-    height: 44,
+    width: 34,
+    height: 46,
     alignItems: 'center',
     justifyContent: 'center'
   },
+  stepDiv: {
+    width: StyleSheet.hairlineWidth,
+    height: 16
+  },
   stepNum: {
-    minWidth: 26,
-    textAlign: 'center'
+    minWidth: 28,
+    textAlign: 'center',
+    fontFamily: Fonts.sansSemi,
+    fontWeight: '600'
   },
   addBtn: {
     flex: 1,
-    height: 44,
+    height: 46,
     borderRadius: Radii.pill,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 7,
-    paddingHorizontal: 16
+    gap: Spacing.sm,
+    paddingHorizontal: Spacing.lg
   },
   addBtnText: {
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   notFound: {
@@ -437,9 +497,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center'
   },
   notFoundBtn: {
-    marginTop: 8,
+    marginTop: Spacing.sm,
     height: 44,
-    paddingHorizontal: 22,
+    paddingHorizontal: Spacing.xl,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'
@@ -447,23 +507,24 @@ const styles = StyleSheet.create({
   webCartBtn: {
     width: 36,
     height: 36,
-    borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 10
+    marginRight: 12,
+    position: 'relative'
   },
   webBadge: {
     position: 'absolute',
-    top: -2,
-    right: -2,
-    minWidth: 17,
-    height: 17,
+    top: 2,
+    right: 0,
+    minWidth: 16,
+    height: 16,
     borderRadius: Radii.pill,
     paddingHorizontal: 4,
     alignItems: 'center',
     justifyContent: 'center'
   },
   webBadgeText: {
+    fontFamily: Fonts.sansBold,
     fontSize: 10,
     fontWeight: '700'
   }

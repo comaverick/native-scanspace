@@ -1,33 +1,33 @@
 {
   "expo": {
-    "name": "Anchor Hardware",
+    "name": "Multirays",
     "slug": "hardware-native",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/store/anchor-hardware-mark.png",
+    "icon": "./assets/store/multirays-mark.png",
     "scheme": "hardwarenative",
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.anchorhardware.scanspace",
-      "icon": "./assets/store/anchor-hardware-mark.png",
+      "icon": "./assets/store/multirays-mark.png",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
-        "NSCameraUsageDescription": "Allow Anchor Hardware ScanSpace to use your iPhone camera and ARKit to scan and measure rooms.",
-        "NSMotionUsageDescription": "Allow Anchor Hardware ScanSpace to read iPhone motion sensors to track room corners and ceiling height."
+        "NSCameraUsageDescription": "Allow Multirays ScanSpace to use your iPhone camera and ARKit to scan and measure rooms.",
+        "NSMotionUsageDescription": "Allow Multirays ScanSpace to read iPhone motion sensors to track room corners and ceiling height."
       }
     },
     "android": {
       "package": "com.anchorhardware.scanspace",
       "adaptiveIcon": {
         "backgroundColor": "#FDFDFD",
-        "foregroundImage": "./assets/store/anchor-hardware-mark.png"
+        "foregroundImage": "./assets/store/multirays-mark.png"
       },
       "predictiveBackGestureEnabled": false
     },
     "web": {
       "output": "single",
-      "favicon": "./assets/store/anchor-hardware-mark.png"
+      "favicon": "./assets/store/multirays-mark.png"
     },
     "plugins": [
       "expo-router",
@@ -35,7 +35,7 @@
         "expo-splash-screen",
         {
           "backgroundColor": "#FDFDFD",
-          "image": "./assets/store/anchor-hardware-mark.png",
+          "image": "./assets/store/multirays-mark.png",
           "imageWidth": 120
         }
       ],
@@ -43,13 +43,13 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow Anchor Hardware ScanSpace to use your iPhone camera to scan and measure rooms."
+          "cameraPermission": "Allow Multirays ScanSpace to use your iPhone camera to scan and measure rooms."
         }
       ],
       [
         "expo-sensors",
         {
-          "motionPermission": "Allow Anchor Hardware ScanSpace to read iPhone tilt and orientation to calculate room corners and ceiling height."
+          "motionPermission": "Allow Multirays ScanSpace to read iPhone tilt and orientation to calculate room corners and ceiling height."
         }
       ],
       "expo-asset",

@@ -1,22 +1,20 @@
 import React from 'react';
 import { Pressable } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
+import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { Motion } from '@/constants/theme';
 import { haptics } from '@/lib/haptics';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
-
-const PRESS_IN = { damping: 22, stiffness: 420, mass: 0.6 };
-const PRESS_OUT = { damping: 14, stiffness: 260, mass: 0.7 };
+const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
 /**
- * iOS-style spring press feedback: content scales down slightly and dims while pressed,
- * then springs back. Use for cards, tiles and custom buttons.
+ * Calm ease-out press feedback: subtle scale down without overshoot bounce.
  */
 export function PressableScale({
   children,
   style,
-  scaleTo = 0.97,
-  dimTo = 0.85,
+  scaleTo = 0.98,
+  dimTo = 0.9,
   haptic = false,
   onPressIn,
   onPressOut,
@@ -33,15 +31,23 @@ export function PressableScale({
     opacity: opacity.get()
   }));
   return <AnimatedPressable {...rest} disabled={disabled} onPressIn={event => {
-    scale.set(withSpring(scaleTo, PRESS_IN));
+    scale.set(withTiming(scaleTo, {
+      duration: Motion.fast,
+      easing: EASE_OUT
+    }));
     opacity.set(withTiming(dimTo, {
-      duration: 90
+      duration: Motion.fast,
+      easing: EASE_OUT
     }));
     onPressIn?.(event);
   }} onPressOut={event => {
-    scale.set(withSpring(1, PRESS_OUT));
+    scale.set(withTiming(1, {
+      duration: Motion.normal,
+      easing: EASE_OUT
+    }));
     opacity.set(withTiming(1, {
-      duration: 180
+      duration: Motion.normal,
+      easing: EASE_OUT
     }));
     onPressOut?.(event);
   }} onPress={event => {

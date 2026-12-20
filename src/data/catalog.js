@@ -26,8 +26,8 @@ export const STORE_BRANCHES = [{
 export const STORE_PRODUCTS = [{
   _id: 'prod-drill-18v',
   name: '18V Brushless Cordless Hammer Drill Kit',
-  sku: 'ANC-PT-1801',
-  brand: 'Anchor Pro',
+  sku: 'MLR-PT-1801',
+  brand: 'Multirays Pro',
   category: 'Power Tools',
   description: 'High-torque 18V brushless motor delivers up to 65 Nm for masonry, hardwood, and steel fastening. Includes two 2.0Ah lithium-ion battery packs, fast charger, and contractor carrying case.',
   unit: 'set',
@@ -41,8 +41,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-impact-driver',
   name: '20V Compact Impact Driver (Bare Tool)',
-  sku: 'ANC-PT-2045',
-  brand: 'Anchor Pro',
+  sku: 'MLR-PT-2045',
+  brand: 'Multirays Pro',
   category: 'Power Tools',
   description: 'Ultra-compact 130 mm head length reaches tight framing and cabinetry spaces with 180 Nm peak fastening torque and 3-speed LED work light.',
   unit: 'unit',
@@ -56,7 +56,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-claw-hammer',
   name: 'Forged Steel Curved Claw Hammer · 16 oz',
-  sku: 'ANC-HT-1602',
+  sku: 'MLR-HT-1602',
   brand: 'ForgeCraft',
   category: 'Hand Tools',
   description: 'One-piece drop-forged high-carbon steel head with anti-vibration textured rubber grip and magnetic nail starter for smooth framing and finish work.',
@@ -71,8 +71,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-laser-measure',
   name: 'Digital Laser Distance Measurer · 40 m',
-  sku: 'ANC-HT-4010',
-  brand: 'Anchor Pro',
+  sku: 'MLR-HT-4010',
+  brand: 'Multirays Pro',
   category: 'Hand Tools',
   description: 'Pocket-sized ±2 mm precision laser meter with area, volume, and continuous tracking modes — ideal companion for verifying ScanSpace room layouts.',
   unit: 'unit',
@@ -85,7 +85,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-fastener-kit',
   name: 'Stainless Steel Screw & Wall Anchor Assortment · 240 pcs',
-  sku: 'ANC-FS-2400',
+  sku: 'MLR-FS-2400',
   brand: 'GripHold',
   category: 'Fasteners',
   description: 'Corrosion-resistant 304 stainless pan-head screws paired with ribbed nylon masonry and drywall expansion anchors in a latching organizer tray.',
@@ -100,7 +100,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-masonry-bolts',
   name: 'Heavy-Duty Concrete Wedge Anchors · M10 × 90 mm (20 pcs)',
-  sku: 'ANC-FS-1090',
+  sku: 'MLR-FS-1090',
   brand: 'GripHold',
   category: 'Fasteners',
   description: 'Zinc-plated carbon steel expansion wedge anchors engineered for structural shelving, brackets, and machinery mounting in solid concrete.',
@@ -117,8 +117,8 @@ export const STORE_PRODUCTS = [{
 {
   _id: 'prod-paint-warm-white-1l',
   name: 'Warm White Interior Latex Paint · Matte (1 L)',
-  sku: 'ANC-PNT-WW1',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-WW1',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Low-VOC, ultra-washable interior acrylic latex in Warm White. Smooth matte sheen hides minor wall imperfections with 10 m²/L coverage per coat.',
   unit: 'can',
@@ -143,8 +143,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-warm-white-4l',
   name: 'Warm White Interior Latex Paint · Matte (4 L)',
-  sku: 'ANC-PNT-WW4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-WW4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Gallon-size low-VOC Warm White matte interior paint for living rooms and bedrooms. Fast recoat in 2 hours with superior hiding power.',
   unit: 'gallon',
@@ -169,8 +169,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-sage-4l',
   name: 'Sage Leaf Interior Latex Paint · Matte (4 L)',
-  sku: 'ANC-PNT-SG4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-SG4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Calming botanical sage matte acrylic wall finish. Odorless formula ideal for bedrooms, home offices, and accent walls.',
   unit: 'gallon',
@@ -194,8 +194,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-sage-1l',
   name: 'Sage Leaf Interior Latex Paint · Matte (1 L)',
-  sku: 'ANC-PNT-SG1',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-SG1',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Touch-up and trim 1-liter tin in Sage Leaf matte acrylic latex.',
   unit: 'can',
@@ -219,8 +219,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-mist-blue-4l',
   name: 'Mist Blue Interior Paint · Eggshell (4 L)',
-  sku: 'ANC-PNT-MB4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-MB4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Soft coastal blue with a wipeable eggshell lustre tailored for hallways, nurseries, and sunlit living spaces.',
   unit: 'gallon',
@@ -244,8 +244,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-clay-4l',
   name: 'Terracotta Clay Interior Paint · Matte (4 L)',
-  sku: 'ANC-PNT-CL4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-CL4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Warm earthen clay pigment that adds depth to feature walls and dining rooms with rich matte coverage.',
   unit: 'gallon',
@@ -269,8 +269,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-sand-4l',
   name: 'Warm Sand Interior Paint · Satin (4 L)',
-  sku: 'ANC-PNT-SN4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-SN4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Moisture-resistant satin sheen in soft sandstone neutral — great for kitchens, baths, and trim.',
   unit: 'gallon',
@@ -294,8 +294,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-forest-4l',
   name: 'Deep Forest Interior Paint · Matte (4 L)',
-  sku: 'ANC-PNT-FR4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-FR4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Architectural deep evergreen matte finish designed for dramatic study walls and modern millwork.',
   unit: 'gallon',
@@ -319,8 +319,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-slate-4l',
   name: 'Charcoal Slate Interior Paint · Satin (4 L)',
-  sku: 'ANC-PNT-SL4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-SL4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Scuff-resistant charcoal slate satin finish formulated for high-traffic interiors and architectural contrast.',
   unit: 'gallon',
@@ -344,8 +344,8 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-paint-pure-white-4l',
   name: 'Pure Ceiling & Wall White · Matte (4 L)',
-  sku: 'ANC-PNT-WH4',
-  brand: 'AnchorCoat',
+  sku: 'MLR-PNT-WH4',
+  brand: 'Multirays Coat',
   category: 'Paint',
   description: 'Crisp non-yellowing pure white matte latex paint for bright ceilings and clean architectural walls.',
   unit: 'gallon',
@@ -371,7 +371,7 @@ export const STORE_PRODUCTS = [{
 {
   _id: 'prod-floor-oak',
   name: 'Natural Oak Engineered Wood Planks · 2.2 m²',
-  sku: 'ANC-FLR-OAK22',
+  sku: 'MLR-FLR-OAK22',
   brand: 'TimberLine',
   category: 'Flooring',
   description: 'Click-lock 12 mm engineered oak flooring with brushed natural grain and AC4 wear layer. Each box covers 2.20 m².',
@@ -394,7 +394,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-floor-walnut',
   name: 'Smoked Walnut Hardwood Planks · 2.0 m²',
-  sku: 'ANC-FLR-WLN20',
+  sku: 'MLR-FLR-WLN20',
   brand: 'TimberLine',
   category: 'Flooring',
   description: 'Rich espresso walnut plank flooring with beveled edges and moisture-sealed tongue-and-groove locking. Each box covers 2.00 m².',
@@ -417,7 +417,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-floor-stone-tile',
   name: 'Soft Stone Matte Porcelain Tiles 60×60 cm · 1.44 m²',
-  sku: 'ANC-FLR-STN14',
+  sku: 'MLR-FLR-STN14',
   brand: 'TerraTile',
   category: 'Flooring',
   description: 'Rectified 600×600 mm slip-resistant porcelain stone tiles (4 tiles per box, 1.44 m² coverage) for living areas, kitchens, and baths.',
@@ -440,7 +440,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-floor-light-vinyl',
   name: 'Light Oak Waterproof SPC Vinyl Planks · 2.4 m²',
-  sku: 'ANC-FLR-VNL24',
+  sku: 'MLR-FLR-VNL24',
   brand: 'TimberLine',
   category: 'Flooring',
   description: '100% waterproof rigid-core SPC vinyl with attached IXPE acoustic underlayment. Easy score-and-snap installation; 2.40 m² per box.',
@@ -465,7 +465,7 @@ export const STORE_PRODUCTS = [{
 {
   _id: 'prod-elec-wire',
   name: 'THHN Stranded Copper Building Wire · 3.5 mm² (150 m)',
-  sku: 'ANC-EL-35150',
+  sku: 'MLR-EL-35150',
   brand: 'VoltGuard',
   category: 'Electrical',
   description: 'PNS-certified 99.9% pure annealed copper conductor with flame-retardant nylon-jacketed PVC insulation rated 600V.',
@@ -479,7 +479,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-elec-outlet',
   name: 'Duplex Grounded Universal Wall Outlet w/ USB-C',
-  sku: 'ANC-EL-8820',
+  sku: 'MLR-EL-8820',
   brand: 'VoltGuard',
   category: 'Electrical',
   description: 'Polycarbonate matte-white duplex universal receptacle with 20W PD USB-C fast charging port and child safety shutters.',
@@ -493,7 +493,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-plumb-mixer',
   name: 'Brushed Nickel Pull-Down Kitchen Faucet Mixer',
-  sku: 'ANC-PL-4412',
+  sku: 'MLR-PL-4412',
   brand: 'AquaFlow',
   category: 'Plumbing',
   description: 'Lead-free 304 stainless steel single-handle kitchen mixer with ceramic disc cartridge and dual-mode magnetic pull-down spray head.',
@@ -507,7 +507,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-safety-kit',
   name: 'Contractor Safety Kit (Hard Hat, Glasses & Gloves)',
-  sku: 'ANC-SF-1003',
+  sku: 'MLR-SF-1003',
   brand: 'SafeBuild',
   category: 'Safety',
   description: 'ANSI-rated vented ABS hard hat with ratchet suspension, anti-fog polycarbonate safety glasses, and nitrile-dipped cut-resistant gloves.',
@@ -523,8 +523,8 @@ export const STORE_PRODUCTS = [{
 {
   _id: 'prod-obj-shelving',
   name: 'Heavy-Duty 5-Tier Steel Storage Rack (1.2×0.5×1.8 m)',
-  sku: 'ANC-FX-5012',
-  brand: 'Anchor Pro',
+  sku: 'MLR-FX-5012',
+  brand: 'Multirays Pro',
   category: 'Hardware',
   description: 'Boltless powder-coated steel shelving unit supporting 175 kg per shelf. Preview exact floor footprint in ScanSpace before pickup.',
   unit: 'unit',
@@ -547,7 +547,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-obj-workbench',
   name: 'Solid Hardwood Garage Workbench (1.5×0.65×0.85 m)',
-  sku: 'ANC-FX-6515',
+  sku: 'MLR-FX-6515',
   brand: 'ForgeCraft',
   category: 'Hardware',
   description: 'Thick 35 mm butcher-block oak worktop on a reinforced steel frame with adjustable leveling feet.',
@@ -571,7 +571,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-obj-cabinet',
   name: 'Modular Base Utility Cabinet (1.5×0.45×0.85 m)',
-  sku: 'ANC-FX-4515',
+  sku: 'MLR-FX-4515',
   brand: 'TimberLine',
   category: 'Hardware',
   description: 'Moisture-sealed laminated oak sideboard & utility base cabinet with soft-close hinges for living spaces or utility rooms.',
@@ -595,7 +595,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-obj-sofa',
   name: '3-Seater Linen Living Sofa (2.3×0.9×0.85 m)',
-  sku: 'ANC-FX-2309',
+  sku: 'MLR-FX-2309',
   brand: 'HomeCraft',
   category: 'Hardware',
   description: 'Full-scale reference 3-seater sofa for testing room clearance and wall color pairings in ScanSpace.',
@@ -619,7 +619,7 @@ export const STORE_PRODUCTS = [{
 }, {
   _id: 'prod-obj-table',
   name: 'Solid Oak Coffee Table (1.15×0.6×0.42 m)',
-  sku: 'ANC-FX-1156',
+  sku: 'MLR-FX-1156',
   brand: 'HomeCraft',
   category: 'Hardware',
   description: 'Low-profile kiln-dried oak coffee table with chamfered edges for living room layout planning.',

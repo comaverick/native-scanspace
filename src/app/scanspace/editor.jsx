@@ -443,7 +443,7 @@ export default function RoomEditorScreen() {
         top: safeTop + 50,
         bottom: safeBottom + 72,
         right: 12,
-        width: Math.min(400, (winW - insets.left - insets.right) * 0.46)
+        width: Math.min(360, (winW - insets.left - insets.right) * 0.42)
       } : {
         bottom: safeBottom + 72,
         left: 12,
@@ -702,7 +702,7 @@ export default function RoomEditorScreen() {
             <Text style={[styles.panelHint, {
           color: colors.muted
         }]}>
-              Drag a piece in Top down, or turn on Move pieces (the arrows at the top right) to drag it in any
+              Drag a piece in Top down, or tap Move at the top right to drag it in any
               view. Or fine-tune it below.
             </Text>
 
@@ -1359,9 +1359,9 @@ const styles = StyleSheet.create({
     gap: 2
   },
   headerActionBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative'

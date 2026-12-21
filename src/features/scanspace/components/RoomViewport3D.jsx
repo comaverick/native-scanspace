@@ -1090,6 +1090,12 @@ export function RoomViewport3D({
     width: 340,
     height: 284
   });
+  // One layout for the on-screen controls: wide (phone on its side) puts Before/after up top so the joystick
+  // and height slider can sit low in the corners; narrow screens drop the mode icons so the top row fits.
+  const wideHud = size.width > size.height;
+  const compactModes = size.width < 760;
+  const elevTrackLen = wideHud ? 92 : 116;
+  const [menuOpen, setMenuOpen] = useState(false);
   const [glError, setGlError] = useState(false);
   const [pbrVersion, setPbrVersion] = useState(0);
   const [scanMeshVersion, setScanMeshVersion] = useState(0);
@@ -2521,7 +2527,7 @@ export function RoomViewport3D({
     setJoyActive(true);
   }
   function updateJoystick(pageX, pageY) {
-    const maxR = 32;
+    const maxR = 40;
     let dx = pageX - joyOriginRef.current.x;
     let dy = pageY - joyOriginRef.current.y;
     const mag = Math.hypot(dx, dy);
@@ -2593,8 +2599,8 @@ export function RoomViewport3D({
     elevLastTapRef.current = now;
     let startH = elevHeight;
     if (typeof locationY === 'number') {
-      const localY = Math.max(0, Math.min(116, locationY - 16));
-      const norm = 1 - localY / 116;
+      const localY = Math.max(0, Math.min(elevTrackLen, locationY - 16));
+      const norm = 1 - localY / elevTrackLen;
       startH = applyEyeHeight(minEyeY + norm * (maxEyeY - minEyeY));
     }
     elevOriginRef.current = {
@@ -2605,7 +2611,7 @@ export function RoomViewport3D({
   }
   function updateElevation(pageY) {
     const dy = pageY - elevOriginRef.current.pageY;
-    const nextH = elevOriginRef.current.startHeight - (dy / 116) * (maxEyeY - minEyeY);
+    const nextH = elevOriginRef.current.startHeight - (dy / elevTrackLen) * (maxEyeY - minEyeY);
     applyEyeHeight(nextH);
   }
   function endElevation() {
@@ -2690,8 +2696,9 @@ export function RoomViewport3D({
   const elevSpan = Math.max(0.1, maxEyeY - minEyeY);
   const elevNorm = Math.max(0, Math.min(1, (elevHeight - minEyeY) / elevSpan));
   const elevDefaultNorm = Math.max(0, Math.min(1, (defaultEyeY - minEyeY) / elevSpan));
-  const elevThumbTop = (1 - elevNorm) * 116;
-  const elevEyeTickTop = (1 - elevDefaultNorm) * 116;
+  const hintText = piecesMode && !before ? 'Drag a piece' : mode === 'first' ? 'Drag to look around' : mode === 'top' ? 'Drag to pan' : 'Drag to orbit';
+  const elevThumbTop = (1 - elevNorm) * elevTrackLen;
+  const elevEyeTickTop = (1 - elevDefaultNorm) * elevTrackLen;
   return <View style={[styles.container, fullScreen ? styles.containerFullScreen : {
     height: hasTexturedScan ? 330 : 290,
     borderBottomColor: colors.line
@@ -2708,61 +2715,73 @@ export function RoomViewport3D({
           </View> : <GLView style={styles.glView} msaaSamples={Platform.OS === 'ios' ? 4 : 0} onContextCreate={handleContextCreate} />}
       </View>
 
-      {/* Floating View Mode & Camera Pill */}
-      <View style={[styles.topOverlay, {
+      {/* Top row: the view modes on the left; Move and a labelled menu (⋯) on the right */}
+      {!controlsHidden && <View pointerEvents="box-none" style={[styles.topOverlay, {
       top: topOffset
     }]}>
-        {!hudMinimal ? <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
-            {[['orbit', 'Dollhouse', 'cube-outline'], ['top', 'Top down', 'map-outline'], ['first', 'Walk', 'walk-outline']].map(([id, label, icon]) => {
-            const active = mode === id;
-            return <Pressable key={id} onPress={() => onModeChange(id)} style={[styles.modeBtn, active && {
-              backgroundColor: colors.accent
-            }]}>
-                  <Ionicons name={icon} size={13} color={active ? colors.onAccent : colors.ink} />
-                  <Text style={[styles.modeBtnText, {
-                color: active ? colors.onAccent : colors.ink
+        {!hudMinimal ? <View pointerEvents="box-none" style={styles.topLeft}>
+            <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
+              {[['orbit', 'Dollhouse', 'cube-outline'], ['top', 'Top down', 'map-outline'], ['first', 'Walk', 'walk-outline']].map(([id, label, icon]) => {
+              const active = mode === id;
+              return <Pressable key={id} hitSlop={4} onPress={() => onModeChange(id)} accessibilityLabel={`${label} view`} style={[styles.modeBtn, compactModes && styles.modeBtnCompact, active && {
+                backgroundColor: colors.accent
               }]}>
-                    {label}
-                  </Text>
-                </Pressable>;
-          })}
-          </GlassSurface> : <View />}
+                    {!compactModes && <Ionicons name={icon} size={14} color={active ? colors.onAccent : colors.ink} />}
+                    <Text style={[styles.modeBtnText, {
+                  color: active ? colors.onAccent : colors.ink
+                }]}>
+                      {label}
+                    </Text>
+                  </Pressable>;
+            })}
+            </GlassSurface>
+            {wideHud && <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
+            <Pressable hitSlop={4} onPress={onToggleBefore} accessibilityLabel={before ? 'Show the design' : 'Show the room before'} style={[styles.actionSegBtn, before && {
+          backgroundColor: colors.ink
+        }]}>
+              <Ionicons name="eye-outline" size={15} color={before ? colors.background : colors.ink} />
+              <Text style={[styles.beforeText, {
+            color: before ? colors.background : colors.ink
+          }]} numberOfLines={1}>
+                {before ? 'Original' : hasAnyScan ? 'Before/after' : 'Before & after'}
+              </Text>
+            </Pressable>
+            {hasAnyScan && <Pressable hitSlop={4} onPress={() => setScanOverride({
+          key: scanUriKey,
+          value: !showScanMesh
+        })} accessibilityLabel={showScanMesh ? 'Show the plain model' : 'Show the 3D scan'} style={[styles.actionSegBtn, showScanMesh && {
+          backgroundColor: colors.accent
+        }]}>
+                <Ionicons name="cube-outline" size={15} color={showScanMesh ? colors.onAccent : colors.ink} />
+                <Text style={[styles.beforeText, {
+            color: showScanMesh ? colors.onAccent : colors.ink
+          }]} numberOfLines={1}>
+                  3D Scan
+                </Text>
+              </Pressable>}
+          </GlassSurface>}
+          </View> : <View />}
 
-        <GlassSurface tintColor={hudGlassTint} style={styles.topRightPill}>
-          {!hudMinimal && mode !== 'first' && <>
-              <Pressable hitSlop={6} onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
-                <Ionicons name="add" size={17} color={colors.ink} />
+        <View pointerEvents="box-none" style={styles.topRight}>
+          {!hudMinimal && !before && <GlassSurface interactive tintColor={hudGlassTint} style={[styles.moveChip, piecesMode && {
+          backgroundColor: colors.accent
+        }]}>
+              <Pressable hitSlop={4} onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.moveChipBtn, compactModes && {
+              paddingHorizontal: 11
+            }]}>
+                <Ionicons name="move" size={15} color={piecesMode ? colors.onAccent : colors.ink} />
+                <Text style={[styles.modeBtnText, {
+              color: piecesMode ? colors.onAccent : colors.ink
+            }]}>Move</Text>
               </Pressable>
-              <Pressable hitSlop={6} onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.topIconBtn}>
-                <Ionicons name="remove" size={17} color={colors.ink} />
-              </Pressable>
-            </>}
-          {!hudMinimal && <Pressable hitSlop={6} onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
-              <Ionicons name="refresh" size={15} color={colors.ink} />
-            </Pressable>}
-          {!hudMinimal && !before && <Pressable hitSlop={6} onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.topIconBtn, piecesMode && {
-          backgroundColor: colors.accent
-        }]}>
-              <Ionicons name="move" size={15} color={piecesMode ? colors.onAccent : colors.ink} />
-            </Pressable>}
-          {!hudMinimal && piecesMode && onResetPieces && <Pressable hitSlop={6} onPress={onResetPieces} accessibilityLabel="Put the scanned pieces back" style={styles.topIconBtn}>
-              <Ionicons name="arrow-undo" size={15} color={colors.ink} />
-            </Pressable>}
-          {!hudMinimal && __DEV__ && <Pressable hitSlop={6} onPress={() => {
-          setDebugOn(v => !v);
-          setDebugStats(null);
-        }} accessibilityLabel={debugOn ? 'Hide performance readout' : 'Show performance readout'} style={[styles.topIconBtn, debugOn && {
-          backgroundColor: colors.accent
-        }]}>
-              <Ionicons name="speedometer-outline" size={15} color={debugOn ? colors.onAccent : colors.ink} />
-            </Pressable>}
-          <Pressable hitSlop={6} onPress={() => setHudMinimal(v => !v)} accessibilityLabel={hudMinimal ? 'Show HUD controls' : 'Hide HUD controls'} style={[styles.topIconBtn, hudMinimal && {
-          backgroundColor: colors.accent
-        }]}>
-            <Ionicons name={hudMinimal ? 'eye-outline' : 'eye-off-outline'} size={15} color={hudMinimal ? colors.onAccent : colors.ink} />
-          </Pressable>
-        </GlassSurface>
-      </View>
+            </GlassSurface>}
+          <GlassSurface interactive tintColor={hudGlassTint} style={styles.roundBtn}>
+            <Pressable hitSlop={4} onPress={() => hudMinimal ? setHudMinimal(false) : setMenuOpen(v => !v)} accessibilityLabel={hudMinimal ? 'Show the controls' : 'More view options'} style={styles.roundBtnInner}>
+              <Ionicons name={hudMinimal ? 'eye-outline' : 'ellipsis-horizontal'} size={19} color={colors.ink} />
+            </Pressable>
+          </GlassSurface>
+        </View>
+      </View>}
 
       {showScanMesh && hasTexturedScan && (scanLoad === 'loading' || scanLoad === 'failed') && <View pointerEvents="none" style={styles.scanLoadBox}>
           <Text style={styles.debugText}>
@@ -2770,22 +2789,17 @@ export function RoomViewport3D({
           </Text>
         </View>}
       {debugOn && <View pointerEvents="none" style={[styles.debugBox, {
-      top: topOffset + 44
+      top: topOffset + 52
     }]}>
           <Text style={styles.debugText}>
             {debugStats ? `${debugStats.fps} fps · ${debugStats.pieces} pieces · ${(debugStats.tris / 1000).toFixed(0)}k tris · ${debugStats.calls} draws\n${debugStats.geos} meshes · ${debugStats.tex} textures${debugStats.heapMb !== null ? ` · JS ${debugStats.heapMb} MB` : ''}` : 'measuring…'}
           </Text>
         </View>}
-      {piecesMode && !before && !controlsHidden && <View pointerEvents="none" style={[styles.debugBox, {
-      top: topOffset + (size.width < 560 ? 44 : 0) + (debugOn ? 88 : 44)
-    }]}>
-          <Text style={styles.debugText}>Drag a piece to slide it · second finger twists it</Text>
-        </View>}
 
       {/* Polycam-Style Walk Thumbstick + Vertical Eye-Height Scrubber */}
       {mode === 'first' && !controlsHidden && <>
           <View style={[styles.joyWrap, {
-        bottom: hudMinimal ? bottomOffset + 12 : bottomOffset + 54,
+        bottom: hudMinimal || wideHud ? bottomOffset + 10 : bottomOffset + 56,
         opacity: hudMinimal ? 0.45 : 1
       }]}>
             <View style={styles.joyHitBox} hitSlop={10} {...joyTouchHandlers}>
@@ -2819,7 +2833,7 @@ export function RoomViewport3D({
           </View>
 
           <View style={[styles.elevRailWrap, {
-        bottom: hudMinimal ? bottomOffset + 14 : bottomOffset + 56,
+        bottom: hudMinimal || wideHud ? bottomOffset + 10 : bottomOffset + 56,
         opacity: hudMinimal ? 0.45 : 1
       }]}>
             {elevDragging && <GlassSurface tintColor={hudGlassTint} style={styles.elevBadge}>
@@ -2829,9 +2843,15 @@ export function RoomViewport3D({
                   {elevHeight.toFixed(1)}m
                 </Text>
               </GlassSurface>}
-            <View style={styles.elevHitBox} hitSlop={8} {...elevTouchHandlers}>
-              <GlassSurface tintColor={hudGlassTint} style={styles.elevRailGlass}>
-                <View pointerEvents="none" style={styles.elevTrack}>
+            <View style={[styles.elevHitBox, {
+            height: elevTrackLen + 32
+          }]} hitSlop={8} {...elevTouchHandlers}>
+              <GlassSurface tintColor={hudGlassTint} style={[styles.elevRailGlass, {
+              height: elevTrackLen + 32
+            }]}>
+                <View pointerEvents="none" style={[styles.elevTrack, {
+                height: elevTrackLen
+              }]}>
                   <View pointerEvents="none" style={[styles.elevTrackFill, {
                 height: `${Math.round(elevNorm * 100)}%`,
                 backgroundColor: colors.accent
@@ -2849,45 +2869,71 @@ export function RoomViewport3D({
           </View>
         </>}
 
-      {/* Floating Bottom Action Capsule & Hint */}
-      {!controlsHidden && !hudMinimal && <View style={[styles.bottomOverlay, {
+      {/* Bottom row, above the tabs: Before/after (upright phone only) and a one-line hint */}
+      {!controlsHidden && !hudMinimal && <View pointerEvents="box-none" style={[styles.bottomOverlay, {
       bottom: bottomOffset
+    }, wideHud && {
+      // (on its side: just under the top row, so the selection bar and the tabs keep the bottom)
+      bottom: 'auto',
+      top: topOffset + 54,
+      justifyContent: 'center',
+      left: 160,
+      right: 160
     }]}>
-          <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
-            <Pressable onPress={onToggleBefore} style={[styles.actionSegBtn, before && {
+          {!wideHud && <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
+            <Pressable hitSlop={4} onPress={onToggleBefore} accessibilityLabel={before ? 'Show the design' : 'Show the room before'} style={[styles.actionSegBtn, before && {
           backgroundColor: colors.ink
         }]}>
-              <Ionicons name="eye-outline" size={14} color={before ? colors.background : colors.ink} />
+              <Ionicons name="eye-outline" size={15} color={before ? colors.background : colors.ink} />
               <Text style={[styles.beforeText, {
             color: before ? colors.background : colors.ink
           }]} numberOfLines={1}>
                 {before ? 'Original' : hasAnyScan ? 'Before/after' : 'Before & after'}
               </Text>
             </Pressable>
-
-            {hasAnyScan && <Pressable onPress={() => setScanOverride({
+            {hasAnyScan && <Pressable hitSlop={4} onPress={() => setScanOverride({
           key: scanUriKey,
           value: !showScanMesh
-        })} style={[styles.actionSegBtn, showScanMesh && {
+        })} accessibilityLabel={showScanMesh ? 'Show the plain model' : 'Show the 3D scan'} style={[styles.actionSegBtn, showScanMesh && {
           backgroundColor: colors.accent
         }]}>
-                <Ionicons name="cube-outline" size={14} color={showScanMesh ? colors.onAccent : colors.ink} />
+                <Ionicons name="cube-outline" size={15} color={showScanMesh ? colors.onAccent : colors.ink} />
                 <Text style={[styles.beforeText, {
             color: showScanMesh ? colors.onAccent : colors.ink
           }]} numberOfLines={1}>
                   3D Scan
                 </Text>
               </Pressable>}
-          </GlassSurface>
-
+          </GlassSurface>}
           <GlassSurface tintColor={hudGlassTint} style={styles.hintPill}>
             <Text style={[styles.hintText, {
           color: colors.muted
         }]} numberOfLines={1}>
-              {mode === 'first' ? 'Drag · Joystick' : mode === 'top' ? 'Drag · Tap' : 'Drag to orbit'}
+              {hintText}
             </Text>
           </GlassSurface>
         </View>}
+
+      {/* The ⋯ menu: the less used view tools, each with its name */}
+      {menuOpen && !controlsHidden && <>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} accessibilityLabel="Close the menu" />
+          <GlassSurface interactive tintColor={hudGlassTint} style={[styles.menu, {
+        top: topOffset + 50
+      }]}>
+            {[['Reset view', 'refresh', resetCamera, true], ['Zoom in', 'add', () => adjustZoom(1), mode !== 'first'], ['Zoom out', 'remove', () => adjustZoom(-1), mode !== 'first'], ['Put pieces back', 'arrow-undo', onResetPieces, Boolean(onResetPieces) && !before], ['Hide controls', 'eye-off-outline', () => setHudMinimal(true), true], [debugOn ? 'Hide speed readout' : 'Speed readout', 'speedometer-outline', () => {
+            setDebugOn(v => !v);
+            setDebugStats(null);
+          }, __DEV__]].filter(item => item[3]).map(([label, icon, run]) => <Pressable key={label} onPress={() => {
+            setMenuOpen(false);
+            run();
+          }} accessibilityLabel={label} style={styles.menuItem}>
+                <Ionicons name={icon} size={17} color={colors.ink} />
+                <Text style={[styles.menuText, {
+              color: colors.ink
+            }]}>{label}</Text>
+              </Pressable>)}
+          </GlassSurface>
+        </>}
     </View>;
 }
 
@@ -2939,20 +2985,69 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 12,
+    height: 36,
     borderRadius: Radii.pill
   },
+  modeBtnCompact: {
+    paddingHorizontal: 8
+  },
   modeBtnText: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '600'
   },
-  topRightPill: {
+  topLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 3,
-    borderRadius: Radii.pill,
-    gap: 2
+    gap: 8,
+    flexShrink: 1
+  },
+  topRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginLeft: 'auto'
+  },
+  moveChip: {
+    height: 42,
+    borderRadius: 21
+  },
+  moveChipBtn: {
+    height: 42,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  roundBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 21
+  },
+  roundBtnInner: {
+    width: 42,
+    height: 42,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  menu: {
+    position: 'absolute',
+    right: 12,
+    minWidth: 196,
+    borderRadius: 16,
+    paddingVertical: 4,
+    zIndex: 30
+  },
+  menuItem: {
+    height: 44,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12
+  },
+  menuText: {
+    fontSize: 15,
+    fontWeight: '500'
   },
   scanLoadBox: {
     position: 'absolute',
@@ -2990,23 +3085,24 @@ const styles = StyleSheet.create({
     alignItems: 'center'
   },
   joyHitBox: {
-    width: 96,
-    height: 96,
-    borderRadius: 48
+    width: 120,
+    height: 120,
+    borderRadius: 60
   },
   joyCircle: {
-    width: 96,
-    height: 96,
-    borderRadius: 48,
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    opacity: 0.88,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative'
   },
   joyInnerRing: {
     position: 'absolute',
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     borderWidth: 1,
     borderColor: 'rgba(255, 255, 255, 0.18)'
   },
@@ -3026,9 +3122,9 @@ const styles = StyleSheet.create({
     right: 6
   },
   joyKnob: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: 'rgba(255, 255, 255, 0.94)',
     shadowColor: '#000',
     shadowOpacity: 0.25,
@@ -3056,13 +3152,13 @@ const styles = StyleSheet.create({
     fontWeight: '700'
   },
   elevHitBox: {
-    width: 38,
+    width: 44,
     height: 148
   },
   elevRailGlass: {
-    width: 38,
+    width: 44,
     height: 148,
-    borderRadius: 19,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -3115,8 +3211,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 11,
-    paddingVertical: 6.5,
+    paddingHorizontal: 12,
+    height: 36,
     borderRadius: Radii.pill
   },
   beforeText: {

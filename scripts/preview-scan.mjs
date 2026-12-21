@@ -144,8 +144,8 @@ function renderPage(scanId, rooms = [], room = null) {
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
-    import { findScanFloor, grownOutline, trianglesOf } from '/core/scanFloor.js';
-    import { buildFloorLightMap, createScanFloorMaterial, scanExposure } from '/core/scanFloorMaterial.js';
+    import { findScanFloor, grownOutline, PIECE_LOW_M, trianglesOf } from '/core/scanFloor.js';
+    import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1041,6 +1041,13 @@ function renderPage(scanId, rooms = [], room = null) {
     function drawnParts(item) {   // the scanned triangles drawn with a piece
       return (hasModel(item) ? piecesState.found.extra?.get(item.scanSourceId) : piecesState.found.triangles.get(item.scanSourceId)) || [];
     }
+    // Under a new floor, a piece leaves out the scanned floor it was cut with (the floor bent up into its foot)
+    function cutsFloor(item) { return !!floorState.choice && item.dimensions.height >= PIECE_LOW_M && piecesState.chunks.length > 0; }
+    function pieceParts(item, parts) {
+      if (!cutsFloor(item)) return parts;
+      const bits = floorFound().pieceFloor;
+      return parts.map(p => ({ chunk: p.chunk, triangles: [...p.triangles].filter(t => !bits[p.chunk]?.[t]) }));
+    }
     function pageIndex(lists) {   // [[chunk, its vertex numbers]] -> one index list per page
       const out = packed.pages.map(() => []);
       for (const [ci, I] of lists) {
@@ -1330,6 +1337,13 @@ function renderPage(scanId, rooms = [], room = null) {
         if (map) map.colorSpace = THREE.SRGBColorSpace;
         m.material = new THREE.MeshBasicMaterial({ map, vertexColors: !map && !!m.geometry.attributes.color, side: THREE.DoubleSide });
       });
+      // Over a new floor, without the model's flat base: it reaches past the piece with the old floor's photo on it
+      // (a rug or anything else this low keeps all of itself)
+      if (floorState.choice && item.dimensions.height >= 0.15) {
+        model.updateMatrixWorld(true);
+        const baseY = new THREE.Box3().setFromObject(model).min.y;
+        model.traverse(m => { if (m.isMesh) m.geometry = withoutFloorBase(m.geometry, baseY - m.matrixWorld.elements[13]); });
+      }
       // Simplified pieces (cloud/splat-test/simplify_pieces.py) are already in the piece's own frame at true size:
       // placed as they are, so a piece keeps exactly its size and spot when it is picked up
       if (e.frame === 'piece') {
@@ -1377,11 +1391,11 @@ function renderPage(scanId, rooms = [], room = null) {
         inner.add(rebuilt);
       }
       if (FAST && packed.pages) {
-        const key = item.scanSourceId + (rebuilt ? '' : '|scan');
+        const key = item.scanSourceId + (rebuilt ? '' : '|scan') + (cutsFloor(item) ? '|floor' : '');
         let parts = packed.parts.get(key);
         if (!parts) {
           parts = [];
-          pageIndex(drawnParts(item).map(p => [p.chunk, pickTriangles(piecesState.chunks[p.chunk].indices, [...p.triangles])])).forEach((l, n) => {
+          pageIndex(pieceParts(item, drawnParts(item)).map(p => [p.chunk, pickTriangles(piecesState.chunks[p.chunk].indices, [...p.triangles])])).forEach((l, n) => {
             if (!l.length) return;
             const geo = new THREE.BufferGeometry();
             const all = packed.pages[n].mesh.geometry.attributes;
@@ -1392,7 +1406,7 @@ function renderPage(scanId, rooms = [], room = null) {
           packed.parts.set(key, parts);
         }
         for (const [geo, mat] of parts) { const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.userData.piece = outer; inner.add(mesh); }
-      } else if (!FAST) for (const part of rebuilt ? piecesState.found.extra?.get(item.scanSourceId) || [] : piecesState.found.triangles.get(item.scanSourceId) || []) {
+      } else if (!FAST) for (const part of pieceParts(item, rebuilt ? piecesState.found.extra?.get(item.scanSourceId) || [] : piecesState.found.triangles.get(item.scanSourceId) || [])) {
         const src = meshGroup.children[part.chunk];
         if (!src) continue;
         const geo = new THREE.BufferGeometry();
@@ -1689,7 +1703,9 @@ function renderPage(scanId, rooms = [], room = null) {
       return floorState.maps[key];
     }
     // The light the photos saw on the old floor (undefined while the packed room is still being made)
-    function floorLight(mask) {
+    // [chunks, masks] to draw a per-chunk triangle mask with, each chunk with its picture (the packed pages when FAST;
+    // undefined while they are not ready)
+    function drawable(mask) {
       if (FAST) {
         if (!packed.pages || packed.busy) return undefined;
         const lists = [];
@@ -1704,10 +1720,21 @@ function renderPage(scanId, rooms = [], room = null) {
           const g = packed.pages[n].mesh.geometry;
           return { positions: g.attributes.position.array, uvs: g.attributes.uv.array, vertGains: g.attributes.aVertGain.array, indices: Uint32Array.from(idx), texture: packed.pages[n].tex };
         });
-        return buildFloorLightMap(renderer, pages, pages.map(p => new Uint8Array(p.indices.length / 3).fill(1)), piecesState.polygon);
+        return [pages, pages.map(p => new Uint8Array(p.indices.length / 3).fill(1))];
       }
-      const chunks = piecesState.chunks.map((c, ci) => ({ ...c, texture: meshGroup.children[ci]?.material.uniforms?.uMap?.value || null }));
-      return buildFloorLightMap(renderer, chunks, mask, piecesState.polygon);
+      return [piecesState.chunks.map((c, ci) => ({ ...c, texture: meshGroup.children[ci]?.material.uniforms?.uMap?.value || null })), mask];
+    }
+    function floorLight(mask) {
+      const draw = drawable(mask);
+      return draw && buildFloorLightMap(renderer, ...draw, piecesState.polygon);
+    }
+    // Blankets and clothes lying flat stay with the pieces (and off the floor): only floor-coloured bits go. Once the
+    // pictures can be drawn; the pieces and the floor cut are made again after.
+    function checkFloorColour(found) {
+      if (found.colourChecked || !drawable(found.floor)) return;
+      if (!keepFloorLikePieceFloor(renderer, piecesState.chunks, found, piecesState.polygon, drawable)) return;
+      for (const key of [...packed.parts.keys()]) if (key.endsWith('|floor')) packed.parts.delete(key);
+      applyPieces();
     }
     async function showFloor() {
       const ticket = ++floorState.shown;
@@ -1721,6 +1748,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const maps = await floorMaps(key);
       if (!maps || ticket !== floorState.shown) return;
       const found = floorFound();
+      checkFloorColour(found);
       if (floorState.light === undefined) {
         const light = floorLight(found.floor);
         // the packed room is not there yet: drawn plain now, in its light once it is

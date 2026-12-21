@@ -32,8 +32,8 @@ const BUMP_SHARE = 0.7;
 const OUTLINE_MARGIN = 0.05;
 /** Bits of a piece that are really floor around its foot: this low and flat. A piece lower than PIECE_LOW_M (a rug,
  * a blanket) keeps all of itself. */
-const PIECE_FLOOR_TOP = 0.015;
-const PIECE_FLOOR_NORMAL_Y = 0.85;
+const PIECE_FLOOR_TOP = 0.025;
+const PIECE_FLOOR_NORMAL_Y = 0.75;
 export const PIECE_LOW_M = 0.15;
 
 function insidePolygon(x, z, poly) {
@@ -231,9 +231,10 @@ function floorHeightGrid(chunks, infos, poly, excluded) {
 /**
  * Which triangles of the scan are floor.
  * - `excluded`: per chunk, triangles that belong to pieces (never floor here; see `pieceFloor`).
- * Returns `{ floor, pieceFloor, height, typical, stats }`: `floor[ci][t]` is 1 for the room's floor; `pieceFloor[ci][t]`
- * is 1 for a piece's triangle that is plain floor around its foot (for pieces taller than PIECE_LOW_M); `height(x, z)`
- * is the floor's height there and `typical` its usual height.
+ * Returns `{ floor, pieceFloor, rise, height, typical, stats }`: `floor[ci][t]` is 1 for the room's floor;
+ * `pieceFloor[ci][t]` is 1 for a piece's triangle that is plain floor around its foot (for pieces taller than
+ * PIECE_LOW_M); `rise[ci][t]` for floor the scan bent up that is not in a piece, until its colour is checked;
+ * `height(x, z)` is the floor's height there and `typical` its usual height.
  */
 export function findScanFloor(chunks, polygon, excluded = []) {
   const infos = chunks.map(triangleInfo);
@@ -243,7 +244,7 @@ export function findScanFloor(chunks, polygon, excluded = []) {
   const pieceFloor = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
   // Low, non-piece triangles that are not floor yet: maybe a bump of noise on open floor
   const bumps = [];
-  const stats = { floor: 0, seam: 0, bumps: 0, pieceFloor: 0, triangles: 0 };
+  const stats = { floor: 0, seam: 0, bumps: 0, rise: 0, pieceFloor: 0, triangles: 0 };
   chunks.forEach((chunk, ci) => {
     const info = infos[ci];
     const P = chunk.positions;
@@ -327,7 +328,115 @@ export function findScanFloor(chunks, polygon, excluded = []) {
       stats.bumps++;
     }
   }
-  return { floor, pieceFloor, height, typical, stats };
+  const rise = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
+  growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, polygon, stats);
+  return { floor, pieceFloor, rise, height, typical, stats };
+}
+
+/** How far up (m) the scanned floor can rise into a piece's foot and still be floor: the scan often bends the floor
+ * up a few cm where it meets clutter, and those bits were taken into the piece. */
+const PIECE_RISE_TOP = 0.12;
+const PIECE_RISE_NORMAL_Y = 0.75;
+
+/**
+ * Floor the scan bent upwards, often where it meets clutter: flat, upward-facing triangles low down that join the
+ * room's floor without a step (they share a corner with floor, or with such a triangle, and so on). In a piece they
+ * become `pieceFloor` (dropped from pieces taller than PIECE_LOW_M under a new floor), elsewhere `rise`. A real low
+ * top, like a plate lying on the floor, has a side going down to the floor, so it is not reached; a blanket or clothes
+ * lying flat are, and only their colour tells them from floor (`keepFloorLikePieceFloor`, which makes the floor-like
+ * `rise` floor).
+ */
+function growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, polygon, stats) {
+  const key = (P, v) => `${Math.round(P[v] * 500)},${Math.round(P[v + 1] * 500)},${Math.round(P[v + 2] * 500)}`;
+  const reached = new Set();
+  const candidates = [];
+  chunks.forEach((chunk, ci) => {
+    const info = infos[ci];
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < info.ny.length; t++) {
+      const seed = floor[ci][t] || pieceFloor[ci][t];
+      if (!seed && !(info.ny[t] > PIECE_RISE_NORMAL_Y)) continue;
+      if (!seed) {
+        const ground = height(info.cx[t], info.cz[t]);
+        const top = Math.max(P[I[t * 3] * 3 + 1], P[I[t * 3 + 1] * 3 + 1], P[I[t * 3 + 2] * 3 + 1]) - ground;
+        if (top > PIECE_RISE_TOP || !inRoom(info.cx[t], info.cz[t], polygon)) continue;
+        candidates.push(ci, t);
+        continue;
+      }
+      for (let k = 0; k < 3; k++) reached.add(key(P, I[t * 3 + k] * 3));
+    }
+  });
+  let left = candidates;
+  for (let pass = 0; pass < 200 && left.length; pass++) {
+    const next = [];
+    for (let i = 0; i < left.length; i += 2) {
+      const ci = left[i];
+      const t = left[i + 1];
+      const P = chunks[ci].positions;
+      const I = chunks[ci].indices;
+      const keys = [key(P, I[t * 3] * 3), key(P, I[t * 3 + 1] * 3), key(P, I[t * 3 + 2] * 3)];
+      if (!keys.some(k => reached.has(k))) {
+        next.push(ci, t);
+        continue;
+      }
+      for (const k of keys) reached.add(k);
+      if (skip[ci]?.[t]) {
+        pieceFloor[ci][t] = 1;
+        stats.pieceFloor++;
+      } else {
+        rise[ci][t] = 1;
+        stats.rise++;
+      }
+    }
+    if (next.length === left.length) break;
+    left = next;
+  }
+}
+
+const TOP_CELL = 0.05;
+
+/**
+ * The scanned floor's top at (x, z) (5 cm cells), counting the floor that rose into pieces' feet (`pieceFloor`), or
+ * NaN where no floor was seen there. Kept on `found`, made once. For a piece's solid model: the model copied that risen floor
+ * from the scan, and it goes the same way.
+ */
+export function scanFloorTop(chunks, found) {
+  if (found.topAt) return found.topAt;
+  const cells = new Map();
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const floor = found.floor[ci];
+    const rise = found.pieceFloor[ci];
+    for (let t = 0; t < floor.length; t++) {
+      if (!floor[t] && !rise[t]) continue;
+      for (let k = 0; k < 3; k++) {
+        const v = I[t * 3 + k] * 3;
+        const key = `${Math.floor(P[v] / TOP_CELL)},${Math.floor(P[v + 2] / TOP_CELL)}`;
+        const y = P[v + 1];
+        const had = cells.get(key);
+        if (had === undefined || y > had) cells.set(key, y);
+      }
+    }
+  });
+  found.topAt = (x, z) => {
+    const gx = Math.floor(x / TOP_CELL);
+    const gz = Math.floor(z / TOP_CELL);
+    const own = cells.get(`${gx},${gz}`);
+    if (own !== undefined) return own;
+    // a cell with no floor seen in it: its sides' (the floor's patches are not always cut at cell lines)
+    let sum = 0;
+    let count = 0;
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const y = cells.get(`${gx + dx},${gz + dz}`);
+      if (y === undefined) continue;
+      sum += y;
+      count++;
+    }
+    return count ? sum / count : NaN;
+  };
+  return found.topAt;
 }
 
 /** Per chunk, 1 for each triangle in the given piece part lists ([{ chunk, triangles }]). */

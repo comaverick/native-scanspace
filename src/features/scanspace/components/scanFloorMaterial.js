@@ -70,11 +70,11 @@ function median(values) {
 }
 
 /**
- * The light the photos saw on the old floor, from above: the floor triangles drawn top-down into a small picture,
- * read back, their pattern smoothed away, as a gain around 1 (0.5 in the texture's red = no change).
- * Returns { texture, box: Vector4(minX, minZ, sizeX, sizeZ) } or null where the picture cannot be read back.
+ * The given triangles (`masks[ci][t]`) of the scan drawn from straight above in their photos' colour, over the room
+ * outline and 10 cm round it. Returns { pixels (RGBA, rows bottom first), w, h, minX, minZ, sizeX, sizeZ, texel } or
+ * null where nothing was drawn or the picture cannot be read back.
  */
-export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
+function topDownPicture(renderer, chunks, masks, polygon) {
   let minX = Infinity;
   let minZ = Infinity;
   let maxX = -Infinity;
@@ -99,7 +99,7 @@ export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
   const scene = new THREE.Scene();
   const made = [];
   chunks.forEach((chunk, ci) => {
-    const mask = floorMask[ci];
+    const mask = masks[ci];
     if (!mask || !chunk.texture) return;
     const picked = [];
     for (let t = 0; t < mask.length; t++) if (mask[t]) picked.push(chunk.indices[t * 3], chunk.indices[t * 3 + 1], chunk.indices[t * 3 + 2]);
@@ -136,7 +136,6 @@ export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
   const clear = new THREE.Color();
   renderer.getClearColor(clear);
   const clearAlpha = renderer.getClearAlpha();
-  const background = scene.background;
   let ok = true;
   try {
     renderer.setRenderTarget(target);
@@ -149,11 +148,21 @@ export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
   } finally {
     renderer.setRenderTarget(before);
     renderer.setClearColor(clear, clearAlpha);
-    scene.background = background;
     target.dispose();
     for (const m of made) m.dispose();
   }
-  if (!ok) return null;
+  return ok ? { pixels, w, h, minX, minZ, sizeX, sizeZ, texel } : null;
+}
+
+/**
+ * The light the photos saw on the old floor, from above: the floor triangles drawn top-down into a small picture,
+ * read back, their pattern smoothed away, as a gain around 1 (0.5 in the texture's red = no change).
+ * Returns { texture, box: Vector4(minX, minZ, sizeX, sizeZ) } or null where the picture cannot be read back.
+ */
+export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
+  const picture = topDownPicture(renderer, chunks, floorMask, polygon);
+  if (!picture) return null;
+  const { pixels, w, h, minX, minZ, sizeX, sizeZ, texel } = picture;
 
   // Rows read back bottom first; the image's bottom is the room's far +z side. Texel (i, r): x from minX, z from minZ.
   const luma = new Float32Array(w * h);
@@ -260,6 +269,140 @@ export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
   texture.generateMipmaps = false;
   texture.needsUpdate = true;
   return { texture, box: new THREE.Vector4(minX, minZ, sizeX, sizeZ) };
+}
+
+/** Floor colour is read in blocks this wide (m), each its middle value per channel. */
+const COLOUR_BLOCK_M = 0.3;
+/** Floor that rose into a piece still looks like the floor near it: its colour's share of red, green and blue within
+ * this of the floor's, and its brightness within these times (the shade by furniture darkens it). */
+const FLOOR_CHROMA_NEAR = 0.045;
+const FLOOR_LUMA_LOW = 0.45;
+const FLOOR_LUMA_HIGH = 1.6;
+
+/**
+ * `found.pieceFloor` and `found.rise` (flat bits low down that join the floor without a step, in pieces and not) hold
+ * the floor the scan bent up, but also a blanket or clothes lying flat. Those do not look like the floor near them:
+ * each such triangle whose photo colour, seen from above, is unlike the old floor's colour nearby leaves `pieceFloor`;
+ * each floor-like one of `rise` joins `floor`.
+ * `draw(mask)` gives [chunks, masks] to draw a per-chunk triangle mask of `chunks` with (each chunk with its
+ * `texture`); the same chunks when they carry their textures. Changes `found` in place, once; false when the pictures
+ * could not be made (try again later).
+ */
+export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
+  if (found.colourChecked) return true;
+  const rises = found.pieceFloor.map((m, ci) => {
+    const more = found.rise?.[ci];
+    if (!more) return m;
+    const out = new Uint8Array(m.length);
+    for (let t = 0; t < m.length; t++) out[t] = m[t] || more[t] ? 1 : 0;
+    return out;
+  });
+  if (!rises.some(m => m && m.some(v => v))) {
+    found.colourChecked = true;
+    return true;
+  }
+  const floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon);
+  const risePicture = floorPicture && topDownPicture(renderer, ...draw(rises), polygon);
+  if (!floorPicture || !risePicture) return false;
+  const { w, h, minX, minZ, sizeX, sizeZ, texel } = floorPicture;
+  // the old floor's colour, block by block, gaps from neighbours
+  const bs = Math.max(2, Math.round(COLOUR_BLOCK_M / texel));
+  const bw = Math.ceil(w / bs);
+  const bh = Math.ceil(h / bs);
+  let blocks = new Float32Array(bw * bh * 3).fill(NaN);
+  const all = [[], [], []];
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      const lists = [[], [], []];
+      for (let j = by * bs; j < Math.min(h, (by + 1) * bs); j++) {
+        for (let i = bx * bs; i < Math.min(w, (bx + 1) * bs); i++) {
+          const o = (j * w + i) * 4;
+          if (floorPicture.pixels[o + 3] < 128) continue;
+          for (let c = 0; c < 3; c++) {
+            lists[c].push(floorPicture.pixels[o + c]);
+            all[c].push(floorPicture.pixels[o + c]);
+          }
+        }
+      }
+      if (lists[0].length >= 0.15 * bs * bs) for (let c = 0; c < 3; c++) blocks[(by * bw + bx) * 3 + c] = median(lists[c]);
+    }
+  }
+  if (all[0].length < 50) return false;
+  const usual = all.map(median);
+  for (let pass = 0; pass < Math.max(bw, bh); pass++) {
+    let missing = 0;
+    const next = new Float32Array(blocks);
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        const k = (by * bw + bx) * 3;
+        if (!Number.isNaN(blocks[k])) continue;
+        const sum = [0, 0, 0];
+        let count = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const x = bx + dx;
+            const y = by + dy;
+            if (x < 0 || y < 0 || x >= bw || y >= bh || Number.isNaN(blocks[(y * bw + x) * 3])) continue;
+            for (let c = 0; c < 3; c++) sum[c] += blocks[(y * bw + x) * 3 + c];
+            count++;
+          }
+        }
+        if (count) for (let c = 0; c < 3; c++) next[k + c] = sum[c] / count;
+        else missing++;
+      }
+    }
+    blocks = next;
+    if (!missing) break;
+  }
+  const shares = rgb => {
+    const total = rgb[0] + rgb[1] + rgb[2] + 3;
+    return [(rgb[0] + 1) / total, (rgb[1] + 1) / total, (rgb[2] + 1) / total];
+  };
+  const luma = rgb => 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] + 1;
+  let dropped = 0;
+  let kept = 0;
+  let joined = 0;
+  chunks.forEach((chunk, ci) => {
+    const inPiece = found.pieceFloor[ci];
+    const loose = found.rise?.[ci];
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < inPiece.length; t++) {
+      if (!inPiece[t] && !loose?.[t]) continue;
+      const x = (P[I[t * 3] * 3] + P[I[t * 3 + 1] * 3] + P[I[t * 3 + 2] * 3]) / 3;
+      const z = (P[I[t * 3] * 3 + 2] + P[I[t * 3 + 1] * 3 + 2] + P[I[t * 3 + 2] * 3 + 2]) / 3;
+      const i = Math.floor(((x - minX) / sizeX) * w);
+      const r = Math.floor(((z - minZ) / sizeZ) * h);
+      if (i < 0 || r < 0 || i >= w || r >= h) continue;
+      // rows read back bottom first; the picture's bottom is the room's far +z side
+      const o = ((h - 1 - r) * w + i) * 4;
+      if (risePicture.pixels[o + 3] < 128) continue;
+      const seen = [risePicture.pixels[o], risePicture.pixels[o + 1], risePicture.pixels[o + 2]];
+      const bk = (Math.min(bh - 1, Math.floor((h - 1 - r) / bs)) * bw + Math.min(bw - 1, Math.floor(i / bs))) * 3;
+      const ref = Number.isNaN(blocks[bk]) ? usual : [blocks[bk], blocks[bk + 1], blocks[bk + 2]];
+      const a = shares(seen);
+      const b = shares(ref);
+      const near = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < FLOOR_CHROMA_NEAR;
+      const ratio = luma(seen) / luma(ref);
+      const floorLike = near && ratio > FLOOR_LUMA_LOW && ratio < FLOOR_LUMA_HIGH;
+      if (inPiece[t]) {
+        if (floorLike) kept++;
+        else {
+          inPiece[t] = 0;
+          dropped++;
+        }
+      } else if (floorLike) {
+        found.floor[ci][t] = 1;
+        joined++;
+      }
+    }
+  });
+  found.stats.pieceFloorUnlike = dropped;
+  found.stats.pieceFloor = kept;
+  found.stats.riseJoined = joined;
+  found.topAt = undefined;
+  found.colourChecked = true;
+  return true;
 }
 
 /** How bright the photos are overall, from the walls' plain colour as seen: the new floor is shown alike. */
@@ -424,4 +567,86 @@ export function createScanFloorMaterial(floorMaterial, maps, kind, light, exposu
   // the pictures and light map belong to the viewer, not to this floor
   mat.userData = { sharedMap: true };
   return mat;
+}
+
+const baseCuts = new WeakMap();
+const floorTopIds = new WeakMap();
+let nextFloorTopId = 1;
+
+/**
+ * A solid furniture model without the old floor it was made with: the cloud's models are closed at the bottom, and
+ * that base often reaches past the piece with the old floor's photo on it; where the scan's floor rose a few cm into
+ * the piece's foot, the model copied that too, as a raised slab. Over a new floor both go:
+ * - downward-facing triangles within 3 cm above `baseY` (a blanket or clothes lying flat face up, and stay);
+ * - with `floor` ({ toScan, topAt, ground }): triangles lying on the scanned floor's top (within 2 cm) where the
+ *   floor rose (more than 3 cm over the room's floor). `toScan` takes the model's own coordinates to the scan's,
+ *   `topAt(x, z)` is `scanFloorTop`'s and `ground(x, z)` the room's floor height.
+ * The rest of the model shares the same attributes. Kept per geometry, base height and floor.
+ */
+export function withoutFloorBase(geometry, baseY, floor = null) {
+  const P = geometry.attributes?.position;
+  if (!P) return geometry;
+  let byBase = baseCuts.get(geometry);
+  if (!byBase) baseCuts.set(geometry, (byBase = new Map()));
+  let floorKey = '';
+  if (floor) {
+    if (!floorTopIds.has(floor.topAt)) floorTopIds.set(floor.topAt, nextFloorTopId++);
+    floorKey = `${floorTopIds.get(floor.topAt)}:${Array.from(floor.toScan.elements, v => v.toFixed(3)).join(',')}`;
+  }
+  const key = `${baseY.toFixed(3)}|${floorKey}`;
+  if (byBase.has(key)) return byBase.get(key);
+  const I = geometry.index ? geometry.index.array : null;
+  const n = I ? I.length / 3 : P.count / 3;
+  const keep = [];
+  const top = baseY + 0.03;
+  const e = floor ? floor.toScan.elements : null;
+  const corner = [0, 0, 0];
+  for (let t = 0; t < n; t++) {
+    const a = I ? I[t * 3] : t * 3;
+    const b = I ? I[t * 3 + 1] : t * 3 + 1;
+    const c = I ? I[t * 3 + 2] : t * 3 + 2;
+    const ay = P.getY(a);
+    const by = P.getY(b);
+    const cy = P.getY(c);
+    const ux = P.getX(b) - P.getX(a);
+    const uy = by - ay;
+    const uz = P.getZ(b) - P.getZ(a);
+    const vx = P.getX(c) - P.getX(a);
+    const vy = cy - ay;
+    const vz = P.getZ(c) - P.getZ(a);
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    // the closed bottom faces down (drawn from both sides, it shows from above where it reaches past the piece)
+    if (len > 1e-12 && ny / len < -0.6 && Math.max(ay, by, cy) < top) continue;
+    if (e) {
+      let onFloor = true;
+      let risen = false;
+      for (const v of [a, b, c]) {
+        const x = P.getX(v);
+        const y = P.getY(v);
+        const z = P.getZ(v);
+        corner[0] = e[0] * x + e[4] * y + e[8] * z + e[12];
+        corner[1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+        corner[2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+        const floorTop = floor.topAt(corner[0], corner[2]);
+        if (!(Math.abs(corner[1] - floorTop) < 0.02)) {
+          onFloor = false;
+          break;
+        }
+        if (floorTop - floor.ground(corner[0], corner[2]) > 0.03) risen = true;
+      }
+      if (onFloor && risen) continue;
+    }
+    keep.push(a, b, c);
+  }
+  let out = geometry;
+  if (keep.length < n * 3) {
+    out = new THREE.BufferGeometry();
+    for (const name of Object.keys(geometry.attributes)) out.setAttribute(name, geometry.attributes[name]);
+    out.setIndex(P.count > 65535 ? new THREE.BufferAttribute(Uint32Array.from(keep), 1) : new THREE.BufferAttribute(Uint16Array.from(keep), 1));
+  }
+  byBase.set(key, out);
+  return out;
 }

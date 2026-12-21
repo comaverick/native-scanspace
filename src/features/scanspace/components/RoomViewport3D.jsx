@@ -11,8 +11,8 @@ import { distance, footprint, inside, placementValid, roomCenter, scannedPlaceme
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
-import { findScanFloor, grownOutline, PIECE_LOW_M, trianglesOf } from '../core/scanFloor';
-import { buildFloorLightMap, createScanFloorMaterial, scanExposure } from './scanFloorMaterial';
+import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
+import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
@@ -496,6 +496,14 @@ function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon) {
       cached.light = null;
     }
   }
+  // a blanket or clothes lying flat in a piece's foot stay with the piece; only floor-coloured bits go
+  if (!cached.found.colourChecked && renderer) {
+    try {
+      keepFloorLikePieceFloor(renderer, assets.chunks, cached.found, polygon);
+    } catch {
+      cached.found.colourChecked = true;
+    }
+  }
   return cached;
 }
 
@@ -539,7 +547,7 @@ function buildContactShadow(item) {
   return plane;
 }
 
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null, floorBits = null) {
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null, floorBits = null, scanFloor = null) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
@@ -559,8 +567,21 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     const frame = new THREE.Group();
     frame.rotation.y = item.scanOrigin.rotation;
     frame.position.set(item.scanOrigin.x, 0, item.scanOrigin.z);
+    // over a new floor, without the old floor the model was made with (its flat base, and floor the scan raised
+    // into the piece's foot)
+    let baseY = Infinity;
+    let floorCut = null;
+    if (floorBits && scanFloor) {
+      for (const part of rebuilt) {
+        if (!part.geometry.boundingBox) part.geometry.computeBoundingBox();
+        baseY = Math.min(baseY, part.geometry.boundingBox.min.y);
+      }
+      frame.updateMatrix();
+      floorCut = { toScan: frame.matrix.clone(), topAt: scanFloorTop(scanFloor.chunks, scanFloor.found), ground: scanFloor.found.height };
+    }
     for (const part of rebuilt) {
-      const mesh = new THREE.Mesh(part.geometry, stage2Material(part.texture, THREE.DoubleSide));
+      const geometry = Number.isFinite(baseY) ? withoutFloorBase(part.geometry, baseY, floorCut) : part.geometry;
+      const mesh = new THREE.Mesh(geometry, stage2Material(part.texture, THREE.DoubleSide));
       mesh.userData = { selectId: item.id, sharedGeometry: true };
       frame.add(mesh);
     }
@@ -1960,7 +1981,7 @@ export function RoomViewport3D({
         scanKey = `${scanObjects.source}|${leftSpots.join(',')}`;
       }
       // the scanned floor goes; the new one shows in its place
-      if (newScanFloor) scanKey = `${scanKey}|floor:${newScanFloor.polyKey}`;
+      if (newScanFloor) scanKey = `${scanKey}|floor:${newScanFloor.polyKey}:${!!newScanFloor.found.colourChecked}`;
       const assets = scanMeshAssetsRef.current;
       const key = `${scanKey}|${!before}|${floorCustomized}|${mode === 'first'}|${scanMaxY}`;
       let built = keptScan;
@@ -1980,11 +2001,11 @@ export function RoomViewport3D({
           // (solid models only with the cloud's own piece list: older rooms' models were not checked against the scan)
           const rebuilt = scanObjects.solid ? scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null : null;
           const floorBits = newScanFloor && item.dimensions.height >= PIECE_LOW_M ? newScanFloor.found.pieceFloor : null;
-          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt, !!floorBits]);
+          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt, !!floorBits, !!newScanFloor?.found.colourChecked]);
           let piece = keptPieces.get(item.id);
           if (piece && (piece.scan !== built || piece.key !== pieceKey)) piece = null;
           if (!piece) {
-            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null, floorBits);
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null, floorBits, floorBits ? { chunks, found: newScanFloor.found } : null);
             group.renderOrder = 1;
             group.userData.kept = true;
             piece = { scan: built, key: pieceKey, group };

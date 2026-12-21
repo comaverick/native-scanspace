@@ -97,6 +97,13 @@ function renderPage(scanId, rooms = [], room = null) {
       <button id="btn-top">Top down</button>
       <button id="btn-first">Walk</button>
     </div>
+    <div class="pill hud-extra" title="A new floor, drawn with the app's own floor code">
+      <button data-floor="" class="active">Scanned floor</button>
+      <button data-floor="oak">Oak</button>
+      <button data-floor="walnut">Walnut</button>
+      <button data-floor="light-vinyl">Light oak</button>
+      <button data-floor="stone">Stone tile</button>
+    </div>
     <div class="pill">
       <button id="btn-wire" class="hud-extra">Wireframe</button>
       <button id="btn-backing" class="active hud-extra">Backing</button>
@@ -137,6 +144,8 @@ function renderPage(scanId, rooms = [], room = null) {
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { findScanFloor, grownOutline, trianglesOf } from '/core/scanFloor.js';
+    import { buildFloorLightMap, createScanFloorMaterial, scanExposure } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -303,6 +312,7 @@ function renderPage(scanId, rooms = [], room = null) {
     let wireframe = false;
     let showBacking = true;
     let noBacking = false;  // hole patches loaded: the plain backing is gone, not just hidden
+    let backFloorMesh = null;  // the plain backing's floor (hidden under a new floor)
     let clampWalk = true;
     let hudMinimal = false;
     let walkPoly = [];
@@ -729,6 +739,8 @@ function renderPage(scanId, rooms = [], room = null) {
       backFloor.rotation.x = -Math.PI / 2;
       backFloor.position.y = 0.0;
       backFloor.renderOrder = -10;
+      backFloor.visible = !floorState.choice;
+      backFloorMesh = backFloor;
       backingGroup.add(backFloor);
 
       const pickWarmWallHex = resolveWarmBackingColors(wallBaseColors);
@@ -1256,6 +1268,15 @@ function renderPage(scanId, rooms = [], room = null) {
     // A moved piece looks exactly as it did standing in its place: no other model, no made-up back. ?swap=1: as before
     const SWAP_ON_MOVE = viewerParams.get('swap') === '1';
     const piecesState = { edit: !SOLID_IN_PLACE, rebuilt: {}, backs: SWAP_ON_MOVE, on: SOLID_IN_PLACE, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
+    // A new floor (the floor buttons), as the app draws it: src/features/scanspace/core/scanFloor.js finds the scanned
+    // floor, src/features/scanspace/components/scanFloorMaterial.js draws the new one in the photos' light
+    const FLOORS = {
+      oak: { kind: 'wood', color: '#b99d7a', tileSize: 0.22 },
+      walnut: { kind: 'wood', color: '#765641', tileSize: 0.22 },
+      'light-vinyl': { kind: 'vinyl', color: '#d1bb95', tileSize: 0.2 },
+      stone: { kind: 'tile', color: '#c5c7c2', tileSize: 0.6 }
+    };
+    const floorState = { choice: null, found: null, light: undefined, exposure: 1, mesh: null, maps: {}, shown: 0 };
     const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
     function pickTriangles(indices, list) {
       const out = new Uint16Array(list.length * 3);
@@ -1478,7 +1499,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it) || spotClean(it.scanSourceId)).map(it => it.scanSourceId));
       for (const node of holesGroup.children) {
         const [kind, id] = node.name.split('__');
-        node.visible = kind === 'hole' || (kind === 'piece' && moved.has(id));
+        node.visible = (kind === 'hole' && !(floorState.choice && id === 'floor')) || (kind === 'piece' && moved.has(id));
       }
     }
     window.scanPieces = piecesState;
@@ -1502,9 +1523,10 @@ function renderPage(scanId, rooms = [], room = null) {
       for (const m of meshGroup.children) {
         if (m.userData.allIndices) m.geometry.setIndex(new THREE.BufferAttribute(m.userData.allIndices, 1));
       }
-      if (!piecesState.on || !piecesState.chunks.length) { refreshPacked(); return; }
+      if (!piecesState.on || !piecesState.chunks.length) { cutFloor(null); refreshPacked(); return; }
       if (!piecesState.found) {
         packed.parts.clear();
+        floorState.found = null;
         piecesState.found = segmentScanObjects(piecesState.chunks, piecesState.polygon, ceilingHeight, piecesState.photoLabels || null);
         // bits dropped from a piece that share an edge with the room's own surface are that surface: while the furniture
         // stands in place they stay, or the wall has small holes. ?wallbits=0 hides them as before
@@ -1605,11 +1627,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const ghostSpots = Object.keys(holeGhosts).filter(isLeft).map(id => holeGhosts[id]);
       const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id)), ...ghostSpots];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
-      meshGroup.children.forEach((m, ci) => {
-        const keep = [];
-        hidden[ci].forEach((h, t) => { if (!h) keep.push(t); });
-        m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
-      });
+      cutFloor(hidden);
       // Soft edges around the gaps moved pieces left (pieces still in place count as there)
       if (piecesState.feather) {
         const stay = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
@@ -1629,6 +1647,103 @@ function renderPage(scanId, rooms = [], room = null) {
       piecesState.cutKey = leftSpots.join();
       if (piecesState.edit) document.getElementById('info').textContent = \`\${piecesState.items.length} pieces · press inside a coloured box and drag to move it · R turns it · drag outside the boxes to turn the camera\`;
     }
+    // The scanned floor (found once per piece cut), and what is drawn of the scan: not the pieces' triangles (hidden)
+    // and, under a new floor, not the scanned floor
+    function floorFound() {
+      if (!floorState.found) {
+        const f = piecesState.found;
+        const excluded = f ? trianglesOf(piecesState.chunks, [...f.triangles.values(), ...(f.loose ? f.loose.values() : []), ...(f.extra ? f.extra.values() : [])]) : [];
+        floorState.found = findScanFloor(piecesState.chunks, piecesState.polygon, excluded);
+        floorState.exposure = scanExposure(piecesState.chunks);
+        if (floorState.light) floorState.light.texture.dispose();
+        floorState.light = undefined;
+      }
+      return floorState.found;
+    }
+    function cutFloor(hidden) {
+      const mask = floorState.choice && piecesState.chunks.length ? floorFound().floor : null;
+      meshGroup.children.forEach((m, ci) => {
+        if (!m.userData.allIndices) return;
+        if (!hidden && !mask) { m.geometry.setIndex(new THREE.BufferAttribute(m.userData.allIndices, 1)); return; }
+        const n = m.userData.allIndices.length / 3, h = hidden ? hidden[ci] : null, f = mask && !m.userData.holeFill ? mask[ci] : null, keep = [];
+        for (let t = 0; t < n; t++) if (!(h && h[t]) && !(f && f[t])) keep.push(t);
+        m.geometry.setIndex(new THREE.BufferAttribute(pickTriangles(m.userData.allIndices, keep), 1));
+      });
+    }
+    function floorTex(file) {
+      return new Promise(res => new THREE.TextureLoader().load('/flooring/' + file, t => {
+        t.colorSpace = THREE.NoColorSpace;
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.generateMipmaps = true;
+        t.minFilter = THREE.LinearMipmapLinearFilter;
+        t.anisotropy = 8;
+        res(t);
+      }, undefined, () => res(null)));
+    }
+    function floorMaps(key) {
+      if (!floorState.maps[key]) floorState.maps[key] = (async () => {
+        const f = key === 'wood' ? ['wood_floor_diff_1k.jpg', 'wood_floor_nor_gl_1k.jpg', 'wood_floor_rough_1k.jpg'] : ['floor_tiles_04_diff_1k.jpg', 'floor_tiles_04_nor_gl_1k.jpg', 'floor_tiles_04_rough_1k.jpg'];
+        const [diffRaw, normal, roughness] = await Promise.all(f.map(floorTex));
+        return diffRaw && normal && roughness ? { diffRaw, normal, roughness } : null;
+      })();
+      return floorState.maps[key];
+    }
+    // The light the photos saw on the old floor (undefined while the packed room is still being made)
+    function floorLight(mask) {
+      if (FAST) {
+        if (!packed.pages || packed.busy) return undefined;
+        const lists = [];
+        piecesState.chunks.forEach((c, ci) => {
+          const m = mask[ci];
+          if (!m || meshGroup.children[ci].userData.holeFill) return;
+          const I = [];
+          for (let t = 0; t < m.length; t++) if (m[t]) I.push(c.indices[t * 3], c.indices[t * 3 + 1], c.indices[t * 3 + 2]);
+          lists.push([ci, I]);
+        });
+        const pages = pageIndex(lists).map((idx, n) => {
+          const g = packed.pages[n].mesh.geometry;
+          return { positions: g.attributes.position.array, uvs: g.attributes.uv.array, vertGains: g.attributes.aVertGain.array, indices: Uint32Array.from(idx), texture: packed.pages[n].tex };
+        });
+        return buildFloorLightMap(renderer, pages, pages.map(p => new Uint8Array(p.indices.length / 3).fill(1)), piecesState.polygon);
+      }
+      const chunks = piecesState.chunks.map((c, ci) => ({ ...c, texture: meshGroup.children[ci]?.material.uniforms?.uMap?.value || null }));
+      return buildFloorLightMap(renderer, chunks, mask, piecesState.polygon);
+    }
+    async function showFloor() {
+      const ticket = ++floorState.shown;
+      if (floorState.mesh) { scene.remove(floorState.mesh); floorState.mesh.geometry.dispose(); floorState.mesh.material.dispose(); floorState.mesh = null; }
+      if (backFloorMesh) backFloorMesh.visible = !floorState.choice;
+      updateHolePatches();
+      dirty(500);
+      const choice = floorState.choice && FLOORS[floorState.choice];
+      if (!choice || !piecesState.chunks.length) return;
+      const key = choice.kind === 'tile' ? 'tile' : 'wood';
+      const maps = await floorMaps(key);
+      if (!maps || ticket !== floorState.shown) return;
+      const found = floorFound();
+      if (floorState.light === undefined) {
+        const light = floorLight(found.floor);
+        // the packed room is not there yet: drawn plain now, in its light once it is
+        if (light === undefined) setTimeout(() => { if (ticket === floorState.shown) showFloor(); }, 1500);
+        else floorState.light = light;
+      }
+      const poly = grownOutline(piecesState.polygon, 0.04);
+      const shape = new THREE.Shape();
+      poly.forEach((p, i) => (i ? shape.lineTo(p.x, -p.z) : shape.moveTo(p.x, -p.z)));
+      shape.closePath();
+      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), createScanFloorMaterial({ ...choice, rotation: 0 }, maps, key, floorState.light || null, floorState.exposure));
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.y = found.typical - 0.002;
+      floorState.mesh = mesh;
+      scene.add(mesh);
+      dirty(1000);
+    }
+    document.querySelectorAll('[data-floor]').forEach(b => b.addEventListener('click', () => {
+      floorState.choice = b.dataset.floor || null;
+      document.querySelectorAll('[data-floor]').forEach(o => o.classList.toggle('active', o === b));
+      applyPieces();
+      showFloor();
+    }));
     document.getElementById('btn-pieces').addEventListener('click', e => {
       if (SOLID_IN_PLACE) piecesState.edit = !piecesState.edit;
       else piecesState.on = !piecesState.on;
@@ -2176,9 +2291,16 @@ async function main() {
           baseDir = room.dir;
           relPath = await roomFile(room, relPath.slice(room.key.length + 1));
         }
-      } else if (pathname === '/core/scanObjects.js') {
+      } else if (pathname === '/core/scanObjects.js' || pathname === '/core/scanFloor.js' || pathname === '/core/scanFloor') {
         baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'core');
-        relPath = 'scanObjects.js';
+        relPath = pathname === '/core/scanObjects.js' ? 'scanObjects.js' : 'scanFloor.js';
+      } else if (pathname === '/core/scanFloorMaterial.js') {
+        // (the app's own floor drawing; it asks for '../core/scanFloor', served above)
+        baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'components');
+        relPath = 'scanFloorMaterial.js';
+      } else if (pathname.startsWith('/flooring/')) {
+        baseDir = path.resolve(process.cwd(), 'assets', 'scanspace', 'flooring');
+        relPath = pathname.slice('/flooring/'.length);
       } else if (pathname.startsWith('/three/')) {
         baseDir = threeDir;
         relPath = pathname.slice('/three/'.length);
@@ -2195,7 +2317,7 @@ async function main() {
         return;
       }
       const data = await fs.readFile(resolved);
-      const ext = path.extname(resolved).toLowerCase();
+      const ext = path.extname(resolved).toLowerCase() || '.js';
       // No caching: a reload always gets the code and scan on disk now
       res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
       res.end(data);

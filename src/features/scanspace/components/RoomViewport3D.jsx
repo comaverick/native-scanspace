@@ -11,6 +11,8 @@ import { distance, footprint, inside, placementValid, roomCenter, scannedPlaceme
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
+import { findScanFloor, grownOutline, PIECE_LOW_M, trianglesOf } from '../core/scanFloor';
+import { buildFloorLightMap, createScanFloorMaterial, scanExposure } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
@@ -57,7 +59,6 @@ precision highp float;
 uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
-uniform float uReplaceFloor;
 uniform float uMaxY;
 uniform float uFeather;
 varying float vFade;
@@ -70,9 +71,6 @@ varying float vNormalY;
 varying vec3 vVertGain;
 void main() {
   if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) {
-    discard;
-  }
-  if (uReplaceFloor > 0.5 && vWallIndex < -1.5 && vPaintMask > 0.35) {
     discard;
   }
   vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
@@ -476,6 +474,43 @@ function buildScanCutout(chunks, partLists) {
   return hidden;
 }
 
+/**
+ * The scanned floor (which triangles), its light and the photos' brightness, for a new floor in the photo room: worked
+ * out once per loaded scan, piece cut and room outline, kept in `cacheRef`.
+ */
+function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon) {
+  if (!assets) return null;
+  const source = scanObjects?.source || '';
+  const polyKey = polygon.map(p => `${p.x},${p.z}`).join(';');
+  let cached = cacheRef.current;
+  if (!cached || cached.assets !== assets || cached.source !== source || cached.polyKey !== polyKey) {
+    const excluded = scanObjects ? trianglesOf(assets.chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...(scanObjects.extra ? scanObjects.extra.values() : [])]) : [];
+    cached?.light?.texture.dispose();
+    cached = { assets, source, polyKey, found: findScanFloor(assets.chunks, polygon, excluded), light: undefined, exposure: scanExposure(assets.chunks) };
+    cacheRef.current = cached;
+  }
+  if (cached.light === undefined && renderer) {
+    try {
+      cached.light = buildFloorLightMap(renderer, assets.chunks, cached.found.floor, polygon);
+    } catch {
+      cached.light = null;
+    }
+  }
+  return cached;
+}
+
+/** Two per-chunk triangle cutouts (arrays of 0/1, or null) as one. */
+function mergeCutouts(a, b) {
+  return a.map((cut, ci) => {
+    const more = b[ci];
+    if (!more) return cut;
+    if (!cut) return more;
+    const out = new Uint8Array(cut.length);
+    for (let t = 0; t < cut.length; t++) out[t] = cut[t] || more[t] ? 1 : 0;
+    return out;
+  });
+}
+
 function pickTriangles(indices, triangles) {
   const out = new Uint16Array(triangles.length * 3);
   triangles.forEach((t, n) => {
@@ -504,7 +539,7 @@ function buildContactShadow(item) {
   return plane;
 }
 
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null) {
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null, floorBits = null) {
   const outer = new THREE.Group();
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
@@ -539,7 +574,11 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     for (const name of Object.keys(source.attributes)) {
       geo.setAttribute(name, source.attributes[name]);
     }
-    geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, part.triangles), 1));
+    // with a new floor, the bits of old floor round the piece's foot go (a rug or blanket keeps all of itself)
+    const cut = floorBits?.[part.chunk];
+    const tris = cut ? Array.from(part.triangles).filter(t => !cut[t]) : part.triangles;
+    if (!tris.length) continue;
+    geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, tris), 1));
     const mesh = new THREE.Mesh(geo, mat);
     mesh.userData = {
       selectId: item.id
@@ -671,7 +710,12 @@ function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint,
   }
 }
 
-function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, doubleSided = false, maxY = 999.0, hidden = null) {
+/**
+ * `hidden`: per chunk, triangles not drawn (pieces drawn on their own, spots they left). `floorCut`: the scanned floor
+ * under a new floor, also not drawn, but still counted as there for the soft edges (what stood on the old floor keeps
+ * its look instead of fading where it met it).
+ */
+function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = false, maxY = 999.0, hidden = null, floorCut = null) {
   const group = new THREE.Group();
   const materials = [];
   const geometries = [];
@@ -688,6 +732,17 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
   const fades = feather
     ? scanEdgeFade(assets.chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shownIndices[ci], wallIndices: chunk.wallIndices })))
     : null;
+  const drawnIndices = floorCut
+    ? assets.chunks.map((chunk, ci) => {
+      const cut = mergeCutouts([hidden?.[ci] || null], [floorCut[ci] || null])[0];
+      if (!cut) return shownIndices[ci];
+      const kept = [];
+      cut.forEach((isHidden, t) => {
+        if (!isHidden) kept.push(t);
+      });
+      return pickTriangles(chunk.indices, kept);
+    })
+    : shownIndices;
   for (const [ci, chunk] of assets.chunks.entries()) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
@@ -700,7 +755,7 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
     geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
     geo.computeVertexNormals();
     geo.userData.allIndices = chunk.indices;
-    if (hidden?.[ci]) geo.setIndex(new THREE.BufferAttribute(shownIndices[ci], 1));
+    if (drawnIndices[ci] !== chunk.indices) geo.setIndex(new THREE.BufferAttribute(drawnIndices[ci], 1));
     geometries.push(geo);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
@@ -712,9 +767,6 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, replaceFloor, dou
         },
         uShowPaint: {
           value: showPaint ? 1.0 : 0.0
-        },
-        uReplaceFloor: {
-          value: replaceFloor ? 1.0 : 0.0
         },
         uMaxY: {
           value: maxY
@@ -1200,6 +1252,7 @@ export function RoomViewport3D({
   };
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
+  const scanFloorRef = useRef(null);
   const scanMeshAssetsRef = useRef(null);
   /** Triangles of each furniture piece found in the loaded scan mesh, by scanSourceId. */
   const scanObjectsRef = useRef(null);
@@ -1529,14 +1582,10 @@ export function RoomViewport3D({
       paletteTexRef.current.needsUpdate = true;
     }
     const showPaintVal = before ? 0.0 : 1.0;
-    const replaceFloorVal = floorCustomized ? 1.0 : 0.0;
     const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
     for (const mat of scanShaderMatsRef.current) {
       if (mat.uniforms?.uShowPaint) {
         mat.uniforms.uShowPaint.value = showPaintVal;
-      }
-      if (mat.uniforms?.uReplaceFloor) {
-        mat.uniforms.uReplaceFloor.value = replaceFloorVal;
       }
       if (mat.uniforms?.uMaxY) {
         mat.uniforms.uMaxY.value = scanMaxY;
@@ -1585,16 +1634,36 @@ export function RoomViewport3D({
     // The rough square preview only stands in when there is no photo room, or it could not be loaded (not while it loads)
     const ghostForSurfels = Boolean(showScanMesh && !showingTexturedScan && hasCapturedMesh && (!hasTexturedScan || scanLoad === 'failed'));
 
+    const scanObjects = showingTexturedScan && scanObjectsRef.current && room.scannedObjectsSource === scanObjectsRef.current.source
+      ? scanObjectsRef.current
+      : null;
+    // A new floor in the photo room: the scanned floor found triangle by triangle (all of it, and none of the pieces)
+    const newScanFloor = showingTexturedScan && floorCustomized ? scanFloorFor(scanFloorRef, rendererRef.current, scanMeshAssetsRef.current, scanObjects, room.floorPolygon) : null;
+
     // 1. Floor polygon: keep real photo-textured scanned floor by default in 3D Scan mode;
     // draw synthetic/1K PBR floor only when not in 3D Scan mode OR when user customized flooring
     const floorShape = new THREE.Shape();
     room.floorPolygon.forEach((p, idx) => idx === 0 ? floorShape.moveTo(p.x, -p.z) : floorShape.lineTo(p.x, -p.z));
     floorShape.closePath();
     const floorGeo = new THREE.ShapeGeometry(floorShape);
-    if (!showingTexturedScan || floorCustomized) {
-      const floorKind = room.floorMaterial.kind;
-      const pbrKey = floorKind === 'tile' ? 'tile' : floorKind === 'wood' || floorKind === 'vinyl' ? 'wood' : null;
-      const pbrSet = pbrKey ? pbrMapsRef.current[pbrKey] : undefined;
+    const floorKind = room.floorMaterial.kind;
+    const pbrKey = floorKind === 'tile' ? 'tile' : floorKind === 'wood' || floorKind === 'vinyl' ? 'wood' : null;
+    const pbrSet = pbrKey ? pbrMapsRef.current[pbrKey] : undefined;
+    if (newScanFloor && pbrSet && pbrKey) {
+      // Drawn like the scan (the photos' own values), in the light the photos saw on the old floor; it reaches a
+      // little under the walls' scanned foot, at the scanned floor's own height
+      const grown = grownOutline(room.floorPolygon, 0.04);
+      const grownShape = new THREE.Shape();
+      grown.forEach((p, idx) => idx === 0 ? grownShape.moveTo(p.x, -p.z) : grownShape.lineTo(p.x, -p.z));
+      grownShape.closePath();
+      const floorMesh = new THREE.Mesh(new THREE.ShapeGeometry(grownShape), createScanFloorMaterial(room.floorMaterial, pbrSet, pbrKey, newScanFloor.light, newScanFloor.exposure));
+      floorMesh.rotation.x = -Math.PI / 2;
+      floorMesh.position.y = newScanFloor.found.typical - 0.002;
+      floorMesh.userData = {
+        selectId: 'floor'
+      };
+      roomGroup.add(floorMesh);
+    } else if (!showingTexturedScan || floorCustomized) {
       let floorMat;
       if (pbrSet && pbrKey) {
         const metres = pbrKey === 'wood' ? 1.7 : 2.4;
@@ -1865,9 +1934,6 @@ export function RoomViewport3D({
     }
 
     // 3. Placed 3D furniture & hardware fixtures (hide auto-detected ar-surf-* placeholder boxes in 3D Scan mode)
-    const scanObjects = showingTexturedScan && scanObjectsRef.current && room.scannedObjectsSource === scanObjectsRef.current.source
-      ? scanObjectsRef.current
-      : null;
     room.placedProducts.forEach(item => {
       if (showingTexturedScan && !item.productId && String(item.id || '').startsWith('ar-surf-')) {
         return;
@@ -1893,11 +1959,13 @@ export function RoomViewport3D({
         hidden = () => buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots)]);
         scanKey = `${scanObjects.source}|${leftSpots.join(',')}`;
       }
+      // the scanned floor goes; the new one shows in its place
+      if (newScanFloor) scanKey = `${scanKey}|floor:${newScanFloor.polyKey}`;
       const assets = scanMeshAssetsRef.current;
       const key = `${scanKey}|${!before}|${floorCustomized}|${mode === 'first'}|${scanMaxY}`;
       let built = keptScan;
       if (!built || built.assets !== assets || built.palette !== paletteTexRef.current || built.key !== key) {
-        built = { assets, palette: paletteTexRef.current, key, ...buildTexturedScanGroup(assets, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY, hidden ? hidden() : null) };
+        built = { assets, palette: paletteTexRef.current, key, ...buildTexturedScanGroup(assets, paletteTexRef.current, !before, mode === 'first', scanMaxY, hidden ? hidden() : null, newScanFloor ? newScanFloor.found.floor : null) };
         built.group.userData.kept = true;
       }
       builtScanRef.current = built;
@@ -1911,11 +1979,12 @@ export function RoomViewport3D({
           if (!parts) return;
           // (solid models only with the cloud's own piece list: older rooms' models were not checked against the scan)
           const rebuilt = scanObjects.solid ? scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null : null;
-          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt]);
+          const floorBits = newScanFloor && item.dimensions.height >= PIECE_LOW_M ? newScanFloor.found.pieceFloor : null;
+          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt, !!floorBits]);
           let piece = keptPieces.get(item.id);
           if (piece && (piece.scan !== built || piece.key !== pieceKey)) piece = null;
           if (!piece) {
-            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null);
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null, floorBits);
             group.renderOrder = 1;
             group.userData.kept = true;
             piece = { scan: built, key: pieceKey, group };
@@ -1947,6 +2016,8 @@ export function RoomViewport3D({
       }
       scanMeshAssetsRef.current?.dispose();
       scanMeshAssetsRef.current = null;
+      scanFloorRef.current?.light?.texture.dispose();
+      scanFloorRef.current = null;
       paletteTexRef.current?.dispose();
       paletteTexRef.current = null;
       rendererRef.current?.dispose();

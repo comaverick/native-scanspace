@@ -80,7 +80,15 @@ export function createProceduralSurfaceTexture(mat) {
   return texture;
 }
 
-async function loadExpoTexture(moduleId, isColor) {
+/** Floor maps are seen at a slant across the room: mipmaps, or far planks and tiles shimmer. */
+function withMipmaps(tex) {
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = 8;
+}
+
+async function loadExpoTexture(moduleId, isColor, mipmaps = false) {
   try {
     const asset = Asset.fromModule(moduleId);
     await asset.downloadAsync();
@@ -95,6 +103,7 @@ async function loadExpoTexture(moduleId, isColor) {
           tex.minFilter = THREE.LinearFilter;
           tex.magFilter = THREE.LinearFilter;
           tex.generateMipmaps = false;
+          if (mipmaps) withMipmaps(tex);
           tex.needsUpdate = true;
           resolve(tex);
         }, undefined, () => resolve(null));
@@ -114,6 +123,7 @@ async function loadExpoTexture(moduleId, isColor) {
     tex.generateMipmaps = false;
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    if (mipmaps) withMipmaps(tex);
     tex.needsUpdate = true;
     return tex;
   } catch {
@@ -129,10 +139,13 @@ export function loadPbrFloorMaps(kind) {
   const existing = pbrCache.get(kind);
   if (existing) return existing;
   const mods = kind === 'wood' ? [woodDiffMod, woodNorMod, woodRoughMod] : [stoneDiffMod, stoneNorMod, stoneRoughMod];
-  const promise = Promise.all([loadExpoTexture(mods[0], true), loadExpoTexture(mods[1], false), loadExpoTexture(mods[2], false)]).then(([diff, normal, roughness]) => {
+  // (the colour map twice: decoded for the lit plain-room floor, and as stored for the scanned room's floor, which is
+  // drawn in the photos' own values like the scan around it)
+  const promise = Promise.all([loadExpoTexture(mods[0], true, true), loadExpoTexture(mods[1], false, true), loadExpoTexture(mods[2], false, true), loadExpoTexture(mods[0], false, true)]).then(([diff, normal, roughness, diffRaw]) => {
     if (!diff || !normal || !roughness) return null;
     return {
       diff,
+      diffRaw,
       normal,
       roughness
     };

@@ -293,6 +293,14 @@ export default function RoomEditorScreen() {
   const sheetTitle = tab === 'surfaces' ? selected === 'floor' ? 'Surfaces · Floor' : selectedWallIndex >= 0 ? `Surfaces · Wall ${selectedWallIndex + 1}` : 'Surfaces' : tab === 'objects' ? selectedObject ? `Objects · ${selectedObject.name}` : 'Objects' : tab === 'measure' ? 'Room' : 'Estimate';
   const safeTop = Math.max(insets.top, 8);
   const safeBottom = Math.max(insets.bottom, 10);
+  // What is selected, shown as a small bar above the tabs instead of opening the design panel over the room
+  const selectionLabel = before ? '' : selectedObject ? selectedObject.name : selected === 'floor' ? 'Floor' : selectedWallIndex >= 0 ? `Wall ${selectedWallIndex + 1}` : '';
+  const showSelectionBar = Boolean(selectionLabel) && !sheetOpen;
+  const turnSelected = step => safeEdit(r => {
+    changeObject(r, selectedObject.id, target => {
+      target.rotation += step;
+    });
+  });
   return <View style={[styles.screen, {
     backgroundColor: colors.background
   }]}>
@@ -301,14 +309,10 @@ export default function RoomEditorScreen() {
       marginLeft: insets.left,
       marginRight: insets.right
     }]}>
-        <RoomViewport3D fullScreen topOffset={safeTop + 52} bottomOffset={safeBottom + 74} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        <RoomViewport3D fullScreen topOffset={safeTop + 52} bottomOffset={safeBottom + 74 + (showSelectionBar && !landscape ? 58 : 0)} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        // (only selects: the small bar shows it; the design panel opens from the bar or the tabs, never over a drag)
         select(id);
-        if (activeRoom.placedProducts.some(o => o.id === id)) {
-          setTab('objects');
-        } else {
-          setTab('surfaces');
-        }
-        setSheetOpen(true);
+        if (sheetOpen) setTab(activeRoom.placedProducts.some(o => o.id === id) ? 'objects' : 'surfaces');
       }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} />
 
         {/* Floating iOS Glass Top Bar */}
@@ -335,12 +339,12 @@ export default function RoomEditorScreen() {
           </GlassSurface>
 
           <GlassSurface tintColor={hudGlassTint} style={styles.floatingActionsPill}>
-            <Pressable disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
+            <Pressable hitSlop={6} disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
             opacity: history.length ? 1 : 0.4
           }]}>
               <Ionicons name="arrow-undo" size={16} color={colors.ink} />
             </Pressable>
-            <Pressable disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.headerActionBtn, {
+            <Pressable hitSlop={6} disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.headerActionBtn, {
             opacity: future.length ? 1 : 0.4
           }]}>
               <Ionicons name="arrow-redo" size={16} color={colors.ink} />
@@ -358,7 +362,7 @@ export default function RoomEditorScreen() {
                 Save
               </Text>
             </Pressable>
-            <Pressable onPress={showCart} accessibilityLabel="Open reservation cart" style={styles.headerActionBtn}>
+            <Pressable hitSlop={6} onPress={showCart} accessibilityLabel="Open reservation cart" style={styles.headerActionBtn}>
               <Ionicons name="cart-outline" size={17} color={colors.ink} />
               {cartCount > 0 && <View style={[styles.badge, {
               backgroundColor: colors.accent
@@ -393,6 +397,45 @@ export default function RoomEditorScreen() {
                 <Ionicons name="close" size={16} color={error ? colors.danger : colors.success} />
               </Pressable>
             </View>
+          </View>}
+
+        {/* What is selected: a small bar above the tabs (turn a piece, open its settings, let go of it) */}
+        {showSelectionBar && <View pointerEvents="box-none" style={[styles.selectionWrap, {
+        bottom: safeBottom + 70
+      }, landscape && {
+        left: Math.max(14, (winW - insets.left - insets.right - 520) / 2),
+        right: Math.max(14, (winW - insets.left - insets.right - 520) / 2)
+      }]}>
+            <GlassSurface interactive tintColor={hudGlassTint} style={styles.selectionBar}>
+              <Text style={[styles.selectionName, {
+            color: colors.ink
+          }]} numberOfLines={1}>
+                {selectionLabel}
+              </Text>
+              {selectedObject && <>
+                  <Pressable hitSlop={4} onPress={() => turnSelected(-Math.PI / 12)} accessibilityLabel="Turn left" style={styles.selectionBtn}>
+                    <Ionicons name="refresh-outline" size={18} color={colors.ink} />
+                  </Pressable>
+                  <Pressable hitSlop={4} onPress={() => turnSelected(Math.PI / 12)} accessibilityLabel="Turn right" style={styles.selectionBtn}>
+                    <Ionicons name="reload-outline" size={18} color={colors.ink} />
+                  </Pressable>
+                </>}
+              <Pressable hitSlop={4} onPress={() => {
+            setTab(selectedObject ? 'objects' : 'surfaces');
+            setSheetOpen(true);
+          }} accessibilityLabel={selectedObject ? 'Piece settings' : 'Change finish'} style={[styles.selectionEdit, {
+            backgroundColor: colors.accentSoft
+          }]}>
+                <Text style={[styles.selectionEditText, {
+              color: colors.accent
+            }]}>
+                  {selectedObject ? 'Edit' : 'Finish'}
+                </Text>
+              </Pressable>
+              <Pressable hitSlop={4} onPress={() => select(null)} accessibilityLabel="Deselect" style={styles.selectionBtn}>
+                <Ionicons name="close" size={19} color={colors.ink} />
+              </Pressable>
+            </GlassSurface>
           </View>}
 
         {/* Floating iOS Rounded Designer Card */}
@@ -659,8 +702,8 @@ export default function RoomEditorScreen() {
             <Text style={[styles.panelHint, {
           color: colors.muted
         }]}>
-              Switch to Top-down view to drag objects into position, or fine-tune
-              coordinates below.
+              Drag a piece in Top down, or turn on Move pieces (the arrows at the top right) to drag it in any
+              view. Or fine-tune it below.
             </Text>
 
             <View style={styles.toggleRow}>
@@ -716,9 +759,9 @@ export default function RoomEditorScreen() {
                 <Text style={[styles.panelHint, {
             color: colors.muted
           }]}>
-                  {selectedObject.dimensions.width} ×{' '}
-                  {selectedObject.dimensions.depth} ×{' '}
-                  {selectedObject.dimensions.height} m
+                  {selectedObject.dimensions.width.toFixed(2)} ×{' '}
+                  {selectedObject.dimensions.depth.toFixed(2)} ×{' '}
+                  {selectedObject.dimensions.height.toFixed(2)} m
                 </Text>
 
                 {/* Position X/Z/Rotation Steppers */}
@@ -1186,6 +1229,8 @@ export default function RoomEditorScreen() {
               if (sheetOpen && tab === id) {
                 setSheetOpen(false);
               } else {
+                // (the finishes need a wall or the floor: the first wall when nothing of that is chosen)
+                if (id === 'surfaces' && selected !== 'floor' && !selectedWall) select(activeRoom.walls[0]?.id || 'floor');
                 setTab(id);
                 setSheetOpen(true);
               }
@@ -1415,6 +1460,48 @@ const styles = StyleSheet.create({
   sheetCloseText: {
     fontSize: 12,
     fontWeight: '600'
+  },
+  selectionWrap: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    alignItems: 'center',
+    zIndex: 16
+  },
+  selectionBar: {
+    height: 48,
+    maxWidth: '100%',
+    borderRadius: 24,
+    paddingLeft: 16,
+    paddingRight: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2
+  },
+  selectionName: {
+    flexShrink: 1,
+    fontSize: 14,
+    fontWeight: '600',
+    marginRight: 6
+  },
+  selectionBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  selectionEdit: {
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginHorizontal: 2
+  },
+  selectionEditText: {
+    fontSize: 13,
+    fontWeight: '700'
   },
   floatingNavWrap: {
     position: 'absolute',

@@ -63,7 +63,7 @@ export default function RoomViewerScreen() {
   }
   return <View style={styles.fill}>
       <RoomEditorScreen key={shown} />
-      {rooms.length > 1 && <View pointerEvents="box-none" style={[styles.switchRow, { top: insets.top + 106 }, landscape && { top: insets.top + 104, left: 12 + insets.left, alignItems: 'flex-start' }]}>
+      {rooms.length > 1 && <View pointerEvents="box-none" style={[styles.switchRow, { top: insets.top + 190 }, landscape && { top: insets.top + 104, left: 12 + insets.left, alignItems: 'flex-start' }]}>
           <GlassSurface tintColor={isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)'} style={styles.switch}>
             {rooms.map(r => <Pressable key={r.key} onPress={() => router.setParams({ room: r.key })} style={[styles.option, r.key === key && { backgroundColor: colors.accent }]}>
                 <Text style={[styles.optionText, { color: r.key === key ? colors.onAccent : colors.ink }]}>{r.name}</Text>

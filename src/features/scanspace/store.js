@@ -276,7 +276,7 @@ export const useScanSpaceStore = create((set, get) => ({
   activeScan: null,
   history: [],
   future: [],
-  selected: 'wall-0',
+  selected: null,
   mode: 'orbit',
   before: false,
   hydrate: async () => {
@@ -365,7 +365,7 @@ export const useScanSpaceStore = create((set, get) => ({
       activeSpaceId: spaceId,
       history: [],
       future: [],
-      selected: 'wall-0',
+      selected: null,
       mode: normalized.scanMesh ? 'first' : 'orbit',
       before: false
     });

@@ -2730,25 +2730,25 @@ export function RoomViewport3D({
 
         <GlassSurface tintColor={hudGlassTint} style={styles.topRightPill}>
           {!hudMinimal && mode !== 'first' && <>
-              <Pressable onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
+              <Pressable hitSlop={6} onPress={() => adjustZoom(1)} accessibilityLabel="Zoom in" style={styles.topIconBtn}>
                 <Ionicons name="add" size={17} color={colors.ink} />
               </Pressable>
-              <Pressable onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.topIconBtn}>
+              <Pressable hitSlop={6} onPress={() => adjustZoom(-1)} accessibilityLabel="Zoom out" style={styles.topIconBtn}>
                 <Ionicons name="remove" size={17} color={colors.ink} />
               </Pressable>
             </>}
-          {!hudMinimal && <Pressable onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
+          {!hudMinimal && <Pressable hitSlop={6} onPress={resetCamera} accessibilityLabel="Reset camera" style={styles.topIconBtn}>
               <Ionicons name="refresh" size={15} color={colors.ink} />
             </Pressable>}
-          {!hudMinimal && !before && <Pressable onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.topIconBtn, piecesMode && {
+          {!hudMinimal && !before && <Pressable hitSlop={6} onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.topIconBtn, piecesMode && {
           backgroundColor: colors.accent
         }]}>
               <Ionicons name="move" size={15} color={piecesMode ? colors.onAccent : colors.ink} />
             </Pressable>}
-          {!hudMinimal && piecesMode && onResetPieces && <Pressable onPress={onResetPieces} accessibilityLabel="Put the scanned pieces back" style={styles.topIconBtn}>
+          {!hudMinimal && piecesMode && onResetPieces && <Pressable hitSlop={6} onPress={onResetPieces} accessibilityLabel="Put the scanned pieces back" style={styles.topIconBtn}>
               <Ionicons name="arrow-undo" size={15} color={colors.ink} />
             </Pressable>}
-          {!hudMinimal && <Pressable onPress={() => {
+          {!hudMinimal && __DEV__ && <Pressable hitSlop={6} onPress={() => {
           setDebugOn(v => !v);
           setDebugStats(null);
         }} accessibilityLabel={debugOn ? 'Hide performance readout' : 'Show performance readout'} style={[styles.topIconBtn, debugOn && {
@@ -2756,7 +2756,7 @@ export function RoomViewport3D({
         }]}>
               <Ionicons name="speedometer-outline" size={15} color={debugOn ? colors.onAccent : colors.ink} />
             </Pressable>}
-          <Pressable onPress={() => setHudMinimal(v => !v)} accessibilityLabel={hudMinimal ? 'Show HUD controls' : 'Hide HUD controls'} style={[styles.topIconBtn, hudMinimal && {
+          <Pressable hitSlop={6} onPress={() => setHudMinimal(v => !v)} accessibilityLabel={hudMinimal ? 'Show HUD controls' : 'Hide HUD controls'} style={[styles.topIconBtn, hudMinimal && {
           backgroundColor: colors.accent
         }]}>
             <Ionicons name={hudMinimal ? 'eye-outline' : 'eye-off-outline'} size={15} color={hudMinimal ? colors.onAccent : colors.ink} />
@@ -2777,7 +2777,7 @@ export function RoomViewport3D({
           </Text>
         </View>}
       {piecesMode && !before && !controlsHidden && <View pointerEvents="none" style={[styles.debugBox, {
-      top: topOffset + (debugOn ? 88 : 44)
+      top: topOffset + (size.width < 560 ? 44 : 0) + (debugOn ? 88 : 44)
     }]}>
           <Text style={styles.debugText}>Drag a piece to slide it · second finger twists it</Text>
         </View>}
@@ -2925,6 +2925,8 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    // (a narrow phone: the round buttons go to a second line instead of off the screen)
+    flexWrap: 'wrap',
     gap: 8
   },
   modePill: {

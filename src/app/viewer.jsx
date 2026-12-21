@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GlassSurface } from '@/components/ui/GlassSurface';
@@ -15,6 +15,9 @@ import RoomEditorScreen from './scanspace/editor';
  */
 export default function RoomViewerScreen() {
   const { room: asked } = useLocalSearchParams();
+  const { width: winW, height: winH } = useWindowDimensions();
+  // sideways: at the left under the view buttons, clear of the design panel
+  const landscape = winW > winH;
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useShopTheme();
   const openRoom = useScanSpaceStore(s => s.openRoom);
@@ -60,7 +63,7 @@ export default function RoomViewerScreen() {
   }
   return <View style={styles.fill}>
       <RoomEditorScreen key={shown} />
-      {rooms.length > 1 && <View pointerEvents="box-none" style={[styles.switchRow, { top: insets.top + 106 }]}>
+      {rooms.length > 1 && <View pointerEvents="box-none" style={[styles.switchRow, { top: insets.top + 106 }, landscape && { top: insets.top + 104, left: 12 + insets.left, alignItems: 'flex-start' }]}>
           <GlassSurface tintColor={isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)'} style={styles.switch}>
             {rooms.map(r => <Pressable key={r.key} onPress={() => router.setParams({ room: r.key })} style={[styles.option, r.key === key && { backgroundColor: colors.accent }]}>
                 <Text style={[styles.optionText, { color: r.key === key ? colors.onAccent : colors.ink }]}>{r.name}</Text>

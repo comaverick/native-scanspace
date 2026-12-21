@@ -47,6 +47,8 @@ function RootNavigator() {
       <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
       <Stack screenOptions={{
       headerShown: false,
+      // the app stands upright; only the room view turns with the phone (app.json allows both)
+      orientation: 'portrait',
       contentStyle: {
         backgroundColor: colors.background
       }
@@ -78,7 +80,8 @@ function RootNavigator() {
       }} />
         <Stack.Screen name="scanspace/review" />
         <Stack.Screen name="scanspace/editor" options={{
-        gestureEnabled: false
+        gestureEnabled: false,
+        orientation: 'default'
       }} />
         <Stack.Screen name="scanspace/scan-result" options={{
         gestureEnabled: false

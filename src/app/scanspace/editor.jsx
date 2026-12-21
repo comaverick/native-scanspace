@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -32,6 +32,10 @@ const cloudPickupTried = new Set();
 
 export default function RoomEditorScreen() {
   const insets = useSafeAreaInsets();
+  // Phone turned sideways: the design panel stands at the right instead of over the lower half, and everything keeps
+  // clear of the notch at the sides
+  const { width: winW, height: winH } = useWindowDimensions();
+  const landscape = winW > winH;
   const {
     colors,
     isDark
@@ -293,7 +297,10 @@ export default function RoomEditorScreen() {
     backgroundColor: colors.background
   }]}>
       {/* Full-Bleed Edge-to-Edge Interactive 3D Stage */}
-      <View style={styles.stageWrap}>
+      <View style={[styles.stageWrap, landscape && {
+      marginLeft: insets.left,
+      marginRight: insets.right
+    }]}>
         <RoomViewport3D fullScreen topOffset={safeTop + 52} bottomOffset={safeBottom + 74} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
         select(id);
         if (activeRoom.placedProducts.some(o => o.id === id)) {
@@ -389,8 +396,17 @@ export default function RoomEditorScreen() {
           </View>}
 
         {/* Floating iOS Rounded Designer Card */}
-        {sheetOpen && <View style={[styles.floatingSheetShadow, {
-        bottom: safeBottom + 72
+        {sheetOpen && <View style={[styles.floatingSheetShadow, landscape ? {
+        top: safeTop + 50,
+        bottom: safeBottom + 72,
+        right: 12,
+        width: Math.min(400, (winW - insets.left - insets.right) * 0.46)
+      } : {
+        bottom: safeBottom + 72,
+        left: 12,
+        right: 12,
+        height: '50%',
+        maxHeight: 410
       }]}>
             <View style={[styles.floatingSheetCard, {
           backgroundColor: colors.background,
@@ -1158,6 +1174,9 @@ export default function RoomEditorScreen() {
         {/* Floating iOS Liquid Glass Pill Nav Bar */}
         <View style={[styles.floatingNavWrap, {
         bottom: safeBottom
+      }, landscape && {
+        left: Math.max(14, (winW - insets.left - insets.right - 520) / 2),
+        right: Math.max(14, (winW - insets.left - insets.right - 520) / 2)
       }]}>
           <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingNavBar}>
             {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
@@ -1337,10 +1356,6 @@ const styles = StyleSheet.create({
   },
   floatingSheetShadow: {
     position: 'absolute',
-    left: 12,
-    right: 12,
-    height: '50%',
-    maxHeight: 410,
     zIndex: 15,
     ...Platform.select({
       ios: {

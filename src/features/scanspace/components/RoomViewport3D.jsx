@@ -1095,6 +1095,12 @@ export function RoomViewport3D({
   const [scanMeshVersion, setScanMeshVersion] = useState(0);
   // The photo-textured room: 'loading' (read and cut down), 'ready', or 'failed' (the rough square preview shows)
   const [scanLoad, setScanLoad] = useState('idle');
+  // Every edit of the room (a moved piece, a colour) makes a new copy of it, scan included: the scan is loaded again
+  // only when it really changed, or each move read all its photos again (a long stall, and on a phone the old and new
+  // photos together could close the app)
+  const scanMeshKey = useMemo(() => JSON.stringify(room.scanMesh || null), [room.scanMesh]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const scanMesh = useMemo(() => room.scanMesh, [scanMeshKey]);
   const hasTexturedScan = Boolean(room.scanMesh?.meshUri && room.scanMesh?.keyframes?.length);
   const hasCapturedMesh = Array.isArray(room.capturedMesh) && room.capturedMesh.length > 0;
   const hasAnyScan = hasTexturedScan || hasCapturedMesh;
@@ -1197,6 +1203,11 @@ export function RoomViewport3D({
   const paletteDataRef = useRef(new Uint8Array(16 * 2 * 4));
   const paletteTexRef = useRef(null);
   const scanShaderMatsRef = useRef([]);
+  // The built photo room and each scanned piece, kept between rebuilds of the room and made again only when they
+  // change: rebuilding all ~300 photo sections on every tap and every moved piece stalled phones (and for a moment
+  // held two rooms in memory)
+  const builtScanRef = useRef(null);
+  const builtPiecesRef = useRef(new Map());
   const roomRef = useRef(room);
   const walkPolyRef = useRef(room.floorPolygon);
   const lastRoomKeyRef = useRef('');
@@ -1354,7 +1365,7 @@ export function RoomViewport3D({
     scanMeshAssetsRef.current = null;
     scanObjectsRef.current = null;
     if (prev) prev.dispose();
-    const manifest = room.scanMesh;
+    const manifest = scanMesh;
     if (!manifest?.meshUri || !manifest?.keyframes?.length) {
       setScanLoad('idle');
       return () => {
@@ -1475,7 +1486,7 @@ export function RoomViewport3D({
     return () => {
       active = false;
     };
-  }, [room.scanMesh]);
+  }, [scanMesh]);
 
   // Update 16x2 wall paint palette & sheen texture reactively without geometry rebuild
   useEffect(() => {
@@ -1555,8 +1566,12 @@ export function RoomViewport3D({
     while (roomGroup.children.length > 0) {
       const child = roomGroup.children[0];
       roomGroup.remove(child);
-      disposeObject3D(child);
+      if (!child.userData?.kept) disposeObject3D(child);
     }
+    const keptScan = builtScanRef.current;
+    builtScanRef.current = null;
+    const keptPieces = builtPiecesRef.current;
+    builtPiecesRef.current = new Map();
     wallCutawayEntriesRef.current = [];
     scanShaderMatsRef.current = [];
 
@@ -1864,17 +1879,23 @@ export function RoomViewport3D({
       const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
       const chunks = scanMeshAssetsRef.current.chunks;
       let hidden = null;
+      let scanKey = '';
       if (scanObjects) {
         // The scanned floor under a piece goes too once nothing stands there any more, so the plain floor shows
         const leftSpots = [...scanObjects.under.keys()].filter(id => !room.placedProducts.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
-        const ghostSpots = stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots);
-        hidden = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...ghostSpots]);
+        // (worked out only when the photo room is built again)
+        hidden = () => buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots)]);
+        scanKey = `${scanObjects.source}|${leftSpots.join(',')}`;
       }
-      const {
-        group,
-        materials,
-        geometries
-      } = buildTexturedScanGroup(scanMeshAssetsRef.current, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY, hidden);
+      const assets = scanMeshAssetsRef.current;
+      const key = `${scanKey}|${!before}|${floorCustomized}|${mode === 'first'}|${scanMaxY}`;
+      let built = keptScan;
+      if (!built || built.assets !== assets || built.palette !== paletteTexRef.current || built.key !== key) {
+        built = { assets, palette: paletteTexRef.current, key, ...buildTexturedScanGroup(assets, paletteTexRef.current, !before, floorCustomized, mode === 'first', scanMaxY, hidden ? hidden() : null) };
+        built.group.userData.kept = true;
+      }
+      builtScanRef.current = built;
+      const { group, materials, geometries } = built;
       scanShaderMatsRef.current = materials;
       roomGroup.add(group);
       // Moved or removed pieces leave the plain backing floor and walls visible where they stood
@@ -1884,14 +1905,27 @@ export function RoomViewport3D({
           if (!parts) return;
           // (solid models only with the cloud's own piece list: older rooms' models were not checked against the scan)
           const rebuilt = scanObjects.solid ? scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null : null;
-          const piece = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null);
-          piece.renderOrder = 1;
-          roomGroup.add(piece);
+          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt]);
+          let piece = keptPieces.get(item.id);
+          if (piece && (piece.scan !== built || piece.key !== pieceKey)) piece = null;
+          if (!piece) {
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null);
+            group.renderOrder = 1;
+            group.userData.kept = true;
+            piece = { scan: built, key: pieceKey, group };
+          } else {
+            keptPieces.delete(item.id);
+          }
+          builtPiecesRef.current.set(item.id, piece);
+          roomGroup.add(piece.group);
         });
       }
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
+    // what was kept and is not shown any more
+    if (keptScan && keptScan !== builtScanRef.current) disposeObject3D(keptScan.group);
+    for (const piece of keptPieces.values()) disposeObject3D(piece.group);
     dirtyUntilRef.current = Date.now() + 1500;
   }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 

@@ -43,6 +43,15 @@ function floorPow2(x) {
 }
 
 function nextFrame() {
+  // In a browser the photos are drawn into the copies right away (nothing waits for a frame), and a tab in the
+  // background gets about one frame a second: a short pause that is not tied to frames, or a room takes minutes
+  if (typeof document !== 'undefined' && typeof MessageChannel !== 'undefined') {
+    return new Promise(resolve => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(0);
+    });
+  }
   return new Promise(resolve => requestAnimationFrame(() => resolve()));
 }
 

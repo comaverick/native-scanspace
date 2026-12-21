@@ -12,9 +12,9 @@ on:
       - main
     paths:
       - 'modules/scanspace-arkit/**'
-      - 'src/app/scanspace/**'
-      - 'src/app/(tabs)/(scan)/**'
-      - 'src/features/scanspace/**'
+      # (any app screen or style change ships in the IPA, so any of them builds one)
+      - 'src/**'
+      - 'assets/**'
       - 'app.json'
       - 'package.json'
       - '.github/workflows/ios-unsigned-ipa.yml'

@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
@@ -2021,7 +2021,15 @@ export function RoomViewport3D({
           let piece = keptPieces.get(item.id);
           if (piece && (piece.scan !== built || piece.key !== pieceKey)) piece = null;
           if (!piece) {
-            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, scanObjects.extra?.get(item.scanSourceId) || null, floorBits, floorBits ? { chunks, found: newScanFloor.found } : null);
+            // the scanned bits drawn with a model: not the spikes of wall on its top, nor (moved, or under a new floor)
+            // the flat scraps of old floor at its feet
+            let extra = scanObjects.extra?.get(item.scanSourceId) || null;
+            if (extra) {
+              scanObjects.walls ||= scanWalls(chunks, scanObjects.polygon || room.floorPolygon);
+              extra = offWallSpikes(chunks, extra, scanObjects.walls);
+              if (newScanFloor || isMovedFromScan(item)) extra = offFloorScraps(chunks, extra);
+            }
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, extra, floorBits, floorBits ? { chunks, found: newScanFloor.found } : null);
             group.renderOrder = 1;
             group.userData.kept = true;
             piece = { scan: built, key: pieceKey, group };

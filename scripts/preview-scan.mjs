@@ -143,7 +143,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
@@ -1046,7 +1046,8 @@ function renderPage(scanId, rooms = [], room = null) {
       if (!BULGE_FIX) return extra;
       // without the spikes of wall lying on its top against the wall
       piecesState.walls ||= scanWalls(piecesState.chunks, piecesState.polygon);
-      return offWallSpikes(piecesState.chunks, extra, piecesState.walls);
+      const kept = offWallSpikes(piecesState.chunks, extra, piecesState.walls);
+      return isMovedFromScan(item) || floorState.choice ? offFloorScraps(piecesState.chunks, kept) : kept;
     }
     // Under a new floor, a piece leaves out the scanned floor it was cut with (the floor bent up into its foot)
     function cutsFloor(item) { return !!floorState.choice && item.dimensions.height >= PIECE_LOW_M && piecesState.chunks.length > 0; }

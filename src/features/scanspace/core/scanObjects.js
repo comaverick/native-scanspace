@@ -240,6 +240,22 @@ export function offWallSpikes(chunks, parts, walls) {
   });
 }
 const WALL_SPIKE_M = 0.15;
+/**
+ * The scanned bits drawn with a solid model (`extra`) without the flat scraps of floor at its feet: once the piece is
+ * moved, or under a new floor, they are grey shards of the old floor lying by it.
+ */
+export function offFloorScraps(chunks, parts) {
+  return parts.map(p => {
+    const P = chunks[p.chunk]?.positions, I = chunks[p.chunk]?.indices;
+    if (!P) return p;
+    return { chunk: p.chunk, triangles: [...p.triangles].filter(t => {
+      const a = I[t * 3] * 3, b = I[t * 3 + 1] * 3, c = I[t * 3 + 2] * 3;
+      if (Math.max(P[a + 1], P[b + 1], P[c + 1]) >= FLOOR_SCRAP_M) return true;
+      return Math.abs(triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]).ny) < 0.8;
+    }) };
+  });
+}
+const FLOOR_SCRAP_M = 0.12;
 const WALL_SPIKE_UP = 0.55;
 
 function fitWalls(chunks, poly) {

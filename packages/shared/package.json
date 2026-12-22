@@ -1,0 +1,6 @@
+{
+  "name": "@multirays/shared",
+  "private": true,
+  "type": "module",
+  "main": "index.js"
+}

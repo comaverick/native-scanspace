@@ -1,0 +1,62 @@
+import { createClient } from '@supabase/supabase-js';
+import { createShopApi } from '../../../packages/shared/index.js';
+
+/* global __LOCAL_SHOP__ */
+export const isLocalShop = __LOCAL_SHOP__;
+
+const TOKEN_KEY = 'pos:local-session';
+let onSignedOut = () => {};
+
+function localBackend() {
+  async function post(path, body = {}) {
+    const res = await fetch(`/local${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionStorage.getItem(TOKEN_KEY)}` },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (res.status === 401) {
+      sessionStorage.removeItem(TOKEN_KEY);
+      onSignedOut();
+    }
+    if (!res.ok) throw new Error(data.message);
+    return data;
+  }
+  return {
+    hasSession: async () => Boolean(sessionStorage.getItem(TOKEN_KEY)),
+    signIn: async credentials => sessionStorage.setItem(TOKEN_KEY, (await post('/sign-in', credentials)).token),
+    signOut: async () => {
+      await post('/sign-out').catch(() => {});
+      sessionStorage.removeItem(TOKEN_KEY);
+    },
+    rpc: async (name, args) => (await post('/rpc', { name, args })).result
+  };
+}
+
+function supabaseBackend() {
+  const client = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY, {
+    auth: { storage: sessionStorage }
+  });
+  client.auth.onAuthStateChange(event => event === 'SIGNED_OUT' && onSignedOut());
+  return {
+    hasSession: async () => Boolean((await client.auth.getSession()).data.session),
+    signIn: async ({ email, password }) => {
+      const { error } = await client.auth.signInWithPassword({ email, password });
+      if (error) throw new Error(error.message);
+    },
+    signOut: () => client.auth.signOut({ scope: 'local' }),
+    rpc: async (name, args) => {
+      const { data, error } = await client.rpc(name, args);
+      if (error) throw new Error(error.message);
+      return data;
+    }
+  };
+}
+
+const backend = isLocalShop ? localBackend() : supabaseBackend();
+
+export const { hasSession, signIn, signOut } = backend;
+export const shop = createShopApi(backend.rpc);
+export function whenSignedOut(callback) {
+  onSignedOut = callback;
+}

@@ -1297,7 +1297,7 @@ function renderPage(scanId, rooms = [], room = null) {
       if (ra && ra.ok && new URLSearchParams(location.search).get('assign') !== '0') piecesState.assign = await ra.json();
       // pieces cut again on the laptop (chair apart from the desk): rebuilt/regroup.json. ?regroup=0 turns it off
       const rg = await fetch('/scan/rebuilt/regroup.json').catch(() => null);
-      if (rg && rg.ok && viewerParams.get('regroup') !== '0') { const j = await rg.json(); piecesState.regroup = j.pieces; piecesState.regroupHide = j.hide || []; }
+      if (rg && rg.ok && viewerParams.get('regroup') !== '0') { const j = await rg.json(); piecesState.regroup = j.pieces; piecesState.regroupHide = j.hide || []; piecesState.regroupAll = !!j.replace; }
       // object labels from photo outlines: segmentScanObjects cuts pieces that hold two outlined objects. ?photo=0 turns off
       const rp = await fetch('/scan/rebuilt/photo_labels.json').catch(() => null);
       if (rp && rp.ok && new URLSearchParams(location.search).get('photo') !== '0') piecesState.photoLabels = await rp.json();
@@ -1561,7 +1561,10 @@ function renderPage(scanId, rooms = [], room = null) {
           const lookup = new Map();
           const num = c => { if (!lookup.has(c)) { const m = new Map(), I = piecesState.chunks[c].indices; for (let t = 0; t < I.length / 3; t++) m.set(I[t * 3] + ',' + I[t * 3 + 1] + ',' + I[t * 3 + 2], t); lookup.set(c, m); } return lookup.get(c); };
           const found = piecesState.found;
-          found.objects = found.objects.filter(o => piecesState.regroup[o.id] !== null);
+          // a whole new list of pieces (found in wide pictures of the scan): nothing of the cut made here is kept
+          const anyPiece = found.objects[0];
+          if (piecesState.regroupAll) { found.objects = []; for (const m of [found.triangles, found.under]) m.clear(); if (found.loose) found.loose.clear(); }
+          else found.objects = found.objects.filter(o => piecesState.regroup[o.id] !== null);
           const grouped = tris => {
             const by = new Map();
             for (const [c, a, b, d] of tris) { const t = piecesState.chunks[c] ? num(c).get(a + ',' + b + ',' + d) : undefined; if (t === undefined) continue; if (!by.has(c)) by.set(c, []); by.get(c).push(t); }
@@ -1573,7 +1576,8 @@ function renderPage(scanId, rooms = [], room = null) {
             let o = found.objects.find(q => q.id === id);
             // a new piece cut off a scanned one (a chair that was one with its table)
             const src = !o && g.from ? found.objects.find(q => q.id === g.from) : null;
-            if (src) { o = { ...src, id, scanSourceId: id, name: src.name + ' b', scanOrigin: { ...src.scanOrigin }, position: { ...src.position } }; found.objects.push(o); }
+            if (piecesState.regroupAll && anyPiece) { o = { ...anyPiece, id, scanSourceId: id, name: 'Scanned item ' + (found.objects.length + 1), scanOrigin: { ...anyPiece.scanOrigin }, position: { ...anyPiece.position } }; found.objects.push(o); if (g.under?.length) found.under.set(id, grouped(g.under)); }
+            else if (src) { o = { ...src, id, scanSourceId: id, name: src.name + ' b', scanOrigin: { ...src.scanOrigin }, position: { ...src.position } }; found.objects.push(o); }
             if (!o) continue;
             o.scanOrigin = { ...o.scanOrigin, ...g.scanOrigin };
             o.position = { ...o.position, x: g.scanOrigin.x, z: g.scanOrigin.z };

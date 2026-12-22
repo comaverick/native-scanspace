@@ -47,31 +47,29 @@ function App() {
     setStatus('signed-out');
   }
 
-  if (status === 'loading') return <p className="center">Loading…</p>;
+  if (status === 'loading') return <p className="empty">Loading…</p>;
   if (status === 'failed') {
-    return <div className="center">
+    return <main className="empty">
         <p role="alert">{error}</p>
-        <button className="primary" onClick={open}>Try again</button>
-        <button onClick={leave}>Sign out</button>
-      </div>;
+        <button className="tinted" onClick={open}>Try Again</button>
+        <button className="plain" onClick={leave}>Sign Out</button>
+      </main>;
   }
   if (status === 'signed-out') return <SignIn onSignedIn={open} problem={error} />;
 
-  return <>
-      <header className="bar">
-        <img src="/mark.png" alt="" width="36" height="36" />
-        <strong className="bar-name">Multirays POS</strong>
-        <nav>
+  return <div className="app">
+      <header className="toolbar">
+        <p className="where"><strong>{me.branch.name}</strong><span>{me.name}</span></p>
+        <nav className="segments" aria-label="Screens">
           {Object.entries(SCREENS).map(([key, label]) => <button key={key} aria-current={screen === key ? 'page' : undefined}
               onClick={() => setScreen(key)}>{label}</button>)}
         </nav>
-        <span className="bar-who">{me.name} · {me.role} · {me.branch.name}</span>
-        <button onClick={leave}>Sign out</button>
+        <button className="plain" onClick={leave}>Sign Out</button>
       </header>
       {/* Both stay open, so looking up stock never loses a half-finished sale. */}
-      <main hidden={screen !== 'sell'}><SellScreen products={products} refresh={refresh} /></main>
-      <main hidden={screen !== 'stock'}><StockScreen products={products} refresh={refresh} canAdjust={me.role === 'manager'} /></main>
-    </>;
+      <main className="sell" hidden={screen !== 'sell'}><SellScreen products={products} refresh={refresh} /></main>
+      <main className="stock" hidden={screen !== 'stock'}><StockScreen products={products} refresh={refresh} canAdjust={me.role === 'manager'} /></main>
+    </div>;
 }
 
 createRoot(document.getElementById('root')).render(<StrictMode><App /></StrictMode>);

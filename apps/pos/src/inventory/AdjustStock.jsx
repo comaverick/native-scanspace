@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
+import { Sheet } from '../Sheet.jsx';
 
 const REASONS = {
-  delivery: { label: 'Delivery', quantity: 'How many arrived', after: (stock, n) => stock + n },
-  damage: { label: 'Damaged or lost', quantity: 'How many to remove', after: (stock, n) => stock - n },
-  recount: { label: 'Recount', quantity: 'How many you counted', after: (_, n) => n }
+  delivery: { label: 'Delivery', quantity: 'Quantity received', after: (stock, n) => stock + n },
+  damage: { label: 'Damage or loss', quantity: 'Quantity to remove', after: (stock, n) => stock - n },
+  recount: { label: 'Recount', quantity: 'Quantity counted', after: (_, n) => n }
 };
 
 export function AdjustStock({ product, onSave, onClose }) {
-  const dialog = useRef(null);
   // One id per opened form, so pressing Save again after a lost connection can't add a delivery twice.
   const [requestId] = useState(() => crypto.randomUUID());
   const [reason, setReason] = useState('delivery');
@@ -15,13 +15,6 @@ export function AdjustStock({ product, onSave, onClose }) {
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const el = dialog.current;
-    el.showModal();
-    el.querySelector('[data-focus]').focus();
-    return () => el.close();
-  }, []);
 
   const quantity = Number(typed);
   const after = Math.round(REASONS[reason].after(product.stock, quantity) * 1000) / 1000;
@@ -39,23 +32,30 @@ export function AdjustStock({ product, onSave, onClose }) {
     }
   }
 
-  return <dialog ref={dialog} onCancel={e => busy ? e.preventDefault() : onClose()} aria-label="Adjust stock">
+  return <Sheet label="Adjust stock" locked={busy} onClose={onClose}>
       <form onSubmit={submit}>
-        <h2>Adjust stock</h2>
-        <p>{product.name}<br /><span className="muted">{product.stock} {product.unit} in stock now</span></p>
-        <fieldset>
-          <legend>Reason</legend>
-          {Object.entries(REASONS).map(([key, { label }]) => <label key={key} className="choice">
-              <input type="radio" name="reason" checked={reason === key} onChange={() => setReason(key)} />{label}</label>)}
+        <header className="sheet-bar">
+          <button type="button" className="plain" disabled={busy} onClick={onClose}>Cancel</button>
+          <h1>Adjust Stock</h1>
+          <button className="plain strong" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
+        </header>
+        <p className="subject">{product.name}</p>
+        <fieldset className="segments">
+          <legend className="sr-only">Reason</legend>
+          {Object.entries(REASONS).map(([key, { label }]) => <label key={key}>
+              <input type="radio" name="reason" checked={reason === key} onChange={() => setReason(key)} /><span>{label}</span></label>)}
         </fieldset>
-        <label>{REASONS[reason].quantity}<input type="number" min="0" step={product.allowFraction ? '0.001' : '1'} data-focus required value={typed} onChange={e => setTyped(e.target.value)} /></label>
-        <label>Note (optional)<input maxLength={200} value={note} onChange={e => setNote(e.target.value)} /></label>
-        <p className={typed !== '' && after < 0 ? 'error' : ''}>{typed === '' ? ' ' : after < 0 ? `Only ${product.stock} in stock.` : `New count: ${after}`}</p>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
+        <div className="group">
+          <p className="field"><span>In stock now</span><span>{product.stock} {product.unit}</span></p>
+          <label className="field"><span>{REASONS[reason].quantity}</span><input type="number" min="0" step={product.allowFraction ? '0.001' : '1'} placeholder="0" data-focus required value={typed} onChange={e => setTyped(e.target.value)} /></label>
+          <p className="field"><span>New count</span>{typed !== '' && after < 0
+            ? <span className="error">Only {product.stock} in stock</span>
+            : <strong>{typed === '' ? '–' : `${after} ${product.unit}`}</strong>}</p>
         </div>
+        <div className="group">
+          <label className="field"><span>Note</span><input maxLength={200} placeholder="Optional" value={note} onChange={e => setNote(e.target.value)} /></label>
+        </div>
+        {error && <p className="error" role="alert">{error}</p>}
       </form>
-    </dialog>;
+    </Sheet>;
 }

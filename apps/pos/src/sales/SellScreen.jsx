@@ -1,19 +1,20 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { filterProducts } from '../filterProducts.js';
+import { Icon } from '../Icon.jsx';
+import { ProductList } from '../ProductList.jsx';
 import { Receipt } from './Receipt.jsx';
 
 const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
 
 export function SellScreen({ products, refresh }) {
-  const [search, setSearch] = useState('');
   const [sale, setSale] = useState(newSale);
   const [receipt, setReceipt] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // A new key empties the search field for the next customer.
+  const [listKey, setListKey] = useState(0);
 
-  const shown = useMemo(() => filterProducts(products, search), [products, search]);
   // Quantities are kept as typed, so a box can be empty or half-typed for a moment.
   const lines = products.filter(p => p.id in sale.lines).map(p => {
     const typed = sale.lines[p.id];
@@ -28,6 +29,10 @@ export function SellScreen({ products, refresh }) {
   const canFinish = lines.length > 0 && lines.every(l => !l.problem) && enough && !busy;
 
   const setLine = (id, typed) => setSale(s => ({ ...s, lines: { ...s.lines, [id]: typed } }));
+  const step = (id, by) => setSale(s => {
+    const quantity = Math.round(((Number(s.lines[id]) || 0) + by) * 1000) / 1000;
+    return { ...s, lines: { ...s.lines, [id]: String(quantity) } };
+  });
   const removeLine = id => setSale(s => ({ ...s, lines: Object.fromEntries(Object.entries(s.lines).filter(([key]) => key !== id)) }));
 
   async function finish(e) {
@@ -44,7 +49,7 @@ export function SellScreen({ products, refresh }) {
         total: total / 100
       }));
       setSale(newSale());
-      setSearch('');
+      setListKey(n => n + 1);
     } catch (err) {
       setError(err.message);
     }
@@ -52,45 +57,51 @@ export function SellScreen({ products, refresh }) {
     setBusy(false);
   }
 
-  return <div className="sell">
-      <section>
-        <input type="search" className="search" aria-label="Find a product" placeholder="Find by name or SKU" value={search} onChange={e => setSearch(e.target.value)} />
-        <div className="grid">
-          {shown.map(p => <button key={p.id} className="product" disabled={busy || p.stock <= 0}
-              onClick={() => setLine(p.id, String((Number(sale.lines[p.id]) || 0) + 1))}>
-              <span className="product-name">{p.name}</span>
-              <span className="muted">{p.sku}</span>
-              <span className="product-foot"><strong>{formatPrice(p.price)}</strong>
-                <span className={p.stock > 0 ? 'muted' : 'error'}>{p.stock > 0 ? `${p.stock} left` : 'Out of stock'}</span></span>
-            </button>)}
-        </div>
-        {!shown.length && <p className="center">No products match “{search}”.</p>}
-      </section>
+  return <>
+      <div className="pane">
+        <ProductList key={listKey} products={products} row={p => <button className="row" disabled={busy || p.stock <= 0} onClick={() => step(p.id, 1)}>
+              <span className="row-text"><span>{p.name}</span><small>{p.sku}</small></span>
+              {p.id in sale.lines && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
+              <span className="row-end"><span>{formatPrice(p.price)}</span>
+                <small className={p.stock > 0 ? '' : 'error'}>{p.stock > 0 ? `${p.stock} left` : 'Out of stock'}</small></span>
+            </button>} />
+      </div>
 
-      <form className="cart card" onSubmit={finish}>
-        <h2>Current sale</h2>
-        {!lines.length && <p className="muted">Choose a product to start.</p>}
+      <form className="ticket" onSubmit={finish}>
+        <header>
+          <h1>Current Sale</h1>
+          {lines.length > 0 && <button type="button" className="plain destructive" disabled={busy} onClick={() => {
+          setSale(newSale());
+          setError('');
+        }}>Clear</button>}
+        </header>
         <ul className="lines">
           {lines.map(l => <li key={l.id}>
-              <span className="line-name">{l.name}<span className="muted">{formatPrice(l.price)} / {l.unit}</span></span>
-              <input type="number" min="0" step={l.allowFraction ? '0.001' : '1'} aria-label={`Quantity of ${l.name}`} value={l.typed} disabled={busy}
-                onChange={e => setLine(l.id, e.target.value)} />
+              <p className="line-name">{l.name}</p>
               <span className="money">{formatPrice(l.centavos / 100)}</span>
-              <button type="button" className="remove" aria-label={`Remove ${l.name}`} disabled={busy} onClick={() => removeLine(l.id)}>×</button>
-              {l.problem && <span className="error line-problem">{l.problem}</span>}
+              <small>{formatPrice(l.price)} per {l.unit}</small>
+              <span className="stepper">
+                <button type="button" aria-label={l.quantity > 1 ? `One less ${l.name}` : `Remove ${l.name}`} disabled={busy}
+                  onClick={() => l.quantity > 1 ? step(l.id, -1) : removeLine(l.id)}><Icon name={l.quantity > 1 ? 'minus' : 'trash'} /></button>
+                <input type="number" min="0" step={l.allowFraction ? '0.001' : '1'} aria-label={`Quantity of ${l.name}`} value={l.typed} disabled={busy}
+                  onChange={e => setLine(l.id, e.target.value)} />
+                <button type="button" aria-label={`One more ${l.name}`} disabled={busy || l.quantity + 1 > l.stock} onClick={() => step(l.id, 1)}><Icon name="plus" /></button>
+              </span>
+              {l.problem && <small className="error">{l.problem}</small>}
             </li>)}
+          {!lines.length && <li className="empty">No items yet</li>}
         </ul>
-        <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
-        <label>Cash received<input type="number" min="0" step="0.01" inputMode="decimal" value={sale.cash} disabled={busy}
-            onChange={e => setSale(s => ({ ...s, cash: e.target.value }))} /></label>
-        <p className="change"><span>Change</span><strong>{lines.length && enough ? formatPrice((cash - total) / 100) : '—'}</strong></p>
-        {error && <p className="error" role="alert">{error}</p>}
-        <button className="primary" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete sale'}</button>
-        {lines.length > 0 && <button type="button" disabled={busy} onClick={() => {
-        setSale(newSale());
-        setError('');
-      }}>Clear</button>}
+        <footer>
+          <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
+          <div className="group">
+            <label className="field"><span>Cash received</span><input type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={sale.cash} disabled={busy}
+                onChange={e => setSale(s => ({ ...s, cash: e.target.value }))} /></label>
+            <p className="field"><span>Change</span><span>{lines.length && enough ? formatPrice((cash - total) / 100) : '–'}</span></p>
+          </div>
+          {error && <p className="error" role="alert">{error}</p>}
+          <button className="filled" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
+        </footer>
       </form>
       {receipt && <Receipt receipt={receipt} onClose={() => setReceipt(null)} />}
-    </div>;
+    </>;
 }

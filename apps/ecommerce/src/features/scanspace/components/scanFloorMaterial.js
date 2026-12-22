@@ -69,6 +69,63 @@ function median(values) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
+/** The given triangles of the scan in their photos' colour, drawn into a w x h picture and read back (RGBA, rows
+ * bottom first), or null. */
+function drawScan(renderer, chunks, masks, w, h, camera, vertexShader = FLOOR_LIGHT_VERTEX, uniforms = {}) {
+  const scene = new THREE.Scene();
+  const made = [];
+  chunks.forEach((chunk, ci) => {
+    const mask = masks[ci];
+    if (!mask || !chunk.texture) return;
+    const picked = [];
+    for (let t = 0; t < mask.length; t++) if (mask[t]) picked.push(chunk.indices[t * 3], chunk.indices[t * 3 + 1], chunk.indices[t * 3 + 2]);
+    if (!picked.length) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
+    geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
+    geo.setIndex(new THREE.BufferAttribute(chunk.positions.length / 3 > 65535 ? Uint32Array.from(picked) : Uint16Array.from(picked), 1));
+    const mat = new THREE.ShaderMaterial({
+      uniforms: { ...uniforms, uMap: { value: chunk.texture } },
+      vertexShader,
+      fragmentShader: FLOOR_LIGHT_FRAGMENT,
+      side: THREE.DoubleSide
+    });
+    made.push(geo, mat);
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+  });
+  if (!made.length) return null;
+  const target = new THREE.WebGLRenderTarget(w, h, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    depthBuffer: true,
+    stencilBuffer: false
+  });
+  const pixels = new Uint8Array(w * h * 4);
+  const before = renderer.getRenderTarget();
+  const clear = new THREE.Color();
+  renderer.getClearColor(clear);
+  const clearAlpha = renderer.getClearAlpha();
+  let ok = true;
+  try {
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear(true, true, false);
+    renderer.render(scene, camera);
+    renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
+  } catch {
+    ok = false;
+  } finally {
+    renderer.setRenderTarget(before);
+    renderer.setClearColor(clear, clearAlpha);
+    target.dispose();
+    for (const m of made) m.dispose();
+  }
+  return ok ? pixels : null;
+}
+
 /**
  * The given triangles (`masks[ci][t]`) of the scan drawn from straight above in their photos' colour, over the room
  * outline and 10 cm round it. Returns { pixels (RGBA, rows bottom first), w, h, minX, minZ, sizeX, sizeZ, texel } or
@@ -96,62 +153,13 @@ function topDownPicture(renderer, chunks, masks, polygon) {
   const w = Math.max(8, Math.round(sizeX / texel));
   const h = Math.max(8, Math.round(sizeZ / texel));
 
-  const scene = new THREE.Scene();
-  const made = [];
-  chunks.forEach((chunk, ci) => {
-    const mask = masks[ci];
-    if (!mask || !chunk.texture) return;
-    const picked = [];
-    for (let t = 0; t < mask.length; t++) if (mask[t]) picked.push(chunk.indices[t * 3], chunk.indices[t * 3 + 1], chunk.indices[t * 3 + 2]);
-    if (!picked.length) return;
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
-    geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
-    geo.setIndex(new THREE.BufferAttribute(chunk.positions.length / 3 > 65535 ? Uint32Array.from(picked) : Uint16Array.from(picked), 1));
-    const mat = new THREE.ShaderMaterial({
-      uniforms: { uMap: { value: chunk.texture } },
-      vertexShader: FLOOR_LIGHT_VERTEX,
-      fragmentShader: FLOOR_LIGHT_FRAGMENT,
-      side: THREE.DoubleSide
-    });
-    made.push(geo, mat);
-    scene.add(new THREE.Mesh(geo, mat));
-  });
-  if (!made.length) return null;
-
   const camera = new THREE.OrthographicCamera(-sizeX / 2, sizeX / 2, sizeZ / 2, -sizeZ / 2, 0.1, 20);
   camera.position.set(minX + sizeX / 2, 10, minZ + sizeZ / 2);
   camera.up.set(0, 0, -1);
   camera.lookAt(minX + sizeX / 2, 0, minZ + sizeZ / 2);
   camera.updateMatrixWorld();
-  const target = new THREE.WebGLRenderTarget(w, h, {
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
-    depthBuffer: true,
-    stencilBuffer: false
-  });
-  const pixels = new Uint8Array(w * h * 4);
-  const before = renderer.getRenderTarget();
-  const clear = new THREE.Color();
-  renderer.getClearColor(clear);
-  const clearAlpha = renderer.getClearAlpha();
-  let ok = true;
-  try {
-    renderer.setRenderTarget(target);
-    renderer.setClearColor(0x000000, 0);
-    renderer.clear(true, true, false);
-    renderer.render(scene, camera);
-    renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
-  } catch {
-    ok = false;
-  } finally {
-    renderer.setRenderTarget(before);
-    renderer.setClearColor(clear, clearAlpha);
-    target.dispose();
-    for (const m of made) m.dispose();
-  }
-  return ok ? { pixels, w, h, minX, minZ, sizeX, sizeZ, texel } : null;
+  const pixels = drawScan(renderer, chunks, masks, w, h, camera);
+  return pixels ? { pixels, w, h, minX, minZ, sizeX, sizeZ, texel } : null;
 }
 
 /**
@@ -261,14 +269,7 @@ export function buildFloorLightMap(renderer, chunks, floorMask, polygon) {
       data[o + 3] = 255;
     }
   }
-  const texture = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
-  texture.minFilter = THREE.LinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.wrapS = THREE.ClampToEdgeWrapping;
-  texture.wrapT = THREE.ClampToEdgeWrapping;
-  texture.generateMipmaps = false;
-  texture.needsUpdate = true;
-  return { texture, box: new THREE.Vector4(minX, minZ, sizeX, sizeZ) };
+  return { texture: smoothTexture(data, w, h), box: new THREE.Vector4(minX, minZ, sizeX, sizeZ) };
 }
 
 /** Floor colour is read in blocks this wide (m), each its middle value per channel. */
@@ -405,6 +406,168 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
   return true;
 }
 
+/** Shade under standing things is worked out on squares this wide (m). */
+const SHADE_CELL = 0.03;
+
+/**
+ * The shade standing things throw on the floor round their feet: dark and narrow where they touch it, wide and faint
+ * under what stands higher. `skips`: per-chunk masks (1 or null) of triangles that throw none (the floor itself, pieces
+ * moved away or stored: a moved piece brings its own shadow). `ground` is the floor's height.
+ * Returns { texture, box } (red: 1 = no shade) like the light map.
+ */
+export function buildFloorShade(chunks, skips, polygon, ground) {
+  const xs = polygon.map(p => p.x);
+  const zs = polygon.map(p => p.z);
+  const minX = Math.min(...xs) - 0.1;
+  const minZ = Math.min(...zs) - 0.1;
+  const sizeX = Math.max(...xs) + 0.1 - minX;
+  const sizeZ = Math.max(...zs) + 0.1 - minZ;
+  const cell = Math.max(SHADE_CELL, Math.max(sizeX, sizeZ) / 400);
+  const w = Math.max(8, Math.ceil(sizeX / cell));
+  const h = Math.max(8, Math.ceil(sizeZ / cell));
+  const touching = new Float32Array(w * h);
+  const above = new Float32Array(w * h);
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const off = skips.map(mask => mask[ci]).filter(Boolean);
+    for (let t = 0; t < I.length / 3; t++) {
+      if (off.some(mask => mask[t])) continue;
+      const a = I[t * 3] * 3;
+      const b = I[t * 3 + 1] * 3;
+      const c = I[t * 3 + 2] * 3;
+      const y = (P[a + 1] + P[b + 1] + P[c + 1]) / 3 - ground;
+      if (y < 0.02 || y > 0.9) continue;
+      // the scan's triangles are about a cell wide: the middle and the corners cover them
+      for (let k = 0; k < 4; k++) {
+        const v = k === 0 ? a : k === 1 ? b : c;
+        const x = k === 3 ? (P[a] + P[b] + P[c]) / 3 : P[v];
+        const z = k === 3 ? (P[a + 2] + P[b + 2] + P[c + 2]) / 3 : P[v + 2];
+        const i = Math.floor((x - minX) / cell);
+        const r = Math.floor((z - minZ) / cell);
+        if (i < 0 || r < 0 || i >= w || r >= h) continue;
+        const o = r * w + i;
+        if (y < 0.14) touching[o] = 1;
+        above[o] = Math.max(above[o], 1 - y / 0.9);
+      }
+    }
+  });
+  const near = Math.max(1, Math.round(0.045 / cell));
+  const far = Math.max(1, Math.round(0.14 / cell));
+  const narrow = boxBlur(boxBlur(touching, w, h, near), w, h, near);
+  const wide = boxBlur(boxBlur(above, w, h, far), w, h, far);
+  const data = new Uint8Array(w * h * 4);
+  for (let k = 0; k < w * h; k++) {
+    const shade = (1 - 0.42 * Math.min(1, narrow[k] * 1.3)) * (1 - 0.38 * Math.min(1, wide[k] * 1.4));
+    data[k * 4] = data[k * 4 + 1] = data[k * 4 + 2] = Math.round(255 * shade);
+    data[k * 4 + 3] = 255;
+  }
+  return { texture: smoothTexture(data, w, h), box: new THREE.Vector4(minX, minZ, w * cell, h * cell) };
+}
+
+function smoothTexture(data, w, h) {
+  const texture = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/**
+ * The scan's walls, windows and ceiling, for buildRoomMirror: every triangle in none of the `skips` (the floor, the
+ * pieces).
+ */
+export function roomOnly(chunks, skips) {
+  return chunks.map((chunk, ci) => {
+    const off = skips.map(mask => mask[ci]).filter(Boolean);
+    return Uint8Array.from({ length: chunk.indices.length / 3 }, (_, t) => (off.some(mask => mask[t]) ? 0 : 1));
+  });
+}
+
+/**
+ * How a floor is laid in this room: along its longest wall, the first row starting in that wall's corner.
+ * { angle: turns the room so that wall runs along +x, x, z: the corner, size: the room's box (min/max) seen that way }
+ */
+export function floorLay(polygon) {
+  let best = 0;
+  let lay = { angle: 0, x: polygon[0]?.x || 0, z: polygon[0]?.z || 0 };
+  polygon.forEach((a, i) => {
+    const b = polygon[(i + 1) % polygon.length];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    if (length > best + 0.01) {
+      best = length;
+      lay = { angle: Math.atan2(-(b.z - a.z), b.x - a.x), x: a.x, z: a.z };
+    }
+  });
+  const c = Math.cos(lay.angle);
+  const s = Math.sin(lay.angle);
+  const along = polygon.map(p => c * p.x - s * p.z);
+  const across = polygon.map(p => s * p.x + c * p.z);
+  lay.box = new THREE.Vector4(Math.min(...along), Math.min(...across), Math.max(...along), Math.max(...across));
+  return lay;
+}
+
+const MIRROR_SIZE = 128;
+
+// Everything above the floor as seen from one point on it, in a disc: straight up in the middle, the horizon at the rim
+const MIRROR_VERTEX = `
+precision highp float;
+attribute vec3 aVertGain;
+uniform vec3 uFrom;
+varying vec2 vUv;
+varying vec3 vVertGain;
+void main() {
+  vUv = uv;
+  vVertGain = aVertGain;
+  vec3 d = position - uFrom;
+  float far = length(d);
+  d /= max(far, 0.001);
+  gl_Position = vec4(d.xz / (1.0 + max(d.y, -0.2)), far / 15.0 - 1.0, 1.0);
+}
+`;
+
+/**
+ * What the new floor mirrors: the scanned walls, windows and ceiling (`masks[ci][t]` = 1; leave the furniture out, it
+ * can be moved), as seen from the middle of the floor, softened as a satin tile does. Gaps take the colour round them.
+ * Returns { texture, from: Vector3, height } or null where it cannot be drawn.
+ */
+export function buildRoomMirror(renderer, chunks, masks, polygon, ground, height) {
+  const from = new THREE.Vector3(0, ground, 0);
+  for (const p of polygon) {
+    from.x += p.x / polygon.length;
+    from.z += p.z / polygon.length;
+  }
+  const n = MIRROR_SIZE;
+  const pixels = drawScan(renderer, chunks, masks, n, n, new THREE.Camera(), MIRROR_VERTEX, { uFrom: { value: from } });
+  if (!pixels) return null;
+  const known = new Float32Array(n * n);
+  let count = 0;
+  for (let k = 0; k < n * n; k++) if (pixels[k * 4 + 3] > 127) count += known[k] = 1;
+  if (count < 0.1 * n * n) return null;
+  const data = new Uint8Array(n * n * 4).fill(255);
+  // three widths of blur: the narrowest that saw anything there decides
+  const weights = [2, 7, 24].map(r => [r, boxBlur(boxBlur(known, n, n, r), n, n, r)]);
+  for (let c = 0; c < 3; c++) {
+    const plane = new Float32Array(n * n);
+    let mean = 0;
+    for (let k = 0; k < n * n; k++) if (known[k]) mean += plane[k] = pixels[k * 4 + c];
+    mean /= count;
+    const blurred = weights.map(([r]) => boxBlur(boxBlur(plane, n, n, r), n, n, r));
+    for (let k = 0; k < n * n; k++) {
+      let v = mean;
+      for (let q = weights.length - 1; q >= 0; q--) {
+        const got = weights[q][1][k];
+        if (got > 0.001) v += (blurred[q][k] / got - v) * Math.min(1, got * 3);
+      }
+      data[k * 4 + c] = Math.round(Math.max(0, Math.min(255, v)));
+    }
+  }
+  return { texture: smoothTexture(data, n, n), from, height };
+}
+
 /** How bright the photos are overall, from the walls' plain colour as seen: the new floor is shown alike. */
 export function scanExposure(chunks) {
   const values = [];
@@ -435,16 +598,26 @@ uniform sampler2D uDiff;
 uniform sampler2D uNormal;
 uniform sampler2D uRough;
 uniform sampler2D uLight;
+uniform sampler2D uShade;
+uniform sampler2D uMirror;
 uniform vec3 uTarget;
 uniform vec3 uRef;
 uniform float uContrast;
 uniform float uScale;
 uniform float uRot;
+uniform vec2 uStart;
 uniform float uTiles;
 uniform float uTileSize;
 uniform float uFlipY;
 uniform vec4 uLightBox;
 uniform float uHasLight;
+uniform vec4 uShadeBox;
+uniform float uHasShade;
+uniform float uHasMirror;
+uniform vec3 uMirrorFrom;
+uniform float uLayAngle;
+uniform vec4 uRoomBox;
+uniform float uRoomTop;
 uniform float uExposure;
 uniform float uGloss;
 uniform float uRelief;
@@ -452,6 +625,19 @@ varying vec3 vWorld;
 
 float hash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+vec2 turned(vec2 v, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec2(c * v.x - s * v.y, s * v.x + c * v.y);
 }
 
 // Clean stone inside the slabs of the tile picture (x0, y0, x1, y1 in the picture, top down): each 60 cm tile takes a
@@ -468,18 +654,21 @@ vec4 slab(float i) {
 }
 
 void main() {
-  float c = cos(uRot);
-  float s = sin(uRot);
-  vec2 p = vec2(c * vWorld.x - s * vWorld.z, s * vWorld.x + c * vWorld.z);
+  vec2 p = turned(vWorld.xz - uStart, uRot);
+  vec2 px = dFdx(p);
+  vec2 py = dFdy(p);
+  float pixel = max(length(px), length(py));   // metres of floor in one screen pixel
   vec2 uv;
+  vec2 ux;
+  vec2 uy;
   float grout = 0.0;
-  float bevel = 1.0;
+  float tone = 1.0;
+  vec2 tilt = vec2(0.0);
   if (uTiles > 0.5) {
     vec2 cell = floor(p / uTileSize);
     vec2 local = p / uTileSize - cell;
-    float pick = floor(hash(cell) * 8.0);
-    vec4 r = slab(pick);
-    float size = 0.17;
+    vec4 r = slab(floor(hash(cell) * 8.0));
+    float size = 0.185;
     vec2 at = vec2(r.x + hash(cell + 17.0) * max(0.0, r.z - r.x - size), r.y + hash(cell + 31.0) * max(0.0, r.w - r.y - size));
     float turn = floor(hash(cell + 7.0) * 4.0);
     vec2 q = local;
@@ -488,32 +677,67 @@ void main() {
     if (turn > 2.5) q = vec2(q.y, 1.0 - q.x);
     uv = at + q * size;
     uv.y = mix(uv.y, 1.0 - uv.y, uFlipY);
-    // 2 mm joints, a soft edge on each tile
+    // (the step from tile to tile is no detail: the picture's sharpness follows the floor, not the jump)
+    ux = px * size / uTileSize;
+    uy = py * size / uTileSize;
+    // no two tiles fired alike, and clouds and fine grain in the stone (gone before they would shimmer)
+    vec2 m = q * uTileSize + cell * 3.7;
+    float clouds = noise(m * 5.0) * 0.6 + noise(m * 13.0) * 0.4 - 0.5;
+    // (three sizes, each turned its own way, or the noise's own squares show as a weave)
+    float grain = (noise(turned(m, 0.6) * 90.0) * 0.4 + noise(turned(m, 1.9) * 233.0) * 0.35 + noise(turned(m, 2.7) * 517.0) * 0.25 - 0.5) * (1.0 - smoothstep(0.001, 0.004, pixel));
+    tone = 1.0 + (hash(cell + 3.0) - 0.5) * 0.075 + clouds * 0.10 + grain * 0.07;
+    // 3 mm joints; far away, where a joint is thinner than a pixel, they fade instead of breaking up
     vec2 edgeM = min(local, 1.0 - local) * uTileSize;
     float edge = min(edgeM.x, edgeM.y);
-    grout = 1.0 - smoothstep(0.0009, 0.0016, edge);
-    bevel = mix(0.93, 1.0, smoothstep(0.0016, 0.0045, edge));
+    float soft = max(pixel, 0.0005);
+    grout = (1.0 - smoothstep(0.0015 - soft * 0.5, 0.0015 + soft * 0.5, edge)) * min(1.0, 0.003 / soft + 0.25);
+    // rounded edges, and tiles never lie perfectly level with each other
+    vec2 rim = (1.0 - smoothstep(0.0015, 0.0055, edgeM)) * (1.0 - smoothstep(0.002, 0.006, pixel));
+    tilt = rim * sign(local - 0.5) * 0.35 + (vec2(hash(cell + 41.0), hash(cell + 53.0)) - 0.5) * 0.012;
   } else {
     uv = p * uScale;
+    ux = px * uScale;
+    uy = py * uScale;
   }
-  vec3 diff = texture2D(uDiff, uv).rgb;
-  vec3 albedo = uTarget * pow(max(diff / uRef, vec3(0.001)), vec3(uContrast));
-  // grain and joints in relief, lit from one side
-  vec3 n = texture2D(uNormal, uv).xyz * 2.0 - 1.0;
-  float relief = 1.0 + uRelief * dot(n.xy, vec2(0.55, 0.45));
-  albedo = albedo * relief * bevel;
-  albedo = mix(albedo, uTarget * 0.74, grout);
+  vec3 diff = texture2DGradEXT(uDiff, uv, ux, uy).rgb;
+  vec3 share = max(diff / uRef, vec3(0.001));
+  // (grey stone keeps the picture's light and dark, little of its yellow)
+  if (uTiles > 0.5) share = mix(vec3(dot(share, vec3(0.333))), share, 0.3);
+  vec3 albedo = uTarget * pow(share, vec3(uContrast)) * tone;
+  // grain and edges in relief, lit from one side
+  vec3 n = texture2DGradEXT(uNormal, uv, ux, uy).xyz * 2.0 - 1.0;
+  albedo *= 1.0 + uRelief * dot(n.xy, vec2(0.55, 0.45)) + dot(tilt, vec2(0.30, 0.24));
+  albedo = mix(albedo, uTarget * vec3(0.60, 0.585, 0.56), grout);
   float light = 1.0;
-  if (uHasLight > 0.5) {
-    vec2 lu = (vWorld.xz - uLightBox.xy) / uLightBox.zw;
-    light = texture2D(uLight, clamp(lu, 0.0, 1.0)).r * 2.0;
-  }
-  vec3 col = albedo * light * uExposure;
-  // a soft sheen toward a low view, stronger on smooth parts (none in the joints)
+  if (uHasLight > 0.5) light = texture2D(uLight, clamp((vWorld.xz - uLightBox.xy) / uLightBox.zw, 0.0, 1.0)).r * 2.0;
+  float shade = 1.0;
+  if (uHasShade > 0.5) shade = texture2D(uShade, clamp((vWorld.xz - uShadeBox.xy) / uShadeBox.zw, 0.0, 1.0)).r;
+  vec3 col = clamp(albedo * light * shade * uExposure, 0.0, 1.0);
+
+  // the room mirrored in it: faint looking down, strong at a low view, softer on rough parts, none in the joints
   vec3 view = normalize(cameraPosition - vWorld);
+  float smoothness = 1.0 - texture2DGradEXT(uRough, uv, ux, uy).r;
   float fres = 0.04 + 0.96 * pow(1.0 - clamp(view.y, 0.0, 1.0), 5.0);
-  float sheen = 1.0 - texture2D(uRough, uv).r;
-  col += vec3(fres * sheen * uGloss * (1.0 - grout) * min(light, 1.2) * 0.32);
+  float amount = fres * uGloss * (0.55 + 0.9 * smoothness) * (1.0 - grout) * mix(0.35, 1.0, shade);
+  if (uHasMirror > 0.5) {
+    vec2 bump = turned(tilt * 0.25 + n.xy * 0.02, -uRot);
+    vec3 ray = reflect(-view, normalize(vec3(bump.x, 1.0, bump.y)));
+    ray.y = max(ray.y, 0.02);
+    // where it meets the room's walls or ceiling (the room as a box along its longest wall)
+    vec2 at = clamp(turned(vWorld.xz, uLayAngle), uRoomBox.xy + 0.02, uRoomBox.zw - 0.02);
+    vec2 dir = turned(ray.xz, uLayAngle);
+    dir = mix(vec2(-1.0), vec2(1.0), step(0.0, dir)) * max(abs(dir), vec2(0.0001));
+    vec2 reach = (mix(uRoomBox.xy, uRoomBox.zw, step(0.0, dir)) - at) / dir;
+    float t = min(min(reach.x, reach.y), uRoomTop / ray.y);
+    vec3 hit = vec3(turned(at + dir * t, -uLayAngle), ray.y * t).xzy - vec3(uMirrorFrom.x, 0.0, uMirrorFrom.z);
+    hit = normalize(hit);
+    vec3 seen = texture2D(uMirror, hit.xz / (1.0 + hit.y) * 0.5 + 0.5).rgb;
+    // added as light, not as paint; a window is far brighter than the photo's white
+    vec3 glow = seen * seen * (1.0 + 3.0 * smoothstep(0.8, 1.0, dot(seen, vec3(0.299, 0.587, 0.114))));
+    col = sqrt(col * col * (1.0 - min(amount, 0.9)) + glow * amount);
+  } else {
+    col += vec3(amount * smoothness * min(light, 1.2) * 0.32);
+  }
   gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 `;
@@ -534,13 +758,14 @@ const PICTURE_MEAN = {
 
 /**
  * The scanned room's new floor. `maps` is the picture set from loadPbrFloorMaps (its `diffRaw`), `light` the result
- * of buildFloorLightMap (or null), `exposure` from scanExposure.
+ * of buildFloorLightMap (or null), `exposure` from scanExposure, `lay` from floorLay (the floor follows the walls),
+ * `shade` from buildFloorShade and `mirror` from buildRoomMirror (each may be missing).
  */
-export function createScanFloorMaterial(floorMaterial, maps, kind, light, exposure) {
+export function createScanFloorMaterial(floorMaterial, maps, kind, light, exposure, { lay = null, shade = null, mirror = null } = {}) {
   const tiles = kind === 'tile';
   const vinyl = floorMaterial.kind === 'vinyl';
   const metres = tiles ? 1 : vinyl ? 1.6 : 1.7;
-  const rot = (floorMaterial.rotation || 0) * Math.PI / 180 + (tiles ? 0 : Math.PI / 2);
+  const rot = (floorMaterial.rotation || 0) * Math.PI / 180 + (tiles ? 0 : Math.PI / 2) + (lay?.angle || 0);
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uDiff: { value: maps.diffRaw || maps.diff },
@@ -549,17 +774,27 @@ export function createScanFloorMaterial(floorMaterial, maps, kind, light, exposu
       uLight: { value: light?.texture || null },
       uTarget: { value: srgbOf(floorMaterial.color) },
       uRef: { value: PICTURE_MEAN[tiles ? 'tile' : 'wood'] },
-      uContrast: { value: tiles ? 0.45 : vinyl ? 0.7 : 1.0 },
+      uContrast: { value: tiles ? 0.8 : vinyl ? 0.7 : 1.0 },
       uScale: { value: 1 / metres },
       uRot: { value: rot },
+      uStart: { value: new THREE.Vector2(lay?.x || 0, lay?.z || 0) },
       uTiles: { value: tiles ? 1 : 0 },
       uTileSize: { value: Math.max(0.2, Math.min(1.2, floorMaterial.tileSize || 0.6)) },
       uFlipY: { value: (maps.diffRaw || maps.diff).flipY ? 1 : 0 },
       uLightBox: { value: light?.box || new THREE.Vector4(0, 0, 1, 1) },
       uHasLight: { value: light ? 1 : 0 },
+      uShade: { value: shade?.texture || null },
+      uShadeBox: { value: shade?.box || new THREE.Vector4(0, 0, 1, 1) },
+      uHasShade: { value: shade ? 1 : 0 },
+      uMirror: { value: mirror?.texture || null },
+      uMirrorFrom: { value: mirror?.from || new THREE.Vector3() },
+      uHasMirror: { value: mirror && lay ? 1 : 0 },
+      uLayAngle: { value: lay?.angle || 0 },
+      uRoomBox: { value: lay?.box || new THREE.Vector4(0, 0, 1, 1) },
+      uRoomTop: { value: mirror?.height || 2.5 },
       uExposure: { value: exposure },
-      uGloss: { value: tiles ? 0.55 : vinyl ? 0.6 : 0.45 },
-      uRelief: { value: tiles ? 0.12 : vinyl ? 0.08 : 0.22 }
+      uGloss: { value: tiles ? 1.0 : vinyl ? 0.6 : 0.45 },
+      uRelief: { value: tiles ? 0.2 : vinyl ? 0.08 : 0.22 }
     },
     vertexShader: FLOOR_VERTEX,
     fragmentShader: FLOOR_FRAGMENT

@@ -152,7 +152,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
-    import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
+    import { buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, floorLay, keepFloorLikePieceFloor, roomOnly, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1592,6 +1592,7 @@ function renderPage(scanId, rooms = [], room = null) {
       piecesState.items.forEach((item, n) => { if (!item.stored) piecesState.group.add(buildPiece(item, n)); });
       showStorage();
       scene.add(piecesState.group);
+      if (floorState.mesh && floorState.choice) floorShade();
     }
     function applyPieces() {
       if (piecesState.group) { scene.remove(piecesState.group); piecesState.group = null; }
@@ -1745,6 +1746,10 @@ function renderPage(scanId, rooms = [], room = null) {
         const f = piecesState.found;
         const excluded = f ? trianglesOf(piecesState.chunks, [...f.triangles.values(), ...(f.loose ? f.loose.values() : []), ...(f.extra ? f.extra.values() : [])]) : [];
         floorState.found = findScanFloor(piecesState.chunks, piecesState.polygon, excluded);
+        floorState.excluded = excluded;
+        floorState.lay = floorLay(piecesState.polygon);
+        if (floorState.mirror) floorState.mirror.texture.dispose();
+        floorState.mirror = undefined;
         floorState.exposure = scanExposure(piecesState.chunks);
         if (floorState.light) floorState.light.texture.dispose();
         floorState.light = undefined;
@@ -1801,6 +1806,21 @@ function renderPage(scanId, rooms = [], room = null) {
       }
       return [piecesState.chunks.map((c, ci) => ({ ...c, texture: meshGroup.children[ci]?.material.uniforms?.uMap?.value || null })), mask];
     }
+    // The shade round the furniture that still stands where it was scanned (again whenever a piece leaves or returns)
+    function floorShade() {
+      const f = piecesState.found, found = floorFound();
+      const left = f ? [...f.triangles.keys()].filter(id => !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))) : [];
+      const key = left.join() + '|' + !!found.colourChecked;
+      if (floorState.shadeOf !== found || floorState.shadeKey !== key) {
+        if (floorState.shade) floorState.shade.texture.dispose();
+        const gone = f ? trianglesOf(piecesState.chunks, left.flatMap(id => [f.triangles.get(id), f.loose && f.loose.get(id)])) : [];
+        floorState.shade = buildFloorShade(piecesState.chunks, [found.floor, found.pieceFloor, gone], piecesState.polygon, found.typical);
+        floorState.shadeOf = found;
+        floorState.shadeKey = key;
+      }
+      if (floorState.mesh) floorState.mesh.material.uniforms.uShade.value = floorState.shade.texture;
+      return floorState.shade;
+    }
     function floorLight(mask) {
       const draw = drawable(mask);
       return draw && buildFloorLightMap(renderer, ...draw, piecesState.polygon);
@@ -1832,11 +1852,15 @@ function renderPage(scanId, rooms = [], room = null) {
         if (light === undefined) setTimeout(() => { if (ticket === floorState.shown) showFloor(); }, 1500);
         else floorState.light = light;
       }
+      if (floorState.mirror === undefined) {
+        const draw = drawable(roomOnly(piecesState.chunks, [found.floor, floorState.excluded]));
+        if (draw) floorState.mirror = buildRoomMirror(renderer, ...draw, piecesState.polygon, found.typical, ceilingHeight);
+      }
       const poly = grownOutline(piecesState.polygon, 0.04);
       const shape = new THREE.Shape();
       poly.forEach((p, i) => (i ? shape.lineTo(p.x, -p.z) : shape.moveTo(p.x, -p.z)));
       shape.closePath();
-      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), createScanFloorMaterial({ ...choice, rotation: 0 }, maps, key, floorState.light || null, floorState.exposure));
+      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), createScanFloorMaterial({ ...choice, rotation: 0 }, maps, key, floorState.light || null, floorState.exposure, { lay: floorState.lay, shade: floorShade(), mirror: floorState.mirror }));
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = found.typical - 0.002;
       floorState.mesh = mesh;

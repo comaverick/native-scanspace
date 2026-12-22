@@ -28,7 +28,7 @@ const SUPABASE_STAND_IN = `
 /** The customer app's own product list, so there is one source for the sample data. */
 export function sampleCatalog() {
   const source = fs.readFileSync(new URL('src/data/catalog.js', root), 'utf8')
-    .replace(/^const (\w+) = require\([^)]*\);$/gm, 'const $1 = null;')
+    .replace(/^const (\w+) = require\([^)]*\);\r?$/gm, 'const $1 = null;')
     .replace(/^export (const|function)/gm, '$1');
   return new Function(`${source}\nreturn { branches: STORE_BRANCHES, products: STORE_PRODUCTS };`)();
 }

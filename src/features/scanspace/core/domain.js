@@ -356,7 +356,7 @@ export function normalizeRoom(input) {
   if (input.placedProducts && (!Array.isArray(input.placedProducts) || input.placedProducts.length > 80)) {
     throw new Error('A room supports at most 80 objects.');
   }
-  const placedProducts = (input.placedProducts || []).map((o, i) => {
+  const objectOf = (o, i) => {
     const d = o.dimensions || {};
     const p = o.position || {};
     const isScanned = o.kind === 'scanned';
@@ -391,13 +391,26 @@ export function normalizeRoom(input) {
         rotation: validateNumber(origin.rotation ?? 0, -Math.PI * 20, Math.PI * 20, 'Scanned object rotation')
       };
     }
-    const fits = isScanned ? scannedPlacementValid(item, polygon) : placementValid(item, polygon);
+    return item;
+  };
+  const placedProducts = (input.placedProducts || []).map((o, i) => {
+    const item = objectOf(o, i);
+    const fits = item.kind === 'scanned' ? scannedPlacementValid(item, polygon) : placementValid(item, polygon);
     if (!fits || item.position.y + item.dimensions.height > height + EPS) {
       throw new Error('An object is outside the room.');
     }
     return item;
   });
-  if (new Set(placedProducts.map(o => o.id)).size !== placedProducts.length) {
+  // Furniture put away in storage: out of the room (its spot is filled like a moved piece's) until placed again.
+  // Kept as it was; one that no longer reads right is dropped rather than failing the room.
+  const storedProducts = (Array.isArray(input.storedProducts) ? input.storedProducts.slice(0, 80) : []).flatMap((o, i) => {
+    try {
+      return [objectOf(o, placedProducts.length + i)];
+    } catch {
+      return [];
+    }
+  });
+  if (new Set([...placedProducts, ...storedProducts].map(o => o.id)).size !== placedProducts.length + storedProducts.length) {
     throw new Error('Object IDs must be unique.');
   }
   const sm = input.scanMetadata || {};
@@ -434,6 +447,7 @@ export function normalizeRoom(input) {
     floorMaterial: material(input.floorMaterial),
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
+    storedProducts,
     scannedObjectsSource: sanitizeLocalUri(input.scannedObjectsSource),
     scannedObjectsCount: Math.max(0, Math.min(200, Math.round(Number(input.scannedObjectsCount) || 0))),
     capturedMesh,

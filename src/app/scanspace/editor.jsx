@@ -212,7 +212,18 @@ export default function RoomEditorScreen() {
           const [old] = earlier.splice(at, 1);
           return { ...o, position: { ...o.position, x: old.position.x, z: old.position.z }, rotation: old.rotation };
         });
-        const fitting = kept.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight);
+        // a piece in storage stays there: found again in the new cut, it takes the new cut's numbers but stays away
+        const stored = (r.storedProducts || []).filter(o => o.kind === 'scanned' && o.scanOrigin);
+        const away = [];
+        const fitting = kept.filter(o => scannedPlacementValid(o, r.floorPolygon) && o.dimensions.height <= r.ceilingHeight).filter(o => {
+          const at = o.scanOrigin ? stored.findIndex(e => e.scanSourceId === o.scanSourceId || (Math.hypot(e.scanOrigin.x - o.scanOrigin.x, e.scanOrigin.z - o.scanOrigin.z) <= 0.2
+            && alike(e.dimensions.width, o.dimensions.width) && alike(e.dimensions.depth, o.dimensions.depth) && alike(e.dimensions.height, o.dimensions.height))) : -1;
+          if (at < 0) return true;
+          const [old] = stored.splice(at, 1);
+          away.push({ ...o, id: old.id, name: old.name, position: { ...o.position, x: old.position.x, z: old.position.z }, rotation: old.rotation });
+          return false;
+        });
+        if (away.length) r.storedProducts = [...(r.storedProducts || []).filter(o => !away.some(a => a.id === o.id)), ...away];
         r.placedProducts = [...others, ...fitting.slice(0, room)];
         r.scannedObjectsSource = source;
         r.scannedObjectsCount = Math.min(fitting.length, room);
@@ -220,6 +231,33 @@ export default function RoomEditorScreen() {
     } catch {
       // Leave the room as it was; the scan still shows as one piece
     }
+  }
+  // Storage: a piece put away leaves the room (its spot is filled as when it is moved) and waits in the list below
+  // the objects until it is placed again: where it last stood if that is free, else in the middle of the room
+  function putAway(id) {
+    safeEdit(r => {
+      const item = r.placedProducts.find(o => o.id === id);
+      if (!item) return;
+      r.placedProducts = r.placedProducts.filter(o => o.id !== id);
+      r.storedProducts = [...(r.storedProducts || []), item];
+    });
+    select('floor');
+    setNotice('Put away in storage. Place it again from Storage.');
+  }
+  function placeFromStorage(id) {
+    safeEdit(r => {
+      const item = (r.storedProducts || []).find(o => o.id === id);
+      if (!item) return;
+      const fits = o => (o.kind === 'scanned' ? scannedPlacementValid(o, r.floorPolygon) : placementValid(o, r.floorPolygon));
+      const placed = clone(item);
+      if (!fits(placed)) {
+        const c = roomCenter(r);
+        placed.position = { ...placed.position, x: c.x, z: c.z };
+      }
+      r.storedProducts = r.storedProducts.filter(o => o.id !== id);
+      r.placedProducts = [...r.placedProducts, placed];
+    });
+    select(id);
   }
   function handleMoveObject(id, position, rotation) {
     safeEdit(r => {
@@ -841,6 +879,16 @@ export default function RoomEditorScreen() {
                       Duplicate
                     </Text>
                   </Pressable>
+                  <Pressable onPress={() => putAway(selectedObject.id)} style={[styles.smallActionBtn, {
+              borderColor: colors.line
+            }]}>
+                    <Ionicons name="archive-outline" size={15} color={colors.ink} />
+                    <Text style={[styles.smallActionText, {
+                color: colors.ink
+              }]}>
+                      Put away
+                    </Text>
+                  </Pressable>
                   <Pressable onPress={() => {
               safeEdit(r => {
                 r.placedProducts = r.placedProducts.filter(o => o.id !== selectedObject.id);
@@ -858,6 +906,40 @@ export default function RoomEditorScreen() {
                     </Text>
                   </Pressable>
                 </View>
+              </View>}
+
+            {(activeRoom.storedProducts || []).length > 0 && <View>
+                <Text style={[styles.subTitle, {
+              color: colors.ink
+            }]}>
+                  Storage ({activeRoom.storedProducts.length})
+                </Text>
+                {activeRoom.storedProducts.map(o => <View key={o.id} style={[styles.storedRow, {
+              backgroundColor: colors.surface,
+              borderColor: colors.line
+            }]}>
+                    <Ionicons name="archive-outline" size={16} color={colors.muted} />
+                    <Text numberOfLines={1} style={[styles.storedName, {
+                color: colors.ink
+              }]}>
+                      {o.name}
+                    </Text>
+                    <Text style={[styles.panelHint, {
+                color: colors.muted
+              }]}>
+                      {o.dimensions.width.toFixed(1)} × {o.dimensions.depth.toFixed(1)} m
+                    </Text>
+                    <Pressable onPress={() => placeFromStorage(o.id)} style={[styles.smallActionBtn, {
+                borderColor: colors.line
+              }]}>
+                      <Ionicons name="enter-outline" size={15} color={colors.ink} />
+                      <Text style={[styles.smallActionText, {
+                  color: colors.ink
+                }]}>
+                        Place
+                      </Text>
+                    </Pressable>
+                  </View>)}
               </View>}
 
             <Text style={[styles.subTitle, {
@@ -1713,6 +1795,21 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  storedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: Radii.field,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 6
+  },
+  storedName: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '600'
   },
   objActions: {
     flexDirection: 'row',

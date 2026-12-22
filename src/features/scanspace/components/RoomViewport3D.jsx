@@ -700,7 +700,8 @@ function stage2GhostParts(chunks, ghosts, ids) {
 }
 
 function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
-  const moved = new Set(room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)).map(item => item.scanSourceId));
+  // pieces moved off their spot or put away in storage: their spots show the fill
+  const moved = new Set([...room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)), ...(room.storedProducts || []).filter(item => item.kind === 'scanned')].map(item => item.scanSourceId));
   for (const p of stage2.patches) {
     // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
     if (p.kind === 'piece' ? !(moved.has(p.pieceId) || p.surface.startsWith('wall')) : p.kind !== 'hole') continue;
@@ -1981,7 +1982,7 @@ export function RoomViewport3D({
         hidden = () => {
           const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots)]);
           // and the loose bits each moved piece left floating in its spot
-          const moved = room.placedProducts.filter(item => item.kind === 'scanned' && leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
+          const moved = [...room.placedProducts, ...(room.storedProducts || [])].filter(item => item.kind === 'scanned' && leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
           for (const part of strayBits(chunks, cut, moved)) {
             if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
             for (const t of part.triangles) cut[part.chunk][t] = 1;

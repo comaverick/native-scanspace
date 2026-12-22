@@ -114,6 +114,10 @@ function renderPage(scanId, rooms = [], room = null) {
       <button id="btn-hud" title="Clean HUD (H)">HUD</button>
       <span id="info" class="hud-extra">Loading ${room ? room.label : scanId}...</span>
     </div>
+    <div class="pill" id="storage-pill" style="display:none">
+      <button id="btn-putaway" title="Put the picked piece away in storage (P)">Put away</button>
+      <span id="storage-list"></span>
+    </div>
   </div>
   <div class="walk-controls" id="walk-controls">
     <div class="joy-wrap" id="joy-wrap">
@@ -1068,7 +1072,7 @@ function renderPage(scanId, rooms = [], room = null) {
       packed.busy = true;
       const chunks = piecesState.chunks, items = [];
       const used = chunks.map((c, ci) => meshGroup.children[ci].userData.holeFill ? [] : [...meshGroup.children[ci].geometry.index.array]);
-      if (piecesState.on && piecesState.found) for (const it of piecesState.items) for (const part of drawnParts(it)) {
+      if (piecesState.on && piecesState.found) for (const it of placedItems()) for (const part of drawnParts(it)) {
         if (!meshGroup.children[part.chunk].userData.holeFill) for (const v of pickTriangles(chunks[part.chunk].indices, [...part.triangles])) used[part.chunk].push(v);
       }
       await Promise.all(chunks.map(async (c, ci) => {
@@ -1295,6 +1299,11 @@ function renderPage(scanId, rooms = [], room = null) {
     if (solidTag) solidTag.textContent = SOLID_IN_PLACE ? 'solid furniture' : 'furniture as scanned';
     // A moved piece looks exactly as it did standing in its place: no other model, no made-up back. ?swap=1: as before
     const SWAP_ON_MOVE = viewerParams.get('swap') === '1';
+    // Storage: a piece put away is out of the room (its spot filled as when it is moved) until placed again; which
+    // pieces are away is kept in this browser per room
+    const isAway = it => !!it.stored || isMovedFromScan(it);
+    const placedItems = () => piecesState.items.filter(it => !it.stored);
+    const STORE_KEY = 'scanStorage:' + (new URLSearchParams(location.search).get('room') || '');
     const piecesState = { edit: !SOLID_IN_PLACE, rebuilt: {}, backs: SWAP_ON_MOVE, on: SOLID_IN_PLACE, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
     // A new floor (the floor buttons), as the app draws it: src/features/scanspace/core/scanFloor.js finds the scanned
     // floor, src/features/scanspace/components/scanFloorMaterial.js draws the new one in the photos' light
@@ -1539,7 +1548,7 @@ function renderPage(scanId, rooms = [], room = null) {
     const spotClean = id => CLEAN_SPOTS && piecesState.on && !!piecesState.rebuilt[id];
     function updateHolePatches() {
       if (!holesGroup) return;
-      const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it) || spotClean(it.scanSourceId)).map(it => it.scanSourceId));
+      const moved = new Set(piecesState.items.filter(it => isAway(it) || spotClean(it.scanSourceId)).map(it => it.scanSourceId));
       for (const node of holesGroup.children) {
         const [kind, id, part] = node.name.split('__');
         // under a new floor, no fill of the old floor (a hole's or a moved piece's spot): the new floor shows there
@@ -1557,12 +1566,13 @@ function renderPage(scanId, rooms = [], room = null) {
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
       if (piecesState.found && piecesState.cutKey !== undefined) {
-        const key = [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it))).join();
+        const key = [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
         if (key !== piecesState.cutKey) { piecesState.cutKey = undefined; applyPieces(); return; }
       }
       if (piecesState.group) scene.remove(piecesState.group);
       piecesState.group = new THREE.Group();
-      piecesState.items.forEach((item, n) => piecesState.group.add(buildPiece(item, n)));
+      piecesState.items.forEach((item, n) => { if (!item.stored) piecesState.group.add(buildPiece(item, n)); });
+      showStorage();
       scene.add(piecesState.group);
     }
     function applyPieces() {
@@ -1622,6 +1632,10 @@ function renderPage(scanId, rooms = [], room = null) {
           }
         }
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
+        try {
+          const kept = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+          for (const it of piecesState.items) if (kept[it.scanSourceId]) Object.assign(it, { stored: true, position: { ...it.position, ...kept[it.scanSourceId].position }, rotation: kept[it.scanSourceId].rotation });
+        } catch { /* nothing kept */ }
         // photo-outline labels by position: each triangle of the two pieces goes to the piece of the nearest labelled point
         const A = piecesState.assign;
         if (A && A.pieces) {
@@ -1661,7 +1675,7 @@ function renderPage(scanId, rooms = [], room = null) {
         }
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
-      const isLeft = id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isMovedFromScan(it));
+      const isLeft = id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it));
       const leftSpots = [...piecesState.found.under.keys()].filter(isLeft);
       // ghosts (holefill/patches.json): wall and floor coloured from photos with the piece in front go with its spot
       if (!holeGhosts) {
@@ -1683,7 +1697,7 @@ function renderPage(scanId, rooms = [], room = null) {
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the wall where it swells out into the furniture against it (?bulge=0 keeps it, for comparing)
       if (BULGE_FIX) {
-        const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, piecesState.items, piecesState.wallFill || null);
+        const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, placedItems(), piecesState.wallFill || null);
         for (const part of bulges) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       }
       cutFloor(hidden);
@@ -1691,7 +1705,7 @@ function renderPage(scanId, rooms = [], room = null) {
       if (piecesState.feather) {
         const stay = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
         for (const it of piecesState.items) {
-          if (isMovedFromScan(it)) continue;
+          if (isAway(it)) continue;
           for (const part of piecesState.found.triangles.get(it.scanSourceId) || []) for (const t of part.triangles) stay[part.chunk][t] = 1;
         }
         const present = piecesState.chunks.map((c, ci) => {
@@ -1836,6 +1850,7 @@ function renderPage(scanId, rooms = [], room = null) {
       if (!hit) return;
       const item = hit.object.userData.piece.userData.item;
       piecesState.picked = item;
+      showStorage();
       // the plane at the height that was grabbed, so the piece stays under the pointer
       floorPlane.constant = SNAP_TO_WALL ? 0 : -hit.point.y;
       const floorHit = new THREE.Vector3();
@@ -1863,7 +1878,7 @@ function renderPage(scanId, rooms = [], room = null) {
         item.position.x = floorHit.x + d.dx;
         item.position.z = floorHit.z + d.dz;
       }
-      carryJoined(piecesState.items, item, before, SNAP_TO_WALL ? piecesState.polygon : ANYWHERE);
+      carryJoined(placedItems(), item, before, SNAP_TO_WALL ? piecesState.polygon : ANYWHERE);
       if (!SNAP_TO_WALL) keepInRoom(item, before, d.room, Math.hypot(item.position.x - d.from.position.x, item.position.z - d.from.position.z));
       rebuildPieceGroup();
     });
@@ -1982,7 +1997,7 @@ function renderPage(scanId, rooms = [], room = null) {
     }
     // The piece with the small things that go along, and how far each wall already cuts into them
     function roomCheck(item) {
-      const parts = [item, ...joinedPieces(item, piecesState.items)].map(o => [o, footprint(o)]), over = {};
+      const parts = [item, ...joinedPieces(item, placedItems())].map(o => [o, footprint(o)]), over = {};
       for (const [x, z] of onFloor(parts)) { const p = pastWall(x, z, dragOutline()); if (p) over[p.wall] = Math.max(over[p.wall] || 0, p.d); }
       return { parts, over };
     }
@@ -2021,7 +2036,7 @@ function renderPage(scanId, rooms = [], room = null) {
       item.position.x = next.position.x;
       item.position.z = next.position.z;
       item.rotation = next.rotation;
-      carryJoined(piecesState.items, item, before, piecesState.polygon);
+      carryJoined(placedItems(), item, before, piecesState.polygon);
       rebuildPieceGroup();
     }
     window.scanBackToWall = backToWall;
@@ -2034,12 +2049,52 @@ function renderPage(scanId, rooms = [], room = null) {
     }
     renderer.domElement.addEventListener('pointerup', endPieceDrag);
     renderer.domElement.addEventListener('pointercancel', endPieceDrag);
+    function saveStorage() {
+      const kept = {};
+      for (const it of piecesState.items) if (it.stored) kept[it.scanSourceId] = { position: { x: it.position.x, z: it.position.z }, rotation: it.rotation };
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(kept)); } catch { /* private mode */ }
+    }
+    function showStorage() {
+      const pill = document.getElementById('storage-pill');
+      pill.style.display = piecesState.on && piecesState.found ? '' : 'none';
+      document.getElementById('btn-putaway').disabled = !piecesState.picked || !!piecesState.picked.stored;
+      const away = piecesState.items.filter(it => it.stored);
+      const list = document.getElementById('storage-list');
+      list.textContent = away.length ? 'Storage:' : 'Storage empty';
+      for (const it of away) {
+        const b = document.createElement('button');
+        b.textContent = 'Place ' + (it.name || it.scanSourceId);
+        b.dataset.place = it.scanSourceId;
+        b.onclick = () => placeStored(it);
+        list.appendChild(b);
+      }
+    }
+    // put away: out of the room; placed again where it last stood (its spot, if it was never moved)
+    window.putAway = item => {
+      item = item || piecesState.picked;
+      if (!item || item.stored) return;
+      item.stored = true;
+      if (piecesState.picked === item) piecesState.picked = null;
+      saveStorage();
+      rebuildPieceGroup();
+    };
+    function placeStored(item) {
+      item.stored = false;
+      piecesState.picked = item;
+      saveStorage();
+      rebuildPieceGroup();
+    }
+    window.placeStored = id => { const it = piecesState.items.find(o => o.scanSourceId === id); if (it) placeStored(it); };
+    document.getElementById('btn-putaway').addEventListener('click', () => window.putAway());
+    window.addEventListener('keydown', e => {
+      if (piecesState.on && piecesState.picked && e.key.toLowerCase() === 'p') window.putAway();
+    });
     window.addEventListener('keydown', e => {
       if (!piecesState.on || !piecesState.edit || !piecesState.picked || e.key.toLowerCase() !== 'r') return;
       const before = poseOf(piecesState.picked), room = roomCheck(piecesState.picked);
       piecesState.picked.rotation += e.shiftKey ? -Math.PI / 12 : Math.PI / 12;
       if (SNAP_TO_WALL) { backToWall(piecesState.picked, before); return; }
-      carryJoined(piecesState.items, piecesState.picked, before, ANYWHERE);
+      carryJoined(placedItems(), piecesState.picked, before, ANYWHERE);
       keepInRoom(piecesState.picked, before, { parts: room.parts, over: {} }, 0);
       if (piecesState.drag) Object.assign(piecesState.drag, { sx: piecesState.drag.x ?? piecesState.drag.sx, sy: piecesState.drag.y ?? piecesState.drag.sy, from: poseOf(piecesState.picked), room: roomCheck(piecesState.picked) });   // (turned while held)
       rebuildPieceGroup();

@@ -122,6 +122,7 @@ export async function loadStage2Assets(manifest) {
     pieces,
     ghosts,
     dispose() {
+      for (const p of patches) if (p.inRoom && p.inRoom.geometry !== p.geometry) p.inRoom.geometry.dispose();
       for (const o of owned) {
         o.geometry?.dispose();
         o.texture?.dispose();

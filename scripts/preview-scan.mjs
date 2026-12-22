@@ -114,7 +114,7 @@ function renderPage(scanId, rooms = [], room = null) {
       <button id="btn-hud" title="Clean HUD (H)">HUD</button>
       <span id="info" class="hud-extra">Loading ${room ? room.label : scanId}...</span>
     </div>
-    <div class="pill" id="storage-pill" style="display:none">
+    <div class="pill hud-extra" id="storage-pill" style="display:none">
       <button id="btn-putaway" title="Put the picked piece away in storage (P)">Put away</button>
       <span id="storage-list"></span>
     </div>
@@ -147,7 +147,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
@@ -313,6 +313,8 @@ function renderPage(scanId, rooms = [], room = null) {
     let centroid = { x: 2, y: 1.2, z: 2 };
     let ceilingHeight = 2.6;
     let mode = 'orbit';
+    const patchClip = new THREE.Plane(new THREE.Vector3(0, -1, 0), 999);
+    renderer.localClippingEnabled = true;
     let wireframe = false;
     let showBacking = true;
     let noBacking = false;  // hole patches loaded: the plain backing is gone, not just hidden
@@ -863,6 +865,9 @@ function renderPage(scanId, rooms = [], room = null) {
     function applyModeCamera() {
       document.body.classList.toggle('mode-first', mode === 'first');
       const maxY = mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18);
+      // the fill patches are cut at the same height as the scan, and the ceiling's fill shows only inside (as in the app)
+      patchClip.constant = maxY;
+      try { updateHolePatches(); } catch { /* patches not loaded yet */ }
       for (const m of materials) {
         m.uniforms.uMaxY.value = maxY;
         m.side = mode === 'first' ? THREE.DoubleSide : THREE.FrontSide;
@@ -1530,9 +1535,19 @@ function renderPage(scanId, rooms = [], room = null) {
         holesGroup.traverse(m => {
           if (!m.isMesh) return;
           m.userData.isBackingShell = true;
+          m.material.clippingPlanes = [patchClip];
+          // kept to the room's outline (?trimfill=0 to compare)
+          const [kind, a, b] = m.name.split('__');
+          const surface = kind === 'piece' ? b : a;
+          if (viewerParams.get('trimfill') !== '0' && m.geometry.index && surface && piecesState.polygon?.length) {
+            const kept = patchInRoom(m.geometry.attributes.position.array, m.geometry.index.array, piecesState.polygon, surface);
+            if (kept) { m.geometry.setIndex(kept); m.geometry.computeBoundingSphere(); }
+            const rim = surface === 'floor' && patchRimToWalls(m.geometry.attributes.position.array, m.geometry.index.array, piecesState.polygon);
+            if (rim) m.geometry.setAttribute('position', new THREE.BufferAttribute(rim, 3));
+          }
           if (m.userData.packed) return;
           // front side only: from outside the room (dollhouse view) a patch is not drawn, like the scanned wall around it
-          m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.FrontSide });
+          m.material = new THREE.MeshBasicMaterial({ map: m.material.map, side: THREE.FrontSide, clippingPlanes: [patchClip] });
           if (m.material.map) m.material.map.colorSpace = THREE.SRGBColorSpace;
         });
         scene.add(holesGroup);
@@ -1554,7 +1569,7 @@ function renderPage(scanId, rooms = [], room = null) {
         // under a new floor, no fill of the old floor (a hole's or a moved piece's spot): the new floor shows there
         const oldFloor = !!floorState.choice && (kind === 'hole' ? id === 'floor' : part === 'floor');
         // (a piece's wall patch shows while it stands there too: the wall swelling into it is gone, the patch behind)
-        node.visible = !oldFloor && (kind === 'hole' || (kind === 'piece' && (moved.has(id) || (BULGE_FIX && part?.startsWith('wall')))));
+        node.visible = !oldFloor && !(id === 'ceiling' && mode !== 'first') && (kind === 'hole' || (kind === 'piece' && (moved.has(id) || (BULGE_FIX && part?.startsWith('wall')))));
       }
     }
     window.scanPieces = piecesState;

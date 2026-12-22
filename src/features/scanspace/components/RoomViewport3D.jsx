@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
@@ -699,6 +699,26 @@ function stage2GhostParts(chunks, ghosts, ids) {
   return out;
 }
 
+/** A fill patch kept to the room's outline (worked out once per outline; shares the patch's own buffers). */
+function patchGeometryInRoom(p, polygon) {
+  const key = (polygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
+  if (p.inRoom?.key === key) return p.inRoom.geometry;
+  const geo = p.geometry;
+  const kept = geo.index ? patchInRoom(geo.attributes.position.array, geo.index.array, polygon, p.surface) : null;
+  // (the floor's fill drawn out straight to the walls)
+  const rim = p.surface === 'floor' && geo.index ? patchRimToWalls(geo.attributes.position.array, kept || geo.index.array, polygon) : null;
+  let out = geo;
+  if (kept || rim) {
+    out = new THREE.BufferGeometry();
+    for (const name of Object.keys(geo.attributes)) out.setAttribute(name, geo.attributes[name]);
+    if (rim) out.setAttribute('position', new THREE.BufferAttribute(rim, 3));
+    out.setIndex(kept || geo.index);
+  }
+  if (p.inRoom && p.inRoom.geometry !== geo) p.inRoom.geometry.dispose();
+  p.inRoom = { key, geometry: out };
+  return out;
+}
+
 function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
   // pieces moved off their spot or put away in storage: their spots show the fill
   const moved = new Set([...room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)), ...(room.storedProducts || []).filter(item => item.kind === 'scanned')].map(item => item.scanSourceId));
@@ -722,7 +742,7 @@ function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint,
       side: THREE.FrontSide
     });
     mat.userData = { sharedMap: true };
-    const mesh = new THREE.Mesh(p.geometry, mat);
+    const mesh = new THREE.Mesh(patchGeometryInRoom(p, room.floorPolygon), mat);
     mesh.renderOrder = -5;
     mesh.userData = {
       isBackingShell: true,

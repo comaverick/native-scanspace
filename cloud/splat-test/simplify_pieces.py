@@ -143,6 +143,8 @@ if CAMS:
         cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'zb': zb, 'pos': c2w[:3, 3], 'ppm': ppm})
     print(len(cams), 'photos for texturing', flush=True)
 
+UNSEEN_FROM_PHOTOS = os.environ.get('PIECE_UNSEEN_PHOTO', '1') != '0'
+
 def photo_parts(vr, faces, fallback_col, face_plane=None):
     """vr: vertices in room frame. Returns glb parts: one per photo used, plus vertex-coloured faces no photo sees."""
     A, B, Cc = vr[faces[:, 0]], vr[faces[:, 1]], vr[faces[:, 2]]
@@ -301,6 +303,7 @@ def photo_parts(vr, faces, fallback_col, face_plane=None):
                     g = lsqr(A, rhs)[0]
                     for k, i in col.items(): level.setdefault(k, np.ones(3))[ch] = np.exp(np.clip(g[i], -0.4, 0.4))
     parts = []
+    photo_sum = np.zeros((len(vr), 3)); photo_n = np.zeros(len(vr))
     for k in np.unique(best[best >= 0]):
         c = cams[k]; fi = faces[best == k]
         vid, inv = np.unique(fi.ravel(), return_inverse=True)
@@ -327,11 +330,37 @@ def photo_parts(vr, faces, fallback_col, face_plane=None):
             crop = crop * np.stack([ndimage.map_coordinates(field_[..., q], [yy / 8 - 0.5, xx / 8 - 0.5], order=1, mode='nearest') for q in range(3)], -1)
         buf = io.BytesIO(); Image.fromarray(np.clip(crop, 0, 255).astype(np.uint8)).save(buf, 'JPEG', quality=88)
         uv = np.stack([(u - x0) / (x1 - x0), (v - y0) / (y1 - y0)], 1)
+        # each corner's colour in its photo (a 7 px average), for the sides no photo sees
+        sm_ = np.stack([ndimage.uniform_filter(np.clip(crop[..., q], 0, 255), 7) for q in range(3)], -1)
+        got_ = sm_[np.clip((v - y0).astype(int), 0, crop.shape[0] - 1), np.clip((u - x0).astype(int), 0, crop.shape[1] - 1)] / 255.0
+        np.add.at(photo_sum, vid, got_); np.add.at(photo_n, vid, 1)
         parts.append({'vid': vid, 'idx': inv.reshape(-1, 3), 'uv': uv, 'jpeg': buf.getvalue()})
     rest = faces[best < 0]
     if len(rest):
         vid, inv = np.unique(rest.ravel(), return_inverse=True)
-        parts.append({'vid': vid, 'idx': inv.reshape(-1, 3), 'col': fallback_col[vid]})
+        col_ = fallback_col.copy()
+        if UNSEEN_FROM_PHOTOS and photo_n.any():
+            # What no photo sees carries on the photographed colours round it (spread over the surface, a little darker
+            # as in shade), instead of one flat grey-ish colour that reads as a smear on the back of a turned piece
+            from scipy.sparse import coo_matrix
+            e = np.r_[faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]
+            W = coo_matrix((np.ones(len(e) * 2), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(len(vr), len(vr))).tocsr()
+            deg = np.asarray(W.sum(1)).ravel() + 1e-9
+            fixed = photo_n > 0
+            c0 = np.where(fixed[:, None], photo_sum / np.maximum(photo_n, 1)[:, None], 0.0)
+            reach = fixed.astype(float); cur = c0.copy()
+            for _ in range(400):
+                nxt = (W @ cur) / deg[:, None]; rn = (W @ reach) / deg
+                cur = np.where(fixed[:, None], c0, nxt); reach = np.where(fixed, 1.0, rn)
+            got = reach > 1e-6
+            spread = cur / np.maximum(reach, 1e-9)[:, None]
+            # (no brighter than the shaded main colour it had: a back is in shade, a bright screen or wall in the photos
+            # beside it must not light it up)
+            lum = lambda z: z @ np.array([0.3, 0.59, 0.11])
+            cap = np.minimum(1.0, lum(fallback_col) * 1.1 / np.maximum(lum(spread) * 0.88, 1e-4))
+            col_[got] = (spread * 0.88 * cap[:, None])[got]
+            print('  unseen coloured from photos', round(float(got[vid].mean()), 2), flush=True)
+        parts.append({'vid': vid, 'idx': inv.reshape(-1, 3), 'col': col_[vid]})
     return parts, (best >= 0).mean()
 
 def box_mesh(lo3, hi3, step=0.04):

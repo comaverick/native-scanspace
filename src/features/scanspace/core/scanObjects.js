@@ -241,6 +241,108 @@ export function offWallSpikes(chunks, parts, walls) {
 }
 const WALL_SPIKE_M = 0.15;
 /**
+ * A fill patch kept to the room: its triangles that stand out past the room's outline go (a wall's fill running on past
+ * the corner, seen from outside in the dollhouse as a flap; the floor's ragged rim and the skirt hanging under it).
+ * A wall's own patch may sit a little behind its wall line, along that wall only. surface: 'floor', 'ceiling', 'wallN'...
+ * Returns the kept triangles' index, or null when all are kept.
+ */
+export function patchInRoom(positions, index, polygon, surface) {
+  if (!polygon?.length || polygon.length < 3) return null;
+  const own = /^wall(\d+)$/.test(surface) ? Number(surface.slice(4)) : -1;
+  const upright = /^(wall|stand)/.test(surface), flat = surface === 'floor' || surface === 'ceiling';
+  const n = polygon.length;
+  // which side of wall i a point is on (metres; above 0 is outside)
+  const out = (i, x, z) => {
+    const a = polygon[(i + n) % n], b = polygon[(i + 1 + n) % n];
+    const dx = b.x - a.x, dz = b.z - a.z, l = Math.hypot(dx, dz) || 1;
+    return ((x - a.x) * dz - (z - a.z) * dx) / l * turn;
+  };
+  let area = 0;
+  for (let i = 0; i < n; i++) area += polygon[i].x * polygon[(i + 1) % n].z - polygon[(i + 1) % n].x * polygon[i].z;
+  const turn = area > 0 ? 1 : -1;
+  const inside = (x, z) => {
+    let r = false;
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const a = polygon[i], b = polygon[j];
+      if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) r = !r;
+    }
+    return r;
+  };
+  const kept = [];
+  for (let t = 0; t < index.length; t += 3) {
+    let x = 0, z = 0, low = Infinity;
+    for (let k = 0; k < 3; k++) { const v = index[t + k] * 3; x += positions[v]; z += positions[v + 2]; low = Math.min(low, positions[v + 1]); }
+    x /= 3; z /= 3;
+    // (the skirt hanging under the floor's rim: teeth along the floor's edge in the dollhouse)
+    if (low < -0.04) continue;
+    if (upright || flat) {
+      const v0 = index[t] * 3, v1 = index[t + 1] * 3, v2 = index[t + 2] * 3;
+      const ax = positions[v1] - positions[v0], ay = positions[v1 + 1] - positions[v0 + 1], az = positions[v1 + 2] - positions[v0 + 2];
+      const bx = positions[v2] - positions[v0], by = positions[v2 + 1] - positions[v0 + 1], bz = positions[v2 + 2] - positions[v0 + 2];
+      const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      const level = Math.abs(ny) / (Math.hypot(nx, ny, nz) || 1);
+      // (a wall's fill lying flat: shelves of it standing out from the wall; a floor's fill standing up)
+      if (upright ? level > 0.7 : level < 0.5) continue;
+    }
+    let keep = inside(x, z);
+    if (!keep) {
+      let best = Infinity, edge = -1, along = 0, len = 1;
+      for (let i = 0; i < n; i++) {
+        const a = polygon[i], b = polygon[(i + 1) % n];
+        const dx = b.x - a.x, dz = b.z - a.z, l2 = dx * dx + dz * dz || 1;
+        const u = ((x - a.x) * dx + (z - a.z) * dz) / l2, c = Math.max(0, Math.min(1, u));
+        const d = Math.hypot(x - a.x - c * dx, z - a.z - c * dz);
+        if (d < best) { best = d; edge = i; along = u; len = Math.sqrt(l2); }
+      }
+      keep = best < PATCH_OUT_M || (edge === own && best < PATCH_BEHIND_M && along > -PATCH_OUT_M / len && along < 1 + PATCH_OUT_M / len
+        && out(own - 1, x, z) < PATCH_OUT_M && out(own + 1, x, z) < PATCH_OUT_M);
+    }
+    if (keep) kept.push(index[t], index[t + 1], index[t + 2]);
+  }
+  return kept.length === index.length ? null : kept;
+}
+/**
+ * The floor's fill drawn out to the walls: the vertices on its open edge that lie just short of a wall line (or just past
+ * it) are put on the line, so its edge is straight where it meets the wall instead of a row of teeth with dark between.
+ * Returns new positions, or null when none moved.
+ */
+export function patchRimToWalls(positions, index, polygon, reach = 0.12) {
+  if (!polygon?.length || polygon.length < 3) return null;
+  const count = new Map();
+  for (let t = 0; t < index.length; t += 3) {
+    for (let k = 0; k < 3; k++) {
+      const a = index[t + k], b = index[t + (k + 1) % 3];
+      const key = a < b ? a * 4194304 + b : b * 4194304 + a;
+      count.set(key, (count.get(key) || 0) + 1);
+    }
+  }
+  const rim = new Set();
+  for (const [key, c] of count) if (c === 1) { rim.add(Math.floor(key / 4194304)); rim.add(key % 4194304); }
+  let out = null;
+  const n = polygon.length;
+  for (const v of rim) {
+    const x = positions[v * 3], z = positions[v * 3 + 2];
+    let best = Infinity, px = 0, pz = 0;
+    for (let i = 0; i < n; i++) {
+      const a = polygon[i], b = polygon[(i + 1) % n];
+      const dx = b.x - a.x, dz = b.z - a.z, l2 = dx * dx + dz * dz || 1;
+      const u = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / l2));
+      const qx = a.x + u * dx, qz = a.z + u * dz, d = Math.hypot(x - qx, z - qz);
+      if (d < best) { best = d; px = qx; pz = qz; }
+    }
+    if (best > 1e-4 && best < reach) {
+      out ||= Float32Array.from(positions);
+      out[v * 3] = px;
+      out[v * 3 + 2] = pz;
+    }
+  }
+  return out;
+}
+
+const PATCH_OUT_M = 0.04;
+const PATCH_BEHIND_M = 0.4;
+
+/**
  * The scanned bits drawn with a solid model (`extra`) without the flat scraps of floor at its feet: once the piece is
  * moved, or under a new floor, they are grey shards of the old floor lying by it.
  */

@@ -151,8 +151,8 @@ function renderPage(scanId, rooms = [], room = null) {
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
-    import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
-    import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
+    import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
+    import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1203,7 +1203,8 @@ function renderPage(scanId, rooms = [], room = null) {
       await packScan();
       if (raw) showHoles(done[done.length - 1]);
       piecesState.rawHoles = null;
-      rebuildPieceGroup();
+      if (piecesState.items.some(isAway)) applyPieces();   // (what lay on a piece that has gone is told by its colour)
+      else rebuildPieceGroup();
       if (solidTag && SOLID_IN_PLACE) solidTag.textContent = 'solid furniture';
       window.scanSolidReady = true;
       dirty(1000);
@@ -1388,7 +1389,7 @@ function renderPage(scanId, rooms = [], room = null) {
         model.traverse(m => {
           if (!m.isMesh) return;
           const local = baseY - m.matrixWorld.elements[13];
-          m.geometry = withoutFloorBase(m.geometry, local, topAt ? { toScan: place.clone().multiply(m.matrixWorld), topAt, ground: found.height } : null);
+          m.geometry = withoutFloorBase(m.geometry, local, topAt ? { toScan: place.clone().multiply(m.matrixWorld), topAt, ground: found.height, low: item.dimensions.height < STAND_TALL } : null);
           if (cut && e.frame === 'piece') m.material = cutOldFloor(m.material.clone(), cut, place.clone().multiply(m.matrixWorld), floorOdds(item));
         });
       }
@@ -1713,12 +1714,16 @@ function renderPage(scanId, rooms = [], room = null) {
           holeGhosts[id] = [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
         }
       }
-      const ghostSpots = Object.keys(holeGhosts).filter(isLeft).map(id => holeGhosts[id]);
+      const ghostSpots = Object.keys(holeGhosts).filter(isLeft).map(id => (floorState.found?.colourChecked && piecesState.items.some(it => it.scanSourceId === id && it.dimensions.height < LYING_PIECE_M) ? ghostsWithoutThings(piecesState.chunks, floorState.found, holeGhosts[id]) : holeGhosts[id]));
       const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id)), ...ghostSpots];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
-      // and the loose bits each moved piece left floating in its spot
-      const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId)));
+      // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
+      const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId) && it.dimensions.height >= LYING_PIECE_M));
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      // and what lay on a mat that has gone, or its own edge, that joined no piece
+      const goneItems = piecesState.items.filter(it => isLeft(it.scanSourceId));
+      if (goneItems.length && checkFloorColour(floorFound())) return; // (all made again, now that flat things are known)
+      if (goneItems.length && floorFound().colourChecked) for (const part of bitsLeftLying(piecesState.chunks, floorFound(), goneItems.map(it => ({ parts: piecesState.found.triangles.get(it.scanSourceId), height: it.dimensions.height })))) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the wall where it swells out into the furniture against it (?bulge=0 keeps it, for comparing)
       if (BULGE_FIX) {
         const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, placedItems(), piecesState.wallFill || null);
@@ -1859,10 +1864,11 @@ function renderPage(scanId, rooms = [], room = null) {
     // Blankets and clothes lying flat stay with the pieces (and off the floor): only floor-coloured bits go. Once the
     // pictures can be drawn; the pieces and the floor cut are made again after.
     function checkFloorColour(found) {
-      if (found.colourChecked || !drawable(found.floor)) return;
-      if (!keepFloorLikePieceFloor(renderer, piecesState.chunks, found, piecesState.polygon, drawable)) return;
+      if (found.colourChecked || !drawable(found.floor)) return false;
+      if (!keepFloorLikePieceFloor(renderer, piecesState.chunks, found, piecesState.polygon, drawable)) return false;
       for (const key of [...packed.parts.keys()]) if (key.endsWith('|floor')) packed.parts.delete(key);
       applyPieces();
+      return true;
     }
     async function showFloor() {
       const ticket = ++floorState.shown;

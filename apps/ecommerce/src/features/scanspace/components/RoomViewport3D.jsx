@@ -11,8 +11,8 @@ import { distance, footprint, inside, placementValid, roomCenter, scannedPlaceme
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
-import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
-import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
+import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
+import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
@@ -611,7 +611,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
         baseY = Math.min(baseY, part.geometry.boundingBox.min.y);
       }
       frame.updateMatrix();
-      floorCut = { toScan: frame.matrix.clone(), topAt: scanFloorTop(scanFloor.chunks, scanFloor.found), ground: scanFloor.found.height };
+      floorCut = { toScan: frame.matrix.clone(), topAt: scanFloorTop(scanFloor.chunks, scanFloor.found), ground: scanFloor.found.height, low: item.dimensions.height < STAND_TALL };
     }
     for (const part of rebuilt) {
       const geometry = Number.isFinite(baseY) ? withoutFloorBase(part.geometry, baseY, floorCut) : part.geometry;
@@ -2042,12 +2042,22 @@ export function RoomViewport3D({
         const leftSpots = leftPieceIds(scanObjects, room.placedProducts);
         // (worked out only when the photo room is built again)
         hidden = () => {
-          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, scanMeshAssetsRef.current.stage2?.ghosts, leftSpots)]);
-          // and the loose bits each moved piece left floating in its spot
+          const isLow = id => scanFloor?.found.colourChecked && [...room.placedProducts, ...(room.storedProducts || [])].some(item => item.scanSourceId === id && item.dimensions?.height < LYING_PIECE_M);
+          const ghosts = scanMeshAssetsRef.current.stage2?.ghosts;
+          const lowGhosts = stage2GhostParts(chunks, ghosts, leftSpots.filter(isLow)).map(parts => ghostsWithoutThings(chunks, scanFloor.found, parts));
+          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, ghosts, leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
+          // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
           const moved = [...room.placedProducts, ...(room.storedProducts || [])].filter(item => item.kind === 'scanned' && leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
-          for (const part of strayBits(chunks, cut, moved)) {
+          for (const part of strayBits(chunks, cut, moved.filter(item => item.dimensions.height >= LYING_PIECE_M))) {
             if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
             for (const t of part.triangles) cut[part.chunk][t] = 1;
+          }
+          // and what lay on a mat that has gone, or its own edge, that joined no piece
+          if (scanFloor?.found.colourChecked) {
+            for (const part of bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height })))) {
+              if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
+              for (const t of part.triangles) cut[part.chunk][t] = 1;
+            }
           }
           // and the wall where it swells out into the furniture against it (the piece's wall fill shows behind)
           const pieces = room.placedProducts.filter(item => item.kind === 'scanned' && item.scanOrigin && item.dimensions);

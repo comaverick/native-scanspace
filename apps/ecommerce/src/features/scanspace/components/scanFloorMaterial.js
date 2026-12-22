@@ -900,6 +900,10 @@ export function createScanFloorMaterial(floorMaterial, maps, kind, light, exposu
   return mat;
 }
 
+/** A surface this level and this high over the floor (m), on a piece lower than STAND_TALL, is a box's or board's top. */
+const LEVEL_TOP_NORMAL_Y = 0.85;
+const LEVEL_TOP_M = 0.06;
+
 const baseCuts = new WeakMap();
 const floorTopIds = new WeakMap();
 let nextFloorTopId = 1;
@@ -911,7 +915,8 @@ let nextFloorTopId = 1;
  * - downward-facing triangles within 3 cm above `baseY` (a blanket or clothes lying flat face up, and stay);
  * - with `floor` ({ toScan, topAt, ground }): triangles lying on the scanned floor's top (within 2 cm) where the
  *   floor rose (more than 3 cm over the room's floor). `toScan` takes the model's own coordinates to the scan's,
- *   `topAt(x, z)` is `scanFloorTop`'s and `ground(x, z)` the room's floor height.
+ *   `topAt(x, z)` is `scanFloorTop`'s and `ground(x, z)` the room's floor height. A `low` piece keeps its level top
+ *   (a box, a board): floor the scan bent up slopes.
  * The rest of the model shares the same attributes. Kept per geometry, base height and floor.
  */
 export function withoutFloorBase(geometry, baseY, floor = null) {
@@ -954,6 +959,7 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
     if (e) {
       let onFloor = true;
       let risen = false;
+      let raised = floor.low && len > 1e-12 && ny / len > LEVEL_TOP_NORMAL_Y;
       for (const v of [a, b, c]) {
         const x = P.getX(v);
         const y = P.getY(v);
@@ -966,9 +972,11 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
           onFloor = false;
           break;
         }
-        if (floorTop - floor.ground(corner[0], corner[2]) > 0.03) risen = true;
+        const ground = floor.ground(corner[0], corner[2]);
+        if (floorTop - ground > 0.03) risen = true;
+        if (corner[1] - ground < LEVEL_TOP_M) raised = false;
       }
-      if (onFloor && risen) continue;
+      if (onFloor && risen && !raised) continue;
     }
     keep.push(a, b, c);
   }
@@ -982,9 +990,34 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
   return out;
 }
 
+/** The room's own scan (no piece) that goes on upright at least this high over the floor (m) is a wall, not a crumb. */
+const WALL_FOOT_TOP = 0.16;
+
+/** Marks in `data`'s green the cells where the room's own scan goes on upwards: a strip of wall not in the outline. */
+function markWallFeet(data, bw, bh, cellAt, chunks, found) {
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (found.floor[ci][t] || found.excluded?.[ci]?.[t]) continue;
+      const [a, b, c] = [0, 1, 2].map(k => I[t * 3 + k] * 3);
+      const top = Math.max(P[a + 1], P[b + 1], P[c + 1]);
+      const foot = Math.min(P[a + 1], P[b + 1], P[c + 1]);
+      if (top - found.height(P[a], P[a + 2]) < WALL_FOOT_TOP || foot > 0.6) continue;
+      const steps = Math.min(40, Math.max(1, Math.ceil(Math.max(Math.hypot(P[b] - P[a], P[b + 2] - P[a + 2]), Math.hypot(P[c] - P[a], P[c + 2] - P[a + 2])) / 0.02)));
+      for (let i = 0; i <= steps; i++) {
+        for (let j = 0; j <= steps - i; j++) {
+          const [cx, cy] = cellAt(P[a] + ((P[b] - P[a]) * i + (P[c] - P[a]) * j) / steps, P[a + 2] + ((P[b + 2] - P[a + 2]) * i + (P[c + 2] - P[a + 2]) * j) / steps);
+          for (let y = Math.max(0, cy - 1); y <= Math.min(bh - 1, cy + 1); y++) for (let x = Math.max(0, cx - 1); x <= Math.min(bw - 1, cx + 1); x++) data[(y * bw + x) * 4 + 1] = 255;
+        }
+      }
+    }
+  });
+}
+
 /**
  * What the old floor looked like and how high it lay, across the room, to take it off the furniture (`cutOldFloor`):
- * { texture (red: a thing lies there; alpha: its height), level (the new floor's height), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
+ * { texture (red: a thing lies there; green: a wall's foot; alpha: its height), level (the new floor's height), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
  * `keepFloorLikePieceFloor`.
  */
 export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
@@ -1007,6 +1040,7 @@ export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [
       data[i * 4 + 3] = Math.max(0, Math.min(255, Math.round((found.height(x, z) + 0.1) / 0.2 * 255)));
     }
   }
+  markWallFeet(data, bw, bh, (x, z) => [Math.floor((x - minX) / sizeX * w / bs), Math.floor((1 - (z - minZ) / sizeZ) * h / bs)], chunks, found);
   const texture = new THREE.DataTexture(data, bw, bh, THREE.RGBAFormat);
   texture.minFilter = texture.magFilter = THREE.LinearFilter;
   texture.needsUpdate = true;
@@ -1091,7 +1125,9 @@ const STAND_CELLS = 64;
 const STAND_HIGH = 0.22;
 const STAND_STEPS = 5;
 /** A piece this tall (m) is furniture on feet, not clothes or a bag lying there. */
-const STAND_TALL = 0.35;
+export const STAND_TALL = 0.35;
+/** One this tall (m) is a shelf or a cabinet, not a chair or a desk with floor under it. */
+const SHELF_TALL = 1.6;
 /** and so much of it pale like a floor in shade, that pale bits at its feet may well be its own. */
 const STAND_PALE = 0.25;
 
@@ -1229,6 +1265,8 @@ uniform sampler2D uCutOdds;
 uniform sampler2D uCutStands;
 uniform vec4 uCutStandBox;
 uniform float uCutTall;
+uniform float uCutLow;
+uniform float uCutShelf;
 varying vec3 vCutAt;
 #ifdef CUT_ROOM
 uniform vec4 uCutWalls[${CUT_WALLS}];
@@ -1252,22 +1290,28 @@ bool isOldFloor(vec3 seen) {
   if (rise < 0.012 && flatness > 0.6) return true;
   vec3 eye = vec3(0.299, 0.587, 0.114);
   float light = (dot(seen, eye) + 0.004) / (dot(uCutUsual, eye) + 0.004);
-  if (light < 0.18 || light > 1.8) return false;
   vec3 tint = (seen + 0.004) / (seen.r + seen.g + seen.b + 0.012) - (uCutUsual + 0.004) / (uCutUsual.r + uCutUsual.g + uCutUsual.b + 0.012);
+  // (much brighter than usual only where just the light differs: floor in the sun)
+  if (light < 0.18 || light > (length(tint) < 0.03 ? 2.6 : 1.8)) return false;
   if (max(abs(tint.r), abs(tint.b)) > ${TONE_FAR}) return false;
   vec2 tone = clamp(floor(tint.rb / ${TONE_STEP} + ${TONE_BINS / 2}.0), 0.0, ${TONE_BINS - 1}.0) + 0.5;
   float step8 = clamp(floor((log2(light) + 3.0) * 2.0), 0.0, ${LIGHT_BINS - 1}.0);
   vec2 odds = texture2D(uCutOdds, vec2((step8 * ${TONE_BINS}.0 + tone.x) / ${TONE_BINS * LIGHT_BINS}.0, tone.y / ${TONE_BINS}.0)).rg;
 #ifdef CUT_ROOM
-  // (upright: a strip along a wall that is not in the outline)
-  return odds.g > 0.5 && (flatness > 0.15 || rise < 0.05);
+  // (upright with more of it above: a strip along a wall that is not in the outline, unless of the very floor's colour)
+  return odds.g > 0.5 && (flatness > 0.15 || rise < 0.05 || old.g < 0.5 || (odds.g > 0.88 && rise < 0.09));
 #endif
   // where the piece stands, only what is surely not its own colour, the higher up the surer; elsewhere all like the
   // floor, by furniture on feet also what the shade under it turned grey (not brighter: clothes, paper)
   float stands = texture2D(uCutStands, (vCutAt.xz - uCutStandBox.xy) / uCutStandBox.zw).r;
-  bool greyed = uCutTall > 0.5 && length(tint) < 0.065 && light > 0.42 && light < 1.18;
+  // (a tall shelf stands on the floor: what is upright in it is its own, papers or clothes, but for
+  // crumbs at its foot of the floor's very colour)
+  if (uCutShelf > 0.5 && flatness < 0.15 && rise > 0.03 && !(length(tint) < 0.032 && light > 0.9 && rise < 0.09)) return false;
+  bool greyed = uCutTall > 0.5 && length(tint) < (rise < 0.035 ? 0.09 : 0.065) && light > 0.42 && light < 1.18;
   if (stands > 0.5) return odds.r > mix(0.3, 1.1, smoothstep(0.06, 0.16, rise));
-  return greyed || (odds.g > 0.2 && odds.r > 0.35);
+  // (a level top over the floor is a box or a board: floor the scan bent up slopes)
+  if (uCutLow > 0.5 && flatness > ${LEVEL_TOP_NORMAL_Y} && rise > ${LEVEL_TOP_M}) return false;
+  return greyed || (odds.g > 0.2 && odds.r > 0.35) || (uCutLow > 0.5 && odds.g > 0.7 && odds.r > 0.15);
 }
 `;
 
@@ -1343,7 +1387,7 @@ export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m
       pale /= all;
     }
   }
-  const made = { odds: oldFloorOdds(cut, own), ...pieceStands(chunks, mask, low, height), tall: height >= STAND_TALL && pale < STAND_PALE };
+  const made = { odds: oldFloorOdds(cut, own), ...pieceStands(chunks, mask, low, height), tall: height >= STAND_TALL && pale < STAND_PALE, low: height < STAND_TALL, shelf: height >= SHELF_TALL };
   cut.own.set(id, made);
   return made;
 }
@@ -1367,6 +1411,8 @@ export function cutOldFloor(material, cut, toScan = new THREE.Matrix4(), own = c
     shader.uniforms.uCutStands = { value: own.stands };
     shader.uniforms.uCutStandBox = { value: own.box };
     shader.uniforms.uCutTall = { value: own.tall ? 1 : 0 };
+    shader.uniforms.uCutShelf = { value: own.shelf ? 1 : 0 };
+    shader.uniforms.uCutLow = { value: own.low ? 1 : 0 };
     if (room) shader.uniforms.uCutWalls = { value: cut.walls };
     shader.uniforms.uCutToScan = { value: toScan };
     shader.uniforms.uCutLevel = { value: cut.level };

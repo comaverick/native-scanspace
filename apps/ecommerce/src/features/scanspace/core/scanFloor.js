@@ -330,7 +330,7 @@ export function findScanFloor(chunks, polygon, excluded = []) {
   }
   const rise = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
   growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, polygon, stats);
-  return { floor, pieceFloor, rise, height, typical, stats };
+  return { floor, pieceFloor, rise, excluded: skip, height, typical, stats };
 }
 
 /** How far up (m) the scanned floor can rise into a piece's foot and still be floor: the scan often bends the floor
@@ -392,6 +392,87 @@ function growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, po
     if (next.length === left.length) break;
     left = next;
   }
+}
+
+/** A piece this low (m) and lying flat (a mat, a blanket) takes along what lies on it: the bits with this much of the
+ * squares round them (LYING_CELL wide, m) covered by the piece itself, not a shoe beside it. */
+export const LYING_PIECE_M = 0.35;
+const LYING_CELL = 0.05;
+const LYING_SHARE = 0.5;
+
+/** A low piece's ghosts (`parts`: room bits its photos coloured, which go with its spot) without the things lying beside
+ * it, a shoe by a mat: only floor goes, and what is higher up. `found` after `keepFloorLikePieceFloor`. */
+export function ghostsWithoutThings(chunks, found, parts) {
+  return parts.map(({ chunk, triangles }) => {
+    const P = chunks[chunk].positions;
+    const I = chunks[chunk].indices;
+    return { chunk, triangles: triangles.filter(t => found.floor[chunk][t] || P[I[t * 3] * 3 + 1] + P[I[t * 3 + 1] * 3 + 1] + P[I[t * 3 + 2] * 3 + 1] > 3 * LYING_PIECE_M) };
+  });
+}
+
+/** The largest joined patch of "x,z" squares: a piece is sometimes cut with a sliver of something lying beside it. */
+function largestPatch(cells) {
+  const left = new Set(cells);
+  let best = [];
+  for (const start of cells) {
+    if (!left.delete(start)) continue;
+    const patch = [start];
+    for (let i = 0; i < patch.length; i++) {
+      const [x, z] = patch[i].split(',').map(Number);
+      for (const next of [`${x - 1},${z}`, `${x + 1},${z}`, `${x},${z - 1}`, `${x},${z + 1}`]) if (left.delete(next)) patch.push(next);
+    }
+    if (patch.length > best.length) best = patch;
+  }
+  return best;
+}
+
+/**
+ * Bits of the room's own scan on low pieces that have gone (`pieces`: their [{ chunk, triangles }] and height), what lay
+ * on a mat or its own edge, that joined no piece: without it they would stay behind on the floor. The floor itself is
+ * never taken; `found` after `keepFloorLikePieceFloor`, which tells flat things from it. Returns [{ chunk, triangles }].
+ */
+export function bitsLeftLying(chunks, found, pieces) {
+  const low = pieces.filter(p => p.parts && p.height < LYING_PIECE_M);
+  if (!low.length) return [];
+  const covered = new Set();
+  const cell = v => Math.floor(v / LYING_CELL);
+  for (const { parts } of low) {
+    const own = new Set();
+    for (const part of parts) {
+      const P = chunks[part.chunk].positions;
+      const I = chunks[part.chunk].indices;
+      for (const t of part.triangles) {
+        const [a, b, c] = [0, 1, 2].map(k => I[t * 3 + k] * 3);
+        const steps = Math.max(1, Math.ceil(Math.max(Math.hypot(P[b] - P[a], P[b + 2] - P[a + 2]), Math.hypot(P[c] - P[a], P[c + 2] - P[a + 2])) / LYING_CELL));
+        for (let i = 0; i <= steps; i++) {
+          for (let j = 0; j <= steps - i; j++) own.add(`${cell(P[a] + ((P[b] - P[a]) * i + (P[c] - P[a]) * j) / steps)},${cell(P[a + 2] + ((P[b + 2] - P[a + 2]) * i + (P[c + 2] - P[a + 2]) * j) / steps)}`);
+        }
+      }
+    }
+    for (const key of largestPatch(own)) covered.add(key);
+  }
+  const onPiece = new Map();
+  const lies = (gx, gz) => {
+    const key = `${gx},${gz}`;
+    if (!onPiece.has(key)) {
+      let near = 0;
+      for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) if (covered.has(`${gx + dx},${gz + dz}`)) near++;
+      onPiece.set(key, near >= LYING_SHARE * 25);
+    }
+    return onPiece.get(key);
+  };
+  return chunks.map((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    const triangles = [];
+    for (let t = 0; t < I.length / 3; t++) {
+      if (found.floor[ci][t] || found.excluded[ci]?.[t]) continue;
+      const [a, b, c] = [0, 1, 2].map(k => I[t * 3 + k] * 3);
+      if ((P[a + 1] + P[b + 1] + P[c + 1]) / 3 > LYING_PIECE_M) continue;
+      if (lies(cell((P[a] + P[b] + P[c]) / 3), cell((P[a + 2] + P[b + 2] + P[c + 2]) / 3))) triangles.push(t);
+    }
+    return { chunk: ci, triangles };
+  }).filter(part => part.triangles.length);
 }
 
 const TOP_CELL = 0.05;

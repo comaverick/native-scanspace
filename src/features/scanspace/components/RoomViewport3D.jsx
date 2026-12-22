@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, strayBits } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, scanEdgeFade, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
@@ -702,7 +702,8 @@ function stage2GhostParts(chunks, ghosts, ids) {
 function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
   const moved = new Set(room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)).map(item => item.scanSourceId));
   for (const p of stage2.patches) {
-    if (p.kind === 'piece' ? !moved.has(p.pieceId) : p.kind !== 'hole') continue;
+    // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
+    if (p.kind === 'piece' ? !(moved.has(p.pieceId) || p.surface.startsWith('wall')) : p.kind !== 'hole') continue;
     if (p.surface === 'floor' && floorCustomized) continue;
     if (p.surface === 'ceiling' && mode !== 'first') continue;
     const wallSlot = p.surface.startsWith('wall') ? Number(p.surface.slice(4)) : -1;
@@ -1982,6 +1983,12 @@ export function RoomViewport3D({
           // and the loose bits each moved piece left floating in its spot
           const moved = room.placedProducts.filter(item => item.kind === 'scanned' && leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
           for (const part of strayBits(chunks, cut, moved)) {
+            if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
+            for (const t of part.triangles) cut[part.chunk][t] = 1;
+          }
+          // and the wall where it swells out into the furniture against it (the piece's wall fill shows behind)
+          const pieces = room.placedProducts.filter(item => item.kind === 'scanned' && item.scanOrigin && item.dimensions);
+          for (const part of wallBulges(chunks, scanObjects.polygon || room.floorPolygon, cut, pieces)) {
             if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
             for (const t of part.triangles) cut[part.chunk][t] = 1;
           }

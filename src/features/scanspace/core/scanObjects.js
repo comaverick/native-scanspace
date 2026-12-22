@@ -2004,6 +2004,181 @@ const SHARD_PASSES = 3;
 const SHARD_ISLAND_TRIS = 40;
 const SHARD_ISLAND_M2 = 0.02;
 
+const BULGE_CELL_M = 0.1;
+const BULGE_OUT_M = 0.008;
+const BULGE_NEAR_M = 0.25;
+const BULGE_PEEL = 3;
+// further out than this off the wall is not the wall swelling (a bed post, a shelf left in the room's scan)
+const BULGE_MAX_M = 0.045;
+
+/**
+ * Wall that swells out into the furniture standing against it: where the scan could not see between a piece and the
+ * wall, its surface runs from the wall into the piece in a sheet of stretched triangles. Each wall's own depth is
+ * found in 10 cm cells (the plain flat wall round it), and what stands out more than 3 cm in front of it, beside or
+ * behind a piece, is that swelling. Pieces' own triangles are never taken (only what is still drawn as room).
+ * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
+ * @param {Array<{scanOrigin: {x: number, z: number, rotation: number}, dimensions: {width: number, depth: number, height: number}}>} pieces
+ * @returns {Array<{chunk: number, triangles: Uint32Array}>}
+ */
+export function wallBulges(chunks, floorPolygon, hidden, pieces) {
+  if (!pieces.length || !floorPolygon?.length) return [];
+  const walls = fitWalls(chunks, floorPolygon);
+  const boxes = pieces.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), w: d.width / 2, d: d.depth / 2, hw: d.width / 2 + BULGE_NEAR_M, hd: d.depth / 2 + BULGE_NEAR_M, top: d.height + BULGE_NEAR_M }));
+  // how far in front of wall w the swelling may reach at (x, y, z): to the back of the piece standing there, no
+  // further (anything inside a piece's outline may be part of it: a bed post the cut left in the room's scan)
+  const reach = (x, y, z, w) => {
+    let r = -Infinity;
+    for (const b of boxes) {
+      const dx = x - b.x, dz = z - b.z;
+      if (!(y < b.top && Math.abs(dx * b.c - dz * b.s) < b.hw && Math.abs(dx * b.s + dz * b.c) < b.hd)) continue;
+      const centre = (b.x - w.a.x) * w.nx + (b.z - w.a.z) * w.nz - w.offset;
+      const half = b.w * Math.abs(w.nx * b.c - w.nz * b.s) + b.d * Math.abs(w.nx * b.s + w.nz * b.c);
+      r = Math.max(r, centre - half);
+    }
+    return r;
+  };
+  // each wall's depth per cell (along, up): the middle of the wall-facing surface there
+  const cells = walls.map(w => ({ n: Math.ceil(w.len / BULGE_CELL_M) + 1, at: new Map() }));
+  const wallOf = (x, z) => {
+    let best = -1, bestD = Infinity;
+    walls.forEach((w, i) => {
+      const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+      if (along < -0.1 || along > w.len + 0.1) return;
+      const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+      if (d > -0.3 && d < 0.8 && Math.abs(d) < Math.abs(bestD)) { best = i; bestD = d; }
+    });
+    return best;
+  };
+  const centre = (P, I, t) => [0, 1, 2].map(k => (P[I[t * 3] * 3 + k] + P[I[t * 3 + 1] * 3 + k] + P[I[t * 3 + 2] * 3 + k]) / 3);
+  chunks.forEach((c, ci) => {
+    const P = c.positions, I = c.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (hidden[ci]?.[t]) continue;
+      const n = triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]);
+      if (Math.abs(n.ny) > 0.3) continue;
+      const [x, y, z] = centre(P, I, t);
+      const i = wallOf(x, z);
+      if (i < 0) continue;
+      const w = walls[i];
+      if (Math.abs(n.nx * w.nx + n.nz * w.nz) < 0.85) continue;
+      const d = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+      if (d < -0.3 || d > 0.3) continue;
+      const key = Math.floor(((x - w.a.x) * w.dx + (z - w.a.z) * w.dz) / BULGE_CELL_M) * 1000 + Math.floor(y / BULGE_CELL_M);
+      let l = cells[i].at.get(key);
+      if (!l) cells[i].at.set(key, l = []);
+      l.push(d);
+    }
+  });
+  const depth = cells.map(({ at }) => {
+    const m = new Map();
+    for (const [k, l] of at) { l.sort((a, b) => a - b); m.set(k, l[Math.floor(l.length * 0.3)]); }
+    return m;
+  });
+  // a cell with no flat wall of its own (all of it swollen): the nearest cell along the wall at that height that has one
+  const wallDepth = (i, along, y) => {
+    const a = Math.floor(along / BULGE_CELL_M), h = Math.floor(y / BULGE_CELL_M);
+    for (let r = 0; r <= 6; r++) {
+      for (const da of r ? [-r, r] : [0]) for (const dh of [0, -1, 1]) {
+        const v = depth[i].get((a + da) * 1000 + h + dh);
+        if (v !== undefined) return v;
+      }
+    }
+    return 0;
+  };
+  const by = new Map();
+  chunks.forEach((c, ci) => {
+    const P = c.positions, I = c.indices, W = c.wallIndices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (hidden[ci]?.[t]) continue;
+      if (W && [0, 1, 2].filter(k => Math.round(W[I[t * 3 + k]]) === -2).length >= 2) continue;
+      const [x, y, z] = centre(P, I, t);
+      if (y < 0.02) continue;
+      const i = wallOf(x, z);
+      if (i < 0) continue;
+      const w = walls[i];
+      const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+      const raw = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+      const d = raw - wallDepth(i, along, y);
+      if (d < BULGE_OUT_M || d > BULGE_MAX_M || raw > reach(x, y, z, w)) continue;
+      if (!by.has(ci)) by.set(ci, []);
+      by.get(ci).push(t);
+    }
+  });
+  // the wall's torn edge round the piece (spikes in the piece's colours where the scan of the wall ran out): peeled
+  // BULGE_PEEL layers deep, the wall fill shows there
+  // (and lying along the wall: a post or a leg standing there has sides across it)
+  const behind = (P, I, t) => {
+    const [x, y, z] = centre(P, I, t);
+    if (y <= 0.02) return false;
+    const i = wallOf(x, z);
+    if (i < 0) return false;
+    const w = walls[i];
+    const n = triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]);
+    if (Math.abs(n.nx * w.nx + n.nz * w.nz) < 0.7) return false;
+    const raw = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
+    return raw < reach(x, y, z, w) && raw - wallDepth(i, (x - w.a.x) * w.dx + (z - w.a.z) * w.dz, y) < BULGE_MAX_M;
+  };
+  // one number per corner spot (2 mm), over all chunks
+  const spotIds = new Map();
+  const vid = chunks.map(c => {
+    const P = c.positions, out = new Int32Array(P.length / 3);
+    for (let v = 0; v < out.length; v++) {
+      const key = `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
+      let k = spotIds.get(key);
+      if (k === undefined) spotIds.set(key, (k = spotIds.size));
+      out[v] = k;
+    }
+    return out;
+  });
+  const off = chunks.map((c, ci) => {
+    const h = hidden[ci] ? hidden[ci].slice() : new Uint8Array(c.indices.length / 3);
+    for (const t of by.get(ci) || []) h[t] = 1;
+    return h;
+  });
+  const zone = chunks.map((c, ci) => {
+    const P = c.positions, I = c.indices, W = c.wallIndices, list = [];
+    for (let t = 0; t < I.length / 3; t++) {
+      if (off[ci][t]) continue;
+      if (W && [0, 1, 2].filter(k => Math.round(W[I[t * 3 + k]]) >= 0).length < 2) continue;
+      if (behind(P, I, t)) list.push(t);
+    }
+    return list;
+  });
+  for (let pass = 0; pass < BULGE_PEEL; pass++) {
+    // edges of everything still shown (whole room: an edge shared with any shown triangle is not torn)
+    const uses = new Map();
+    const N = spotIds.size;
+    const edge = (V, a, b) => (V[a] < V[b] ? V[a] * N + V[b] : V[b] * N + V[a]);
+    chunks.forEach((c, ci) => {
+      const I = c.indices, V = vid[ci];
+      for (let t = 0; t < I.length / 3; t++) {
+        if (off[ci][t]) continue;
+        for (let k = 0; k < 3; k++) { const e = edge(V, I[t * 3 + k], I[t * 3 + (k + 1) % 3]); uses.set(e, (uses.get(e) || 0) + 1); }
+      }
+    });
+    const peel = [];
+    zone.forEach((list, ci) => {
+      const I = chunks[ci].indices, V = vid[ci];
+      for (const t of list) {
+        if (off[ci][t]) continue;
+        for (let k = 0; k < 3; k++) if (uses.get(edge(V, I[t * 3 + k], I[t * 3 + (k + 1) % 3])) === 1) { peel.push(ci, t); break; }
+      }
+    });
+    for (let i = 0; i < peel.length; i += 2) {
+      off[peel[i]][peel[i + 1]] = 1;
+      if (!by.has(peel[i])) by.set(peel[i], []);
+      by.get(peel[i]).push(peel[i + 1]);
+    }
+  }
+  // and the scraps of wall left between the swelling (small islands, often in the piece's colours)
+  for (const part of strayBits(chunks, off, pieces, { margin: BULGE_NEAR_M, keepFlush: false })) {
+    const P = chunks[part.chunk].positions, I = chunks[part.chunk].indices;
+    if (!by.has(part.chunk)) by.set(part.chunk, []);
+    for (const t of part.triangles) if (behind(P, I, t)) by.get(part.chunk).push(t);
+  }
+  return [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+}
+
 const STRAY_MAX_TRIANGLES = 40;
 const STRAY_MARGIN_M = 0.1;
 const STRAY_GAP_M = 0.015;
@@ -2013,13 +2188,14 @@ const STRAY_GAP_M = 0.015;
  * nothing else that still shows) within the spot each moved piece stood on. Once the piece has gone they float in the
  * air in front of the hole fill. Islands are found across chunks (corners joined at the same spot, 2 mm), so a wall
  * bit that only looks loose in its own photo's chunk stays. The scanned floor is never taken.
+ * keepFlush false: flush islands go too (round a piece standing against a wall, whose wall fill shows behind them).
  * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
  * @param {Array<{scanOrigin: {x: number, z: number, rotation: number}, dimensions: {width: number, depth: number, height: number}}>} spots
  * @returns {Array<{chunk: number, triangles: Uint32Array}>}
  */
-export function strayBits(chunks, hidden, spots) {
+export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keepFlush = true } = {}) {
   if (!spots.length) return [];
-  const boxes = spots.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), hw: d.width / 2 + STRAY_MARGIN_M, hd: d.depth / 2 + STRAY_MARGIN_M, top: d.height + STRAY_MARGIN_M }));
+  const boxes = spots.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), hw: d.width / 2 + margin, hd: d.depth / 2 + margin, top: d.height + margin }));
   const inSpot = (x, y, z) => boxes.some(b => {
     const dx = x - b.x, dz = z - b.z;
     return y > 0.03 && y < b.top && Math.abs(dx * b.c - dz * b.s) < b.hw && Math.abs(dx * b.s + dz * b.c) < b.hd;
@@ -2102,7 +2278,7 @@ export function strayBits(chunks, hidden, spots) {
   }
   const by = new Map();
   for (const { tris, flush } of island.values()) {
-    if (flush) continue;
+    if (flush && keepFlush) continue;
     for (let i = 0; i < tris.length; i += 2) {
       if (!by.has(tris[i])) by.set(tris[i], []);
       by.get(tris[i]).push(tris[i + 1]);

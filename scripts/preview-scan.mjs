@@ -143,7 +143,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
@@ -1038,6 +1038,8 @@ function renderPage(scanId, rooms = [], room = null) {
     // The scan's own triangles: one shared set of corners, one index list per big picture
     let roomGroup = null;
     const packed = { parts: new Map(), pages: null, base: null, vertPage: null, has: null, busy: false };
+    // ?bulge=0: the wall as scanned behind furniture (swelling into it), for comparing
+    const BULGE_FIX = new URLSearchParams(location.search).get('bulge') !== '0';
     function drawnParts(item) {   // the scanned triangles drawn with a piece
       return (hasModel(item) ? piecesState.found.extra?.get(item.scanSourceId) : piecesState.found.triangles.get(item.scanSourceId)) || [];
     }
@@ -1523,7 +1525,8 @@ function renderPage(scanId, rooms = [], room = null) {
         const [kind, id, part] = node.name.split('__');
         // under a new floor, no fill of the old floor (a hole's or a moved piece's spot): the new floor shows there
         const oldFloor = !!floorState.choice && (kind === 'hole' ? id === 'floor' : part === 'floor');
-        node.visible = !oldFloor && (kind === 'hole' || (kind === 'piece' && moved.has(id)));
+        // (a piece's wall patch shows while it stands there too: the wall swelling into it is gone, the patch behind)
+        node.visible = !oldFloor && (kind === 'hole' || (kind === 'piece' && (moved.has(id) || (BULGE_FIX && part?.startsWith('wall')))));
       }
     }
     window.scanPieces = piecesState;
@@ -1659,6 +1662,11 @@ function renderPage(scanId, rooms = [], room = null) {
       // and the loose bits each moved piece left floating in its spot
       const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId)));
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      // and the wall where it swells out into the furniture against it (?bulge=0 keeps it, for comparing)
+      if (BULGE_FIX) {
+        const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, piecesState.items.map(it => ({ ...it, scanOrigin: it.scanOrigin })));
+        for (const part of bulges) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      }
       cutFloor(hidden);
       // Soft edges around the gaps moved pieces left (pieces still in place count as there)
       if (piecesState.feather) {

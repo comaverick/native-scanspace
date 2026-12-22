@@ -1406,7 +1406,9 @@ for pi, P in enumerate(planes):
             SQ = clean_floor(img, S_floor & ~U)
             base = smooth_fill(img, SQ, U, blur=20)
             q = lattice_quilt_aligned(img, SQ, U, L, base=base) if (L is not None and L[2] >= 0.25) else None
-            plane_src[P['kind']][2] = q is None or SQ.sum() < U.sum()
+            # FLOOR_AI=0: the floor keeps the copied planks or tiles wherever the rules found the floor's repeat (LaMa
+            # smears a big floor spot into a soft blur and carries the shadows round it into the spot)
+            plane_src[P['kind']][2] = q is None or (SQ.sum() < U.sum() and os.environ.get('FLOOR_AI', '1') != '0')
             print('floor: lattice', L is not None and L[2] >= 0.25, 'plain floor', int(SQ.sum()), 'patched', int(U.sum()), '-> AI fill', plane_src[P['kind']][2], flush=True)
             if q is None: q = quilt_fill(img, CLEAN & ~U, U)
             if q is not None:
@@ -1714,7 +1716,8 @@ def lama_in():
     got = asked.result(); asked = None
     if 'error' in got: print('AI fill failed, rule fill kept:', got['error'], flush=True); return
     filled, meta = got['filled']
-    for kind, png in filled.items(): lama_take(kind, png)
+    for kind, png in filled.items():
+        if kind in plane_src and plane_src[kind][2]: lama_take(kind, png)
     if filled: print('AI fill', sorted(filled), meta, round(time.time() - t_lama, 1), 's', flush=True)
 
 # ---- fine fill: each patched surface again at PX / HI a pixel, the patched part laid with real pieces of that surface

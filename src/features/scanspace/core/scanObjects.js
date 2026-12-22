@@ -2004,6 +2004,113 @@ const SHARD_PASSES = 3;
 const SHARD_ISLAND_TRIS = 40;
 const SHARD_ISLAND_M2 = 0.02;
 
+const STRAY_MAX_TRIANGLES = 40;
+const STRAY_MARGIN_M = 0.1;
+const STRAY_GAP_M = 0.015;
+
+/**
+ * Bits of a moved piece the cut left behind: small loose islands of the scan (a few dozen triangles at most, joined to
+ * nothing else that still shows) within the spot each moved piece stood on. Once the piece has gone they float in the
+ * air in front of the hole fill. Islands are found across chunks (corners joined at the same spot, 2 mm), so a wall
+ * bit that only looks loose in its own photo's chunk stays. The scanned floor is never taken.
+ * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
+ * @param {Array<{scanOrigin: {x: number, z: number, rotation: number}, dimensions: {width: number, depth: number, height: number}}>} spots
+ * @returns {Array<{chunk: number, triangles: Uint32Array}>}
+ */
+export function strayBits(chunks, hidden, spots) {
+  if (!spots.length) return [];
+  const boxes = spots.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), hw: d.width / 2 + STRAY_MARGIN_M, hd: d.depth / 2 + STRAY_MARGIN_M, top: d.height + STRAY_MARGIN_M }));
+  const inSpot = (x, y, z) => boxes.some(b => {
+    const dx = x - b.x, dz = z - b.z;
+    return y > 0.03 && y < b.top && Math.abs(dx * b.c - dz * b.s) < b.hw && Math.abs(dx * b.s + dz * b.c) < b.hd;
+  });
+  const cand = [];
+  chunks.forEach((c, ci) => {
+    const P = c.positions, I = c.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (hidden[ci]?.[t] || c.wallIndices?.[t] === -2) continue;
+      const a = I[t * 3] * 3, b = I[t * 3 + 1] * 3, e = I[t * 3 + 2] * 3;
+      if (inSpot((P[a] + P[b] + P[e]) / 3, (P[a + 1] + P[b + 1] + P[e + 1]) / 3, (P[a + 2] + P[b + 2] + P[e + 2]) / 3)) cand.push(ci, t);
+    }
+  });
+  if (!cand.length) return [];
+  // islands over everything that still shows, joined by corners at the same spot
+  const ids = new Map();
+  const up = [];
+  const id = (P, v) => {
+    const key = `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
+    let k = ids.get(key);
+    if (k === undefined) { k = up.length; ids.set(key, k); up.push(k); }
+    return k;
+  };
+  const root = v => { while (up[v] !== v) v = up[v] = up[up[v]]; return v; };
+  const corner = chunks.map(c => new Int32Array(c.indices.length / 3).fill(-1));
+  chunks.forEach((c, ci) => {
+    const P = c.positions, I = c.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (hidden[ci]?.[t]) continue;
+      const a = id(P, I[t * 3]), b = id(P, I[t * 3 + 1]), e = id(P, I[t * 3 + 2]);
+      const r = root(a);
+      up[root(b)] = r;
+      up[root(e)] = r;
+      corner[ci][t] = a;
+    }
+  });
+  const size = new Map();
+  chunks.forEach((c, ci) => {
+    for (let t = 0; t < corner[ci].length; t++) if (corner[ci][t] >= 0) { const r = root(corner[ci][t]); size.set(r, (size.get(r) || 0) + 1); }
+  });
+  // a small island flush with a bigger surface is a bit of that wall the cut split off (the hole fill behind it may
+  // still carry the piece's colour): it stays. Only islands with no bigger surface within STRAY_GAP_M float.
+  const near = new Map();
+  const cell = v => Math.floor(v / STRAY_GAP_M);
+  const small = (ci, t) => size.get(root(corner[ci][t])) <= STRAY_MAX_TRIANGLES;
+  chunks.forEach((c, ci) => {
+    const P = c.positions, I = c.indices;
+    for (let t = 0; t < I.length / 3; t++) {
+      if (corner[ci][t] < 0 || small(ci, t)) continue;
+      for (let k = 0; k < 3; k++) {
+        const v = I[t * 3 + k] * 3;
+        if (!inSpot(P[v], Math.max(0.04, P[v + 1]), P[v + 2])) continue;
+        const key = `${cell(P[v])},${cell(P[v + 1])},${cell(P[v + 2])}`;
+        if (!near.has(key)) near.set(key, []);
+        near.get(key).push(P[v], P[v + 1], P[v + 2]);
+      }
+    }
+  });
+  const touches = (x, y, z) => {
+    const cx = cell(x), cy = cell(y), cz = cell(z);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+      const l = near.get(`${cx + i},${cy + j},${cz + k}`);
+      if (!l) continue;
+      for (let q = 0; q < l.length; q += 3) if ((l[q] - x) ** 2 + (l[q + 1] - y) ** 2 + (l[q + 2] - z) ** 2 < STRAY_GAP_M * STRAY_GAP_M) return true;
+    }
+    return false;
+  };
+  const island = new Map();
+  for (let i = 0; i < cand.length; i += 2) {
+    const ci = cand[i], t = cand[i + 1];
+    if (!small(ci, t)) continue;
+    const r = root(corner[ci][t]);
+    if (!island.has(r)) island.set(r, { tris: [], flush: false });
+    const it = island.get(r);
+    it.tris.push(ci, t);
+    if (!it.flush) {
+      const P = chunks[ci].positions, I = chunks[ci].indices;
+      for (let k = 0; k < 3 && !it.flush; k++) { const v = I[t * 3 + k] * 3; it.flush = touches(P[v], P[v + 1], P[v + 2]); }
+    }
+  }
+  const by = new Map();
+  for (const { tris, flush } of island.values()) {
+    if (flush) continue;
+    for (let i = 0; i < tris.length; i += 2) {
+      if (!by.has(tris[i])) by.set(tris[i], []);
+      by.get(tris[i]).push(tris[i + 1]);
+    }
+  }
+  return [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+}
+
 /**
  * Takes the torn fringe off the scan: slivers along the edge of a hole (peeled a few layers deep) and small loose
  * bits floating on their own. Changes `chunk.indices` in place, so call it before anything numbers the triangles.

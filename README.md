@@ -5,7 +5,7 @@ The shop's customer app and staff system, in one repo.
 | Folder | What it is |
 | --- | --- |
 | `apps/ecommerce` | Customer app (Expo): products, reservations, room scanning |
-| `apps/pos` | Staff web app: selling, receipts, inventory |
+| `apps/pos` | Staff web app: selling, orders, inventory, transfers, purchasing, reports |
 | `packages/shared` | Code both apps can use: prices, database calls |
 | `supabase/migrations` | The database: tables and access rules |
 | `cloud` | 3D scan processing, run on Modal |
@@ -23,7 +23,7 @@ npx expo start
 
 A push to `main` that changes the app builds the iPhone file on GitHub (`.github/workflows`).
 
-## POS and inventory
+## Staff system
 
 ```bash
 cd apps/pos

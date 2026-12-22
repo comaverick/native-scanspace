@@ -642,6 +642,23 @@ export const STORE_PRODUCTS = [{
   }
 }];
 
+/**
+ * Puts the shop's own products, prices and stock in place of the built-in ones. What only the app knows (photos, 3D
+ * models) stays with the product it belongs to. The lists keep their identity, since the whole app holds on to them.
+ */
+export function applyShopCatalog({ branches, products }) {
+  STORE_BRANCHES.splice(0, STORE_BRANCHES.length, ...branches.map(({ id, ...branch }) => ({ ...branch, _id: id })));
+  const known = new Map(STORE_PRODUCTS.map(p => [p._id, p]));
+  STORE_PRODUCTS.splice(0, STORE_PRODUCTS.length, ...products.map(({ id, price, stock, ...product }) => ({
+    ...known.get(id),
+    ...product,
+    description: product.description || known.get(id)?.description || '',
+    _id: id,
+    sellingPrice: price,
+    branchStock: stock
+  })));
+}
+
 export function getBranchStock(product, branchId, reservedByBranchProduct = {}) {
   if (!branchId) return 99;
   const base = product.branchStock[branchId] ?? 0;

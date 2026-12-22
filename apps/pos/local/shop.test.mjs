@@ -14,9 +14,11 @@ const sale = (quantity, extra = {}) => ({
 
 before(async () => {
   db = await openShopDb();
-  const ids = await Promise.all(DEMO_STAFF.map(s => signIn(db, s.email, s.password)));
-  cashierId = ids[0];
-  [cashier, manager, qc] = ids.map(api);
+  const idOf = email => signIn(db, email, DEMO_STAFF.find(s => s.email === email).password);
+  cashierId = await idOf('cashier@demo.test');
+  cashier = api(cashierId);
+  manager = api(await idOf('manager@demo.test'));
+  qc = api(await idOf('qc@demo.test'));
 });
 
 test('sign-in accepts the right password only', async () => {
@@ -96,7 +98,9 @@ test('recorded movements add up to the stock', async () => {
 
 test('no one reads or writes the tables directly', async () => {
   for (const user of [cashierId, null]) {
-    for (const table of ['branches', 'products', 'stock', 'staff', 'sales', 'sale_items', 'stock_movements']) {
+    for (const table of ['branches', 'products', 'stock', 'staff', 'sales', 'sale_items', 'stock_movements',
+      'orders', 'order_items', 'refunds', 'refund_items', 'transfers', 'transfer_items', 'suppliers', 'purchases',
+      'purchase_items', 'activity']) {
       await assert.rejects(asUser(db, user, `select * from public.${table}`), /permission denied/);
       await assert.rejects(asUser(db, user, `delete from public.${table}`), /permission denied/);
       await assert.rejects(asUser(db, user, `truncate public.${table} cascade`), /permission denied/);

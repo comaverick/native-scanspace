@@ -1,12 +1,35 @@
 import { StrictMode, useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { hasSession, shop, signOut, whenSignedOut } from './backend.js';
+import { ProductsScreen } from './admin/ProductsScreen.jsx';
+import { StaffScreen } from './admin/StaffScreen.jsx';
+import { Icon } from './Icon.jsx';
 import { StockScreen } from './inventory/StockScreen.jsx';
+import { OrdersScreen } from './orders/OrdersScreen.jsx';
+import { PurchasingScreen } from './purchasing/PurchasingScreen.jsx';
+import { DashboardScreen } from './reports/DashboardScreen.jsx';
+import { ReceiptsScreen } from './sales/ReceiptsScreen.jsx';
 import { SellScreen } from './sales/SellScreen.jsx';
 import { SignIn } from './SignIn.jsx';
+import { TransfersScreen } from './transfers/TransfersScreen.jsx';
+import { useLoad } from './useLoad.js';
 import './styles.css';
 
-const SCREENS = { sell: 'Sell', stock: 'Stock' };
+const ROLES = ['cashier', 'manager', 'owner'];
+// The modules, and the lowest role that uses each. The database checks the role again on every call.
+const SCREENS = {
+  dashboard: ['Dashboard', 'manager'],
+  sell: ['Sell', 'cashier'],
+  orders: ['Orders', 'cashier'],
+  receipts: ['Receipts', 'cashier'],
+  stock: ['Stock', 'cashier'],
+  transfers: ['Transfers', 'manager'],
+  purchasing: ['Purchasing', 'manager'],
+  products: ['Products', 'owner'],
+  staff: ['Staff', 'owner']
+};
+const allowed = (role, needed) => ROLES.indexOf(role) >= ROLES.indexOf(needed);
+const ORDERS_EVERY_MS = 30000;
 
 /** Who is signed in and what the shop sells, or null when nobody is signed in. */
 async function loadShop() {
@@ -19,7 +42,6 @@ function App() {
   const [status, setStatus] = useState('loading');
   const [me, setMe] = useState(null);
   const [products, setProducts] = useState([]);
-  const [screen, setScreen] = useState('sell');
   const [error, setError] = useState('');
 
   const refresh = useCallback(async () => setProducts(await shop.products()), []);
@@ -29,7 +51,6 @@ function App() {
     if (!loaded) return setStatus('signed-out');
     setMe(loaded.me);
     setProducts(loaded.products);
-    setScreen('sell');
     setStatus('ready');
   }, err => {
     setError(err.message);
@@ -56,19 +77,71 @@ function App() {
       </main>;
   }
   if (status === 'signed-out') return <SignIn onSignedIn={open} problem={error} />;
+  return <Shop key={me.id} me={me} products={products} refresh={refresh} reload={open} leave={leave} />;
+}
+
+function Shop({ me, products, refresh, reload, leave }) {
+  const [screen, setScreen] = useState(me.role === 'cashier' ? 'sell' : 'dashboard');
+  const [problem, setProblem] = useState('');
+  const here = me.branch.id;
+  // Loaded again when the branch changes.
+  const orders = useLoad(useCallback(() => shop.orders(), [here]));
+  const refreshOrders = orders.refresh;
+
+  useEffect(() => {
+    const timer = setInterval(() => document.hidden || refreshOrders(), ORDERS_EVERY_MS);
+    // Back on this page after a while: another tab may have changed the branch, and others the stock.
+    window.addEventListener('focus', reload);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', reload);
+    };
+  }, [refreshOrders, reload]);
+
+  async function switchBranch(id) {
+    try {
+      await shop.switchBranch(id);
+      await reload();
+      setProblem('');
+    } catch (err) {
+      setProblem(err.message);
+    }
+  }
+
+  const waiting = orders.data?.open.filter(o => o.status === 'placed').length;
+  const isManager = allowed(me.role, 'manager');
+  const shown = allowed(me.role, SCREENS[screen][1]) ? screen : 'sell';
 
   return <div className="app">
-      <header className="toolbar">
-        <p className="where"><strong>{me.branch.name}</strong><span>{me.name}</span></p>
-        <nav className="segments" aria-label="Screens">
-          {Object.entries(SCREENS).map(([key, label]) => <button key={key} aria-current={screen === key ? 'page' : undefined}
-              onClick={() => setScreen(key)}>{label}</button>)}
+      <header className="sidebar">
+        <div className="where">
+          {me.role === 'owner'
+            ? <select aria-label="Branch you are working in" value={here} onChange={e => switchBranch(e.target.value)}>{me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select>
+            : <strong>{me.branch.name}</strong>}
+          <span>{me.name}</span>
+          {problem && <p className="error" role="alert">{problem}</p>}
+        </div>
+        <nav aria-label="Modules">
+          {Object.entries(SCREENS).filter(([, [, needed]]) => allowed(me.role, needed)).map(([key, [label]]) =>
+            <button key={key} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
+              <Icon name={key} /><span>{label}</span>
+              {key === 'orders' && waiting > 0 && <span className="count" aria-label={`${waiting} new`}>{waiting}</span>}
+            </button>)}
         </nav>
         <button className="plain" onClick={leave}>Sign Out</button>
       </header>
-      {/* Both stay open, so looking up stock never loses a half-finished sale. */}
-      <main className="sell" hidden={screen !== 'sell'}><SellScreen products={products} refresh={refresh} /></main>
-      <main className="stock" hidden={screen !== 'stock'}><StockScreen products={products} refresh={refresh} canAdjust={me.role === 'manager'} /></main>
+      {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
+      <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} products={products} refresh={refresh} /></main>
+      {shown !== 'sell' && <main className="module" key={`${shown}${here}`}>
+          {shown === 'dashboard' && <DashboardScreen me={me} />}
+          {shown === 'orders' && <OrdersScreen orders={orders.data} error={orders.error} refresh={orders.refresh} refreshProducts={refresh} />}
+          {shown === 'receipts' && <ReceiptsScreen canRefund={isManager} refreshProducts={refresh} />}
+          {shown === 'stock' && <StockScreen products={products} branches={me.branches} refresh={refresh} canAdjust={isManager} />}
+          {shown === 'transfers' && <TransfersScreen me={me} products={products} refreshProducts={refresh} />}
+          {shown === 'purchasing' && <PurchasingScreen me={me} products={products} refreshProducts={refresh} />}
+          {shown === 'products' && <ProductsScreen refreshProducts={refresh} />}
+          {shown === 'staff' && <StaffScreen me={me} refreshMe={reload} />}
+        </main>}
     </div>;
 }
 

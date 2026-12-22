@@ -15,16 +15,58 @@ export function formatDateTime(iso) {
   return new Date(iso).toLocaleString('en-PH', { timeZone: 'Asia/Manila', dateStyle: 'medium', timeStyle: 'short' });
 }
 
-/** The shop's database calls. `rpc(name, args)` returns the result or throws an Error with a message to show. */
+/** Today in the Philippines, as 2026-12-31. `daysAgo` goes back from there. */
+export function manilaDay(daysAgo = 0) {
+  return new Date(Date.now() + 8 * 3600e3 - daysAgo * 86400e3).toISOString().slice(0, 10);
+}
+
+/** The staff system's database calls. `rpc(name, args)` returns the result or throws an Error with a message to show. */
 export function createShopApi(rpc) {
   return {
     me: () => rpc('pos_me'),
+    switchBranch: branch => rpc('pos_switch_branch', { p_branch: branch }),
+
     products: () => rpc('pos_products'),
-    recordSale: ({ saleId, items, cash, total }) =>
-      rpc('pos_record_sale', { p_sale_id: saleId, p_items: items, p_cash: cash, p_total: total }),
+    // With orderId it is the pickup of a reservation, and the items come from the order.
+    recordSale: ({ saleId, items = null, cash, total, orderId = null }) =>
+      rpc('pos_record_sale', { p_sale_id: saleId, p_items: items, p_cash: cash, p_total: total, p_order_id: orderId }),
+    sales: ({ day = null, search = '' } = {}) => rpc('pos_sales', { p_day: day, p_search: search }),
+    sale: id => rpc('pos_sale', { p_sale_id: id }),
+    refund: ({ refundId, saleId, items, reason, restock }) =>
+      rpc('pos_refund', { p_refund_id: refundId, p_sale_id: saleId, p_items: items, p_reason: reason, p_restock: restock }),
+
     adjustStock: ({ requestId, productId, reason, quantity, note }) =>
       rpc('pos_adjust_stock', {
         p_request_id: requestId, p_product_id: productId, p_reason: reason, p_quantity: quantity, p_note: note
-      })
+      }),
+    movements: productId => rpc('pos_movements', { p_product_id: productId }),
+
+    orders: () => rpc('pos_orders'),
+    updateOrder: (id, status) => rpc('pos_update_order', { p_order_id: id, p_status: status }),
+
+    transfers: () => rpc('pos_transfers'),
+    requestTransfer: ({ id, from, items, note = '' }) =>
+      rpc('pos_request_transfer', { p_transfer_id: id, p_from_branch: from, p_items: items, p_note: note }),
+    updateTransfer: (id, status, items = null) =>
+      rpc('pos_update_transfer', { p_transfer_id: id, p_status: status, p_items: items }),
+
+    purchases: () => rpc('pos_purchases'),
+    saveSupplier: ({ id, name, contact, phone, active }) =>
+      rpc('pos_save_supplier', { p_id: id, p_name: name, p_contact: contact, p_phone: phone, p_active: active }),
+    createPurchase: ({ id, supplierId, items, note = '' }) =>
+      rpc('pos_create_purchase', { p_purchase_id: id, p_supplier_id: supplierId, p_items: items, p_note: note }),
+    receivePurchase: ({ requestId, id, items }) =>
+      rpc('pos_receive_purchase', { p_request_id: requestId, p_purchase_id: id, p_items: items }),
+    closePurchase: id => rpc('pos_close_purchase', { p_purchase_id: id }),
+
+    catalog: () => rpc('pos_catalog'),
+    saveProduct: product => rpc('pos_save_product', { p_product: product }),
+    saveBranch: ({ id, name, address, phone }) =>
+      rpc('pos_save_branch', { p_id: id, p_name: name, p_address: address, p_phone: phone }),
+    staff: () => rpc('pos_staff'),
+    saveStaff: ({ email, name, role, branchId, active }) =>
+      rpc('pos_save_staff', { p_email: email, p_name: name, p_role: role, p_branch: branchId, p_active: active }),
+
+    report: ({ from, to, branch = null }) => rpc('pos_report', { p_from: from, p_to: to, p_branch: branch })
   };
 }

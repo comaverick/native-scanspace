@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import { useFonts } from 'expo-font';
 import * as SplashScreen from 'expo-splash-screen';
@@ -12,6 +12,7 @@ import { useScanSpaceStore } from '@/features/scanspace/store';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { useStoreAppearance } from '@/store/appearanceStore';
 import { useReservationCart } from '@/store/cartStore';
+import { isShopOnline } from '@/lib/shopApi';
 import { useReservationsStore } from '@/store/reservationsStore';
 
 void SplashScreen.preventAutoHideAsync();
@@ -95,6 +96,7 @@ export default function RootLayout() {
   const hydrateAppearance = useStoreAppearance(s => s.hydrate);
   const hydrateCart = useReservationCart(s => s.hydrate);
   const hydrateReservations = useReservationsStore(s => s.hydrate);
+  const syncShop = useReservationsStore(s => s.sync);
   const hydrateScanSpace = useScanSpaceStore(s => s.hydrate);
   const [storesReady, setStoresReady] = useState(false);
 
@@ -110,6 +112,22 @@ export default function RootLayout() {
       setStoresReady(true);
     });
   }, [hydrateAppearance, hydrateCart, hydrateReservations, hydrateScanSpace]);
+
+  // Stock and pickup statuses change at the branches, so they are read again now and then, and on coming back.
+  useEffect(() => {
+    if (!storesReady || !isShopOnline) return;
+    void syncShop();
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') void syncShop();
+    }, 60000);
+    const watch = AppState.addEventListener('change', state => {
+      if (state === 'active') void syncShop();
+    });
+    return () => {
+      clearInterval(timer);
+      watch.remove();
+    };
+  }, [storesReady, syncShop]);
 
   useEffect(() => {
     if (storesReady && (fontsLoaded || fontError)) {

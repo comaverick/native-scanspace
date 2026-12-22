@@ -1,7 +1,7 @@
 One repo, two apps:
 
 - `apps/ecommerce`: customer app (Expo/React Native). Prioritize mobile-first patterns, performance, and cross-platform compatibility.
-- `apps/pos`: staff web app for selling and inventory (React + Vite). See its README.
+- `apps/pos`: staff web app for all three branches: selling, orders, inventory, transfers, purchasing, reports (React + Vite). See its README.
 - `packages/shared`: code both apps may use. `supabase/migrations`: the database. `cloud`, `scripts`: 3D scan processing and tools.
 
 Each app has its own `package.json` and `node_modules`; there is none at the top level. Run scan tools (`scripts/`, `cloud/`) from the top level.

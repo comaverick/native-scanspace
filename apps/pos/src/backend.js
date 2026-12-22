@@ -24,6 +24,10 @@ function localBackend() {
   }
   return {
     hasSession: async () => Boolean(sessionStorage.getItem(TOKEN_KEY)),
+    signUp: async credentials => {
+      await post('/sign-up', credentials);
+      return 'Sign-in created. Ask the owner to add you to the staff.';
+    },
     signIn: async credentials => sessionStorage.setItem(TOKEN_KEY, (await post('/sign-in', credentials)).token),
     signOut: async () => {
       await post('/sign-out').catch(() => {});
@@ -44,6 +48,13 @@ function supabaseBackend() {
       const { error } = await client.auth.signInWithPassword({ email, password });
       if (error) throw new Error(error.message);
     },
+    signUp: async ({ email, password }) => {
+      const { data, error } = await client.auth.signUp({ email, password });
+      if (error) throw new Error(error.message);
+      if (data.session) await client.auth.signOut({ scope: 'local' });
+      return data.session ? 'Sign-in created. Ask the owner to add you to the staff.'
+        : 'Open the link in your email, then ask the owner to add you to the staff.';
+    },
     signOut: () => client.auth.signOut({ scope: 'local' }),
     rpc: async (name, args) => {
       const { data, error } = await client.rpc(name, args);
@@ -55,7 +66,7 @@ function supabaseBackend() {
 
 const backend = isLocalShop ? localBackend() : supabaseBackend();
 
-export const { hasSession, signIn, signOut } = backend;
+export const { hasSession, signIn, signOut, signUp } = backend;
 export const shop = createShopApi(backend.rpc);
 export function whenSignedOut(callback) {
   onSignedOut = callback;

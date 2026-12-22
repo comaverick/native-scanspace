@@ -39,6 +39,7 @@ export function CartModal() {
   const [phone, setPhone] = useState('');
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState(null);
+  const [sending, setSending] = useState(false);
   const [branchPickerOpen, setBranchPickerOpen] = useState(false);
   const [now, setNow] = useState(Date.now);
 
@@ -114,7 +115,8 @@ export function CartModal() {
     }]);
   }
 
-  function handleReserve() {
+  async function handleReserve() {
+    if (sending) return;
     setError('');
     if (!selectedBranch) {
       setError('Choose a pickup branch.');
@@ -134,12 +136,13 @@ export function CartModal() {
       setError('Choose a valid pickup date and time.');
       return;
     }
+    setSending(true);
     try {
       const submitted = lines.map(line => ({
         productId: line.productId,
         quantity: line.quantity
       }));
-      const reservation = createReservation({
+      const reservation = await createReservation({
         branchId: selectedBranch._id,
         customerName: pickupName,
         customerPhone: phone,
@@ -152,6 +155,7 @@ export function CartModal() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Your reservation could not be confirmed. Please try again.');
     }
+    setSending(false);
   }
 
   return <Modal visible={open} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeCart}>
@@ -379,7 +383,7 @@ export function CartModal() {
             }]}>{error}</Text>
                 </View>}
 
-              <PressableScale disabled={!canReserve} onPress={handleReserve} style={[styles.primaryBtn, {
+              <PressableScale disabled={!canReserve || sending} onPress={handleReserve} style={[styles.primaryBtn, {
             backgroundColor: colors.accent
           }]}>
                 <Text style={[Type.headline, {

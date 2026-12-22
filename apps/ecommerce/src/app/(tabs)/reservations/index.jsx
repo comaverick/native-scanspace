@@ -50,8 +50,14 @@ export default function ReservationsScreen() {
 
   const visibleRecords = segment === 0 ? activeRecords : pastRecords;
 
-  function performCancel(id) {
-    const updated = cancelReservation(id);
+  async function performCancel(id) {
+    let updated;
+    try {
+      updated = await cancelReservation(id);
+    } catch (err) {
+      setMessage(err.message);
+      return;
+    }
     if (updated?.status === 'CANCELLED') {
       haptics.warning();
       setMessage('Reservation cancelled and stock released.');

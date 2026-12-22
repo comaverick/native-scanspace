@@ -3,7 +3,7 @@ import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js'
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
 import { ProductList } from '../ProductList.jsx';
-import { Receipt } from './Receipt.jsx';
+import { SaleComplete } from './Receipt.jsx';
 
 const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
 
@@ -20,7 +20,7 @@ export function SellScreen({ products, refresh }) {
     const typed = sale.lines[p.id];
     const quantity = Number(typed);
     const problem = !(quantity > 0) || (!p.allowFraction && !Number.isInteger(quantity)) ? 'Enter a quantity'
-      : quantity > p.stock ? `Only ${p.stock} left` : '';
+      : quantity > p.available ? `Only ${p.available} left` : '';
     return { ...p, typed, quantity, problem, centavos: problem === 'Enter a quantity' ? 0 : lineCentavos(p.price, quantity) };
   });
   const total = lines.reduce((sum, l) => sum + l.centavos, 0);
@@ -59,11 +59,11 @@ export function SellScreen({ products, refresh }) {
 
   return <>
       <div className="pane">
-        <ProductList key={listKey} products={products} row={p => <button className="row" disabled={busy || p.stock <= 0} onClick={() => step(p.id, 1)}>
+        <ProductList key={listKey} products={products} row={p => <button className="row" disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
               <span className="row-text"><span>{p.name}</span><small>{p.sku}</small></span>
               {p.id in sale.lines && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
               <span className="row-end"><span>{formatPrice(p.price)}</span>
-                <small className={p.stock > 0 ? '' : 'error'}>{p.stock > 0 ? `${p.stock} left` : 'Out of stock'}</small></span>
+                <small className={p.available > 0 ? '' : 'error'}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small></span>
             </button>} />
       </div>
 
@@ -85,7 +85,7 @@ export function SellScreen({ products, refresh }) {
                   onClick={() => l.quantity > 1 ? step(l.id, -1) : removeLine(l.id)}><Icon name={l.quantity > 1 ? 'minus' : 'trash'} /></button>
                 <input type="number" min="0" step={l.allowFraction ? '0.001' : '1'} aria-label={`Quantity of ${l.name}`} value={l.typed} disabled={busy}
                   onChange={e => setLine(l.id, e.target.value)} />
-                <button type="button" aria-label={`One more ${l.name}`} disabled={busy || l.quantity + 1 > l.stock} onClick={() => step(l.id, 1)}><Icon name="plus" /></button>
+                <button type="button" aria-label={`One more ${l.name}`} disabled={busy || l.quantity + 1 > l.available} onClick={() => step(l.id, 1)}><Icon name="plus" /></button>
               </span>
               {l.problem && <small className="error">{l.problem}</small>}
             </li>)}
@@ -102,6 +102,6 @@ export function SellScreen({ products, refresh }) {
           <button className="filled" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
         </footer>
       </form>
-      {receipt && <Receipt receipt={receipt} onClose={() => setReceipt(null)} />}
+      {receipt && <SaleComplete receipt={receipt} done="New Sale" onClose={() => setReceipt(null)} />}
     </>;
 }

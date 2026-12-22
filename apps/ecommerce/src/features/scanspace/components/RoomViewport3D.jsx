@@ -12,7 +12,7 @@ import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, j
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
-import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, hasFloorColour, keepFloorLikePieceFloor, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
+import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
 
@@ -616,7 +616,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     for (const part of rebuilt) {
       const geometry = Number.isFinite(baseY) ? withoutFloorBase(part.geometry, baseY, floorCut) : part.geometry;
       const material = stage2Material(part.texture, THREE.DoubleSide);
-      if (floorCut && scanFloor.cut) cutOldFloor(material, scanFloor.cut, floorCut.toScan, scanFloor.own);
+      if (floorCut && scanFloor.cut) cutOldFloor(material, scanFloor.cut, floorCut.toScan, scanFloor.odds);
       const mesh = new THREE.Mesh(geometry, material);
       mesh.userData = { selectId: item.id, sharedGeometry: true };
       frame.add(mesh);
@@ -636,7 +636,7 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     const tris = cut ? Array.from(part.triangles).filter(t => !cut[t]) : part.triangles;
     if (!tris.length) continue;
     geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, tris), 1));
-    const mesh = new THREE.Mesh(geo, withoutOldFloor(mat, floorBits ? scanFloor?.cut : null, scanFloor?.own));
+    const mesh = new THREE.Mesh(geo, withoutOldFloor(mat, floorBits ? scanFloor?.cut : null, scanFloor?.odds));
     mesh.userData = {
       selectId: item.id
     };
@@ -859,7 +859,7 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = fal
       transparent: feather,
       side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
     });
-    if (oldFloor) cutOldFloor(mat, oldFloor, undefined, true, true);
+    if (oldFloor) cutOldFloor(mat, oldFloor, undefined, undefined, true);
     materials.push(mat);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.renderOrder = 0;
@@ -2093,7 +2093,7 @@ export function RoomViewport3D({
               extra = offWallSpikes(chunks, extra, scanObjects.walls);
               if (newScanFloor || isMovedFromScan(item)) extra = offFloorScraps(chunks, extra);
             }
-            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, extra, floorBits, floorBits ? { chunks, found: pieceFloor.found, cut: pieceFloor.cut, own: !pieceFloor.cut || hasFloorColour(rendererRef.current, chunks, pieceFloor.cut, item.scanSourceId, trianglesOf(chunks, [parts])) } : null);
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, extra, floorBits, floorBits ? { chunks, found: pieceFloor.found, cut: pieceFloor.cut, odds: pieceFloor.cut ? pieceFloorOdds(rendererRef.current, chunks, pieceFloor.cut, item.scanSourceId, item.dimensions.height, trianglesOf(chunks, [parts])) : null } : null);
             group.renderOrder = 1;
             group.userData.kept = true;
             piece = { scan: built, key: pieceKey, group };

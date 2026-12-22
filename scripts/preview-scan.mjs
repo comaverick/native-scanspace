@@ -152,7 +152,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
-    import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, hasFloorColour, keepFloorLikePieceFloor, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
+    import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1390,7 +1390,7 @@ function renderPage(scanId, rooms = [], room = null) {
           if (!m.isMesh) return;
           const local = baseY - m.matrixWorld.elements[13];
           m.geometry = withoutFloorBase(m.geometry, local, topAt ? { toScan: place.clone().multiply(m.matrixWorld), topAt, ground: found.height } : null);
-          if (cut && e.frame === 'piece') m.material = cutOldFloor(m.material.clone(), cut, place.clone().multiply(m.matrixWorld), ownFloorColour(item));
+          if (cut && e.frame === 'piece') m.material = cutOldFloor(m.material.clone(), cut, place.clone().multiply(m.matrixWorld), floorOdds(item));
         });
       }
       // Simplified pieces (cloud/splat-test/simplify_pieces.py) are already in the piece's own frame at true size:
@@ -1451,7 +1451,7 @@ function renderPage(scanId, rooms = [], room = null) {
             for (const name of Object.keys(all)) geo.setAttribute(name, all[name]);
             geo.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1));
             const mat = packed.pages[n].mesh.material, cut = cutsFloor(item) && floorCut();
-            const own = withoutOldFloor(mat, cut || null, cut && ownFloorColour(item));
+            const own = withoutOldFloor(mat, cut || null, cut ? floorOdds(item) : null);
             parts.push([geo, own]);
             materials.push(own);
           });
@@ -1773,8 +1773,8 @@ function renderPage(scanId, rooms = [], room = null) {
       }
       return floorState.cutOf === found ? floorState.cut : undefined;
     }
-    function ownFloorColour(item) {
-      return hasFloorColour(renderer, piecesState.chunks, floorCut(), item.scanSourceId, trianglesOf(piecesState.chunks, [piecesState.found.triangles.get(item.scanSourceId)]), drawable);
+    function floorOdds(item) {
+      return pieceFloorOdds(renderer, piecesState.chunks, floorCut(), item.scanSourceId, item.dimensions.height, trianglesOf(piecesState.chunks, [piecesState.found.triangles.get(item.scanSourceId)]), drawable);
     }
     // The room's own scan too, under a new floor: scraps of the old one that joined no piece
     function cutRoom() {
@@ -1782,7 +1782,7 @@ function renderPage(scanId, rooms = [], room = null) {
       for (const { mesh: { material: m } } of packed.pages || []) {
         if (m.userData.cut === (cut || null)) continue;
         m.userData.cut = cut || null;
-        if (cut) cutOldFloor(m, cut, undefined, true, true);
+        if (cut) cutOldFloor(m, cut, undefined, undefined, true);
         else { m.onBeforeCompile = () => {}; m.customProgramCacheKey = () => 'plain'; }
         m.needsUpdate = true;
       }

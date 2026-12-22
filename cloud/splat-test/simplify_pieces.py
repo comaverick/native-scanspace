@@ -143,7 +143,7 @@ if CAMS:
         cams.append({'file': f['file'], 'w2c': w2c, 'K': f['K'], 'w': f['w'], 'h': f['h'], 'zb': zb, 'pos': c2w[:3, 3], 'ppm': ppm})
     print(len(cams), 'photos for texturing', flush=True)
 
-def photo_parts(vr, faces, fallback_col):
+def photo_parts(vr, faces, fallback_col, face_plane=None):
     """vr: vertices in room frame. Returns glb parts: one per photo used, plus vertex-coloured faces no photo sees."""
     A, B, Cc = vr[faces[:, 0]], vr[faces[:, 1]], vr[faces[:, 2]]
     ctr = (A + B + Cc) / 3
@@ -203,6 +203,15 @@ def photo_parts(vr, faces, fallback_col):
         take = left & good[:, k]
         if not take.any(): break
         best[take] = k; left &= ~take
+    # a flat part (a desktop, a screen, a panel) takes one photo over all of it that sees it: no patchwork of photos
+    # taken moments apart (a screen's picture changes, the light on a desktop too)
+    if face_plane is not None:
+        for q in np.unique(face_plane[face_plane >= 0]):
+            fq = np.where((face_plane == q) & seen)[0]
+            if len(fq) < 20: continue
+            k = int(np.argmax(((S[fq] > 0.3 * S[fq].max(1, keepdims=True)) * S[fq]).sum(0)))
+            take = fq[S[fq, k] > 0]
+            if len(take) > 0.6 * len(fq): best[take] = k
     # then neighbouring faces vote, so islands of one photo inside another's area join it
     ef = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), 1)
     fid = np.tile(np.arange(len(faces)), 3)
@@ -369,6 +378,48 @@ def seen_empty(X, own):
     return (n >= 3) & (n > blocked)
 
 entries = []
+
+POLISH = os.environ.get('PIECE_POLISH', '1') != '0'
+def polish(verts, faces, box):
+    """Lumps off, flat parts flat: a scan's depth is noisy, so a desktop or a screen comes out of the shaping wavy.
+    Taubin smoothing (no shrinking) evens out the bumps, then large flat parts found in the shape (RANSAC planes, each
+    over 3% of the surface) are pressed flat onto their plane. Nothing moves more than PLANE_TOL; the size stays."""
+    if len(faces) < 50: return verts, None
+    v = verts.copy(); n = len(v); label = np.full(n, -1)
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]); e = np.concatenate([e, e[:, ::-1]])
+    from scipy.sparse import coo_matrix
+    A = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr(); A.data[:] = 1
+    deg = np.maximum(np.asarray(A.sum(1)).ravel(), 1)[:, None]
+    floor_ = v[:, 1] <= 0.002                      # what stands on the floor stays on it
+    for lam in [0.5, -0.53] * 4:
+        v = v + lam * (A @ v / deg - v); v[floor_, 1] = verts[floor_, 1]
+    tri = v[faces]; fn_ = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]); fa = np.linalg.norm(fn_, axis=1)
+    vn = np.zeros_like(v)
+    for k in range(3): np.add.at(vn, faces[:, k], fn_)
+    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
+    va = np.zeros(n)
+    for k in range(3): np.add.at(va, faces[:, k], fa / 6)
+    total = va.sum(); free = np.ones(n, bool); rng = np.random.default_rng(1); flat = 0
+    for _ in range(10):
+        idx = np.where(free)[0]
+        if len(idx) < 30: break
+        best = None
+        for _ in range(200):
+            q = v[rng.choice(idx, 3, replace=False)]
+            pn = np.cross(q[1] - q[0], q[2] - q[0]); l = np.linalg.norm(pn)
+            if l < 1e-9: continue
+            pn /= l; d = np.abs((v[idx] - q[0]) @ pn); m = (d < PLANE_TOL) & (np.abs(vn[idx] @ pn) > 0.9)
+            a = va[idx[m]].sum()
+            if best is None or a > best[0]: best = (a, pn, q[0], idx[m])
+        if best is None or best[0] < 0.03 * total: break
+        _, pn, p0, ins = best
+        c = v[ins].mean(0); _, _, vt = np.linalg.svd(v[ins] - c, full_matrices=False); pn = vt[2]
+        d = (v[ins] - c) @ pn; ok = np.abs(d) < PLANE_TOL
+        v[ins[ok]] -= d[ok, None] * pn; free[ins] = False; flat += va[ins[ok]].sum(); label[ins[ok]] = label.max() + 1
+    v = np.clip(v, box[0], box[1]); v[floor_, 1] = verts[floor_, 1]
+    print('  polished: flat parts', round(float(flat / max(total, 1e-9)), 2), 'of the surface', flush=True)
+    return v, label
+PLANE_TOL = 0.015
 CELL0 = CELL
 for piece in info['pieces']:
     if ONLY and piece['id'] not in ONLY: continue
@@ -512,6 +563,8 @@ for piece in info['pieces']:
             got = (C[sub][ii] * w[..., None]).sum(1) / w.sum(1, keepdims=True)
             near = np.clip(1.5 - dd[:, :1] / 0.15, 0, 1)     # far from anything scanned: the main colour
             col[side] = near * got * 0.85 + (1 - near) * col[side]
+    plane_of = None
+    if POLISH and box is None: verts, plane_of = polish(verts, faces, (verts.min(0), verts.max(0)))
     f = f"{piece['id']}.glb"
     if cams:
         # local -> room frame
@@ -523,7 +576,8 @@ for piece in info['pieces']:
             sub_ = np.random.default_rng(0).choice(len(L), min(len(L), 150000), replace=False); Ls = L[sub_]
             REF['C'] = C[sub_]
             REF['tree'] = cKDTree(np.stack([Ls[:, 0] * np.cos(th) + Ls[:, 2] * np.sin(th) + o['x'], Ls[:, 1], -Ls[:, 0] * np.sin(th) + Ls[:, 2] * np.cos(th) + o['z']], 1))
-        parts, seen = photo_parts(vr, faces, col)
+        fl = plane_of[faces] if plane_of is not None else None
+        parts, seen = photo_parts(vr, faces, col, np.where((fl[:, 0] >= 0) & (fl[:, 0] == fl[:, 1]) & (fl[:, 0] == fl[:, 2]), fl[:, 0], -1) if fl is not None else None)
         for part in parts: part['pos'] = verts[part.pop('vid')]
         glb(out / f, parts)
         print('  photo-textured share', round(float(seen), 2), 'photos used', sum('jpeg' in p for p in parts), 'size MB', round((out / f).stat().st_size / 1e6, 1))

@@ -187,7 +187,7 @@ button.row:active:enabled { background: var(--pressed); }
   .toolbar, .pane > :not(dialog), .ticket, .sheet-bar, .change-due { display: none !important; }
   .app { display: block; height: auto; }
   .sell { display: block; }
-  dialog { position: static; width: 72mm; max-width: none; max-height: none; padding: 0; margin: 0; overflow: visible; border-radius: 0; box-shadow: none; outline: none; }
+  dialog { position: static; width: 72mm; max-width: none; max-height: none; padding: 0; margin: 0; overflow: visible; border-radius: 0; box-shadow: none; outline: none !important; }
   dialog::backdrop { display: none; }
   .receipt { padding: 0; border-radius: 0; }
 }

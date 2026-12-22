@@ -2374,13 +2374,20 @@ function renderHtml(scanId, rooms, room) {
 }
 
 // SCAN_PREVIEW_ROOMS="New room=<dir>;first:First room=<dir>" (an optional short ?room= key before the name; dirs under .scan-debug): one address with a room switcher
+// One version of a scan is shown: of several dirs of the same scan the last listed stays, under the first one's name
 function roomsFromEnv() {
-  return (process.env.SCAN_PREVIEW_ROOMS || '').split(';').filter(Boolean).map(entry => {
+  const listed = (process.env.SCAN_PREVIEW_ROOMS || '').split(';').filter(Boolean).map(entry => {
     const at = entry.indexOf('=');
     const [, short, label] = /^(?:([a-z0-9-]+):)?(.*)$/.exec(entry.slice(0, at).trim());
     const scanId = entry.slice(at + 1).trim();
     return { key: short || label.toLowerCase().replace(/[^a-z0-9]+/g, '-'), label, scanId, dir: path.resolve(process.cwd(), '.scan-debug', scanId) };
   });
+  const scans = new Map();
+  for (const room of listed) {
+    const scan = room.scanId.split('/')[0];
+    scans.set(scan, { ...room, label: scans.get(scan)?.label ?? room.label });
+  }
+  return [...scans.values()];
 }
 
 // Checked patches go in holefill_shown; holefill itself is where tests are tried out

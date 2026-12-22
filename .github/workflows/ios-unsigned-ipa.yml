@@ -11,12 +11,13 @@ on:
     branches:
       - main
     paths:
-      - 'modules/scanspace-arkit/**'
+      - 'apps/ecommerce/modules/scanspace-arkit/**'
       # (any app screen or style change ships in the IPA, so any of them builds one)
-      - 'src/**'
-      - 'assets/**'
-      - 'app.json'
-      - 'package.json'
+      - 'apps/ecommerce/src/**'
+      - 'apps/ecommerce/assets/**'
+      - 'apps/ecommerce/app.json'
+      - 'apps/ecommerce/package.json'
+      - 'apps/ecommerce/package-lock.json'
       - '.github/workflows/ios-unsigned-ipa.yml'
 
 concurrency:
@@ -28,6 +29,9 @@ jobs:
     name: Build Unsigned Release IPA for Sideloadly / SideStore
     runs-on: macos-26
     timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: apps/ecommerce
 
     steps:
       - name: Checkout repository
@@ -79,6 +83,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: apps/ecommerce/package-lock.json
 
       - name: Install JavaScript dependencies
         run: npm ci
@@ -87,11 +92,11 @@ jobs:
         run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Install CocoaPods dependencies
-        working-directory: ios
+        working-directory: apps/ecommerce/ios
         run: pod install
 
       - name: Build unsigned Release iOS app
-        working-directory: ios
+        working-directory: apps/ecommerce/ios
         shell: bash
         env:
           # Stamped into every scan, so an audit can tell which build made it.
@@ -135,11 +140,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: xcodebuild-error-log
-          path: ios/xcodebuild.log
+          path: apps/ecommerce/ios/xcodebuild.log
           retention-days: 7
 
       - name: Package unsigned IPA
-        working-directory: ios
+        working-directory: apps/ecommerce/ios
         run: |
           APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
           if [ -z "$APP_PATH" ]; then
@@ -167,5 +172,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AnchorHardware-unsigned-ipa${{ inputs.debug_recording && '-DEBUG-RECORDING' || '' }}
-          path: ios/AnchorHardware-unsigned.ipa
+          path: apps/ecommerce/ios/AnchorHardware-unsigned.ipa
           retention-days: 14

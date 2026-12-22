@@ -548,8 +548,8 @@ if modal is not None:
             "/opt/scanspace/reconstruct_da3_cli.mjs",
         )
         # Filled room surfaces: the app's own piece finder, then the fill
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "harmonize_depths.py"), "/opt/scanspace/harmonize_depths.py")
@@ -569,8 +569,8 @@ if modal is not None:
         .pip_install("git+https://github.com/facebookresearch/sam2.git", "huggingface_hub", "pillow", "numpy", "requests")
         .run_function(_warm_sam)
         .run_commands("mkdir -p /opt/scanspace/core && echo '{\"type\":\"module\"}' > /opt/scanspace/core/package.json")
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "piece_outlines.py"), "/opt/scanspace/piece_outlines.py")
@@ -592,10 +592,10 @@ if modal is not None:
                       "[d(r, f, local_dir='/opt/dino') for f in ('onnx/model_int8.onnx', 'tokenizer.json')]\" "
                       "&& mv /opt/dino/onnx/model_int8.onnx /opt/dino/model_int8.onnx")
         .env({"DINO_DIR": "/opt/dino"})
-        .run_commands("mkdir -p /opt/scanspace/src && echo '{\"type\":\"module\"}' > /opt/scanspace/src/package.json"
+        .run_commands("mkdir -p /opt/scanspace/apps/ecommerce/src && echo '{\"type\":\"module\"}' > /opt/scanspace/apps/ecommerce/src/package.json"
                       " && mkdir -p /opt/scanspace/cloud/splat-test && echo '{\"type\":\"module\"}' > /opt/scanspace/cloud/splat-test/package.json")
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/src/features/scanspace/core/scanObjects.js")
-        .add_local_file(str(REPO_ROOT / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/src/features/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/scanObjects.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/scanMeshBinary.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "dump_pieces.mjs"), "/opt/scanspace/cloud/splat-test/dump_pieces.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "simplify_pieces.py"), "/opt/scanspace/cloud/splat-test/simplify_pieces.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "seam_level.py"), "/opt/scanspace/cloud/holefill/seam_level.py")

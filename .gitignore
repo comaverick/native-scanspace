@@ -36,11 +36,10 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
-example
 
 # generated native folders
-/ios
-/android
+/apps/ecommerce/ios
+/apps/ecommerce/android
 
 # CoreML depth model artifacts (downloaded/compiled in CI)
 *.mlmodelc

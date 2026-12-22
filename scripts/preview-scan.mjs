@@ -4,6 +4,9 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 
+// The customer app, whose own code and files the viewer uses (run from the repo's top folder)
+const APP_DIR = path.resolve(process.cwd(), 'apps', 'ecommerce');
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -1293,7 +1296,7 @@ function renderPage(scanId, rooms = [], room = null) {
         \`\${preview.room_name ? preview.room_name + ' · ' : ''}\${parsed.chunks.length} photos · \${Math.round(parsed.totalIndices / 3).toLocaleString()} tris\`;
     }
 
-    // Furniture pieces, cut out with the app's own code (src/features/scanspace/core/scanObjects.js)
+    // Furniture pieces, cut out with the app's own code (apps/ecommerce/src/features/scanspace/core/scanObjects.js)
     // Furniture standing where it was scanned shows its solid rebuilt model (rebuilt/<id>.glb), not the scanned
     // triangles, which on clutter are shards of many photos. ?solid=0 (or ?rebuilt=0) shows the scanned ones again.
     // Pieces start on, since only they swap the model in; the Pieces button then shows the boxes and allows dragging.
@@ -1310,8 +1313,8 @@ function renderPage(scanId, rooms = [], room = null) {
     const placedItems = () => piecesState.items.filter(it => !it.stored);
     const STORE_KEY = 'scanStorage:' + (new URLSearchParams(location.search).get('room') || '');
     const piecesState = { edit: !SOLID_IN_PLACE, rebuilt: {}, backs: SWAP_ON_MOVE, on: SOLID_IN_PLACE, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
-    // A new floor (the floor buttons), as the app draws it: src/features/scanspace/core/scanFloor.js finds the scanned
-    // floor, src/features/scanspace/components/scanFloorMaterial.js draws the new one in the photos' light
+    // A new floor (the floor buttons), as the app draws it: apps/ecommerce/src/features/scanspace/core/scanFloor.js finds the scanned
+    // floor, apps/ecommerce/src/features/scanspace/components/scanFloorMaterial.js draws the new one in the photos' light
     const FLOORS = {
       oak: { kind: 'wood', color: '#b99d7a', tileSize: 0.22 },
       walnut: { kind: 'wood', color: '#765641', tileSize: 0.22 },
@@ -2389,7 +2392,7 @@ async function roomFile(room, rel) {
 
 async function roomVersion(room) {
   const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json'];
-  const paths = [...await Promise.all(files.map(async f => path.join(room.dir, await roomFile(room, f)))), process.argv[1], path.resolve(process.cwd(), 'src/features/scanspace/core/scanObjects.js')];
+  const paths = [...await Promise.all(files.map(async f => path.join(room.dir, await roomFile(room, f)))), process.argv[1], path.resolve(APP_DIR, 'src/features/scanspace/core/scanObjects.js')];
   const times = await Promise.all(paths.map(f => fs.stat(f).then(s => Math.round(s.mtimeMs), () => 0)));
   return times.join('-');
 }
@@ -2400,7 +2403,7 @@ async function main() {
   const port = Number(process.env.SCAN_PREVIEW_PORT || 4173);
   const rooms = roomsFromEnv();
   const { scanId, dir: scanDir } = rooms[0] || await findScanDir(requestedId);
-  const threeDir = path.resolve(process.cwd(), 'node_modules', 'three');
+  const threeDir = path.resolve(APP_DIR, 'node_modules', 'three');
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -2435,14 +2438,14 @@ async function main() {
           relPath = await roomFile(room, relPath.slice(room.key.length + 1));
         }
       } else if (pathname === '/core/scanObjects.js' || pathname === '/core/scanFloor.js' || pathname === '/core/scanFloor') {
-        baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'core');
+        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'core');
         relPath = pathname === '/core/scanObjects.js' ? 'scanObjects.js' : 'scanFloor.js';
       } else if (pathname === '/core/scanFloorMaterial.js') {
         // (the app's own floor drawing; it asks for '../core/scanFloor', served above)
-        baseDir = path.resolve(process.cwd(), 'src', 'features', 'scanspace', 'components');
+        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'components');
         relPath = 'scanFloorMaterial.js';
       } else if (pathname.startsWith('/flooring/')) {
-        baseDir = path.resolve(process.cwd(), 'assets', 'scanspace', 'flooring');
+        baseDir = path.resolve(APP_DIR, 'assets', 'scanspace', 'flooring');
         relPath = pathname.slice('/flooring/'.length);
       } else if (pathname.startsWith('/three/')) {
         baseDir = threeDir;

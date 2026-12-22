@@ -14,7 +14,7 @@ outline job made it, photo_labels.json) this lays the scan out the way the lapto
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
 
 usage: stage2.py <work dir> <tools dir> [--seam] [--recognize] [--no-pieces] [--no-holes]
-  tools dir holds holefill/*.py, splat-test/*.{py,mjs} and src/features/scanspace/core/*.js (repo layout)
+  tools dir holds holefill/*.py, splat-test/*.{py,mjs} ; ../apps/ecommerce/src/features/scanspace/core/*.js beside it (repo layout)
 """
 import json, os, shutil, struct, subprocess, sys, time
 from pathlib import Path

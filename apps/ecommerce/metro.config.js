@@ -1,5 +1,5 @@
 // Expo's own Metro setup, plus (only when SCAN_WEB_ROOMS is set, only in `expo start`) the laptop's scanned rooms for
-// the app's web build: SCAN_WEB_ROOMS="latest:Latest room=<folder>;other:Other room=<folder>" (folders under .scan-debug,
+// the app's web build: SCAN_WEB_ROOMS="latest:Latest room=<folder>;other:Other room=<folder>" (folders under the repo's .scan-debug,
 // as made for the laptop viewer) serves /laptop-rooms/index.json and each room's files at /laptop-rooms/<key>/...
 // The app opens them at /scanspace/laptop-rooms. Nothing of this goes into a phone build.
 const fs = require('fs');
@@ -8,7 +8,7 @@ const { getDefaultConfig } = require('expo/metro-config');
 
 const config = getDefaultConfig(__dirname);
 
-const ROOT = path.resolve(__dirname, '.scan-debug');
+const ROOT = path.resolve(__dirname, '../../.scan-debug');
 const TYPES = {
   '.json': 'application/json',
   '.jpg': 'image/jpeg',

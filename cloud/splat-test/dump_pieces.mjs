@@ -1,8 +1,8 @@
 // Temporary test: the furniture pieces of one viewer folder, cut out with the app's own code, as JSON for simplify_pieces.py
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseScanMeshBinary } from '../../src/features/scanspace/core/scanMeshBinary.js';
-import { segmentScanObjects, trimScanShards, wallBulges } from '../../src/features/scanspace/core/scanObjects.js';
+import { parseScanMeshBinary } from '../../apps/ecommerce/src/features/scanspace/core/scanMeshBinary.js';
+import { segmentScanObjects, trimScanShards, wallBulges } from '../../apps/ecommerce/src/features/scanspace/core/scanObjects.js';
 
 const dir = process.argv[2];
 const preview = JSON.parse(fs.readFileSync(path.join(dir, 'room-preview.json'), 'utf8'));

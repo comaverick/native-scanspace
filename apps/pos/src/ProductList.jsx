@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
-import { filterProducts } from './filterProducts.js';
+import { filterProducts, findByCode } from './filterProducts.js';
 import { Icon } from './Icon.jsx';
 
-/** Search field over the products, grouped by category. `row` draws one product. */
-export function ProductList({ products, row, action, note }) {
+/** Search field over the products, grouped by category. `row` draws one product. A scanner types the code and Enter: `onPick`. */
+export function ProductList({ products, row, action, note, onPick, searchRef }) {
   const [search, setSearch] = useState('');
   const groups = useMemo(() => {
     const byCategory = new Map();
@@ -17,7 +17,15 @@ export function ProductList({ products, row, action, note }) {
   return <>
       <div className="find">
         <label className="search"><Icon name="search" />
-          <input type="search" aria-label="Find a product" placeholder="Name or SKU" value={search} onChange={e => setSearch(e.target.value)} />
+          <input type="search" aria-label="Find a product" placeholder={onPick ? 'Search or scan' : 'Name or SKU'} value={search} ref={searchRef} onChange={e => setSearch(e.target.value)}
+            onKeyDown={e => {
+            if (e.key !== 'Enter' || !onPick) return;
+            const product = findByCode(products, e.currentTarget.value);
+            if (product) {
+              onPick(product);
+              setSearch('');
+            }
+          }} />
         </label>
         {action}
       </div>

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { filterProducts } from './filterProducts.js';
+import { filterProducts, findByCode } from './filterProducts.js';
 import { Icon } from './Icon.jsx';
 
 /** Picks products and a quantity for each. `lines` is { productId: { quantity, unitCost } }, as typed. */
@@ -27,8 +27,9 @@ export function ItemsEditor({ products, lines, onChange, detail, withCost = fals
             // Enter adds the first match instead of sending the whole form.
             if (e.key !== 'Enter') return;
             e.preventDefault();
-            if (found[0]) {
-              set(found[0].id, { quantity: '1', unitCost: '' });
+            const product = findByCode(products.filter(p => !(p.id in lines)), search) || found[0];
+            if (product) {
+              set(product.id, { quantity: '1', unitCost: '' });
               setSearch('');
             }
           }} /></label>

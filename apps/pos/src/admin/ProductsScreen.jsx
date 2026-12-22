@@ -8,7 +8,7 @@ import { SheetForm } from '../SheetForm.jsx';
 import { useLoad } from '../useLoad.js';
 
 const blank = () => ({
-  id: `prod-${crypto.randomUUID()}`, sku: '', name: '', brand: '', category: '', description: '', unit: 'piece', price: '',
+  id: `prod-${crypto.randomUUID()}`, sku: '', barcode: '', name: '', brand: '', category: '', description: '', unit: 'piece', price: '',
   allowFraction: false, lowStockAt: 5, active: true
 });
 
@@ -39,6 +39,7 @@ function ProductSheet({ product, categories, onClose, onDone }) {
       <div className="group">
         <label className="field"><span>Name</span><input required maxLength={150} {...text('name')} /></label>
         <label className="field"><span>SKU</span><input required maxLength={40} {...text('sku')} /></label>
+        <label className="field"><span>Barcode</span><input maxLength={60} placeholder="Scan or type, optional" {...text('barcode')} onKeyDown={e => e.key === 'Enter' && e.preventDefault()} /></label>
         <label className="field"><span>Brand</span><input maxLength={80} placeholder="Optional" {...text('brand')} /></label>
         <label className="field"><span>Category</span><input maxLength={80} list="categories" placeholder="Optional" {...text('category')} /></label>
         <datalist id="categories">{categories.map(c => <option key={c} value={c} />)}</datalist>

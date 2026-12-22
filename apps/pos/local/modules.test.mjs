@@ -251,3 +251,58 @@ test('a demo shop from the first version is brought up to date with its sales', 
     await upgraded.close();
   }
 });
+
+test('GCash and card sales keep their reference, and one GCash payment pays for one sale', async () => {
+  const pay = extra => ({ saleId: randomUUID(), items: [item('prod-fastener-kit', 1)], total: 540, ...extra });
+  const first = pay({ payment: 'gcash', reference: '9012 345 678901' });
+  const paid = await cashier.recordSale(first);
+  assert.deepEqual([paid.payment, paid.reference, paid.cash, paid.change], ['gcash', '9012345678901', 0, 0]);
+  assert.equal((await cashier.recordSale(first)).receiptNo, paid.receiptNo);
+  await assert.rejects(qc.recordSale(pay({ payment: 'gcash', reference: '9012345678901' })), /already used/);
+  await assert.rejects(cashier.recordSale(pay({ payment: 'gcash', reference: ' ' })), /reference number/);
+  await assert.rejects(cashier.recordSale(pay({ payment: 'iou', reference: '12345' })), /how the customer pays/);
+  await assert.rejects(cashier.recordSale(pay({ cash: null })), /cash received/);
+  // card slips repeat their short numbers
+  await cashier.recordSale(pay({ payment: 'card', reference: '123456' }));
+  await qc.recordSale(pay({ payment: 'card', reference: '123456' }));
+
+  const back = { saleId: paid.id, items: [item('prod-fastener-kit', 1)], reason: 'Broken', restock: false };
+  await assert.rejects(manager.refund({ refundId: randomUUID(), ...back, method: 'card' }), /how the money goes back/);
+  assert.equal((await manager.refund({ refundId: randomUUID(), ...back, method: 'gcash' })).refunded, 540);
+  const { payments, gross, refunds } = await owner.report({ from: manilaDay(1), to: manilaDay() });
+  assert.deepEqual(payments.map(p => p.method), ['cash', 'gcash', 'card']);
+  assert.deepEqual(payments.slice(1).map(p => p.net), [0, 1080]);
+  assert.ok(Math.abs(payments.reduce((n, p) => n + p.net, 0) - (gross - refunds)) < 0.001);
+});
+
+test('a drawer count takes in each cash sale and refund once', async () => {
+  const kit = extra => ({ saleId: randomUUID(), items: [item('prod-fastener-kit', 1)], cash: 1000, total: 540, ...extra });
+  const before = await qc.cash();
+  await qc.countCash({ id: randomUUID(), counted: before.expected, leftIn: before.expected });
+  const start = await qc.cash();
+  assert.deepEqual([start.sales, start.refunds, start.expected, start.counts[0].difference], [0, 0, before.expected, 0]);
+
+  const sold = await qc.recordSale(kit());
+  await qc.recordSale(kit());
+  await qc.recordSale(kit({ payment: 'card', reference: '7777' }));
+  await qcManager.refund({ refundId: randomUUID(), saleId: sold.id, items: [item('prod-fastener-kit', 1)], reason: 'Extra', restock: true });
+  assert.equal((await qc.cash()).expected, before.expected + 540);
+
+  const id = randomUUID();
+  const counted = before.expected + 500;
+  const after = await qc.countCash({ id, counted, leftIn: 100, note: 'Short' });
+  assert.equal(after.counts[0].difference, -40);
+  assert.deepEqual([after.opening, after.sales, after.refunds, after.expected], [100, 0, 0, 100]);
+  assert.equal((await qc.countCash({ id, counted, leftIn: 100 })).counts.length, after.counts.length);
+  await assert.rejects(qc.countCash({ id: randomUUID(), counted: 50, leftIn: 60 }), /more than what you counted/);
+  assert.equal((await cashier.cash()).counts.length, 0);
+  assert.match((await owner.staff()).activity[0].what, /₱40\.00 short/);
+});
+
+test('a barcode belongs to one product', async () => {
+  const [a, b] = await owner.catalog();
+  await owner.saveProduct({ ...a, barcode: '4800 0165 5113' });
+  assert.equal((await of(cashier, a.id)).barcode, '480001655113');
+  await assert.rejects(owner.saveProduct({ ...b, barcode: '480001655113' }), /already uses this barcode/);
+  await owner.saveProduct({ ...b, barcode: '' });
+});

@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { formatPrice, manilaDay } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Group, Pane, Segments } from '../Pane.jsx';
+import { PAYMENTS } from '../sales/Payment.jsx';
 import { useLoad } from '../useLoad.js';
 
 const PERIODS = { 1: 'Today', 7: '7 days', 30: '30 days' };
@@ -29,6 +30,9 @@ export function DashboardScreen({ me }) {
             {data.branches.map(b => <li key={b.id} className="row">
                 <span className="row-text"><span>{b.name}</span><small>{[`${b.sales} ${b.sales === 1 ? 'sale' : 'sales'}`, b.openOrders > 0 && `${b.openOrders} open orders`, b.incoming > 0 && `${b.incoming} transfers arriving`].filter(Boolean).join(' · ')}</small></span>
                 <span className="row-end">{formatPrice(b.net)}</span></li>)}
+          </Group>
+          <Group title="Payments">
+            {data.payments.map(p => <li key={p.method} className="field"><span>{PAYMENTS[p.method]}</span><span>{formatPrice(p.net)}</span></li>)}
           </Group>
           {data.top.length > 0 && <Group title="Best sellers">
               {data.top.map(p => <li key={p.id} className="row"><span className="row-text"><span>{p.name}</span><small>{p.quantity} {p.unit} sold</small></span><span className="row-end">{formatPrice(p.total)}</span></li>)}

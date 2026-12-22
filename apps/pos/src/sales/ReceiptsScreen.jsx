@@ -3,10 +3,11 @@ import { formatDateTime, formatPrice, manilaDay } from '../../../../packages/sha
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
 import { CountItems, countsReady, countsToItems } from '../ItemsEditor.jsx';
-import { Pane } from '../Pane.jsx';
+import { Pane, Segments } from '../Pane.jsx';
 import { Sheet } from '../Sheet.jsx';
 import { SheetForm } from '../SheetForm.jsx';
 import { useLoad } from '../useLoad.js';
+import { PAYMENTS } from './Payment.jsx';
 import { Receipt } from './Receipt.jsx';
 
 export function ReceiptsScreen({ canRefund, refreshProducts }) {
@@ -25,7 +26,7 @@ export function ReceiptsScreen({ canRefund, refreshProducts }) {
               setProblem('');
               setReceipt(r);
             }, err => setProblem(err.message))}>
-              <span className="row-text"><span>{s.receiptNo}</span><small>{formatDateTime(s.createdAt)} · {s.cashier}</small></span>
+              <span className="row-text"><span>{s.receiptNo}</span><small>{formatDateTime(s.createdAt)} · {s.cashier}{s.payment !== 'cash' && ` · ${PAYMENTS[s.payment]}`}</small></span>
               <span className="row-end"><span>{formatPrice(s.total)}</span>{s.refunded > 0 && <small className="error">{formatPrice(s.refunded)} refunded</small>}</span>
               <Icon name="chevron" />
             </button></li>)}
@@ -55,13 +56,15 @@ function RefundSheet({ receipt, onClose, onDone }) {
   const [counts, setCounts] = useState(() => Object.fromEntries(items.map(i => [i.productId, '0'])));
   const [reason, setReason] = useState('');
   const [restock, setRestock] = useState(true);
+  const [method, setMethod] = useState(receipt.payment);
 
   return <SheetForm title="Refund" action="Refund" valid={countsReady(items, counts, left) && reason.trim() !== ''} onClose={onClose}
-    onSubmit={async () => onDone(await shop.refund({ refundId, saleId: receipt.id, reason, restock,
+    onSubmit={async () => onDone(await shop.refund({ refundId, saleId: receipt.id, reason, restock, method,
       items: countsToItems(counts).filter(i => i.quantity > 0) }))}>
       <p className="subject">{receipt.receiptNo}</p>
       <CountItems items={items} counts={counts} onChange={setCounts} label="Returned" limit={left} />
       <button type="button" className="plain" onClick={() => setCounts(Object.fromEntries(items.map(i => [i.productId, String(left(i))])))}>Return Everything</button>
+      {receipt.payment !== 'cash' && <Segments label="Give the money back by" options={{ [receipt.payment]: `Back to ${PAYMENTS[receipt.payment]}`, cash: 'Cash' }} value={method} onChange={setMethod} />}
       <div className="group">
         <label className="field"><span>Reason</span><input required maxLength={200} value={reason} onChange={e => setReason(e.target.value)} /></label>
         <label className="field"><span>Put back in stock</span><input type="checkbox" checked={restock} onChange={e => setRestock(e.target.checked)} /></label>

@@ -3,6 +3,7 @@ import { formatDateTime, formatPrice } from '../../../../packages/shared/index.j
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
 import { Pane, Segments } from '../Pane.jsx';
+import { isPaid, newPayment, PaymentFields, toPayment } from '../sales/Payment.jsx';
 import { SaleComplete } from '../sales/Receipt.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
 
@@ -39,13 +40,12 @@ const Status = ({ value }) => <small className={`status ${value}`}>{STATUS[value
 function OrderSheet({ order, onClose, onCollected, reload }) {
   // One sale id per opened order, so pressing Collect again after a lost connection can't charge twice.
   const [saleId] = useState(() => crypto.randomUUID());
-  const [typed, setTyped] = useState('');
+  const [payment, setPayment] = useState(newPayment);
   const open = ['placed', 'ready', 'expired'].includes(order.status);
-  const cash = Math.round(Number(typed) * 100) / 100;
-  const enough = typed !== '' && cash >= order.total;
+  const total = Math.round(order.total * 100);
 
-  return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={enough} onClose={onClose}
-    onSubmit={async () => onCollected(await shop.recordSale({ saleId, orderId: order.id, cash, total: order.total }))}>
+  return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(payment, total)} onClose={onClose}
+    onSubmit={async () => onCollected(await shop.recordSale({ saleId, orderId: order.id, ...toPayment(payment), total: order.total }))}>
       <div className="group">
         <p className="field"><span>Status</span><Status value={order.status} /></p>
         <p className="field"><span>Customer</span><span>{order.customerName}</span></p>
@@ -58,10 +58,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
         <li className="field"><strong>Total</strong><strong>{formatPrice(order.total)}</strong></li>
       </ul>
       {open && <>
-          <div className="group">
-            <label className="field"><span>Cash received</span><input type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={typed} onChange={e => setTyped(e.target.value)} /></label>
-            <p className="field"><span>Change</span><span>{enough ? formatPrice(cash - order.total) : '–'}</span></p>
-          </div>
+          <PaymentFields total={total} payment={payment} onChange={setPayment} />
           <div className="buttons">
             {order.status === 'placed' && <ReadyButton order={order} reload={reload} />}
             <ConfirmButton label="Cancel Order" confirm="Cancel this order?" onConfirm={async () => {

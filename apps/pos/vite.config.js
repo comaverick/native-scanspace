@@ -18,10 +18,10 @@ export default defineConfig(({ command, mode }) => {
       host: '127.0.0.1',
       port: 4190,
       strictPort: true,
-      watch: { ignored: ['**/.local-db/**'] },
+      watch: { ignored: ['**/.local-db*/**'] },
       fs: {
         allow: [here('.'), here('../../packages/shared')],
-        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.local-db/**']
+        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.local-db*/**']
       }
     }
   };

@@ -28,12 +28,20 @@ export function createShopApi(rpc) {
 
     products: () => rpc('pos_products'),
     // With orderId it is the pickup of a reservation, and the items come from the order.
-    recordSale: ({ saleId, items = null, cash, total, orderId = null }) =>
-      rpc('pos_record_sale', { p_sale_id: saleId, p_items: items, p_cash: cash, p_total: total, p_order_id: orderId }),
+    // payment is cash, gcash or card. Cash needs `cash`, the others `reference`.
+    recordSale: ({ saleId, items = null, cash = 0, total, orderId = null, payment = 'cash', reference = '' }) =>
+      rpc('pos_record_sale', {
+        p_sale_id: saleId, p_items: items, p_cash: cash, p_total: total, p_order_id: orderId, p_payment: payment, p_reference: reference
+      }),
     sales: ({ day = null, search = '' } = {}) => rpc('pos_sales', { p_day: day, p_search: search }),
     sale: id => rpc('pos_sale', { p_sale_id: id }),
-    refund: ({ refundId, saleId, items, reason, restock }) =>
-      rpc('pos_refund', { p_refund_id: refundId, p_sale_id: saleId, p_items: items, p_reason: reason, p_restock: restock }),
+    refund: ({ refundId, saleId, items, reason, restock, method = 'cash' }) =>
+      rpc('pos_refund', {
+        p_refund_id: refundId, p_sale_id: saleId, p_items: items, p_reason: reason, p_restock: restock, p_method: method
+      }),
+    cash: () => rpc('pos_cash'),
+    countCash: ({ id, counted, leftIn, note = '' }) =>
+      rpc('pos_count_cash', { p_count_id: id, p_counted: counted, p_left_in: leftIn, p_note: note }),
 
     adjustStock: ({ requestId, productId, reason, quantity, note }) =>
       rpc('pos_adjust_stock', {

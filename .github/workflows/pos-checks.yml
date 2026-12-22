@@ -1,0 +1,37 @@
+name: Staff system checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/pos/**'
+      - 'packages/shared/**'
+      - 'supabase/**'
+      # the demo shop and the setup file take their sample products from here
+      - 'apps/ecommerce/src/data/catalog.js'
+      - '.github/workflows/pos-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/pos
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/pos/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+        env:
+          # Only to see that it builds; nothing is published.
+          VITE_SUPABASE_URL: https://example.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: example

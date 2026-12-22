@@ -104,6 +104,9 @@ jobs:
           EXPO_PUBLIC_APP_COMMIT: ${{ github.sha }}
           # Empty (off) for automatic builds and for manual builds without the checkbox.
           EXPO_PUBLIC_SCAN_DEBUG_RECORDING: ${{ inputs.debug_recording && '1' || '' }}
+          # The live shop, from the repository's Actions variables. Not set: the app keeps its built-in products.
+          EXPO_PUBLIC_SHOP_URL: ${{ vars.SHOP_URL }}
+          EXPO_PUBLIC_SHOP_KEY: ${{ vars.SHOP_KEY }}
         run: |
           WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
           SCHEME=$(basename "$WORKSPACE" .xcworkspace)

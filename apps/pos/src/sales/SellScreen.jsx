@@ -1,13 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
 import { ProductList } from '../ProductList.jsx';
+import { isPaid, newPayment, PaymentFields, toPayment } from './Payment.jsx';
 import { SaleComplete } from './Receipt.jsx';
 
-const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
+const newSale = () => ({ id: crypto.randomUUID(), lines: {}, payment: newPayment() });
 
-export function SellScreen({ products, refresh }) {
+export function SellScreen({ products, refresh, shown }) {
+  const searchRef = useRef(null);
   const [sale, setSale] = useState(newSale);
   const [receipt, setReceipt] = useState(null);
   const [error, setError] = useState('');
@@ -24,9 +26,7 @@ export function SellScreen({ products, refresh }) {
     return { ...p, typed, quantity, problem, centavos: problem === 'Enter a quantity' ? 0 : lineCentavos(p.price, quantity) };
   });
   const total = lines.reduce((sum, l) => sum + l.centavos, 0);
-  const cash = Math.round(Number(sale.cash) * 100);
-  const enough = sale.cash !== '' && cash >= total;
-  const canFinish = lines.length > 0 && lines.every(l => !l.problem) && enough && !busy;
+  const canFinish = lines.length > 0 && lines.every(l => !l.problem) && isPaid(sale.payment, total) && !busy;
 
   const setLine = (id, typed) => setSale(s => ({ ...s, lines: { ...s.lines, [id]: typed } }));
   const step = (id, by) => setSale(s => {
@@ -34,6 +34,25 @@ export function SellScreen({ products, refresh }) {
     return { ...s, lines: { ...s.lines, [id]: String(quantity) } };
   });
   const removeLine = id => setSale(s => ({ ...s, lines: Object.fromEntries(Object.entries(s.lines).filter(([key]) => key !== id)) }));
+
+  // A scanner types like a keyboard. Whatever button was pressed last, its code goes to the search field.
+  useEffect(() => {
+    if (!shown) return undefined;
+    const toSearch = e => {
+      const typing = document.activeElement?.closest('input, textarea, select') || document.querySelector('dialog[open]');
+      if (typing || e.key.length !== 1 || e.key === ' ' || e.ctrlKey || e.metaKey || e.altKey) return;
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    };
+    window.addEventListener('keydown', toSearch);
+    return () => window.removeEventListener('keydown', toSearch);
+  }, [shown]);
+
+  function pick(product) {
+    if (busy) return;
+    setError(product.available > 0 ? '' : `${product.name} is out of stock.`);
+    if (product.available > 0) step(product.id, 1);
+  }
 
   async function finish(e) {
     e.preventDefault();
@@ -45,7 +64,7 @@ export function SellScreen({ products, refresh }) {
       setReceipt(await shop.recordSale({
         saleId: sale.id,
         items: lines.map(l => ({ productId: l.id, quantity: l.quantity })),
-        cash: cash / 100,
+        ...toPayment(sale.payment),
         total: total / 100
       }));
       setSale(newSale());
@@ -59,7 +78,7 @@ export function SellScreen({ products, refresh }) {
 
   return <>
       <div className="pane">
-        <ProductList key={listKey} products={products} row={p => <button className="row" disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
+        <ProductList key={listKey} products={products} searchRef={searchRef} onPick={pick} row={p => <button className="row" disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
               <span className="row-text"><span>{p.name}</span><small>{p.sku}</small></span>
               {p.id in sale.lines && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
               <span className="row-end"><span>{formatPrice(p.price)}</span>
@@ -93,11 +112,7 @@ export function SellScreen({ products, refresh }) {
         </ul>
         <footer>
           <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
-          <div className="group">
-            <label className="field"><span>Cash received</span><input type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={sale.cash} disabled={busy}
-                onChange={e => setSale(s => ({ ...s, cash: e.target.value }))} /></label>
-            <p className="field"><span>Change</span><span>{lines.length && enough ? formatPrice((cash - total) / 100) : '–'}</span></p>
-          </div>
+          <PaymentFields total={total} payment={sale.payment} disabled={busy} onChange={payment => setSale(s => ({ ...s, payment }))} />
           {error && <p className="error" role="alert">{error}</p>}
           <button className="filled" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
         </footer>

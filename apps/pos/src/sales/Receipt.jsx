@@ -1,4 +1,5 @@
 import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
+import { PAYMENTS } from './Payment.jsx';
 import { Sheet } from '../Sheet.jsx';
 
 export function Receipt({ receipt }) {
@@ -15,8 +16,10 @@ export function Receipt({ receipt }) {
         </tbody>
         <tfoot>
           <tr><th>Total</th><th>{formatPrice(receipt.total)}</th></tr>
-          <tr><td>Cash</td><td>{formatPrice(receipt.cash)}</td></tr>
-          <tr><td>Change</td><td>{formatPrice(receipt.change)}</td></tr>
+          {receipt.payment === 'cash' ? <>
+              <tr><td>Cash</td><td>{formatPrice(receipt.cash)}</td></tr>
+              <tr><td>Change</td><td>{formatPrice(receipt.change)}</td></tr>
+            </> : <tr><td>{PAYMENTS[receipt.payment]}</td><td>Ref. {receipt.reference}</td></tr>}
           {receipt.refunded > 0 && <tr><th>Refunded</th><th>{formatPrice(receipt.refunded)}</th></tr>}
         </tfoot>
       </table>
@@ -32,7 +35,7 @@ export function SaleComplete({ receipt, done, onClose }) {
         <h1>Sale Complete</h1>
         <button className="plain strong" data-focus onClick={onClose}>{done}</button>
       </header>
-      <p className="change-due"><span>Change</span><strong>{formatPrice(receipt.change)}</strong></p>
+      <p className="change-due"><span>{receipt.payment === 'cash' ? 'Change' : `Paid with ${PAYMENTS[receipt.payment]}`}</span><strong>{formatPrice(receipt.payment === 'cash' ? receipt.change : receipt.total)}</strong></p>
       <Receipt receipt={receipt} />
     </Sheet>;
 }

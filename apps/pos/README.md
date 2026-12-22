@@ -5,7 +5,8 @@ One web app for the staff of all three branches, on the same database as the cus
 | Module | Who | Folder |
 | --- | --- | --- |
 | Dashboard: sales, best sellers, low stock | Manager (own branch), owner (all) | `src/reports` |
-| Sell and receipts, refunds by a manager | Everyone | `src/sales` |
+| Sell (cash, GCash, card), receipts, refunds by a manager | Everyone | `src/sales` |
+| Cash drawer: count it, see what is short or over | Everyone | `src/sales` |
 | Orders from the customer app: ready, collect, cancel | Everyone | `src/orders` |
 | Stock: counts, history, adjustments by a manager | Everyone | `src/inventory` |
 | Transfers between branches | Manager | `src/transfers` |
@@ -18,7 +19,7 @@ An owner works in one branch at a time, chosen at the top of the sidebar.
 cd apps/pos
 npm install
 npm run dev     # http://127.0.0.1:4190
-npm test        # database rules, on a throwaway database
+npm test        # database rules, on a throwaway database (also run by GitHub on every push)
 ```
 
 Without settings it runs a demo shop on this computer: the same tables and rules as Supabase
@@ -30,7 +31,13 @@ when a migration is added. Stop the POS and delete that folder to start fresh. T
 - Only the database changes stock, in one place (`private.move_stock`), and it records every change.
 - A reservation holds stock until two hours after its pickup time. The count itself drops when it is collected and paid.
 - A transfer leaves the sending branch when sent and joins the other when received. Missing items show on the transfer.
+- A GCash reference number pays for one sale only. Staff check the money came in; the system can't see GCash.
 - Screens check roles for show. The database checks them for real, on every call.
+
+## Barcodes
+
+Add a product's barcode under Products. A USB or Bluetooth scanner that types like a keyboard then works on the Sell screen,
+with nothing to click first.
 
 ## Customer app with the demo shop
 
@@ -42,18 +49,15 @@ cd apps/ecommerce; $env:EXPO_PUBLIC_SHOP_URL='http://127.0.0.1:4190'; npx expo s
 
 ## Going live
 
-1. In the Supabase SQL editor run the first shop file (tables and samples), then `supabase/migrations/20261222150000_modules.sql`.
-2. Create the owner's sign-in in Supabase (Authentication, Users), then run this once with their email and name:
+1. In Supabase, open Authentication, Users, and add yourself. Keep email confirmation on, so nobody can sign up with
+   someone else's email.
+2. Run `npm run live-setup` here. Put your email and name on the two lines marked HERE in the `live-setup.sql` it writes,
+   then paste the whole file into the Supabase SQL editor and run it. It adds the tables, the sample products and you as
+   owner. It is safe to run again, and running a newer one later adds only what is new.
+3. Staff system: put `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in `apps/pos/.env.local`, then `npm run build`
+   and host the `dist` folder. `npm run dev` with that file also uses the live shop.
+4. iPhone app: on GitHub, under Settings, Secrets and variables, Actions, Variables, add `SHOP_URL` and `SHOP_KEY` with the
+   same two values. The next build connects to the shop. Without them the app keeps its built-in products and saves
+   reservations on the phone only.
 
-   ```sql
-   insert into staff (user_id, name, branch_id, role)
-   select id, 'Owner name', 'branch-makati', 'owner' from auth.users where email = 'owner@example.com'
-   on conflict (user_id) do update set role = 'owner', active = true;
-   ```
-
-3. POS: set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in `apps/pos/.env.local`.
-4. Customer app: set `EXPO_PUBLIC_SHOP_URL` and `EXPO_PUBLIC_SHOP_KEY` to the same two values for the build. Without them the
-   app keeps its built-in products and saves reservations on the phone only.
-
-Other staff choose New staff on the sign-in page, and the owner then gives them a role under Staff. Keep email confirmation
-on in Supabase, so nobody can sign up with someone else's email.
+Other staff choose New staff on the sign-in page, and the owner then gives them a role under Staff.

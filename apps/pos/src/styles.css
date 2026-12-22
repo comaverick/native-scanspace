@@ -132,6 +132,7 @@ button:disabled { cursor: default; }
 .stepper input:focus-visible { outline: 3px solid var(--tint-text); outline-offset: -3px; }
 .ticket footer { display: grid; gap: 12px; padding: 14px 20px 20px; border-top: 1px solid var(--line); }
 .ticket .group { background: var(--fill); }
+.ticket .segments button { min-width: 0; }
 .total { display: flex; justify-content: space-between; align-items: baseline; font-variant-numeric: tabular-nums; }
 .total strong { font-size: 1.75rem; line-height: 1.2; }
 

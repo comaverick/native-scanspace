@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test local/shop.test.mjs local/modules.test.mjs"
+    "test": "node --test local/shop.test.mjs local/modules.test.mjs local/live-setup.test.mjs",
+    "live-setup": "node live-setup.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",

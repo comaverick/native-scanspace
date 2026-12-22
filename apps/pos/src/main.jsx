@@ -8,6 +8,7 @@ import { StockScreen } from './inventory/StockScreen.jsx';
 import { OrdersScreen } from './orders/OrdersScreen.jsx';
 import { PurchasingScreen } from './purchasing/PurchasingScreen.jsx';
 import { DashboardScreen } from './reports/DashboardScreen.jsx';
+import { CashScreen } from './sales/CashScreen.jsx';
 import { ReceiptsScreen } from './sales/ReceiptsScreen.jsx';
 import { SellScreen } from './sales/SellScreen.jsx';
 import { SignIn } from './SignIn.jsx';
@@ -22,6 +23,7 @@ const SCREENS = {
   sell: ['Sell', 'cashier'],
   orders: ['Orders', 'cashier'],
   receipts: ['Receipts', 'cashier'],
+  cash: ['Cash Drawer', 'cashier'],
   stock: ['Stock', 'cashier'],
   transfers: ['Transfers', 'manager'],
   purchasing: ['Purchasing', 'manager'],
@@ -131,11 +133,12 @@ function Shop({ me, products, refresh, reload, leave }) {
         <button className="plain" onClick={leave}>Sign Out</button>
       </header>
       {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
-      <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} products={products} refresh={refresh} /></main>
+      <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} refresh={refresh} /></main>
       {shown !== 'sell' && <main className="module" key={`${shown}${here}`}>
           {shown === 'dashboard' && <DashboardScreen me={me} />}
           {shown === 'orders' && <OrdersScreen orders={orders.data} error={orders.error} refresh={orders.refresh} refreshProducts={refresh} />}
           {shown === 'receipts' && <ReceiptsScreen canRefund={isManager} refreshProducts={refresh} />}
+          {shown === 'cash' && <CashScreen />}
           {shown === 'stock' && <StockScreen products={products} branches={me.branches} refresh={refresh} canAdjust={isManager} />}
           {shown === 'transfers' && <TransfersScreen me={me} products={products} refreshProducts={refresh} />}
           {shown === 'purchasing' && <PurchasingScreen me={me} products={products} refreshProducts={refresh} />}

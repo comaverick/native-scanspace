@@ -334,7 +334,70 @@ function floorColourBlocks(floorPicture) {
   return { blocks, bw, bh, bs, usual };
 }
 
+/** Things lying flat on the floor (a mat, clothes) are looked for on squares this wide (m): this much of the room (m²) or
+ * more in one patch, of a tint this far off the floor's, where it is light enough (against the floor's usual
+ * brightness) to tell. */
+const THING_CELL = 0.03;
+const THING_AREA = 0.02;
+const THING_CHROMA = 0.11;
+const THING_LIGHT = 0.2;
+
+/** Turns patches of `value` in `cells` smaller than `least` cells into the other value. */
+function dropSmallPatches(cells, w, h, value, least) {
+  const seen = new Uint8Array(cells.length);
+  for (let start = 0; start < cells.length; start++) {
+    if (seen[start] || cells[start] !== value) continue;
+    const patch = [start];
+    seen[start] = 1;
+    for (let k = 0; k < patch.length; k++) {
+      const x = patch[k] % w;
+      const y = Math.floor(patch[k] / w);
+      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+        const i = ny * w + nx;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h || seen[i] || cells[i] !== value) continue;
+        seen[i] = 1;
+        patch.push(i);
+      }
+    }
+    if (patch.length < least) for (const i of patch) cells[i] = 1 - value;
+  }
+}
+
+/** Where such things lie: { cells (rows from the room's far +z side), w, h, bs (picture pixels a cell) }, from a
+ * `topDownPicture` of all that lies low and flat and the floor's `usual` colour. */
+function thingsOnFloor(picture, usual) {
+  const { pixels, texel } = picture;
+  const bs = Math.max(1, Math.round(THING_CELL / texel));
+  const w = Math.ceil(picture.w / bs);
+  const h = Math.ceil(picture.h / bs);
+  const total = usual[0] + usual[1] + usual[2] + 3;
+  const luma = (red, green, blue) => 0.299 * red + 0.587 * green + 0.114 * blue + 1;
+  const least = THING_LIGHT * luma(...usual);
+  const unlike = new Float32Array(w * h);
+  const seen = new Float32Array(w * h);
+  for (let j = 0; j < picture.h; j++) {
+    for (let i = 0; i < picture.w; i++) {
+      const o = (j * picture.w + i) * 4;
+      if (pixels[o + 3] < 128) continue;
+      const cell = Math.floor(j / bs) * w + Math.floor(i / bs);
+      seen[cell]++;
+      const sum = pixels[o] + pixels[o + 1] + pixels[o + 2] + 3;
+      const far = Math.hypot(...[0, 1, 2].map(c => (pixels[o + c] + 1) / sum - (usual[c] + 1) / total));
+      if (far > THING_CHROMA && luma(pixels[o], pixels[o + 1], pixels[o + 2]) > least) unlike[cell]++;
+    }
+  }
+  const a = boxBlur(unlike, w, h, 1);
+  const b = boxBlur(seen, w, h, 1);
+  const cells = new Uint8Array(w * h);
+  for (let i = 0; i < cells.length; i++) cells[i] = b[i] > 0 && a[i] > 0.5 * b[i] ? 1 : 0;
+  const patch = Math.ceil(THING_AREA / (bs * texel) ** 2);
+  dropSmallPatches(cells, w, h, 1, patch);
+  dropSmallPatches(cells, w, h, 0, patch);
+  return { cells, w, h, bs };
+}
+
 /**
+ * Things lying flat on the floor (`found.things`) leave `floor` and `pieceFloor`. And:
  * `found.pieceFloor` and `found.rise` (flat bits low down that join the floor without a step, in pieces and not) hold
  * the floor the scan bent up, but also a blanket or clothes lying flat. Those do not look like the floor near them:
  * each such triangle whose photo colour, seen from above, is unlike the old floor's colour nearby leaves `pieceFloor`;
@@ -347,21 +410,46 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
   if (found.colourChecked) return true;
   const rises = found.pieceFloor.map((m, ci) => {
     const more = found.rise?.[ci];
-    if (!more) return m;
     const out = new Uint8Array(m.length);
-    for (let t = 0; t < m.length; t++) out[t] = m[t] || more[t] ? 1 : 0;
+    for (let t = 0; t < m.length; t++) out[t] = m[t] || more?.[t] ? 1 : 0;
     return out;
   });
-  if (!rises.some(m => m && m.some(v => v))) {
+  const low = found.floor.map((m, ci) => m.map((v, t) => v || rises[ci][t]));
+  const lowPicture = topDownPicture(renderer, ...draw(low), polygon);
+  let floorPicture = lowPicture && topDownPicture(renderer, ...draw(found.floor), polygon);
+  let colours = floorPicture && floorColourBlocks(floorPicture);
+  if (!colours) return false;
+  const { w, h, minX, minZ, sizeX, sizeZ } = floorPicture;
+  const things = thingsOnFloor(lowPicture, colours.usual);
+  let lying = 0;
+  chunks.forEach((chunk, ci) => {
+    const P = chunk.positions;
+    const I = chunk.indices;
+    for (let t = 0; t < low[ci].length; t++) {
+      if (!low[ci][t]) continue;
+      const x = (P[I[t * 3] * 3] + P[I[t * 3 + 1] * 3] + P[I[t * 3 + 2] * 3]) / 3;
+      const z = (P[I[t * 3] * 3 + 2] + P[I[t * 3 + 1] * 3 + 2] + P[I[t * 3 + 2] * 3 + 2]) / 3;
+      const i = Math.floor((x - minX) / sizeX * w);
+      const j = h - 1 - Math.floor((z - minZ) / sizeZ * h);
+      if (i < 0 || j < 0 || i >= w || j >= h || !things.cells[Math.floor(j / things.bs) * things.w + Math.floor(i / things.bs)]) continue;
+      found.floor[ci][t] = found.pieceFloor[ci][t] = rises[ci][t] = 0;
+      if (found.rise?.[ci]) found.rise[ci][t] = 0;
+      lying++;
+    }
+  });
+  found.things = things;
+  found.stats.lying = lying;
+  if (lying) {
+    // the floor's own colours, without the things
+    floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon) || floorPicture;
+    colours = floorColourBlocks(floorPicture) || colours;
+  }
+  const risePicture = rises.some(m => m.some(v => v)) && topDownPicture(renderer, ...draw(rises), polygon);
+  if (!risePicture) {
+    found.topAt = undefined;
     found.colourChecked = true;
     return true;
   }
-  const floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon);
-  const risePicture = floorPicture && topDownPicture(renderer, ...draw(rises), polygon);
-  if (!floorPicture || !risePicture) return false;
-  const { w, h, minX, minZ, sizeX, sizeZ } = floorPicture;
-  const colours = floorColourBlocks(floorPicture);
-  if (!colours) return false;
   const { blocks, bw, bh, bs, usual } = colours;
   const shares = rgb => {
     const total = rgb[0] + rgb[1] + rgb[2] + 3;
@@ -896,20 +984,24 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
 
 /**
  * What the old floor looked like and how high it lay, across the room, to take it off the furniture (`cutOldFloor`):
- * { texture (its colour; its height in the alpha), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
+ * { texture (red: a thing lies there; alpha: its height), level (the new floor's height), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
  * `keepFloorLikePieceFloor`.
  */
 export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
   const picture = topDownPicture(renderer, ...draw(found.floor), polygon);
   const colours = picture && floorColourBlocks(picture);
   if (!colours) return null;
-  const { blocks, bw, bh, bs, usual } = colours;
+  const { usual } = colours;
   const { w, h, minX, minZ, sizeX, sizeZ } = picture;
+  const things = found.things;
+  const bs = things?.bs || Math.max(1, Math.round(THING_CELL / picture.texel));
+  const bw = Math.ceil(w / bs);
+  const bh = Math.ceil(h / bs);
   const data = new Uint8Array(bw * bh * 4);
   for (let by = 0; by < bh; by++) {
     for (let bx = 0; bx < bw; bx++) {
       const i = by * bw + bx;
-      for (let c = 0; c < 3; c++) data[i * 4 + c] = Number.isNaN(blocks[i * 3 + c]) ? usual[c] : blocks[i * 3 + c];
+      data[i * 4] = things?.cells[i] ? 255 : 0;
       const x = minX + Math.min(1, (bx + 0.5) * bs / w) * sizeX;
       const z = minZ + (1 - Math.min(1, (by + 0.5) * bs / h)) * sizeZ;
       data[i * 4 + 3] = Math.max(0, Math.min(255, Math.round((found.height(x, z) + 0.1) / 0.2 * 255)));
@@ -923,7 +1015,7 @@ export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [
     const q = polygon[(i + 1) % polygon.length];
     return new THREE.Vector4(p.x, p.z, q.x, q.z);
   });
-  const cut = { texture, walls, own: new Map(), box: new THREE.Vector4(minX, minZ, sizeX, sizeZ), scale: new THREE.Vector2(w / bs / bw, h / bs / bh), usual: new THREE.Vector3(...usual).divideScalar(255) };
+  const cut = { texture, level: found.typical, walls, own: new Map(), box: new THREE.Vector4(minX, minZ, sizeX, sizeZ), scale: new THREE.Vector2(w / bs / bw, h / bs / bh), usual: new THREE.Vector3(...usual).divideScalar(255) };
   // how the old floor's colours spread over the room (its joints, veins and coloured light)
   const spread = new Float32Array(TONE_BINS * TONE_BINS);
   for (let i = 0; i < picture.pixels.length; i += 4) {
@@ -1113,7 +1205,21 @@ function pieceStands(chunks, mask, low, height) {
 const ODDS_OTHER = 0.05;
 
 const CUT_WALLS = 32;
-const CUT_VERTEX_HEAD = 'uniform mat4 uCutToScan;\nvarying vec3 vCutAt;\n';
+const CUT_VERTEX_HEAD = `uniform mat4 uCutToScan;
+uniform sampler2D uCutFloor;
+uniform vec4 uCutBox;
+uniform vec2 uCutScale;
+uniform float uCutLevel;
+varying vec3 vCutAt;
+`;
+/** A thing lying flat goes up onto the new floor, which is level where the old one dipped. */
+const CUT_VERTEX_END = `
+  vec2 cutSpot = (vCutAt.xz - uCutBox.xy) / uCutBox.zw;
+  vec4 cutOld = texture2D(uCutFloor, clamp(vec2(cutSpot.x, 1.0 - cutSpot.y), 0.0, 1.0) * uCutScale);
+  float cutGround = cutOld.a * 0.2 - 0.1;
+  float cutLift = max(0.0, uCutLevel + 0.004 - min(cutGround, vCutAt.y)) * smoothstep(0.2, 0.5, cutOld.r) * (1.0 - smoothstep(0.15, 0.4, vCutAt.y - cutGround));
+  gl_Position += projectionMatrix * (viewMatrix * vec4(0.0, cutLift, 0.0, 0.0));
+}`;
 const CUT_FRAGMENT_HEAD = `
 uniform sampler2D uCutFloor;
 uniform vec4 uCutBox;
@@ -1131,7 +1237,8 @@ bool isOldFloor(vec3 seen) {
   vec2 at = (vCutAt.xz - uCutBox.xy) / uCutBox.zw;
   vec4 old = texture2D(uCutFloor, clamp(vec2(at.x, 1.0 - at.y), 0.0, 1.0) * uCutScale);
   float rise = vCutAt.y - (old.a * 0.2 - 0.1);
-  if (rise > 0.22) return false;
+  // (nor what lies on the floor: a mat, clothes)
+  if (rise > 0.22 || old.r > 0.5) return false;
 #ifdef CUT_ROOM
   // the room's own scan: not the walls' foot
   for (int i = 0; i < ${CUT_WALLS}; i++) {
@@ -1262,7 +1369,9 @@ export function cutOldFloor(material, cut, toScan = new THREE.Matrix4(), own = c
     shader.uniforms.uCutTall = { value: own.tall ? 1 : 0 };
     if (room) shader.uniforms.uCutWalls = { value: cut.walls };
     shader.uniforms.uCutToScan = { value: toScan };
-    shader.vertexShader = CUT_VERTEX_HEAD + shader.vertexShader.replace(/void main\(\)\s*\{/, '$& vCutAt = (uCutToScan * vec4(position, 1.0)).xyz;');
+    shader.uniforms.uCutLevel = { value: cut.level };
+    const vertexEnd = shader.vertexShader.lastIndexOf('}');
+    shader.vertexShader = CUT_VERTEX_HEAD + (shader.vertexShader.slice(0, vertexEnd) + CUT_VERTEX_END).replace(/void main\(\)\s*\{/, '$& vCutAt = (uCutToScan * vec4(position, 1.0)).xyz;');
     const end = shader.fragmentShader.lastIndexOf('}');
     shader.fragmentShader = shader.fragmentShader.slice(0, end).replace(/void main\(\)\s*\{/, start => (room ? '#define CUT_ROOM\n' : '') + CUT_FRAGMENT_HEAD + start) + '  if (isOldFloor(gl_FragColor.rgb)) discard;\n}';
   };

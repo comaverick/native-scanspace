@@ -490,19 +490,19 @@ function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon, ceilingH
     cached = { assets, source, polyKey, excluded, found: findScanFloor(assets.chunks, polygon, excluded), light: undefined, mirror: undefined, cut: undefined, exposure: scanExposure(assets.chunks), lay: floorLay(polygon) };
     cacheRef.current = cached;
   }
-  if (laid && cached.light === undefined && renderer) {
-    try {
-      cached.light = buildFloorLightMap(renderer, assets.chunks, cached.found.floor, polygon);
-    } catch {
-      cached.light = null;
-    }
-  }
-  // a blanket or clothes lying flat in a piece's foot stay with the piece; only floor-coloured bits go
+  // a mat, a blanket or clothes lying flat stay; only floor-coloured bits go (first: the floor's light is without them)
   if (!cached.found.colourChecked && renderer) {
     try {
       keepFloorLikePieceFloor(renderer, assets.chunks, cached.found, polygon);
     } catch {
       cached.found.colourChecked = true;
+    }
+  }
+  if (laid && cached.light === undefined && renderer) {
+    try {
+      cached.light = buildFloorLightMap(renderer, assets.chunks, cached.found.floor, polygon);
+    } catch {
+      cached.light = null;
     }
   }
   const { found } = cached;

@@ -1080,10 +1080,9 @@ function renderPage(scanId, rooms = [], room = null) {
     async function packScan() {
       packed.busy = true;
       const chunks = piecesState.chunks, items = [];
-      const used = chunks.map((c, ci) => meshGroup.children[ci].userData.holeFill ? [] : [...meshGroup.children[ci].geometry.index.array]);
-      if (piecesState.on && piecesState.found) for (const it of placedItems()) for (const part of drawnParts(it)) {
-        if (!meshGroup.children[part.chunk].userData.holeFill) for (const v of pickTriangles(chunks[part.chunk].indices, [...part.triangles])) used[part.chunk].push(v);
-      }
+      // All of the scan, not just what is drawn now: a new floor asks what the floor it hides and the pieces shown as
+      // solid models look like in the photos
+      const used = chunks.map((c, ci) => meshGroup.children[ci].userData.holeFill ? [] : c.indices);
       await Promise.all(chunks.map(async (c, ci) => {
         if (!used[ci].length) return;
         const r = await fetch('/scan/' + c.textureFile);
@@ -1765,10 +1764,11 @@ function renderPage(scanId, rooms = [], room = null) {
     // What the old floor looked like, to take it off the furniture (undefined while the packed room is not ready)
     function floorCut() {
       const found = floorFound();
-      if (floorState.cutOf !== found && drawable(found.floor)) {
+      if ((floorState.cutOf !== found || floorState.cutChecked !== !!found.colourChecked) && drawable(found.floor)) {
         if (floorState.cut) floorState.cut.texture.dispose();
         floorState.cut = buildFloorCut(renderer, piecesState.chunks, found, piecesState.polygon, drawable);
         floorState.cutOf = found;
+        floorState.cutChecked = !!found.colourChecked;
         for (const key of [...packed.parts.keys()]) if (key.endsWith('|floor')) packed.parts.delete(key);
       }
       return floorState.cutOf === found ? floorState.cut : undefined;

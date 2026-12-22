@@ -152,7 +152,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
-    import { buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, floorLay, keepFloorLikePieceFloor, roomOnly, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
+    import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, hasFloorColour, keepFloorLikePieceFloor, roomOnly, scanExposure, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1062,7 +1062,8 @@ function renderPage(scanId, rooms = [], room = null) {
       return isMovedFromScan(item) || floorState.choice ? offFloorScraps(piecesState.chunks, kept) : kept;
     }
     // Under a new floor, a piece leaves out the scanned floor it was cut with (the floor bent up into its foot)
-    function cutsFloor(item) { return !!floorState.choice && item.dimensions.height >= PIECE_LOW_M && piecesState.chunks.length > 0; }
+    // (and a moved piece leaves it behind)
+    function cutsFloor(item) { return (!!floorState.choice || isMovedFromScan(item)) && item.dimensions.height >= PIECE_LOW_M && piecesState.chunks.length > 0; }
     function pieceParts(item, parts) {
       if (!cutsFloor(item)) return parts;
       const bits = floorFound().pieceFloor;
@@ -1128,6 +1129,7 @@ function renderPage(scanId, rooms = [], room = null) {
       let missing = false;
       const check = (ci, I) => { const h = packed.has[ci]; for (let i = 0; i < I.length; i++) if (!h[I[i]]) { missing = true; return; } };
       meshGroup.children.forEach((m, ci) => { if (!m.userData.holeFill) { lists.push([ci, m.geometry.index.array]); check(ci, m.geometry.index.array); } });
+      cutRoom();
       if (missing) { packScan().then(() => { if (piecesState.group) rebuildPieceGroup(); }); return; }   // (furniture shown as scanned again)
       pageIndex(lists).forEach((l, n) => { const g = packed.pages[n].mesh.geometry; g.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1)); g.computeBoundingSphere(); });
       dirty(500);
@@ -1377,17 +1379,18 @@ function renderPage(scanId, rooms = [], room = null) {
       });
       // Over a new floor, without the model's flat base: it reaches past the piece with the old floor's photo on it
       // (a rug or anything else this low keeps all of itself)
-      if (floorState.choice && item.dimensions.height >= 0.15) {
+      if (cutsFloor(item)) {
         model.updateMatrixWorld(true);
         const baseY = new THREE.Box3().setFromObject(model).min.y;
         // and without the floor bits round its feet, where the scan's floor rose onto them (the app's cut)
-        const found = floorState.found;
+        const found = floorFound(), cut = floorCut();
         const topAt = found && e.frame === 'piece' ? scanFloorTop(piecesState.chunks, found) : null;
         const place = new THREE.Matrix4().compose(new THREE.Vector3(o.x, 0, o.z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), o.rotation), new THREE.Vector3(1, 1, 1));
         model.traverse(m => {
           if (!m.isMesh) return;
           const local = baseY - m.matrixWorld.elements[13];
           m.geometry = withoutFloorBase(m.geometry, local, topAt ? { toScan: place.clone().multiply(m.matrixWorld), topAt, ground: found.height } : null);
+          if (cut && e.frame === 'piece') m.material = cutOldFloor(m.material.clone(), cut, place.clone().multiply(m.matrixWorld), ownFloorColour(item));
         });
       }
       // Simplified pieces (cloud/splat-test/simplify_pieces.py) are already in the piece's own frame at true size:
@@ -1447,7 +1450,10 @@ function renderPage(scanId, rooms = [], room = null) {
             const all = packed.pages[n].mesh.geometry.attributes;
             for (const name of Object.keys(all)) geo.setAttribute(name, all[name]);
             geo.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1));
-            parts.push([geo, packed.pages[n].mesh.material]);
+            const mat = packed.pages[n].mesh.material, cut = cutsFloor(item) && floorCut();
+            const own = withoutOldFloor(mat, cut || null, cut && ownFloorColour(item));
+            parts.push([geo, own]);
+            materials.push(own);
           });
           packed.parts.set(key, parts);
         }
@@ -1755,6 +1761,31 @@ function renderPage(scanId, rooms = [], room = null) {
         floorState.light = undefined;
       }
       return floorState.found;
+    }
+    // What the old floor looked like, to take it off the furniture (undefined while the packed room is not ready)
+    function floorCut() {
+      const found = floorFound();
+      if (floorState.cutOf !== found && drawable(found.floor)) {
+        if (floorState.cut) floorState.cut.texture.dispose();
+        floorState.cut = buildFloorCut(renderer, piecesState.chunks, found, piecesState.polygon, drawable);
+        floorState.cutOf = found;
+        for (const key of [...packed.parts.keys()]) if (key.endsWith('|floor')) packed.parts.delete(key);
+      }
+      return floorState.cutOf === found ? floorState.cut : undefined;
+    }
+    function ownFloorColour(item) {
+      return hasFloorColour(renderer, piecesState.chunks, floorCut(), item.scanSourceId, trianglesOf(piecesState.chunks, [piecesState.found.triangles.get(item.scanSourceId)]), drawable);
+    }
+    // The room's own scan too, under a new floor: scraps of the old one that joined no piece
+    function cutRoom() {
+      const cut = floorState.choice && floorCut();
+      for (const { mesh: { material: m } } of packed.pages || []) {
+        if (m.userData.cut === (cut || null)) continue;
+        m.userData.cut = cut || null;
+        if (cut) cutOldFloor(m, cut, undefined, true, true);
+        else { m.onBeforeCompile = () => {}; m.customProgramCacheKey = () => 'plain'; }
+        m.needsUpdate = true;
+      }
     }
     function cutFloor(hidden) {
       const mask = floorState.choice && piecesState.chunks.length ? floorFound().floor : null;

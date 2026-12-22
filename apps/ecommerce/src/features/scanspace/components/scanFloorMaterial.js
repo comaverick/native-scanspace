@@ -280,33 +280,9 @@ const FLOOR_CHROMA_NEAR = 0.045;
 const FLOOR_LUMA_LOW = 0.45;
 const FLOOR_LUMA_HIGH = 1.6;
 
-/**
- * `found.pieceFloor` and `found.rise` (flat bits low down that join the floor without a step, in pieces and not) hold
- * the floor the scan bent up, but also a blanket or clothes lying flat. Those do not look like the floor near them:
- * each such triangle whose photo colour, seen from above, is unlike the old floor's colour nearby leaves `pieceFloor`;
- * each floor-like one of `rise` joins `floor`.
- * `draw(mask)` gives [chunks, masks] to draw a per-chunk triangle mask of `chunks` with (each chunk with its
- * `texture`); the same chunks when they carry their textures. Changes `found` in place, once; false when the pictures
- * could not be made (try again later).
- */
-export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
-  if (found.colourChecked) return true;
-  const rises = found.pieceFloor.map((m, ci) => {
-    const more = found.rise?.[ci];
-    if (!more) return m;
-    const out = new Uint8Array(m.length);
-    for (let t = 0; t < m.length; t++) out[t] = m[t] || more[t] ? 1 : 0;
-    return out;
-  });
-  if (!rises.some(m => m && m.some(v => v))) {
-    found.colourChecked = true;
-    return true;
-  }
-  const floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon);
-  const risePicture = floorPicture && topDownPicture(renderer, ...draw(rises), polygon);
-  if (!floorPicture || !risePicture) return false;
-  const { w, h, minX, minZ, sizeX, sizeZ, texel } = floorPicture;
-  // the old floor's colour, block by block, gaps from neighbours
+/** The old floor's colour from its picture, block by block (rows bottom first), gaps from neighbours; null where too little was seen. */
+function floorColourBlocks(floorPicture) {
+  const { w, h, texel } = floorPicture;
   const bs = Math.max(2, Math.round(COLOUR_BLOCK_M / texel));
   const bw = Math.ceil(w / bs);
   const bh = Math.ceil(h / bs);
@@ -328,7 +304,7 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
       if (lists[0].length >= 0.15 * bs * bs) for (let c = 0; c < 3; c++) blocks[(by * bw + bx) * 3 + c] = median(lists[c]);
     }
   }
-  if (all[0].length < 50) return false;
+  if (all[0].length < 50) return null;
   const usual = all.map(median);
   for (let pass = 0; pass < Math.max(bw, bh); pass++) {
     let missing = 0;
@@ -355,6 +331,38 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
     blocks = next;
     if (!missing) break;
   }
+  return { blocks, bw, bh, bs, usual };
+}
+
+/**
+ * `found.pieceFloor` and `found.rise` (flat bits low down that join the floor without a step, in pieces and not) hold
+ * the floor the scan bent up, but also a blanket or clothes lying flat. Those do not look like the floor near them:
+ * each such triangle whose photo colour, seen from above, is unlike the old floor's colour nearby leaves `pieceFloor`;
+ * each floor-like one of `rise` joins `floor`.
+ * `draw(mask)` gives [chunks, masks] to draw a per-chunk triangle mask of `chunks` with (each chunk with its
+ * `texture`); the same chunks when they carry their textures. Changes `found` in place, once; false when the pictures
+ * could not be made (try again later).
+ */
+export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
+  if (found.colourChecked) return true;
+  const rises = found.pieceFloor.map((m, ci) => {
+    const more = found.rise?.[ci];
+    if (!more) return m;
+    const out = new Uint8Array(m.length);
+    for (let t = 0; t < m.length; t++) out[t] = m[t] || more[t] ? 1 : 0;
+    return out;
+  });
+  if (!rises.some(m => m && m.some(v => v))) {
+    found.colourChecked = true;
+    return true;
+  }
+  const floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon);
+  const risePicture = floorPicture && topDownPicture(renderer, ...draw(rises), polygon);
+  if (!floorPicture || !risePicture) return false;
+  const { w, h, minX, minZ, sizeX, sizeZ } = floorPicture;
+  const colours = floorColourBlocks(floorPicture);
+  if (!colours) return false;
+  const { blocks, bw, bh, bs, usual } = colours;
   const shares = rgb => {
     const total = rgb[0] + rgb[1] + rgb[2] + 3;
     return [(rgb[0] + 1) / total, (rgb[1] + 1) / total, (rgb[2] + 1) / total];
@@ -884,4 +892,194 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
   }
   byBase.set(key, out);
   return out;
+}
+
+/**
+ * What the old floor looked like and how high it lay, across the room, to take it off the furniture (`cutOldFloor`):
+ * { texture (its colour; its height in the alpha), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
+ * `keepFloorLikePieceFloor`.
+ */
+export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
+  const picture = topDownPicture(renderer, ...draw(found.floor), polygon);
+  const colours = picture && floorColourBlocks(picture);
+  if (!colours) return null;
+  const { blocks, bw, bh, bs, usual } = colours;
+  const { w, h, minX, minZ, sizeX, sizeZ } = picture;
+  const data = new Uint8Array(bw * bh * 4);
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      const i = by * bw + bx;
+      for (let c = 0; c < 3; c++) data[i * 4 + c] = Number.isNaN(blocks[i * 3 + c]) ? usual[c] : blocks[i * 3 + c];
+      const x = minX + Math.min(1, (bx + 0.5) * bs / w) * sizeX;
+      const z = minZ + (1 - Math.min(1, (by + 0.5) * bs / h)) * sizeZ;
+      data[i * 4 + 3] = Math.max(0, Math.min(255, Math.round((found.height(x, z) + 0.1) / 0.2 * 255)));
+    }
+  }
+  const texture = new THREE.DataTexture(data, bw, bh, THREE.RGBAFormat);
+  texture.minFilter = texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  const walls = polygon.length > CUT_WALLS ? null : Array.from({ length: CUT_WALLS }, (_, i) => {
+    const p = polygon[i % polygon.length];
+    const q = polygon[(i + 1) % polygon.length];
+    return new THREE.Vector4(p.x, p.z, q.x, q.z);
+  });
+  return { texture, walls, own: new Map(), box: new THREE.Vector4(minX, minZ, sizeX, sizeZ), scale: new THREE.Vector2(w / bs / bw, h / bs / bh), usual: new THREE.Vector3(...usual).divideScalar(255) };
+}
+
+const CUT_WALLS = 32;
+const CUT_VERTEX_HEAD = 'uniform mat4 uCutToScan;\nvarying vec3 vCutAt;\n';
+const CUT_FRAGMENT_HEAD = `
+uniform sampler2D uCutFloor;
+uniform vec4 uCutBox;
+uniform vec2 uCutScale;
+uniform vec3 uCutUsual;
+uniform vec4 uCutUpTo;
+varying vec3 vCutAt;
+#ifdef CUT_ROOM
+uniform vec4 uCutWalls[${CUT_WALLS}];
+#endif
+bool isOldFloor(vec3 seen) {
+  vec2 at = (vCutAt.xz - uCutBox.xy) / uCutBox.zw;
+  vec4 old = texture2D(uCutFloor, clamp(vec2(at.x, 1.0 - at.y), 0.0, 1.0) * uCutScale);
+  float rise = vCutAt.y - (old.a * 0.2 - 0.1);
+  if (rise > 0.22) return false;
+#ifdef CUT_ROOM
+  // the room's own scan: not the walls' foot
+  for (int i = 0; i < ${CUT_WALLS}; i++) {
+    vec2 along = uCutWalls[i].zw - uCutWalls[i].xy;
+    vec2 off = vCutAt.xz - uCutWalls[i].xy;
+    if (length(off - along * clamp(dot(off, along) / max(dot(along, along), 1e-6), 0.0, 1.0)) < 0.15) return false;
+  }
+#endif
+  vec3 across = cross(dFdx(vCutAt), dFdy(vCutAt));
+  float flatness = abs(across.y) / max(length(across), 1e-12);
+  if (rise < 0.012 && flatness > 0.6) return true;
+  vec3 a = (seen + 0.004) / (seen.r + seen.g + seen.b + 0.012);
+  // like the floor nearby or the room's usual floor (what little was seen of it under clutter was often in deep shade)
+  vec3 b = (old.rgb + 0.004) / (old.r + old.g + old.b + 0.012);
+  vec3 c = (uCutUsual + 0.004) / (uCutUsual.r + uCutUsual.g + uCutUsual.b + 0.012);
+  vec3 eye = vec3(0.299, 0.587, 0.114);
+  float light = dot(seen, eye), usual = dot(uCutUsual, eye);
+  float unlike = min(distance(a, b), distance(a, c));
+  if (unlike > 0.05 || light < 0.38 * usual || light > 1.8 * max(usual, dot(old.rgb, eye))) return false;
+  // the closer its colour, the higher up it still counts (a grey cabinet's foot is only roughly like a beige floor)
+  float flatly = smoothstep(0.3, 0.7, flatness);
+  return rise < mix(mix(uCutUpTo.x, uCutUpTo.z, flatly), mix(uCutUpTo.y, uCutUpTo.w, flatly), 1.0 - smoothstep(0.018, 0.028, unlike));
+}
+`;
+
+/** A piece's surface at these heights over the floor (m) tells its own colours; this share of it floor-coloured is much. */
+const OWN_LOW = 0.27;
+const OWN_HIGH = 0.9;
+const OWN_SHARE = 0.035;
+const OWN_CHROMA = 0.04;
+
+/**
+ * Whether a piece (`mask`: its triangles per chunk) has the old floor's colour itself, higher up than the floor can be:
+ * then that colour low down may be the piece. Kept per piece `id` on `cut`. True where it cannot be told.
+ */
+export function hasFloorColour(renderer, chunks, cut, id, mask, draw = m => [chunks, m]) {
+  if (cut.own.has(id)) return cut.own.get(id);
+  const pictures = draw(mask);
+  if (!pictures) return true; // (not ready to be drawn: asked again later)
+  const [drawn, masks] = pictures;
+  // each triangle's middle colour as one pixel of a small picture
+  const W = 128;
+  const areas = [];
+  const cells = drawn.map((chunk, ci) => {
+    const P = chunk.positions;
+    const positions = [];
+    const uvs = [];
+    const vertGains = [];
+    const indices = [];
+    for (let t = 0; masks[ci] && t < masks[ci].length; t++) {
+      if (!masks[ci][t]) continue;
+      const v = [chunk.indices[t * 3], chunk.indices[t * 3 + 1], chunk.indices[t * 3 + 2]];
+      const mid = (values, size, k) => (values[v[0] * size + k] + values[v[1] * size + k] + values[v[2] * size + k]) / 3;
+      const y = mid(P, 3, 1);
+      if (y < OWN_LOW || y > OWN_HIGH) continue;
+      const e = [0, 1, 2].map(k => [P[v[1] * 3 + k] - P[v[0] * 3 + k], P[v[2] * 3 + k] - P[v[0] * 3 + k]]);
+      const px = areas.length % W;
+      const pz = Math.floor(areas.length / W);
+      areas.push(Math.hypot(e[1][0] * e[2][1] - e[2][0] * e[1][1], e[2][0] * e[0][1] - e[0][0] * e[2][1], e[0][0] * e[1][1] - e[1][0] * e[0][1]));
+      const at = positions.length / 3;
+      for (const [dx, dz] of [[0, 0], [1, 0], [1, 1], [0, 1]]) {
+        positions.push(px + dx, 0, pz + dz);
+        uvs.push(mid(chunk.uvs, 2, 0), mid(chunk.uvs, 2, 1));
+        for (let k = 0; k < 3; k++) vertGains.push(mid(chunk.vertGains, 3, k));
+      }
+      indices.push(at, at + 1, at + 2, at, at + 2, at + 3);
+    }
+    return { positions: Float32Array.from(positions), uvs: Float32Array.from(uvs), vertGains: Float32Array.from(vertGains), indices, texture: chunk.texture };
+  });
+  let own = true;
+  if (areas.length) {
+    const H = Math.ceil(areas.length / W);
+    const camera = new THREE.OrthographicCamera(0, W, 0, -H, 0.1, 20);
+    camera.position.set(0, 10, 0);
+    camera.up.set(0, 0, -1);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    const pixels = drawScan(renderer, cells, cells.map(c => new Uint8Array(c.indices.length / 3).fill(1)), W, H, camera);
+    if (pixels) {
+      const share = (r, g, b) => [(r + 1) / (r + g + b + 3), (g + 1) / (r + g + b + 3), (b + 1) / (r + g + b + 3)];
+      const usual = cut.usual.toArray().map(v => v * 255);
+      const floor = share(...usual);
+      const luma = ([r, g, b]) => 0.299 * r + 0.587 * g + 0.114 * b;
+      let all = 0;
+      let like = 0;
+      areas.forEach((area, i) => {
+        const o = ((H - 1 - Math.floor(i / W)) * W + i % W) * 4;
+        const seen = [pixels[o], pixels[o + 1], pixels[o + 2]];
+        const c = share(...seen);
+        all += area;
+        if (Math.hypot(c[0] - floor[0], c[1] - floor[1], c[2] - floor[2]) < OWN_CHROMA && luma(seen) > 0.38 * luma(usual)) like += area;
+      });
+      own = like > OWN_SHARE * all;
+    }
+  } else own = false;
+  cut.own.set(id, own);
+  return own;
+}
+
+/**
+ * Takes the old floor off a piece of furniture, pixel by pixel: the scan (and the solid model made from it) carries a
+ * skirt of floor round the feet, often in the same triangle as the foot. Low down, what has the old floor's colour
+ * goes (flat bits up to 22 cm, where the scan bent the floor up under clutter, less where the colour is only roughly the
+ * floor's), and anything flat at floor level. Of a piece that has such a colour itself (`own`, see `hasFloorColour`)
+ * only the lowest few cm. `room`: for the room's own scan (scraps of
+ * floor that joined no piece), which keeps the walls' foot. `toScan` takes the mesh's own coordinates to where it stood in the scan, so a moved piece is cut the
+ * same. Changes `material` (one that ends in the photo's own values in gl_FragColor) and returns it.
+ */
+export function cutOldFloor(material, cut, toScan = new THREE.Matrix4(), own = true, room = false) {
+  if (room && !cut.walls) return material;
+  material.onBeforeCompile = shader => {
+    shader.uniforms.uCutFloor = { value: cut.texture };
+    shader.uniforms.uCutBox = { value: cut.box };
+    shader.uniforms.uCutScale = { value: cut.scale };
+    shader.uniforms.uCutUsual = { value: cut.usual };
+    // up to (m): upright roughly and closely like the floor, flat roughly and closely
+    shader.uniforms.uCutUpTo = { value: room ? new THREE.Vector4(0.02, 0.05, 0.13, 0.22) : own ? new THREE.Vector4(0.02, 0.05, 0.05, 0.09) : new THREE.Vector4(0.1, 0.2, 0.13, 0.22) };
+    if (room) shader.uniforms.uCutWalls = { value: cut.walls };
+    shader.uniforms.uCutToScan = { value: toScan };
+    shader.vertexShader = CUT_VERTEX_HEAD + shader.vertexShader.replace(/void main\(\)\s*\{/, '$& vCutAt = (uCutToScan * vec4(position, 1.0)).xyz;');
+    const end = shader.fragmentShader.lastIndexOf('}');
+    shader.fragmentShader = shader.fragmentShader.slice(0, end).replace(/void main\(\)\s*\{/, start => (room ? '#define CUT_ROOM\n' : '') + CUT_FRAGMENT_HEAD + start) + '  if (isOldFloor(gl_FragColor.rgb)) discard;\n}';
+  };
+  material.customProgramCacheKey = () => (room ? 'cutOldFloor room' : 'cutOldFloor');
+  return material;
+}
+
+/** The same material for a piece's scanned bits, with the old floor taken off, or (no `cut`) all of itself kept; its
+ * settings stay shared with `material`. */
+export function withoutOldFloor(material, cut, own = true) {
+  const copy = new THREE.ShaderMaterial({
+    uniforms: { ...material.uniforms },
+    vertexShader: material.vertexShader,
+    fragmentShader: material.fragmentShader,
+    transparent: material.transparent,
+    side: material.side,
+    wireframe: material.wireframe
+  });
+  return cut ? cutOldFloor(copy, cut, undefined, own) : copy;
 }

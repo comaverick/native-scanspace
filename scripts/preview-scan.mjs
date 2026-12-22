@@ -144,7 +144,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
-    import { findScanFloor, grownOutline, PIECE_LOW_M, trianglesOf } from '/core/scanFloor.js';
+    import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
     const SCAN_VERTEX_SHADER = \`
@@ -1342,7 +1342,15 @@ function renderPage(scanId, rooms = [], room = null) {
       if (floorState.choice && item.dimensions.height >= 0.15) {
         model.updateMatrixWorld(true);
         const baseY = new THREE.Box3().setFromObject(model).min.y;
-        model.traverse(m => { if (m.isMesh) m.geometry = withoutFloorBase(m.geometry, baseY - m.matrixWorld.elements[13]); });
+        // and without the floor bits round its feet, where the scan's floor rose onto them (the app's cut)
+        const found = floorState.found;
+        const topAt = found && e.frame === 'piece' ? scanFloorTop(piecesState.chunks, found) : null;
+        const place = new THREE.Matrix4().compose(new THREE.Vector3(o.x, 0, o.z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), o.rotation), new THREE.Vector3(1, 1, 1));
+        model.traverse(m => {
+          if (!m.isMesh) return;
+          const local = baseY - m.matrixWorld.elements[13];
+          m.geometry = withoutFloorBase(m.geometry, local, topAt ? { toScan: place.clone().multiply(m.matrixWorld), topAt, ground: found.height } : null);
+        });
       }
       // Simplified pieces (cloud/splat-test/simplify_pieces.py) are already in the piece's own frame at true size:
       // placed as they are, so a piece keeps exactly its size and spot when it is picked up
@@ -1512,11 +1520,14 @@ function renderPage(scanId, rooms = [], room = null) {
       if (!holesGroup) return;
       const moved = new Set(piecesState.items.filter(it => isMovedFromScan(it) || spotClean(it.scanSourceId)).map(it => it.scanSourceId));
       for (const node of holesGroup.children) {
-        const [kind, id] = node.name.split('__');
-        node.visible = (kind === 'hole' && !(floorState.choice && id === 'floor')) || (kind === 'piece' && moved.has(id));
+        const [kind, id, part] = node.name.split('__');
+        // under a new floor, no fill of the old floor (a hole's or a moved piece's spot): the new floor shows there
+        const oldFloor = !!floorState.choice && (kind === 'hole' ? id === 'floor' : part === 'floor');
+        node.visible = !oldFloor && (kind === 'hole' || (kind === 'piece' && moved.has(id)));
       }
     }
     window.scanPieces = piecesState;
+    window.scanFloorState = floorState;
     window.scanWalk = fpState;
     piecesState.rebuild = () => rebuildPieceGroup();
     // Cut the pieces again (after changing a setting from the console)

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseScanMeshBinary } from '../../src/features/scanspace/core/scanMeshBinary.js';
-import { segmentScanObjects, trimScanShards } from '../../src/features/scanspace/core/scanObjects.js';
+import { segmentScanObjects, trimScanShards, wallBulges } from '../../src/features/scanspace/core/scanObjects.js';
 
 const dir = process.argv[2];
 const preview = JSON.parse(fs.readFileSync(path.join(dir, 'room-preview.json'), 'utf8'));
@@ -41,7 +41,12 @@ const flatAll = parts => parts.flatMap(p => Array.from(p.triangles, t => {
   return [p.chunk, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]];
 }));
 for (const [id, parts] of found.loose || []) if (!found.objects.some(o => o.id === id)) trimmed.push(...flatAll(parts));
-fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, trimmed, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
+// the wall where it swells out into the furniture against it: the app cuts it away before anything moves, so it is
+// filled behind like a hole
+const drawnOff = parsed.chunks.map(c => new Uint8Array(c.indices.length / 3));
+for (const m of [found.triangles, found.loose]) if (m) for (const parts of m.values()) for (const p of parts) for (const t of p.triangles) drawnOff[p.chunk][t] = 1;
+const swelling = flatAll(wallBulges(parsed.chunks, polygon, drawnOff, found.objects.filter(o => o.scanOrigin && o.dimensions)));
+fs.writeFileSync(process.argv[3], JSON.stringify({ ceilingHeight, trimmed, swelling, chunks: manifest.keyframes.map(k => ({ textureFile: k.textureFile, vertexOffset: k.vertexOffset, vertexCount: k.vertexCount, colorGain: k.colorGain })), pieces: out }));
 console.log(out.map(o => `${o.id} ${o.tris.length} tris (+${o.underTris.length} under) ${JSON.stringify(o.dimensions)}`).join('\n'));
 if (process.env.UNDER) for (const o of found.objects) { const n = k => (found[k].get(o.id) || []).reduce((s, p) => s + p.triangles.length, 0); console.log('UNDER', o.id, 'own', n('triangles'), 'under', n('under')); }
 if (process.env.LEFTOVERS) console.log('leftovers', JSON.stringify(found.leftovers.filter(l => l.tris > 300)));

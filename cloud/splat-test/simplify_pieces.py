@@ -20,6 +20,10 @@ LEVEL = os.environ.get('PIECE_TEX_LEVEL', '1') != '0'
 # photo is evened out to the room's own brightness there, smoothly over MATCH_R metres. Off by default.
 MATCH = os.environ.get('PIECE_TEX_MATCH', '0') == '1'
 MATCH_R = float(os.environ.get('PIECE_TEX_MATCH_R', '0.12'))
+COS_MIN = float(os.environ.get('PIECE_TEX_COS', '0.2'))   # grazing photos still beat a smeared colour
+OCC_M = float(os.environ.get('PIECE_TEX_OCC', '0.10'))
+ONLY = set(filter(None, os.environ.get('PIECE_ONLY', '').split(',')))
+DIAG = os.environ.get('PIECE_TEX_DIAG') == '1'
 REF = {}        # the piece being made: its scanned points and colours, in the room frame
 _small = {}
 def photo_small(f):
@@ -158,16 +162,21 @@ def photo_parts(vr, faces, fallback_col):
         # average says little about a photo: there it counts for less
         one_ = np.asarray(NEAR.sum(1)).reshape(-1, 1); mu_ = (NEAR @ ref_col) / one_
         sd_ = np.sqrt(np.maximum((NEAR @ ref_col ** 2) / one_ - mu_ ** 2, 0)).mean(1); TRUST = np.exp(-(sd_ / 0.12) ** 2)
+    DG = {k: np.zeros(len(faces), bool) for k in ('frame', 'face', 'cos', 'occ25', 'lowcos_free')}
     for k, c in enumerate(cams):
         X = ctr @ c['w2c'][:3, :3].T + c['w2c'][:3, 3]
         d = X[:, 2]
         fx, fy, cx, cy = c['K']
         u = fx * X[:, 0] / np.maximum(d, 1e-3) + cx; v = fy * X[:, 1] / np.maximum(d, 1e-3) + cy
         view = ctr - c['pos']; dist = np.linalg.norm(view, axis=1); cosang = -(nrm * view).sum(1) / (dist + 1e-9)
-        ok = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2) & (cosang > 0.45)
+        inf_ = (d > 0.25) & (u >= 2) & (u < c['w'] - 2) & (v >= 2) & (v < c['h'] - 2)
+        ok = inf_ & (cosang > COS_MIN)
         zb = c['zb']
         zi = np.clip((v / ZS).astype(int), 0, zb.shape[0] - 1); zj = np.clip((u / ZS).astype(int), 0, zb.shape[1] - 1)
-        ok &= d < zb[zi, zj] + 0.10
+        if DIAG:
+            DG['frame'] |= inf_; DG['face'] |= inf_ & (cosang > 0.1); DG['cos'] |= ok
+            DG['occ25'] |= ok & (d < zb[zi, zj] + 0.25); DG['lowcos_free'] |= inf_ & (cosang > 0.15) & (d < zb[zi, zj] + OCC_M)
+        ok &= d < zb[zi, zj] + OCC_M
         S[:, k] = np.where(ok, cosang ** 2 * c['ppm'] / np.maximum(dist, 0.6), 0)
         if MATCH and ok.any():
             im = photo_small(c['file']); i = np.where(ok)[0]
@@ -182,6 +191,7 @@ def photo_parts(vr, faces, fallback_col):
             bl = np.zeros(len(faces)); bl[i] = im[pv, pu].min(1) > 248      # mostly blown-out white round here: last choice
             S[i, k] *= np.where((NEAR @ bl)[i] / np.maximum(m1[:, 6], 1e-6) > 0.6, 0.3, 1)
     seen = S.max(1) > 0
+    if DIAG: print('  diag of faces: in a photo', *[f"{k} {DG[k].mean():.2f}" for k in DG], 'seen', round(float(seen.mean()), 2), flush=True)
     best = np.full(len(faces), -1)
     # Few photos per piece, each over a large area: photos are taken in order of how much of the piece they show well,
     # and a face takes the first one that shows it at least GOOD of its best: one photo for a whole side instead of
@@ -361,6 +371,7 @@ def seen_empty(X, own):
 entries = []
 CELL0 = CELL
 for piece in info['pieces']:
+    if ONLY and piece['id'] not in ONLY: continue
     CELL = piece.get('cell', CELL0)      # (a re-cut piece may ask for a finer grid, and to be kept open: 'shape')
     o, d = piece['scanOrigin'], piece['dimensions']
     P, C = samples(piece)

@@ -208,6 +208,40 @@ function triangleNormal(P, a, b, c) {
  * The scanned wall can sit a little in front of or behind the room outline. For each wall, finds where most of the
  * upright surface facing that wall really is, within 0.6 m of the outline.
  */
+/** The room's walls as the scan has them: per outline edge, its line, inward normal and the scanned wall's offset. */
+export function scanWalls(chunks, floorPolygon) {
+  return fitWalls(chunks, floorPolygon).map(({ a, len, dx, dz, nx, nz, offset }) => ({ a, len, dx, dz, nx, nz, offset }));
+}
+
+/**
+ * Scanned bits drawn with a solid piece, without the spikes of wall lying flat on its top against the wall: facing up,
+ * all corners within 15 cm of a wall (the photo of the wall behind landed on them). Upright bits stay (a bed post).
+ * @param {Array<{positions: Float32Array, indices: Uint32Array}>} chunks
+ * @param {Array<{chunk: number, triangles: Iterable<number>}>} parts
+ * @param {ReturnType<typeof scanWalls>} walls
+ */
+export function offWallSpikes(chunks, parts, walls) {
+  if (!walls?.length) return parts;
+  return parts.map(p => {
+    const P = chunks[p.chunk]?.positions, I = chunks[p.chunk]?.indices;
+    if (!P) return p;
+    return { chunk: p.chunk, triangles: [...p.triangles].filter(t => {
+      const n = triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]);
+      if (Math.abs(n.ny) < WALL_SPIKE_UP) return true;
+      const a = I[t * 3] * 3, b = I[t * 3 + 1] * 3, c = I[t * 3 + 2] * 3;
+      const cx = (P[a] + P[b] + P[c]) / 3, cz = (P[a + 2] + P[b + 2] + P[c + 2]) / 3;
+      for (const w of walls) {
+        const along = (cx - w.a.x) * w.dx + (cz - w.a.z) * w.dz;
+        if (along < -0.1 || along > w.len + 0.1) continue;
+        if ([a, b, c].every(v => (P[v] - w.a.x) * w.nx + (P[v + 2] - w.a.z) * w.nz - w.offset < WALL_SPIKE_M)) return false;
+      }
+      return true;
+    }) };
+  });
+}
+const WALL_SPIKE_M = 0.15;
+const WALL_SPIKE_UP = 0.55;
+
 function fitWalls(chunks, poly) {
   let signed = 0;
   for (let i = 0; i < poly.length; i++) {
@@ -2010,19 +2044,58 @@ const BULGE_NEAR_M = 0.25;
 const BULGE_PEEL = 3;
 // further out than this off the wall is not the wall swelling (a bed post, a shelf left in the room's scan)
 const BULGE_MAX_M = 0.045;
+// the wall's own depth there is taken as at most this far out from its fitted plane (a cell that is all swelling)
+const BULGE_DEPTH_MAX_M = 0.01;
+// a piece's outline is a box round it: its back may stand this much further out than the box says
+const BULGE_BACK_SLACK_M = 0.03;
+
+const COVER_CELL_M = 0.04;
+// per wall, the cells (along, up) the wall fill covers: (wall, along, y) -> covered
+function wallCover(walls, fill) {
+  const grids = walls.map(() => new Set());
+  const P = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (const tris of fill) {
+    for (let o = 0; o + 9 <= tris.length; o += 9) {
+      for (let k = 0; k < 9; k++) P[k] = tris[o + k];
+      const ux = P[3] - P[0], uy = P[4] - P[1], uz = P[5] - P[2], vx = P[6] - P[0], vy = P[7] - P[1], vz = P[8] - P[2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const len = Math.hypot(nx, ny, nz);
+      if (len < 1e-12 || Math.abs(ny / len) > 0.3) continue;
+      const cx = (P[0] + P[3] + P[6]) / 3, cz = (P[2] + P[5] + P[8]) / 3;
+      let wi = -1;
+      walls.forEach((w, i) => {
+        if (wi >= 0 || Math.abs((nx * w.nx + nz * w.nz) / len) < 0.8) return;
+        const along = (cx - w.a.x) * w.dx + (cz - w.a.z) * w.dz;
+        if (along < -0.2 || along > w.len + 0.2) return;
+        if (Math.abs((cx - w.a.x) * w.nx + (cz - w.a.z) * w.nz - w.offset) < 0.25) wi = i;
+      });
+      if (wi < 0) continue;
+      const w = walls[wi];
+      const steps = Math.max(1, Math.ceil(Math.max(Math.hypot(ux, uy, uz), Math.hypot(vx, vy, vz)) / (COVER_CELL_M / 2)));
+      for (let i = 0; i <= steps; i++) for (let j = 0; i + j <= steps; j++) {
+        const x = P[0] + (ux * i + vx * j) / steps, y = P[1] + (uy * i + vy * j) / steps, z = P[2] + (uz * i + vz * j) / steps;
+        grids[wi].add(Math.floor(((x - w.a.x) * w.dx + (z - w.a.z) * w.dz) / COVER_CELL_M) * 10000 + Math.floor(y / COVER_CELL_M));
+      }
+    }
+  }
+  return (i, along, y) => grids[i].has(Math.floor(along / COVER_CELL_M) * 10000 + Math.floor(y / COVER_CELL_M));
+}
 
 /**
  * Wall that swells out into the furniture standing against it: where the scan could not see between a piece and the
  * wall, its surface runs from the wall into the piece in a sheet of stretched triangles. Each wall's own depth is
  * found in 10 cm cells (the plain flat wall round it), and what stands out more than 3 cm in front of it, beside or
  * behind a piece, is that swelling. Pieces' own triangles are never taken (only what is still drawn as room).
+ * With the wall fill given, only what has fill behind it goes (else the room behind shows through the gap).
  * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
  * @param {Array<{scanOrigin: {x: number, z: number, rotation: number}, dimensions: {width: number, depth: number, height: number}}>} pieces
+ * @param {Float32Array[]|null} [fill] the wall fill drawn behind the scan, as triangle lists in room coordinates
  * @returns {Array<{chunk: number, triangles: Uint32Array}>}
  */
-export function wallBulges(chunks, floorPolygon, hidden, pieces) {
+export function wallBulges(chunks, floorPolygon, hidden, pieces, fill = null) {
   if (!pieces.length || !floorPolygon?.length) return [];
   const walls = fitWalls(chunks, floorPolygon);
+  const covered = fill ? wallCover(walls, fill) : () => true;
   const boxes = pieces.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), w: d.width / 2, d: d.depth / 2, hw: d.width / 2 + BULGE_NEAR_M, hd: d.depth / 2 + BULGE_NEAR_M, top: d.height + BULGE_NEAR_M }));
   // how far in front of wall w the swelling may reach at (x, y, z): to the back of the piece standing there, no
   // further (anything inside a piece's outline may be part of it: a bed post the cut left in the room's scan)
@@ -2033,7 +2106,7 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces) {
       if (!(y < b.top && Math.abs(dx * b.c - dz * b.s) < b.hw && Math.abs(dx * b.s + dz * b.c) < b.hd)) continue;
       const centre = (b.x - w.a.x) * w.nx + (b.z - w.a.z) * w.nz - w.offset;
       const half = b.w * Math.abs(w.nx * b.c - w.nz * b.s) + b.d * Math.abs(w.nx * b.s + w.nz * b.c);
-      r = Math.max(r, centre - half);
+      r = Math.max(r, centre - half + BULGE_BACK_SLACK_M);
     }
     return r;
   };
@@ -2080,7 +2153,7 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces) {
     for (let r = 0; r <= 6; r++) {
       for (const da of r ? [-r, r] : [0]) for (const dh of [0, -1, 1]) {
         const v = depth[i].get((a + da) * 1000 + h + dh);
-        if (v !== undefined) return v;
+        if (v !== undefined) return Math.min(v, BULGE_DEPTH_MAX_M);
       }
     }
     return 0;
@@ -2099,7 +2172,7 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces) {
       const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
       const raw = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
       const d = raw - wallDepth(i, along, y);
-      if (d < BULGE_OUT_M || d > BULGE_MAX_M || raw > reach(x, y, z, w)) continue;
+      if (d < BULGE_OUT_M || d > BULGE_MAX_M || raw > reach(x, y, z, w) || !covered(i, along, y)) continue;
       if (!by.has(ci)) by.set(ci, []);
       by.get(ci).push(t);
     }
@@ -2116,7 +2189,12 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces) {
     const n = triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]);
     if (Math.abs(n.nx * w.nx + n.nz * w.nz) < 0.7) return false;
     const raw = (x - w.a.x) * w.nx + (z - w.a.z) * w.nz - w.offset;
-    return raw < reach(x, y, z, w) && raw - wallDepth(i, (x - w.a.x) * w.dx + (z - w.a.z) * w.dz, y) < BULGE_MAX_M;
+    const r = reach(x, y, z, w);
+    if (r === -Infinity) return false;
+    const along = (x - w.a.x) * w.dx + (z - w.a.z) * w.dz;
+    if (!covered(i, along, y)) return false;
+    const rel = raw - wallDepth(i, along, y);
+    return raw < r && rel < BULGE_MAX_M;
   };
   // one number per corner spot (2 mm), over all chunks
   const spotIds = new Map();
@@ -2136,10 +2214,9 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces) {
     return h;
   });
   const zone = chunks.map((c, ci) => {
-    const P = c.positions, I = c.indices, W = c.wallIndices, list = [];
+    const P = c.positions, I = c.indices, list = [];
     for (let t = 0; t < I.length / 3; t++) {
       if (off[ci][t]) continue;
-      if (W && [0, 1, 2].filter(k => Math.round(W[I[t * 3 + k]]) >= 0).length < 2) continue;
       if (behind(P, I, t)) list.push(t);
     }
     return list;

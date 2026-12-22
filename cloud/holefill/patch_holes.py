@@ -76,8 +76,9 @@ for p in info['pieces']:
     for key in p.get('looseTris', []):
         g = lookup.get(tuple(int(x) for x in key))
         if g is not None: is_fill[g] = True
-# the torn edges the app trims off the scan before drawing it: not on screen either, so filled behind
-for key in info.get('trimmed', []):
+# the torn edges the app trims off the scan before drawing it, and the wall it cuts where that swells out into the
+# furniture against it (wallBulges): not on screen either, so filled behind
+for key in info.get('trimmed', []) + info.get('swelling', []):
     g = lookup.get(tuple(int(x) for x in key))
     if g is not None: is_fill[g] = True
 piece_of = np.full(len(T), -1)

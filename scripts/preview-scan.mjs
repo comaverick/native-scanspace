@@ -143,7 +143,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { findScanFloor, grownOutline, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorLightMap, createScanFloorMaterial, keepFloorLikePieceFloor, scanExposure, withoutFloorBase } from '/core/scanFloorMaterial.js';
 
@@ -1041,7 +1041,12 @@ function renderPage(scanId, rooms = [], room = null) {
     // ?bulge=0: the wall as scanned behind furniture (swelling into it), for comparing
     const BULGE_FIX = new URLSearchParams(location.search).get('bulge') !== '0';
     function drawnParts(item) {   // the scanned triangles drawn with a piece
-      return (hasModel(item) ? piecesState.found.extra?.get(item.scanSourceId) : piecesState.found.triangles.get(item.scanSourceId)) || [];
+      if (!hasModel(item)) return piecesState.found.triangles.get(item.scanSourceId) || [];
+      const extra = piecesState.found.extra?.get(item.scanSourceId) || [];
+      if (!BULGE_FIX) return extra;
+      // without the spikes of wall lying on its top against the wall
+      piecesState.walls ||= scanWalls(piecesState.chunks, piecesState.polygon);
+      return offWallSpikes(piecesState.chunks, extra, piecesState.walls);
     }
     // Under a new floor, a piece leaves out the scanned floor it was cut with (the floor bent up into its foot)
     function cutsFloor(item) { return !!floorState.choice && item.dimensions.height >= PIECE_LOW_M && piecesState.chunks.length > 0; }
@@ -1164,6 +1169,19 @@ function renderPage(scanId, rooms = [], room = null) {
       const until = performance.now() + 60000;
       while (!(piecesState.modelsDone && piecesState.holesDone && piecesState.found) && performance.now() < until) await new Promise(res => setTimeout(res, 50));
       const ids = Object.keys(piecesState.rebuilt), raw = piecesState.rawHoles;
+      // the wall fill as room-space triangles (only the wall swelling with fill behind it is cut away)
+      if (raw) {
+        raw.updateMatrixWorld(true);
+        piecesState.wallFill = [];
+        const v = new THREE.Vector3();
+        raw.traverse(m => {
+          if (!m.isMesh || !/__wall/.test(m.name + '__' + (m.parent?.name || ''))) return;
+          const P = m.geometry.attributes.position, I = m.geometry.index;
+          const n = I ? I.count : P.count, out = new Float32Array(n * 3);
+          for (let k = 0; k < n; k++) { v.fromBufferAttribute(P, I ? I.getX(k) : k).applyMatrix4(m.matrixWorld); out[k * 3] = v.x; out[k * 3 + 1] = v.y; out[k * 3 + 2] = v.z; }
+          piecesState.wallFill.push(out);
+        });
+      }
       const scenes = ids.map(id => ({ scene: piecesState.rebuilt[id].scene, groupOf: () => 'model', side: THREE.DoubleSide }));
       if (raw) scenes.push({ scene: raw, groupOf: n => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? 'hole__' + a : kind + '__' + a + '__' + b; }, side: THREE.FrontSide });
       const done = await packModels(scenes);
@@ -1664,7 +1682,7 @@ function renderPage(scanId, rooms = [], room = null) {
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the wall where it swells out into the furniture against it (?bulge=0 keeps it, for comparing)
       if (BULGE_FIX) {
-        const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, piecesState.items.map(it => ({ ...it, scanOrigin: it.scanOrigin })));
+        const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, piecesState.items, piecesState.wallFill || null);
         for (const part of bulges) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       }
       cutFloor(hidden);

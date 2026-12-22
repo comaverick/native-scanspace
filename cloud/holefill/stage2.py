@@ -8,6 +8,7 @@ outline job made it, photo_labels.json) this lays the scan out the way the lapto
                      rest takes; regroup.json for the app and viewer                                    [--recognize]
   simplify_pieces.py clean, closed furniture pieces for moving (rebuilt/<id>.glb + pieces.json)
   patch_holes.py     hole patches on the floor, walls and ceiling (holefill/patches.glb + .json)
+  level_patches.py   their tone evened out to the scan round them
   fit_check.py       with --recognize: a solid model that does not look like its scan is not used, and the scanned
                      bits a model lost are drawn with it (regroup.json)
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
@@ -141,6 +142,9 @@ for k, (t0, pr) in procs.items():
     marks = [ln for ln in (out or '').splitlines() if ln.endswith(' s')]      # (how far it was when: for speed work)
     if marks: report['steps'][k]['times'] = ' | '.join(marks)[-900:]
     print(k, report['steps'][k], flush=True)
+# the patches' broad tone brought to the scan round them (no grey block with hard edges on a darker wall)
+if report['steps'].get('patch_holes', {}).get('ok'):
+    step('level_patches', lambda: print(run([py, tools / 'holefill' / 'level_patches.py', scan, work / 'pieces.json', scan / 'holefill'])[-300:]))
 # a part of a piece the cut left on the wall (a chair's back), found by the hole patches: into the piece's model
 def fit_check():
     rb = scan / 'rebuilt'

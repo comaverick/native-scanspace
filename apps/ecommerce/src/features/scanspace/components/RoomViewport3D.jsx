@@ -755,9 +755,9 @@ function patchGeometryInRoom(p, polygon) {
   return out;
 }
 
-function addStage2Patches(group, stage2, room, mode, floorCustomized, showPaint, paletteTex, maxY) {
-  // pieces moved off their spot or put away in storage: their spots show the fill
-  const moved = new Set([...room.placedProducts.filter(item => item.kind === 'scanned' && isMovedFromScan(item)), ...(room.storedProducts || []).filter(item => item.kind === 'scanned')].map(item => item.scanSourceId));
+function addStage2Patches(group, stage2, room, leftIds, mode, floorCustomized, showPaint, paletteTex, maxY) {
+  // pieces moved off their spot, put away in storage or deleted: their spots show the fill
+  const moved = new Set(leftIds);
   for (const p of stage2.patches) {
     // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
     if (p.kind === 'piece' ? !(moved.has(p.pieceId) || p.surface.startsWith('wall')) : p.kind !== 'hole') continue;
@@ -1584,6 +1584,7 @@ export function RoomViewport3D({
           };
           scanObjectsRef.current = {
             source,
+            objects: found.objects,
             triangles: found.triangles,
             under: found.under,
             loose: found.loose,
@@ -1718,8 +1719,8 @@ export function RoomViewport3D({
       ? scanObjectsRef.current
       : null;
     // A new floor in the photo room: the scanned floor found triangle by triangle (all of it, and none of the pieces)
-    // (found too once a piece has moved: it leaves the floor round its feet behind)
-    const pieceMoved = !!scanObjects && room.placedProducts.some(item => item.kind === 'scanned' && isMovedFromScan(item));
+    // (found too once a piece has moved or was put away: it leaves the floor round its feet behind)
+    const pieceMoved = !!scanObjects && leftPieceIds(scanObjects, room.placedProducts).length > 0;
     const scanFloor = showingTexturedScan && (floorCustomized || pieceMoved)
       ? scanFloorFor(scanFloorRef, rendererRef.current, scanMeshAssetsRef.current, scanObjects, room.floorPolygon, room.ceilingHeight, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], floorCustomized)
       : null;
@@ -1854,7 +1855,7 @@ export function RoomViewport3D({
       // The cloud's patches cover the holes and the spots moved pieces leave: no plain backing behind the room then
       const stage2 = scanMeshAssetsRef.current?.stage2;
       const patched = !!stage2?.patches?.length && !!paletteTexRef.current;
-      if (patched) addStage2Patches(roomGroup, stage2, room, mode, floorCustomized, !before, paletteTexRef.current, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
+      if (patched) addStage2Patches(roomGroup, stage2, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, paletteTexRef.current, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
 
       if (!floorCustomized && !filled?.length && !patched) {
         const backFloorColor = new THREE.Color(room.floorMaterial.color || '#cbc0ae');
@@ -2042,13 +2043,14 @@ export function RoomViewport3D({
         const leftSpots = leftPieceIds(scanObjects, room.placedProducts);
         // (worked out only when the photo room is built again)
         hidden = () => {
-          const isLow = id => scanFloor?.found.colourChecked && [...room.placedProducts, ...(room.storedProducts || [])].some(item => item.scanSourceId === id && item.dimensions?.height < LYING_PIECE_M);
+          // (as scanned: a deleted piece is in no list of the room's any more)
+          const moved = scanObjects.objects.filter(item => leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
+          const isLow = id => scanFloor?.found.colourChecked && moved.some(item => item.scanSourceId === id && item.dimensions.height < LYING_PIECE_M);
           const ghosts = scanMeshAssetsRef.current.stage2?.ghosts;
           const lowGhosts = stage2GhostParts(chunks, ghosts, leftSpots.filter(isLow)).map(parts => ghostsWithoutThings(chunks, scanFloor.found, parts));
           const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, ghosts, leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
           // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
-          const moved = [...room.placedProducts, ...(room.storedProducts || [])].filter(item => item.kind === 'scanned' && leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
-          for (const part of strayBits(chunks, cut, moved.filter(item => item.dimensions.height >= LYING_PIECE_M))) {
+          for (const part of strayBits(chunks, cut, moved.filter(item => !isLow(item.scanSourceId)))) {
             if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
             for (const t of part.triangles) cut[part.chunk][t] = 1;
           }

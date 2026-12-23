@@ -1718,7 +1718,7 @@ function renderPage(scanId, rooms = [], room = null) {
       const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id)), ...ghostSpots];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
-      const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId) && it.dimensions.height >= LYING_PIECE_M));
+      const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId) && !(floorState.found?.colourChecked && it.dimensions.height < LYING_PIECE_M)));
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and what lay on a mat that has gone, or its own edge, that joined no piece
       const goneItems = piecesState.items.filter(it => isLeft(it.scanSourceId));

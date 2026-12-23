@@ -269,6 +269,13 @@ p.field > span:last-child { color: var(--muted); }
 /* The money taken is a shelf label, the one bright thing here. Beside it one chart, and below what sold and what ran out. */
 .dashboard { display: grid; grid-template-columns: 300px repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
 .takings { display: grid; gap: 20px; align-content: start; }
+/* Beside the chart, the figures fill its height. */
+@media (min-width: 1181px) {
+  .takings { align-self: stretch; grid-template-rows: auto 1fr; align-content: stretch; }
+  .takings .panel:nth-child(2) { display: grid; }
+  .takings .panel:nth-child(2) .figures { display: grid; }
+  .takings .panel:nth-child(2) .figures > div + div { border-top: 1px solid var(--line); }
+}
 .dashboard .chart { grid-column: 2 / -1; align-self: stretch; display: flex; flex-direction: column; }
 .dashboard > .panel:not(.chart) { grid-column: 1 / 3; }
 .dashboard > .section { grid-column: 3; }

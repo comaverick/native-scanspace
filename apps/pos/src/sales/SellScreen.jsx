@@ -5,10 +5,10 @@ import { Icon } from '../Icon.jsx';
 import { Price } from '../Price.jsx';
 import { ProductName } from '../ProductName.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
-import { isPaid, newPayment, PaymentFields, toPayment } from './Payment.jsx';
+import { CashFields, isPaid, toCash } from './Payment.jsx';
 import { SaleComplete } from './Receipt.jsx';
 
-const newSale = () => ({ id: crypto.randomUUID(), lines: {}, payment: newPayment() });
+const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
 
 export function SellScreen({ products, refresh, shown }) {
   const searchRef = useRef(null);
@@ -28,7 +28,7 @@ export function SellScreen({ products, refresh, shown }) {
     return { ...p, typed, quantity, problem, centavos: problem === 'Enter a quantity' ? 0 : lineCentavos(p.price, quantity) };
   });
   const total = lines.reduce((sum, l) => sum + l.centavos, 0);
-  const canFinish = lines.length > 0 && lines.every(l => !l.problem) && isPaid(sale.payment, total) && !busy;
+  const canFinish = lines.length > 0 && lines.every(l => !l.problem) && isPaid(sale.cash, total) && !busy;
 
   const setLine = (id, typed) => setSale(s => ({ ...s, lines: { ...s.lines, [id]: typed } }));
   const step = (id, by) => setSale(s => {
@@ -66,7 +66,7 @@ export function SellScreen({ products, refresh, shown }) {
       setReceipt(await shop.recordSale({
         saleId: sale.id,
         items: lines.map(l => ({ productId: l.id, quantity: l.quantity })),
-        ...toPayment(sale.payment),
+        cash: toCash(sale.cash),
         total: total / 100
       }));
       setSale(newSale());
@@ -120,7 +120,7 @@ export function SellScreen({ products, refresh, shown }) {
         </ul>
         <footer>
           <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
-          <PaymentFields total={total} payment={sale.payment} disabled={busy} onChange={payment => setSale(s => ({ ...s, payment }))} />
+          <CashFields total={total} cash={sale.cash} disabled={busy} onChange={cash => setSale(s => ({ ...s, cash }))} />
           {error && <p className="error" role="alert">{error}</p>}
           <button className="primary" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
         </footer>

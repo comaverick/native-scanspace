@@ -3,7 +3,7 @@ import { formatDateTime, formatPrice } from '../../../../packages/shared/index.j
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
 import { Pane, Panel, Segments } from '../Pane.jsx';
-import { isPaid, newPayment, PaymentFields, toPayment } from '../sales/Payment.jsx';
+import { CashFields, isPaid, toCash } from '../sales/Payment.jsx';
 import { SaleComplete } from '../sales/Receipt.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
@@ -45,11 +45,11 @@ const Status = ({ value }) => <span className={`status ${value}`}>{STATUS[value]
 function OrderSheet({ order, onClose, onCollected, reload }) {
   // One sale id per opened order, so pressing Collect again after a lost connection can't charge twice.
   const [saleId] = useState(() => crypto.randomUUID());
-  const [payment, setPayment] = useState(newPayment);
+  const [cash, setCash] = useState('');
   const open = ['placed', 'ready', 'expired'].includes(order.status);
   const total = Math.round(order.total * 100);
 
-  return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(payment, total)} onClose={onClose}
+  return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(cash, total)} onClose={onClose}
     extra={open && <>
         <ConfirmButton label="Cancel Order" confirm="Cancel this order?" onConfirm={async () => {
         await shop.updateOrder(order.id, 'cancelled');
@@ -58,7 +58,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
       }} />
         {order.status === 'placed' && <ReadyButton order={order} reload={reload} />}
       </>}
-    onSubmit={async () => onCollected(await shop.recordSale({ saleId, orderId: order.id, ...toPayment(payment), total: order.total }))}>
+    onSubmit={async () => onCollected(await shop.recordSale({ saleId, orderId: order.id, cash: toCash(cash), total: order.total }))}>
       <div className="group">
         <p className="field"><span>Status</span><Status value={order.status} /></p>
         <p className="field"><span>Customer</span><span>{order.customerName}</span></p>
@@ -70,7 +70,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
         {order.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{quantityOf(i.quantity, i.unit)} × {formatPrice(i.unitPrice)}</small></span><span>{formatPrice(i.total)}</span></li>)}
         <li className="field"><strong>Total</strong><strong>{formatPrice(order.total)}</strong></li>
       </ul>
-      {open && <PaymentFields total={total} payment={payment} onChange={setPayment} />}
+      {open && <CashFields total={total} cash={cash} onChange={setCash} />}
     </SheetForm>;
 }
 

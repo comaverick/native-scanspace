@@ -62,12 +62,13 @@ export function DashboardScreen({ me }) {
                 <div><dt>Refunds</dt><dd><Money amount={data.refunds} /></dd></div>
               </dl>
             </div>
-            <div className="panel">
+            {/* All cash, unless the period has older GCash or card sales. */}
+            {data.payments.some(p => p.method !== 'cash' && p.net !== 0) && <div className="panel">
               <h2>Payments</h2>
               <dl className="figures">
                 {data.payments.map(p => <div key={p.method}><dt>{PAYMENTS[p.method]}</dt><dd><Money amount={p.net} /></dd></div>)}
               </dl>
-            </div>
+            </div>}
           </div>
           <SalesChart key={data.days.length} days={data.days} branches={data.branches} dayName={dayName} Money={Money} />
           <div className="panel">

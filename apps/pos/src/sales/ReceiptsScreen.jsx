@@ -33,7 +33,6 @@ export function ReceiptsScreen({ canRefund, refreshProducts }) {
           { label: 'Receipt', cell: s => s.receiptNo, sub: s => `${formatDateTime(s.createdAt)} · ${s.cashier}` },
           { label: 'Time', wide: true, cell: s => formatDateTime(s.createdAt) },
           { label: 'Cashier', wide: true, cell: s => s.cashier },
-          { label: 'Paid with', wide: true, cell: s => PAYMENTS[s.payment] },
           { label: 'Refunded', wide: true, end: true, cell: s => s.refunded > 0 ? <span className="error">{formatPrice(s.refunded)}</span> : '–' },
           { label: 'Total', end: true, cell: s => formatPrice(s.total) }
         ]} /> : <p className="empty">No receipts</p>}

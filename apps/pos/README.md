@@ -5,7 +5,7 @@ One web app for the staff of all three branches, on the same database as the cus
 | Module | Who | Folder |
 | --- | --- | --- |
 | Dashboard: sales, best sellers, low stock | Manager (own branch), owner (all) | `src/reports` |
-| Sell (cash, GCash, card), receipts, refunds by a manager | Everyone | `src/sales` |
+| Sell (cash), receipts, refunds by a manager | Everyone | `src/sales` |
 | Cash drawer: count it, see what is short or over | Everyone | `src/sales` |
 | Orders from the customer app: ready, collect, cancel | Everyone | `src/orders` |
 | Stock: counts, history, adjustments by a manager | Everyone | `src/inventory` |
@@ -33,7 +33,7 @@ when a migration is added. Stop the POS and delete that folder to start fresh. T
 - A transfer leaves the sending branch when sent and joins the other when received. Missing items show on the transfer.
 - Orders from the customer app hold at most half of an item (at least one piece) until staff mark them ready, so false
   orders can't empty the counter.
-- A GCash reference number pays for one sale only. Staff check the money came in; the system can't see GCash.
+- The screens take cash only. The database can still record GCash and card, for the receipts from when they were taken.
 - Screens check roles for show. The database checks them for real, on every call.
 
 ## Barcodes

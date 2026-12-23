@@ -7,9 +7,9 @@ export function Pane({ title, action, error, loading, children }) {
     </div>;
 }
 
-/** A titled box on a page. */
+/** A box on a page, its title above it. */
 export function Panel({ title, action, children }) {
-  return <section className="panel" aria-label={title}>{title && <header><h2>{title}</h2>{action}</header>}{children}</section>;
+  return <section className="section" aria-label={title}>{title && <header><h2>{title}</h2>{action}</header>}<div className="panel">{children}</div></section>;
 }
 
 export function Segments({ label, options, value, onChange }) {

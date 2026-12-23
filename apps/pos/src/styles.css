@@ -130,7 +130,8 @@ input[type='checkbox']:disabled { opacity: 0.5; cursor: default; }
 .status:is(.expired, .bad) { background: var(--danger-soft); color: var(--danger); }
 
 /* ---- Frame: the sidebar floats on the ground ---- */
-.app { height: 100dvh; display: grid; grid-template-columns: 276px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+/* Pinned to the window, so only what is inside scrolls. As a height, a fraction of a pixel too many put scrollbars on the page. */
+.app { position: fixed; inset: 0; display: grid; grid-template-columns: 276px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .sidebar { display: flex; flex-direction: column; gap: 16px; margin: 12px 0 12px 12px; padding: 20px 12px 12px; border-radius: 34px; background: var(--surface); box-shadow: var(--float); overflow-y: auto; scrollbar-width: none; }
 .brand { display: flex; align-items: center; gap: 12px; padding: 0 8px; font-size: var(--text-l); font-weight: 700; }
 .brand img { border-radius: 10px; }
@@ -380,7 +381,7 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
 
 /* ---- Phones ---- */
 @media (max-width: 720px) {
-  .app { display: block; height: auto; min-height: 100dvh; }
+  .app { position: static; display: block; min-height: 100dvh; }
   .sidebar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin: 0; padding: 12px 16px 0; border-radius: 0; background: none; box-shadow: none; overflow: visible; }
   .brand, .sidebar h2, .who span { display: none; }
   .who { padding: 0; }
@@ -437,7 +438,7 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
   :root, dialog { --bg: #fff; --surface: #fff; --ink: #000; --muted: #000; --line: #000; }
   :root, :root[data-theme] { color-scheme: light; }
   .sidebar, .pane > :not(dialog), .ticket, .sheet > header, .sheet > footer, .change-due { display: none !important; }
-  .app { display: block; height: auto; }
+  .app { position: static; display: block; }
   .sell:not([hidden]), .module, .pane, .sheet, .sheet-body { display: block; overflow: visible; padding: 0 !important; }
   dialog, dialog.slim { position: static; width: 72mm; max-width: none; max-height: none; margin: 0; overflow: visible; border-radius: 0; box-shadow: none; background: #fff; backdrop-filter: none; }
   [data-paper='58'] dialog { width: 48mm; }

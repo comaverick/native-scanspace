@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
+import { Picture } from '../Picture.jsx';
 import { Price } from '../Price.jsx';
 import { ProductName } from '../ProductName.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
@@ -10,7 +11,7 @@ import { SaleComplete } from './Receipt.jsx';
 
 const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
 
-export function SellScreen({ products, refresh, shown }) {
+export function SellScreen({ products, branch, refresh, shown }) {
   const searchRef = useRef(null);
   const [sale, setSale] = useState(newSale);
   const [receipt, setReceipt] = useState(null);
@@ -80,23 +81,25 @@ export function SellScreen({ products, refresh, shown }) {
 
   return <>
       <div className="pane">
-        <ProductFinder key={listKey} products={products} searchRef={searchRef} onPick={pick}>
+        <ProductFinder key={listKey} products={products} searchRef={searchRef} onPick={pick} aisles>
           {shownProducts => <ul className="products">{shownProducts.map(p => {
             const chosen = p.id in sale.lines;
             return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
+                <Picture id={p.id} category={p.category} />
                 <span className="label-name"><ProductName name={p.name} /></span>
-                <span className="label-code"><span>{p.sku}</span>
-                  <span className={p.available <= 0 ? 'error' : ''}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></span>
+                <span className="label-code">{p.sku}</span>
                 <span className="label-price"><Price amount={p.price} /><small>per {p.unit}</small></span>
+                <span className={`label-stock${p.available <= p.lowStockAt ? ' low' : ''}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span>
                 {chosen && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
               </button></li>;
           })}</ul>}
         </ProductFinder>
       </div>
 
-      <form className="ticket" onSubmit={finish}>
+      <form className="ticket paper" aria-label="Current sale" onSubmit={finish}>
         <header>
-          <h1>Current Sale</h1>
+          <h1>Multirays</h1>
+          <small>{branch}</small>
           {lines.length > 0 && <button type="button" className="plain danger" disabled={busy} onClick={() => {
           setSale(newSale());
           setError('');
@@ -104,9 +107,9 @@ export function SellScreen({ products, refresh, shown }) {
         </header>
         <ul className="lines">
           {lines.map(l => <li key={l.id}>
-              <p className="line-name">{l.name}</p>
+              <Picture id={l.id} category={l.category} />
+              <p className="line-name"><ProductName name={l.name} /><small>{formatPrice(l.price)} per {l.unit}</small></p>
               <span className="money">{formatPrice(l.centavos / 100)}</span>
-              <small>{formatPrice(l.price)} per {l.unit}</small>
               <span className="stepper">
                 <button type="button" aria-label={l.quantity > 1 ? `One less ${l.name}` : `Remove ${l.name}`} disabled={busy}
                   onClick={() => l.quantity > 1 ? step(l.id, -1) : removeLine(l.id)}><Icon name={l.quantity > 1 ? 'minus' : 'trash'} /></button>

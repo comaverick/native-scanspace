@@ -4,7 +4,7 @@ import { shop } from '../backend.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { SheetForm } from '../SheetForm.jsx';
-import { ProductName } from '../ProductName.jsx';
+import { PicturedName } from '../Picture.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
@@ -18,7 +18,7 @@ export function ProductsScreen({ refreshProducts }) {
   const [editing, setEditing] = useState(null);
   return <Pane title="Products" error={error} loading={!data} action={<button className="primary" onClick={() => setEditing(blank())}>Add Product</button>}>
       {data && <ProductFinder products={data}>{shown => <Panel><Table label="Products" rows={shown} onOpen={setEditing} columns={[
-          { label: 'Product', cell: p => <ProductName name={p.name} />, sub: p => `${p.sku}${p.active ? '' : ' · Not sold'}` },
+          { label: 'Product', cell: p => <PicturedName product={p} />, sub: p => `${p.sku}${p.active ? '' : ' · Not sold'}` },
           { label: 'SKU', wide: true, cell: p => p.sku },
           { label: 'Barcode', wide: true, extraWide: true, cell: p => p.barcode || '–' },
           { label: 'Brand', wide: true, extraWide: true, cell: p => p.brand || '–' },

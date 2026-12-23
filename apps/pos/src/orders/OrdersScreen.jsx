@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
-import { Pane, Panel, Segments } from '../Pane.jsx';
+import { AtRest, Pane, Panel, Segments } from '../Pane.jsx';
 import { CashFields, isPaid, toCash } from '../sales/Payment.jsx';
 import { SaleComplete } from '../sales/Receipt.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
@@ -28,7 +28,7 @@ export function OrdersScreen({ orders, error, refresh, refreshProducts }) {
             { label: 'Items', wide: true, extraWide: true, end: true, cell: o => o.items.length },
             { label: 'Total', wide: true, end: true, cell: o => formatPrice(o.total) },
             { label: 'Status', cell: o => <Status value={o.status} /> }
-          ]} /> : <p className="empty">{tab === 'open' ? 'No orders waiting' : 'No finished orders yet'}</p>}
+          ]} /> : <AtRest>{tab === 'open' ? 'No orders waiting' : 'No finished orders yet'}</AtRest>}
         </Panel>}
       {order && <OrderSheet key={order.id} order={order} onClose={() => setOpenId(null)} reload={reload}
           onCollected={async done => {

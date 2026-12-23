@@ -3,7 +3,7 @@ import { formatDateTime, formatPrice, lineCentavos } from '../../../../packages/
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
-import { Pane, Panel } from '../Pane.jsx';
+import { AtRest, Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
@@ -34,7 +34,7 @@ export function PurchasingScreen({ me, products, refreshProducts }) {
               { label: 'Cost', wide: true, end: true, cell: p => cost(p.items.map(i => ({ ...i, quantity: i.ordered }))) },
               { label: 'Status', cell: p => p.status === 'ordered' && p.items.some(i => i.received > 0)
                 ? <span className="status part">Partly received</span> : <span className={`status ${p.status}`}>{STATUS[p.status]}</span> }
-            ]} /> : <p className="empty">No purchases yet</p>}
+            ]} /> : <AtRest>No purchases yet</AtRest>}
           </Panel>
           <Panel title="Suppliers" action={isOwner && <button className="plain" onClick={() => setSheet({ supplier: { id: crypto.randomUUID(), name: '', contact: '', phone: '', active: true } })}>Add Supplier</button>}>
             {data.suppliers.length ? <Table label="Suppliers" rows={data.suppliers} onOpen={isOwner ? s => setSheet({ supplier: s }) : undefined} columns={[

@@ -20,7 +20,7 @@ export default defineConfig(({ command, mode }) => {
       strictPort: true,
       watch: { ignored: ['**/.local-db*/**'] },
       fs: {
-        allow: [here('.'), here('../../packages/shared')],
+        allow: [here('.'), here('../../packages/shared'), here('../ecommerce/assets/store')],
         deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/.local-db*/**']
       }
     }

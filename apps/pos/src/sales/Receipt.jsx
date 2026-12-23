@@ -6,7 +6,7 @@ import { getSettings } from '../settings.js';
 import { Sheet } from '../Sheet.jsx';
 
 export function Receipt({ receipt }) {
-  return <article className="receipt">
+  return <article className="receipt paper">
       <h2>Multirays</h2>
       <p>{receipt.branch.name}<br />{receipt.branch.address}<br />{receipt.branch.phone}</p>
       <p className="receipt-meta"><span>{receipt.receiptNo}</span><span>{formatDateTime(receipt.createdAt)}</span></p>

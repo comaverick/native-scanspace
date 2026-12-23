@@ -14,14 +14,16 @@ export function CashScreen() {
   const [counting, setCounting] = useState(false);
   return <Pane title="Cash Drawer" error={error} loading={!data} action={<button className="primary" disabled={!data} onClick={() => setCounting(true)}>Count Cash</button>}>
       {data && <div className="columns even">
-          <Panel title={data.counts.length ? `Since ${formatDateTime(data.counts[0].createdAt)}` : 'Not counted yet'}>
-            <ul className="group">
+          <section className="paper slip" aria-label="Cash since the last count">
+            <h2>{data.counts.length ? 'Since the last count' : 'Not counted yet'}</h2>
+            {data.counts.length > 0 && <small>{formatDateTime(data.counts[0].createdAt)}</small>}
+            <ul>
               <li className="field"><span>In the drawer at the start</span><span>{formatPrice(data.opening)}</span></li>
               <li className="field"><span>Cash sales</span><span>{formatPrice(data.sales)}</span></li>
               <li className="field"><span>Cash refunds</span><span>{data.refunds > 0 && '−'}{formatPrice(data.refunds)}</span></li>
-              <li className="field"><strong>Should be in the drawer</strong><strong>{formatPrice(data.expected)}</strong></li>
             </ul>
-          </Panel>
+            <p className="total"><span>Should be in the drawer</span><strong>{formatPrice(data.expected)}</strong></p>
+          </section>
           <Panel title="Past counts">
             {data.counts.length > 0 ? <Table label="Past counts" rows={data.counts} columns={[
               { label: 'Counted at', cell: c => formatDateTime(c.createdAt), sub: c => [c.staff, c.note].filter(Boolean).join(' · ') },

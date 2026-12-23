@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import bench from '../../ecommerce/assets/store/multirays-hero.webp';
 import { isLocalShop, signIn, signUp } from './backend.js';
 
 export function SignIn({ onSignedIn, problem }) {
@@ -37,12 +38,13 @@ export function SignIn({ onSignedIn, problem }) {
   }
 
   return <main className="sign-in">
-      <div><img src="/mark.png" alt="" width="220" height="220" /><p>Multirays</p></div>
+      <img className="bench" src={bench} alt="" />
       <form onSubmit={e => {
       e.preventDefault();
       if (isNew) create();
       else enter({ email, password });
     }}>
+        <p className="brand"><img src="/mark.png" alt="" width="44" height="44" />Multirays</p>
         <h1>{isNew ? 'New staff' : 'Staff sign-in'}</h1>
         <div className="group">
           <label className="field"><span>Email</span><input type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>

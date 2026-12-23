@@ -147,9 +147,9 @@ function Shop({ me, products, refresh, reload, leave }) {
         <div className="who"><span>{me.name}</span><button className="plain" onClick={leave}>Sign Out</button></div>
       </header>
       {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
-      <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} refresh={refresh} /></main>
+      <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} branch={me.branch.name} refresh={refresh} /></main>
       {shown !== 'sell' && <main className="module" key={`${shown}${here}`}>
-          {shown === 'dashboard' && <DashboardScreen me={me} />}
+          {shown === 'dashboard' && <DashboardScreen me={me} products={products} />}
           {shown === 'orders' && <OrdersScreen orders={orders.data} error={orders.error} refresh={orders.refresh} refreshProducts={refresh} />}
           {shown === 'receipts' && <ReceiptsScreen canRefund={isManager} refreshProducts={refresh} />}
           {shown === 'cash' && <CashScreen />}

@@ -3,7 +3,7 @@ import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
-import { Pane, Panel } from '../Pane.jsx';
+import { AtRest, Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
@@ -39,7 +39,7 @@ export function TransfersScreen({ me, products, refreshProducts }) {
               ? <span className="status bad">Items missing</span> : <span className={`status ${t.status}`}>{STATUS[t.status]}</span> }
           ]} />
         </Panel>)}</div>
-      {groups && !groups.length && <Panel><p className="empty">No transfers yet</p></Panel>}
+      {groups && !groups.length && <Panel><AtRest>No transfers yet</AtRest></Panel>}
       {asking && <RequestSheet me={me} products={products} onClose={() => setAsking(false)} onDone={async () => {
         setAsking(false);
         await refresh();

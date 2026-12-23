@@ -3,7 +3,7 @@ import { formatDateTime, formatPrice, manilaDay } from '../../../../packages/sha
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
 import { CountItems, countsReady, countsToItems } from '../ItemsEditor.jsx';
-import { Pane, Panel, Segments } from '../Pane.jsx';
+import { AtRest, Pane, Panel, Segments } from '../Pane.jsx';
 import { Sheet } from '../Sheet.jsx';
 import { SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
@@ -35,7 +35,7 @@ export function ReceiptsScreen({ canRefund, refreshProducts }) {
           { label: 'Cashier', wide: true, cell: s => s.cashier },
           { label: 'Refunded', wide: true, end: true, cell: s => s.refunded > 0 ? <span className="error">{formatPrice(s.refunded)}</span> : '–' },
           { label: 'Total', end: true, cell: s => formatPrice(s.total) }
-        ]} /> : <p className="empty">No receipts</p>}
+        ]} /> : <AtRest>{search ? 'No receipt with that number' : day === manilaDay() ? 'No sales yet today' : day ? 'No sales on this day' : 'No sales yet'}</AtRest>}
       </Panel>
       {receipt && !refunding && <Sheet title="Receipt" slim onClose={() => setReceipt(null)} footer={<>
           {canRefund && receipt.items.some(i => i.returned < i.quantity) && <div className="extra"><button className="secondary" onClick={() => setRefunding(true)}>Refund…</button></div>}

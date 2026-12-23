@@ -5,7 +5,7 @@ import { quantityOf } from '../quantity.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { Sheet } from '../Sheet.jsx';
-import { ProductName } from '../ProductName.jsx';
+import { PicturedName } from '../Picture.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 import { AdjustStock } from './AdjustStock.jsx';
@@ -33,7 +33,7 @@ export function StockScreen({ products, branches, here, refresh, canAdjust }) {
       <ProductFinder products={lowOnly ? low : products} note={message && <p className="note" role="status">{message}</p>}
         action={<button className="secondary" aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>{lowOnly ? 'Show All' : `Low Stock (${low.length})`}</button>}>
         {shown => <Panel><Table label="Stock" rows={shown} onOpen={p => setOpenId(p.id)} columns={[
-          { label: 'Product', cell: p => <ProductName name={p.name} />, sub: p => `${p.sku}${reserved(p) > 0 ? ` · ${reserved(p)} reserved` : ''}` },
+          { label: 'Product', cell: p => <PicturedName product={p} />, sub: p => `${p.sku}${reserved(p) > 0 ? ` · ${reserved(p)} reserved` : ''}` },
           { label: 'SKU', wide: true, cell: p => p.sku },
           { label: 'Category', wide: true, extraWide: true, cell: p => p.category || '–' },
           ...branches.filter(b => b.id !== here).map(b => ({ label: b.code, wide: true, extraWide: true, end: true, cell: p => p.branches[b.id] ?? 0 })),

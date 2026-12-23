@@ -1,3 +1,5 @@
+import counter from '../../ecommerce/assets/store/multirays-hero.webp';
+
 /** One module's page: a title, its buttons, and what it shows. */
 export function Pane({ title, action, error, loading, children }) {
   return <div className="pane">
@@ -11,6 +13,9 @@ export function Pane({ title, action, error, loading, children }) {
 export function Panel({ title, action, children }) {
   return <section className="section" aria-label={title}>{title && <header><h2>{title}</h2>{action}</header>}<div className="panel">{children}</div></section>;
 }
+
+/** Says that a page has nothing to show. */
+export const AtRest = ({ children }) => <div className="at-rest"><p>{children}</p><img src={counter} alt="" /></div>;
 
 export function Segments({ label, options, value, onChange }) {
   return <div className="segments" role="group" aria-label={label}>

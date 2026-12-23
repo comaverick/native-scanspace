@@ -13,6 +13,8 @@ One web app for the staff of all three branches, on the same database as the cus
 | Purchasing: suppliers and orders (owner), receiving (manager) | Manager | `src/purchasing` |
 | Products, staff, branches, activity | Owner | `src/admin` |
 
+Product pictures are in `src/Picture.jsx`: the customer app's own photos and colors for the products it knows, and the icon of the category for any product added later.
+
 An owner works in one branch at a time on each device, chosen at the top of the sidebar.
 
 ```bash

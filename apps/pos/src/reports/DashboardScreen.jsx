@@ -2,16 +2,17 @@ import { useCallback, useState } from 'react';
 import { formatPrice, manilaDay } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
-import { Pane, Panel, Segments } from '../Pane.jsx';
+import { Pane, Segments } from '../Pane.jsx';
+import { Picture } from '../Picture.jsx';
 import { Price } from '../Price.jsx';
 import { PAYMENTS } from '../sales/Payment.jsx';
 import { ProductName } from '../ProductName.jsx';
-import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 import { SalesChart } from './SalesChart.jsx';
 
 const PERIODS = { 1: 'Today', 7: '7 days', 30: '30 days' };
-const LOW_SHOWN = 8;
+const LOW_SHOWN = 6;
+const TOP_SHOWN = 5;
 
 const dayName = (day, style) => new Date(`${day}T00:00:00Z`).toLocaleDateString('en-PH', { timeZone: 'UTC', ...style });
 const shortDay = day => dayName(day, { month: 'short', day: 'numeric' });
@@ -19,7 +20,7 @@ const shortDay = day => dayName(day, { month: 'short', day: 'numeric' });
 /** An amount. Nothing sold is quiet, so the eye goes to what did. */
 const Money = ({ amount }) => <span className={amount === 0 ? 'none' : 'amount'}>{formatPrice(amount)}</span>;
 
-export function DashboardScreen({ me }) {
+export function DashboardScreen({ me, products }) {
   const [days, setDays] = useState('7');
   const [branch, setBranch] = useState('');
   const { data, error } = useLoad(useCallback(async () => {
@@ -39,6 +40,8 @@ export function DashboardScreen({ me }) {
     };
   }, [days, branch, me]));
 
+  const categoryOf = id => products.find(p => p.id === id)?.category;
+
   return <Pane title="Dashboard" error={error} loading={!data}
     action={<>
         <Segments label="Period" options={PERIODS} value={days} onChange={setDays} />
@@ -48,51 +51,48 @@ export function DashboardScreen({ me }) {
           </select></label> : <span className="note">{me.branch.name}</span>}
       </>}>
       {data && <div className="dashboard">
-          <div className="takings">
-            <section className="shelf-label" aria-label="Net sales">
-              <h2>Net sales</h2>
-              <Price amount={data.gross - data.refunds} />
-              <p><span>{data.branches.length > 1 ? 'All branches' : data.branches[0].name}</span>
-                <span>{data.days.length > 1 ? `${shortDay(data.days[0].day)} to ${shortDay(data.days.at(-1).day)}` : shortDay(data.days[0].day)}</span></p>
+          <section className="bench" aria-label="Net sales">
+            <h2>Net sales, {data.branches.length > 1 ? 'all branches' : data.branches[0].name}, {data.days.length > 1 ? `${shortDay(data.days[0].day)} to ${shortDay(data.days.at(-1).day)}` : shortDay(data.days[0].day)}</h2>
+            <Price amount={data.gross - data.refunds} />
+            <dl>
+              <div><dt>Sales made</dt><dd>{data.sales}</dd></div>
+              <div><dt>Average sale</dt><dd>{formatPrice(data.sales > 0 ? data.gross / data.sales : 0)}</dd></div>
+              <div><dt>Refunds</dt><dd>{formatPrice(data.refunds)}</dd></div>
+            </dl>
+          </section>
+          <SalesChart key={data.days.length} days={data.days} branches={data.branches} dayName={dayName} Money={Money} />
+          <div className="side">
+            <section className="panel">
+              <h2>Best sellers</h2>
+              {data.top.length > 0 ? <ul className="goods">{data.top.slice(0, TOP_SHOWN).map(p => <li key={p.id}>
+                  <Picture id={p.id} category={categoryOf(p.id)} />
+                  <span><ProductName name={p.name} /><small>{quantityOf(p.quantity, p.unit)} sold</small></span>
+                  <strong>{formatPrice(p.total)}</strong>
+                </li>)}</ul> : <p className="empty">No sales in this period</p>}
             </section>
-            <div className="panel">
-              <dl className="figures">
-                <div><dt>Sales made</dt><dd>{data.sales}</dd></div>
-                <div><dt>Average sale</dt><dd><Money amount={data.sales > 0 ? data.gross / data.sales : 0} /></dd></div>
-                <div><dt>Refunds</dt><dd><Money amount={data.refunds} /></dd></div>
-              </dl>
-            </div>
             {/* All cash, unless the period has older GCash or card sales. */}
-            {data.payments.some(p => p.method !== 'cash' && p.net !== 0) && <div className="panel">
+            {data.payments.some(p => p.method !== 'cash' && p.net !== 0) && <section className="panel">
               <h2>Payments</h2>
               <dl className="figures">
                 {data.payments.map(p => <div key={p.method}><dt>{PAYMENTS[p.method]}</dt><dd><Money amount={p.net} /></dd></div>)}
               </dl>
-            </div>}
+            </section>}
           </div>
-          <SalesChart key={data.days.length} days={data.days} branches={data.branches} dayName={dayName} Money={Money} />
-          <div className="panel">
-            <h2>Best sellers</h2>
-            {data.top.length > 0 ? <Table label="Best sellers" rows={data.top} columns={[
-              { label: 'Product', cell: p => <ProductName name={p.name} />, sub: p => `${quantityOf(p.quantity, p.unit)} sold` },
-              { label: 'Sold', wide: true, end: true, cell: p => quantityOf(p.quantity, p.unit) },
-              { label: 'Sales', end: true, cell: p => formatPrice(p.total) }
-            ]} /> : <p className="empty">No sales in this period</p>}
-          </div>
-          <LowStock key={branch} items={data.low} />
+          <LowStock key={branch} items={data.low} categoryOf={categoryOf} />
         </div>}
     </Pane>;
 }
 
 /** What to reorder, emptiest first. */
-function LowStock({ items }) {
+function LowStock({ items, categoryOf }) {
   const [all, setAll] = useState(false);
-  return <Panel>
+  return <section className="panel low-stock">
       <h2>Low stock{items.length > 0 && <small>{items.length}</small>}</h2>
-      {items.length > 0 ? <ul className="shortages">{(all ? items : items.slice(0, LOW_SHOWN)).map(p => <li key={p.id + p.branchId}>
+      {items.length > 0 ? <ul className="goods">{(all ? items : items.slice(0, LOW_SHOWN)).map(p => <li key={p.id + p.branchId}>
+          <Picture id={p.id} category={categoryOf(p.id)} />
           <span><ProductName name={p.name} /><small>{p.branch}</small></span>
           <span className={p.available > 0 ? '' : 'error'}>{p.available > 0 ? `${p.available} left` : 'None left'}</span>
         </li>)}</ul> : <p className="empty">Nothing is running low</p>}
       {items.length > LOW_SHOWN && <button className="plain" onClick={() => setAll(!all)}>{all ? 'Show Fewer' : `Show All ${items.length}`}</button>}
-    </Panel>;
+    </section>;
 }

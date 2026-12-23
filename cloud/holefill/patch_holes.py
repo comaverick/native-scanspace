@@ -1407,9 +1407,12 @@ for pi, P in enumerate(planes):
             SQ = clean_floor(img, S_floor & ~U)
             base = smooth_fill(img, SQ, U, blur=20)
             q = lattice_quilt_aligned(img, SQ, U, L, base=base) if (L is not None and L[2] >= 0.25) else None
-            # FLOOR_AI=0: the floor keeps the copied planks or tiles wherever the rules found the floor's repeat (LaMa
-            # smears a big floor spot into a soft blur and carries the shadows round it into the spot)
-            plane_src[P['kind']][2] = q is None or (SQ.sum() < U.sum() and os.environ.get('FLOOR_AI', '1') != '0')
+            # copied planks or tiles, or LaMa over them? LaMa gives the more even floor when it has a fair share of plain
+            # floor to go by (47% of the patched area: d9ea), but with next to none (8%: 0938) it paints green and grey
+            # stains, so there the copies stay. FLOOR_AI=0 always keeps the copies, FLOOR_AI=1 always asks LaMa
+            ask = os.environ.get('FLOOR_AI', 'auto')
+            enough = ask == '1' or (ask != '0' and SQ.sum() >= 0.25 * U.sum())
+            plane_src[P['kind']][2] = q is None or (SQ.sum() < U.sum() and enough)
             print('floor: lattice', L is not None and L[2] >= 0.25, 'plain floor', int(SQ.sum()), 'patched', int(U.sum()), '-> AI fill', plane_src[P['kind']][2], flush=True)
             if q is None: q = quilt_fill(img, CLEAN & ~U, U)
             if q is not None:

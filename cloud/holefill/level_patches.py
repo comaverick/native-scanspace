@@ -30,9 +30,11 @@ fit=sm.get('roomFit') or {};poly=[np.array([p['x'],p['z']]) for p in (fit.get('f
 b=open(f'{scan_dir}/mesh.bin','rb').read();_,ver,nv,ni=struct.unpack('<4I',b[:16]);fpv=11 if ver==2 else 8
 V=np.frombuffer(b,np.float32,nv*fpv,16).reshape(nv,fpv);I=np.frombuffer(b,np.uint16,ni,16+nv*fpv*4).astype(int)
 man=sm['keyframes'];P=[];C=[];N=[]
-piece=set()
-for p in info['pieces']:
-    for t in p['tris']:piece.add(tuple(t))
+# not the room's own surface: the pieces, and all that goes when one moves or is never drawn (floor and wall hidden with
+# it, torn bits, wall coloured by photos with the piece in front). Their dark and bright colours would be spread over the fill
+gone=[p.get(k,[]) for p in info['pieces'] for k in('tris','underTris','looseTris')]+[info.get('trimmed',[]),info.get('swelling',[])]
+gone+=list((json.load(open(f'{hf}/patches.json')).get('ghosts') or {}).values())
+piece={tuple(int(v) for v in t) for l in gone for t in l}
 rng=np.random.default_rng(0)
 for ci,k in enumerate(man):
     f=f"{scan_dir}/{k['textureFile']}"

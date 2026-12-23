@@ -154,7 +154,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { createSplatFrame, createSplatLayer, createSplatViews, photosPerPiece, readSplats, splatOwners, splatsHold } from '/core/scanSplats.js';
+    import { createSplatFrame, createSplatLayer, createSplatViews, photosPerPiece, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1601,8 +1601,9 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     // Cut the pieces again (after changing a setting from the console)
     piecesState.recut = () => { piecesState.found = null; applyPieces(); return piecesState.found; };
     // Furniture as Gaussian splats, when the scan has them (splats/room.splats; made by cloud/splat-test). ?splats=0: without
-    // (a piece fewer photos than SPLAT_MIN_PHOTOS saw, or whose splats came out smeared, keeps its scanned surface)
-    const SPLAT_MIN_PHOTOS = Number(viewerParams.get('minphotos') ?? 6);
+    // (a piece fewer photos than SPLAT_MIN_PHOTOS saw, or whose splats came out smeared, keeps its scanned surface; so does one photos cover badly
+    // from over SPLAT_MAX_UNSEEN of the room: 0938's drawers, 39%, smeared the view from behind; the next worst is at 32%)
+    const SPLAT_MIN_PHOTOS = Number(viewerParams.get('minphotos') ?? 6), SPLAT_MAX_UNSEEN = 0.35;
     const splatState = { layer: null, ids: [], drawn: new Set(), loading: false };
     async function loadSplats() {
       if (splatState.layer || splatState.loading || !WITH_SPLATS || !piecesState.found) return;
@@ -1619,11 +1620,12 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       splatState.ids = ids;
       splatState.photos = photosPerPiece(splats, owners, ids.length);
       splatState.held = splatsHold(splats, owners, ids.length);
-      ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS && splatState.held[n].holds) splatState.drawn.add(id); });
-      for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
-      splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
       const views = viewerParams.get('sides') === '0' ? null : await fetch('/scan/splats/views.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
       splatState.views = views && createSplatViews(views, splats, owners, ids.length);
+      splatState.unseen = splatState.views && splatsUnseen(splatState.views, ids.length, piecesState.polygon);
+      ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS && splatState.held[n].holds && !(splatState.unseen?.[n] > SPLAT_MAX_UNSEEN)) splatState.drawn.add(id); });
+      for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
+      splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
       splatState.sides = [];
       splatState.layer = createSplatLayer(splats, owners, () => dirty(100));
       window.scanSplats = splatState;

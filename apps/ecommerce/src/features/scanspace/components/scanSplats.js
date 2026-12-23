@@ -106,6 +106,24 @@ export function createSplatViews(views, splats, owners, count) {
 }
 
 /**
+ * From how much of the room (0 to 1) each piece is badly covered by photos, for someone standing there: a piece smeared
+ * from a good part of the room is better off as its solid model. `views`: from createSplatViews.
+ */
+const BADLY_COVERED = 0.62;
+export function splatsUnseen(views, count, polygon) {
+  const inside = (x, z) => polygon.reduce((is, a, i) => {
+    const b = polygon[(i || polygon.length) - 1];
+    return (a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x ? !is : is;
+  }, false);
+  const [xs, zs] = [polygon.map(p => p.x), polygon.map(p => p.z)];
+  const spots = [];
+  for (let x = Math.min(...xs); x < Math.max(...xs); x += 0.3) {
+    for (let z = Math.min(...zs); z < Math.max(...zs); z += 0.3) if (inside(x, z)) spots.push({ x, y: 1.6, z });
+  }
+  return Array.from({ length: count }, (_, n) => spots.filter(eye => views.covered(n, eye) < BADLY_COVERED).length / (spots.length || 1));
+}
+
+/**
  * Specks of the old floor under and round the pieces: within FLOOR_BAND of the floor and coloured like the floor splats
  * nearby (half-metre squares). They would lie on a new floor, so they go back to the room.
  */

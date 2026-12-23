@@ -1,6 +1,8 @@
 """Splat test 2 (not part of the worker): one scan's room as Gaussian splats from all its photos, held to the measured
 depths, with each photo's camera and brightness corrected on the way. Every 8th photo is kept out of training to judge
-by. Input: <SPLAT_SCRATCH>/<SPLAT_NAME> from prep.py plus depths.npy (float16, photos x h x w).
+by. It also learns from views no photo took (round the side, closer), made from the measured depths of all photos: without
+them a piece is only right from where the photos were and falls apart into hairs elsewhere.
+Input: <SPLAT_SCRATCH>/<SPLAT_NAME> from prep.py plus depths.npy (float16, photos x h x w).
 Writes <name>_splats.npz (room frame), <name>_report.json and <name>_test/*.jpg (photo | splats)."""
 import io
 import json
@@ -20,6 +22,8 @@ if modal:
     ITERS = int(os.environ.get("SPLAT_ITERS", "30000"))
     CAP = int(os.environ.get("SPLAT_CAP", "1200000"))
     ALL = os.environ.get("SPLAT_ALL", "0") == "1"      # learn from every photo, none kept out: for a room with few
+    # the views no photo took, too; not for a room with few photos (0938 came out softer from where they were taken)
+    SIDES = os.environ.get("SPLAT_SIDES", "0" if ALL else "1") == "1"
     GPU = os.environ.get("SPLAT_GPU", "A100-40GB")
 
     app = modal.App("scanspace-splat-test")
@@ -35,17 +39,17 @@ if modal:
     if (SCRATCH / NAME).exists():
         image = image.add_local_dir(str(SCRATCH / NAME), "/data")
 
-    @app.function(image=image, gpu=GPU, cpu=4.0, memory=24576, timeout=2400)
-    def train(iters: int, cap: int, every: bool = False) -> dict:
+    @app.function(image=image, gpu=GPU, cpu=4.0, memory=24576, timeout=3600)
+    def train(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
         import pickle
         import subprocess
 
-        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(iters), str(cap), str(int(every))], check=True)
+        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(iters), str(cap), str(int(every)), str(int(sides))], check=True)
         return pickle.loads(Path("/tmp/out.pkl").read_bytes())
 
     @app.local_entrypoint()
     def main():
-        r = train.remote(ITERS, CAP, ALL)
+        r = train.remote(ITERS, CAP, ALL, SIDES)
         (SCRATCH / f"{NAME}_splats.npz").write_bytes(r["npz"])
         (SCRATCH / f"{NAME}_report.json").write_text(json.dumps(r["report"]))
         t = SCRATCH / f"{NAME}_test"
@@ -55,7 +59,7 @@ if modal:
         print({k: v for k, v in r["report"].items() if k not in ("log", "test")})
 
 
-def work(iters: int, cap: int, every: bool = False) -> dict:
+def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -179,8 +183,113 @@ def work(iters: int, cap: int, every: bool = False) -> dict:
         va, vb, cab = f(a * a) - ma * ma, f(b * b) - mb * mb, f(a * b) - ma * mb
         return (((2 * ma * mb + 1e-4) * (2 * cab + 9e-4)) / ((ma * ma + mb * mb + 1e-4) * (va + vb + 9e-4))).mean()
 
+    def canonical(i):      # a photo's depth-sized colours, without its own brightness
+        c = F.interpolate(imgs[i].float().permute(2, 0, 1)[None] / 255.0, depths.shape[1:], mode="area")[0].permute(1, 2, 0)
+        return ((c - tone.weight[i, 3:]) / torch.exp(tone.weight[i, :3])).clamp(0, 1)
+
+    @torch.no_grad()
+    def measured():
+        """All photos' measured points in the room: place, way they face, colour, weight (near ones are finer)."""
+        dh, dw = depths.shape[1:]
+        v, u = torch.meshgrid(torch.arange(dh, device="cuda") + 0.5, torch.arange(dw, device="cuda") + 0.5, indexing="ij")
+        out = []
+        for i in train_ids:
+            H, W = imgs[i].shape[:2]
+            z = depths[i] * torch.exp(dscale.weight[i, 0])
+            K = Ks[i]
+            X = torch.stack([(u * W / dw - K[0, 2]) / K[0, 0] * z, (v * H / dh - K[1, 2]) / K[1, 1] * z, z], -1)
+            N = torch.zeros_like(X)
+            N[1:-1, 1:-1] = F.normalize(torch.cross(X[2:, 1:-1] - X[:-2, 1:-1], X[1:-1, 2:] - X[1:-1, :-2], dim=-1), dim=-1)
+            N = torch.where(((N * X).sum(-1) > 0)[..., None], -N, N)      # (towards the photo's camera)
+            back = torch.linalg.inv(view(i, pose.weight[i]))
+            ok = trust[i] & (z < 6) & (N.abs().sum(-1) > 0)
+            X, N = X[ok] @ back[:3, :3].T + back[:3, 3], N[ok] @ back[:3, :3].T
+            out.append((X, N, canonical(i)[ok], 1 / z[ok] ** 2, torch.full((len(X),), i, device="cuda")))
+        X, N, C_, w_, who = (torch.cat(t) for t in zip(*out))
+        # a point only one photo puts there is a slip of its depth, unless hardly any other photo looked that way
+        def photos_at(size):
+            c = torch.floor(X / size).long() + 2000
+            key = (c[:, 0] * 4001 + c[:, 1]) * 4001 + c[:, 2]
+            cell, at = torch.unique(key, return_inverse=True)
+            pair = torch.unique(at * n_cam + who)
+            return torch.bincount(pair // n_cam, minlength=len(cell))[at]
+        ok = (photos_at(0.04) >= 2) | (photos_at(0.3) <= 2)
+        return X[ok], N[ok], C_[ok], w_[ok]
+
+    eyes0 = torch.tensor(c2w[:, :3, 3], dtype=torch.float32).cuda()
+    def seen_from(points, eye, R_, K, tw, th, wide):
+        """The nearest of the points in each pixel: colour, distance, whether it is known."""
+        X, N, C_, w_ = points
+        Y = (X - eye) @ R_.T
+        f = torch.nonzero(Y[:, 2] > 0.1)[:, 0]
+        Y = Y[f]
+        px, py = (Y[:, 0] / Y[:, 2] * K[0, 0] + K[0, 2]).floor().long(), (Y[:, 1] / Y[:, 2] * K[1, 1] + K[1, 2]).floor().long()
+        ok = (px >= 0) & (px < tw) & (py >= 0) & (py < th)
+        f, Y, cell = f[ok], Y[ok], (py * tw + px)[ok]
+        first = torch.full((th * tw,), 1e3, device="cuda").scatter_reduce(0, cell, Y[:, 2], "amin")
+        # (points are sparse from close by: what is in front hides its neighbours too)
+        first = -F.max_pool2d(-first.view(1, 1, th, tw), wide, 1, wide // 2).view(-1)
+        ok = Y[:, 2] < first[cell] * 1.03 + 0.01
+        f, Y, cell = f[ok], Y[ok], cell[ok]
+        faces = (N[f] * F.normalize(eye - X[f], dim=1)).sum(1) > 0.1
+        add = lambda q: torch.zeros((th * tw,) + q.shape[1:], device="cuda").index_add_(0, cell, q)
+        good = w_[f] * faces
+        all_, sum_ = add(w_[f]), add(good)
+        m = (add(faces.float()) >= 2) & (sum_ > 0.8 * all_)      # (what is seen from its back is not known)
+        return add(C_[f] * good[:, None]) / sum_.clamp(min=1e-6)[:, None], add(Y[:, 2] * good) / sum_.clamp(min=1e-6), m
+
+    @torch.no_grad()
+    def unseen_view(i, cloud, tries=6):
+        """What there is to see from where no photo was taken: photo i's camera swung round something it looks at, and nearer."""
+        H, W = imgs[i].shape[:2]
+        th, tw = (320, 240) if H >= W else (240, 320)
+        K = Ks[i] * torch.tensor([[tw / W], [th / H], [1.0]], device="cuda")
+        cam = torch.linalg.inv(view(i, pose.weight[i]))
+        dh, dw = depths.shape[1:]
+        for _ in range(tries):
+            a, b, near = np.radians(rng.uniform(-75, 75)), np.radians(rng.uniform(-20, 30)), rng.uniform(0.4, 1.1)
+            y, x = int(rng.uniform(0.2, 0.8) * dh), int(rng.uniform(0.2, 0.8) * dw)
+            if not trust[i, y, x]:
+                continue
+            z = depths[i, y, x] * torch.exp(dscale.weight[i, 0])
+            at = torch.stack([((x + 0.5) * W / dw - Ks[i][0, 2]) / Ks[i][0, 0] * z, ((y + 0.5) * H / dh - Ks[i][1, 2]) / Ks[i][1, 1] * z, z])
+            at = cam[:3, :3] @ at + cam[:3, 3]
+            side = F.normalize(cam[:3, 0] * torch.tensor([1.0, 0, 1.0], device="cuda"), dim=0)
+            o = torch.zeros((), device="cuda")
+            cross = lambda k: torch.stack([torch.stack([o, -k[2], k[1]]), torch.stack([k[2], o, -k[0]]), torch.stack([-k[1], k[0], o])])
+            turn = torch.matrix_exp(cross(torch.tensor([0.0, 1.0, 0.0], device="cuda")) * a) @ torch.matrix_exp(cross(side) * b)
+            eye = at + near * (turn @ (cam[:3, 3] - at))
+            # where one can stand: near where some photo was taken, and not behind what this photo shows
+            if (eyes0 - eye).norm(dim=1).min() > 1.0 or not 0.4 < eye[1] < 2.1:
+                continue
+            e = cam[:3, :3].T @ (eye - cam[:3, 3])
+            if e[2] > 0.05:
+                eu, ev = ((e[0] / e[2] * Ks[i][0, 0] + Ks[i][0, 2]) * dw / W).long(), ((e[1] / e[2] * Ks[i][1, 1] + Ks[i][1, 2]) * dh / H).long()
+                if 0 <= eu < dw and 0 <= ev < dh and e[2] > depths[i, ev, eu] - 0.15:
+                    continue
+            R_ = (turn @ cam[:3, :3]).T
+            wide = 5 if near > 0.7 else 9
+            rgb, far, m = seen_from(cloud, eye, R_, K, tw, th, wide)
+            if m.float().mean() < 0.25 or far[m].median() < 0.3:
+                continue
+            vm = torch.eye(4, device="cuda")
+            vm[:3, :3], vm[:3, 3] = R_, -R_ @ eye
+            return vm, K, tw, th, rgb.view(th, tw, 3), far.view(th, tw), m.view(th, tw)
+        return None
+
+    def draw_unseen(t):
+        vm, K, tw, th = t[:4]
+        out, _, _ = draw(vm, K * torch.tensor([[2.0], [2.0], [1.0]], device="cuda"), tw * 2, th * 2)
+        return F.avg_pool2d(out[0].permute(2, 0, 1)[None], 2)[0].permute(1, 2, 0)
+
     log = []
+    cloud, unseen_loss, made = None, 0.0, 0
+    renew = {int(iters * q) for q in (0.1, 0.3, 0.6)}      # (cameras and brightness settle on the way)
     for step in range(iters):
+        if sides and step in renew:
+            cloud = None
+            cloud = measured()
+            print("measured points", len(cloud[0]), round(time.time() - t0), flush=True)
         i = int(rng.choice(train_ids, p=often))
         gt = imgs[i].float() / 255.0
         h, w = gt.shape[:2]
@@ -202,7 +311,14 @@ def work(iters: int, cap: int, every: bool = False) -> dict:
         loss = loss + (0.01 * torch.sigmoid(params["opacities"][vis]).sum() + 0.01 * size.mean(1).sum()) / len(params["means"])
         # no long needles (they show as hairs from any side the photos did not take), nothing bigger than a hand's width
         top2 = size.topk(2, dim=1).values
-        loss = loss + 0.02 * (top2[:, 0] / top2[:, 1].clamp(min=1e-4) - 5).clamp(0, 20).mean() + 0.5 * (size - 0.12).clamp(min=0).mean()
+        most, big = (3, 0.08) if sides else (5, 0.12)
+        loss = loss + 0.02 * (top2[:, 0] / top2[:, 1].clamp(min=1e-4) - most).clamp(0, 20).mean() + 0.5 * (size - big).clamp(min=0).mean()
+        t = unseen_view(i, cloud) if cloud is not None and step % 2 else None
+        if t is not None:
+            got, want, far, m2 = draw_unseen(t), *t[4:]
+            lv = (got[..., :3] - want).abs()[m2].mean() + 0.1 * (torch.log(got[..., 3].clamp(0.05, 50)) - torch.log(far.clamp(min=0.05))).abs()[m2].mean()
+            loss = loss + 0.4 * lv
+            unseen_loss, made = 0.99 * unseen_loss + 0.01 * lv.item(), made + 1
         loss = loss + 1e-3 * (tn ** 2).sum() + 1e-2 * (dscale(ti) ** 2).sum()
         loss.backward()
         for o in opts.values():
@@ -214,7 +330,7 @@ def work(iters: int, cap: int, every: bool = False) -> dict:
             s.step()
         strategy.step_post_backward(params, opts, state, step, info, lr=scheds[0].get_last_lr()[0])
         if step % 1000 == 0:
-            log.append([step, round(loss.item(), 4), len(params["means"]), round(time.time() - t0)])
+            log.append([step, round(loss.item(), 4), len(params["means"]), round(time.time() - t0), round(unseen_loss, 4), made])
             print(log[-1], flush=True)
 
     # judged on the photos kept out: their camera and brightness are fitted, the splats are not touched
@@ -241,6 +357,18 @@ def work(iters: int, cap: int, every: bool = False) -> dict:
         Image.fromarray(both).save(b, "JPEG", quality=90)
         pics[cams[i]["file"]] = b.getvalue()
 
+    if cloud is not None:      # to look at: what the measured points show | the splats, from where no photo was taken
+        rng = np.random.default_rng(1)
+        for k in range(16):
+            t = unseen_view(int(rng.choice(train_ids)), cloud, 40)
+            if t is None:
+                continue
+            with torch.no_grad():
+                got = draw_unseen(t)[..., :3].clamp(0, 1)
+            b = io.BytesIO()
+            Image.fromarray((torch.cat([t[4] * t[6][..., None], got], 1).clamp(0, 1) * 255).byte().cpu().numpy()).save(b, "JPEG", quality=90)
+            pics[f"unseen_{k}.jpg"] = b.getvalue()
+
     with torch.no_grad():
         keep = torch.sigmoid(params["opacities"]) > 0.02
         a = {k: v[keep].cpu().numpy().astype(np.float32 if k == "means" else np.float16) for k, v in params.items()}
@@ -256,4 +384,4 @@ def work(iters: int, cap: int, every: bool = False) -> dict:
 
 if __name__ == "__main__" and not modal:
     import pickle
-    Path("/tmp/out.pkl").write_bytes(pickle.dumps(work(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] == ["1"])))
+    Path("/tmp/out.pkl").write_bytes(pickle.dumps(work(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4] == "1")))

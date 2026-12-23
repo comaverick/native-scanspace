@@ -73,7 +73,7 @@ export function localShop() {
             sessions.delete(req.headers.authorization.replace('Bearer ', ''));
             return send(200, {});
           }
-          if (req.url === '/rpc') return send(200, { result: await callFunction(db, userId, body.name, body.args) });
+          if (req.url === '/rpc') return send(200, { result: await callFunction(db, userId, body.name, body.args, req.headers['x-branch']) });
           return send(404, { message: 'Not found.' });
         } catch (error) {
           return send(400, { message: error.message });

@@ -115,19 +115,21 @@ export async function signIn(db, email, password) {
 }
 
 /** Runs a query as a signed-in person (or as a visitor with no user id), with only the rights Supabase would give them. */
-export function asUser(db, userId, sql, params) {
+export function asUser(db, userId, sql, params, headers = {}) {
   return db.transaction(async tx => {
+    await tx.query("select set_config('request.headers', $1, true)", [JSON.stringify(headers)]);
     await tx.query("select set_config('request.jwt.claim.sub', $1, true)", [userId || '']);
     await tx.exec(`set local role ${userId ? 'authenticated' : 'anon'}`);
     return (await tx.query(sql, params)).rows;
   });
 }
 
-/** Calls a database function by name with named arguments, as Supabase's rpc does. */
-export async function callFunction(db, userId, name, args = {}) {
+/** Calls a database function by name with named arguments, as Supabase's rpc does. `branch` is the one on the caller's screen. */
+export async function callFunction(db, userId, name, args = {}, branch = null) {
   const names = Object.keys(args);
   if (![name, ...names].every(n => /^[a-z_]+$/.test(n))) throw new Error('Unknown request.');
   const list = names.map((n, i) => `${n} => $${i + 1}`).join(', ');
-  const rows = await asUser(db, userId, `select to_jsonb(public.${name}(${list})) as result`, Object.values(args));
+  const rows = await asUser(db, userId, `select to_jsonb(public.${name}(${list})) as result`, Object.values(args),
+    branch ? { 'x-branch': branch } : {});
   return rows[0].result;
 }

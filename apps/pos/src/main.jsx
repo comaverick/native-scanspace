@@ -1,6 +1,6 @@
 import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { hasSession, shop, signOut, whenSignedOut } from './backend.js';
+import { hasSession, setShownBranch, shop, shopAt, shownBranch, signOut, whenSignedOut } from './backend.js';
 import { ProductsScreen } from './admin/ProductsScreen.jsx';
 import { StaffScreen } from './admin/StaffScreen.jsx';
 import { Icon } from './Icon.jsx';
@@ -38,11 +38,12 @@ const PARTS = [...new Set(Object.values(SCREENS).map(([, , part]) => part))];
 const allowed = (role, needed) => ROLES.indexOf(role) >= ROLES.indexOf(needed);
 const ORDERS_EVERY_MS = 30000;
 
-/** Who is signed in and what the shop sells, or null when nobody is signed in. */
-async function loadShop() {
+/** Who is signed in and what the shop sells at `branch`, or null when nobody is signed in. */
+async function loadShop(branch) {
   if (!(await hasSession())) return null;
-  const [me, products] = await Promise.all([shop.me(), shop.products()]);
-  return { me, products };
+  // The database says which branch it is: only an owner can choose one.
+  const me = await shopAt(branch).me();
+  return { me, products: await shopAt(me.branch.id).products() };
 }
 
 function App() {
@@ -53,9 +54,11 @@ function App() {
 
   const refresh = useCallback(async () => setProducts(await shop.products()), []);
 
-  const open = useCallback(() => loadShop().then(loaded => {
+  const open = useCallback((branch = shownBranch()) => loadShop(branch).then(loaded => {
     setError('');
     if (!loaded) return setStatus('signed-out');
+    // Together with the screen, so a sale is never sent to a branch the screen does not show.
+    setShownBranch(loaded.me.branch.id);
     setMe(loaded.me);
     setProducts(loaded.products);
     setStatus('ready');
@@ -79,7 +82,7 @@ function App() {
   if (status === 'failed') {
     return <main className="empty">
         <p role="alert">{error}</p>
-        <button className="secondary" onClick={open}>Try Again</button>
+        <button className="secondary" onClick={() => open()}>Try Again</button>
         <button className="plain" onClick={leave}>Sign Out</button>
       </main>;
   }
@@ -97,18 +100,19 @@ function Shop({ me, products, refresh, reload, leave }) {
 
   useEffect(() => {
     const timer = setInterval(() => document.hidden || refreshOrders(), ORDERS_EVERY_MS);
-    // Back on this page after a while: another tab may have changed the branch, and others the stock.
-    window.addEventListener('focus', reload);
+    // Back on this page after a while: this person may have been moved to another branch, and others may have changed the stock.
+    const onFocus = () => reload();
+    window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(timer);
-      window.removeEventListener('focus', reload);
+      window.removeEventListener('focus', onFocus);
     };
   }, [refreshOrders, reload]);
 
   async function switchBranch(id) {
     try {
-      await shop.switchBranch(id);
-      await reload();
+      await shop.switchBranch(id); // where they start next time
+      await reload(id);
       setProblem('');
     } catch (err) {
       setProblem(err.message);

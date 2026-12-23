@@ -68,17 +68,48 @@ test('a reservation that is cancelled or not picked up in time frees its stock',
 });
 
 test('bad reservations are refused', async () => {
-  await assert.rejects(customer('shop_place_order', order({ p_items: [item(HAMMER, 500)] })), /Only 40 of/);
+  await assert.rejects(customer('shop_place_order', order({ p_items: [item(HAMMER, 500)] })), /Only 20 of .* can be reserved/);
   await assert.rejects(customer('shop_place_order', order({ p_total: 1 })), /price has changed/);
   await assert.rejects(customer('shop_place_order', order({ p_name: ' ' })), /pickup name/);
   await assert.rejects(customer('shop_place_order', order({ p_branch: 'nope' })), /pickup branch/);
   await assert.rejects(customer('shop_place_order', order({ p_pickup_at: '2020-01-01' })), /seven days/);
   await assert.rejects(customer('shop_place_order', order({ p_items: [item(HAMMER, 1), item(HAMMER, 1)] })), /listed twice/);
   const quiet = order({ p_branch: 'branch-bgc', p_items: [item(HAMMER, 1)], p_total: 685 });
-  for (let i = 0; i < 15; i += 1) await customer('shop_place_order', { ...quiet, p_order_id: randomUUID() });
   await db.query("update stock set quantity = 100 where branch_id = 'branch-bgc' and product_id = $1", [HAMMER]);
-  for (let i = 0; i < 5; i += 1) await customer('shop_place_order', { ...quiet, p_order_id: randomUUID() });
+  for (let i = 0; i < 20; i += 1) await customer('shop_place_order', { ...quiet, p_order_id: randomUUID() });
   await assert.rejects(customer('shop_place_order', { ...quiet, p_order_id: randomUUID() }), /too many reservations/);
+});
+
+test('orders without staff behind them never empty the counter', async () => {
+  const KIT = 'prod-fastener-kit';
+  const place = quantity => {
+    const o = order({ p_branch: 'branch-qc', p_items: [item(KIT, quantity)], p_total: 540 * quantity });
+    return customer('shop_place_order', o).then(() => o.p_order_id);
+  };
+  const offered = async () => (await customer('shop_catalog')).products.find(p => p.id === KIT).stock['branch-qc'];
+  const start = (await of(qc, KIT)).stock;
+  await db.query("update stock set quantity = 9 where branch_id = 'branch-qc' and product_id = $1", [KIT]);
+  assert.equal(await offered(), 5);
+  const first = await place(3);
+  await assert.rejects(place(3), /Only 2 of .* can be reserved/);
+  const second = await place(2);
+  assert.deepEqual([await offered(), (await of(qc, KIT)).available], [0, 4]);
+  // Staff know about it now, so it no longer counts against other customers.
+  await qc.updateOrder(first, 'ready');
+  assert.equal(await offered(), 3);
+  await qc.updateOrder(first, 'cancelled');
+  await qc.updateOrder(second, 'cancelled');
+  await db.query("update stock set quantity = 1 where branch_id = 'branch-qc' and product_id = $1", [KIT]);
+  assert.equal(await offered(), 1);
+  await db.query("update stock set quantity = $2 where branch_id = 'branch-qc' and product_id = $1", [KIT, start]);
+});
+
+test('a product barcode is not a payment reference', async () => {
+  await db.query("update products set barcode = '4801234567890' where id = $1", [HAMMER]);
+  const pay = { saleId: randomUUID(), items: [item(HAMMER, 1)], total: 685, reference: ' 4801234567890' };
+  await assert.rejects(cashier.recordSale({ ...pay, payment: 'gcash' }), /barcode of a product/);
+  await assert.rejects(cashier.recordSale({ ...pay, payment: 'card' }), /barcode of a product/);
+  await db.query("update products set barcode = '' where id = $1", [HAMMER]);
 });
 
 test('refunds give back what was paid, once, and put goods back only when asked', async () => {

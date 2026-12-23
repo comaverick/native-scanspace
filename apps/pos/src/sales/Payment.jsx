@@ -27,7 +27,9 @@ export function PaymentFields({ total, payment, onChange, disabled = false }) {
                 onChange={e => set({ cash: e.target.value })} /></label>
             <p className="field"><span>Change</span><span>{total > 0 && isPaid(payment, total) ? formatPrice((centavos(payment) - total) / 100) : '–'}</span></p>
           </> : <label className="field"><span>{PAYMENTS[payment.method]} reference no.</span><input maxLength={40} autoComplete="off" placeholder="Required" value={payment.reference} disabled={disabled}
-              onChange={e => set({ reference: e.target.value })} /></label>}
+              onChange={e => set({ reference: e.target.value })}
+              // A scanner ends with Enter: a barcode that lands here must not finish the sale.
+              onKeyDown={e => e.key === 'Enter' && e.preventDefault()} /></label>}
       </div>
     </>;
 }

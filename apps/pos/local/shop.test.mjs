@@ -48,6 +48,33 @@ test('the same sale sent twice counts once', async () => {
   assert.equal(a.receiptNo, b.receiptNo);
   assert.equal(await stockOf(cashier, HAMMER), start - 1);
   await assert.rejects(qc.recordSale(s), /someone else/);
+  // Changed after the first try was saved: the old receipt would hide the unpaid items.
+  for (const changed of [sale(2), sale(1, { cash: 1000 }), sale(1, { payment: 'gcash', reference: '777712345678' }),
+    sale(1, { items: [{ productId: 'prod-fastener-kit', quantity: 1 }] })]) {
+    await assert.rejects(cashier.recordSale({ ...changed, saleId: s.saleId }), new RegExp(`Already saved .* receipt ${a.receiptNo}`));
+  }
+  assert.equal(await stockOf(cashier, HAMMER), start - 1);
+});
+
+test('each screen works in the branch it shows', async () => {
+  const at = async (email, branch) => {
+    const id = await signIn(db, email, DEMO_STAFF.find(s => s.email === email).password);
+    return createShopApi((name, args) => callFunction(db, id, name, args, branch));
+  };
+  const till = await at('owner@demo.test', 'branch-makati');
+  const phone = await at('owner@demo.test', 'branch-qc');
+  const [makati, quezon] = [await stockOf(cashier, HAMMER), await stockOf(qc, HAMMER)];
+  await phone.switchBranch('branch-qc');
+  assert.equal((await till.me()).branch.id, 'branch-makati');
+  await till.recordSale(sale(1));
+  assert.deepEqual([await stockOf(cashier, HAMMER), await stockOf(qc, HAMMER)], [makati - 1, quezon]);
+  await phone.switchBranch('branch-makati');
+
+  // Others can't choose: a page still showing their old branch is stopped, and told the new one.
+  const moved = await at('qc@demo.test', 'branch-makati');
+  await assert.rejects(moved.recordSale(sale(1)), /moved to another branch/);
+  await assert.rejects(moved.products(), /moved to another branch/);
+  assert.equal((await moved.me()).branch.id, 'branch-qc');
 });
 
 test('bad sales are refused and change nothing', async () => {

@@ -13,7 +13,7 @@ One web app for the staff of all three branches, on the same database as the cus
 | Purchasing: suppliers and orders (owner), receiving (manager) | Manager | `src/purchasing` |
 | Products, staff, branches, activity | Owner | `src/admin` |
 
-An owner works in one branch at a time, chosen at the top of the sidebar.
+An owner works in one branch at a time on each device, chosen at the top of the sidebar.
 
 ```bash
 cd apps/pos
@@ -31,6 +31,8 @@ when a migration is added. Stop the POS and delete that folder to start fresh. T
 - Only the database changes stock, in one place (`private.move_stock`), and it records every change.
 - A reservation holds stock until two hours after its pickup time. The count itself drops when it is collected and paid.
 - A transfer leaves the sending branch when sent and joins the other when received. Missing items show on the transfer.
+- Orders from the customer app hold at most half of an item (at least one piece) until staff mark them ready, so false
+  orders can't empty the counter.
 - A GCash reference number pays for one sale only. Staff check the money came in; the system can't see GCash.
 - Screens check roles for show. The database checks them for real, on every call.
 

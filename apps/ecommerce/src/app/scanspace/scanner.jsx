@@ -505,7 +505,7 @@ export default function IPhoneScannerScreen() {
         }} />
         </View>
 
-        <ScrollView contentContainerStyle={styles.guideContent}>
+        <ScrollView contentContainerStyle={styles.guideContent} showsVerticalScrollIndicator={false}>
           <View style={[styles.sensorPill, {
           backgroundColor: colors.accentSoft
         }]}>

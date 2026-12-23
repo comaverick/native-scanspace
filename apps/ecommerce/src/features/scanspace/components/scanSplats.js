@@ -209,16 +209,19 @@ void main() {
   float mid = 0.5 * (uu + vv), part = length(vec2(0.5 * (uu - vv), uv));
   float big = mid + part, small = max(mid - part, 0.05);
   vec2 axis = abs(uv) < 1e-6 ? (uu >= vv ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(uv, big - uu));
-  vec2 corner = position.xy * 3.0;
+  // only as wide as it can be seen (down to 2 steps of 255): a faint one needs a smaller square
+  vec4 rgba = bytes01(a.w);
+  rgba.a *= thin;
+  if (rgba.a < 0.008) return;
+  vec2 corner = position.xy * min(2.83, sqrt(2.0 * log(rgba.a / 0.008)));
   vec2 off = corner.x * min(sqrt(big), 512.0) * axis + corner.y * min(sqrt(small), 512.0) * vec2(-axis.y, axis.x);
   gl_Position = clip + vec4(off / uScreen * 2.0 * clip.w, 0.0, 0.0);
   vAt = corner;
-  vec4 rgba = bytes01(a.w);
   // sheen: how the colour turns with the side it is seen from
   vec3 dir = normalize(transpose(mat3(place)) * (world.xyz - cameraPosition));
   vec4 h0 = bytes11(b.w), h1 = bytes11(c.x), h2 = bytes11(c.y);
   vec3 sheen = 0.4886025 * ${SHEEN.toFixed(1)} * (-dir.y * h0.xyz + dir.z * vec3(h0.w, h1.xy) - dir.x * vec3(h1.zw, h2.x));
-  vColor = vec4(clamp(rgba.rgb + sheen, 0.0, 1.0), rgba.a * thin);
+  vColor = vec4(clamp(rgba.rgb + sheen, 0.0, 1.0), rgba.a);
 }`;
 const FRAGMENT = `
 precision highp float;
@@ -227,7 +230,6 @@ in vec2 vAt;
 out vec4 outColor;
 void main() {
   float a = vColor.a * exp(-0.5 * dot(vAt, vAt));
-  if (a < 0.004) discard;
   outColor = vec4(vColor.rgb * a, a);
 }`;
 
@@ -261,10 +263,18 @@ onmessage = ({ data }) => {
  * `update(camera, renderer)` before each frame sorts them from far to near in the background. `onSorted` asks for a frame.
  */
 export function createSplatLayer(splats, owners, onSorted) {
-  const rows = Math.ceil(splats.n / WIDTH);
+  // only the splats that belong to a piece are kept (most of the room's are its walls and floor, drawn from the scan)
+  const keep = [];
+  for (let i = 0; i < splats.n; i++) if (owners[i]) keep.push(i);
+  const n = keep.length, rows = Math.max(1, Math.ceil(n / WIDTH));
   const data = new Uint32Array(WIDTH * 3 * rows * 4);
   const W = splats.words;
-  for (let i = 0; i < splats.n; i++) for (let k = 0; k < 10; k++) data[i * 12 + k] = W[i * 10 + k];
+  const places = new Float32Array(n * 3), who = new Uint8Array(WIDTH * rows);
+  keep.forEach((from, i) => {
+    for (let k = 0; k < 10; k++) data[i * 12 + k] = W[from * 10 + k];
+    for (let k = 0; k < 3; k++) places[i * 3 + k] = splats.places[from * 3 + k];
+    who[i] = owners[from];
+  });
   const make = (array, width, format, type, internal) => {
     const t = new THREE.DataTexture(array, width, rows, format, type);
     t.internalFormat = internal;
@@ -272,8 +282,6 @@ export function createSplatLayer(splats, owners, onSorted) {
     t.needsUpdate = true;
     return t;
   };
-  const who = new Uint8Array(WIDTH * rows);
-  who.set(owners);
   const ownersTexture = make(who, WIDTH, THREE.RedIntegerFormat, THREE.UnsignedByteType, 'R8UI');
   ownersTexture.unpackAlignment = 1;
   const pieces = Array.from({ length: 64 }, () => new THREE.Matrix4());
@@ -298,7 +306,7 @@ export function createSplatLayer(splats, owners, onSorted) {
   const geometry = new THREE.InstancedBufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
   geometry.setIndex([0, 1, 2, 0, 2, 3]);
-  const order = new THREE.InstancedBufferAttribute(new Uint32Array(splats.n), 1);
+  const order = new THREE.InstancedBufferAttribute(new Uint32Array(n), 1);
   order.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute('aSplat', order);
   geometry.instanceCount = 0;
@@ -306,7 +314,7 @@ export function createSplatLayer(splats, owners, onSorted) {
   mesh.frustumCulled = false;
   mesh.renderOrder = 5;
   const worker = new Worker(URL.createObjectURL(new Blob([SORTER], { type: 'text/javascript' })));
-  worker.postMessage({ places: splats.places, owners });
+  worker.postMessage({ places, owners: who.slice(0, n) });
   let busy = false;
   let last = '';
   worker.onmessage = ({ data: sorted }) => {
@@ -346,6 +354,58 @@ export function createSplatLayer(splats, owners, onSorted) {
       material.uniforms.uSplats.value.dispose();
       ownersTexture.dispose();
       material.dispose();
+    }
+  };
+}
+
+/**
+ * Draws a room with splats: the room itself with smoothed edges (4 samples a pixel), then the splats once per pixel over
+ * it. Soft as they are they gain nothing from the smoothing, and blended four times over they made a frame 4x slower.
+ * The renderer's own canvas must be made without antialias.
+ */
+export function createSplatFrame(renderer) {
+  const size = new THREE.Vector2();
+  const room = new THREE.WebGLRenderTarget(1, 1, { samples: 4, depthTexture: new THREE.DepthTexture(1, 1) });
+  room.texture.colorSpace = renderer.outputColorSpace;
+  room.texture.internalFormat = 'RGBA8';   // (as its 4-sample side, or the copy between the two is refused)
+  room.isXRRenderTarget = true;   // three.js then makes the same colours in it as on the canvas
+  const copy = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: { uColour: { value: room.texture }, uDepth: { value: room.depthTexture } },
+    vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `precision highp float;
+uniform sampler2D uColour;
+uniform highp sampler2D uDepth;
+out vec4 outColor;
+void main() {
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  outColor = vec4(texelFetch(uColour, at, 0).rgb, 1.0);
+  gl_FragDepth = texelFetch(uDepth, at, 0).r;
+}`,
+    depthFunc: THREE.AlwaysDepth,
+    toneMapped: false
+  });
+  const sheet = new THREE.Mesh(new THREE.BufferGeometry(), copy);
+  sheet.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  sheet.frustumCulled = false;
+  const over = new THREE.Scene();
+  over.add(sheet);
+  return {
+    /** `splats`: the splat layer's mesh (in no scene of its own), or null */
+    draw(scene, camera, splats) {
+      renderer.getDrawingBufferSize(size);
+      room.setSize(size.x, size.y);
+      renderer.setRenderTarget(room);
+      renderer.render(scene, camera);
+      renderer.setRenderTarget(null);
+      if (splats && splats.parent !== over) over.add(splats);   // (drawn after the sheet: it is see-through)
+      renderer.render(over, camera);
+    },
+    dispose() {
+      room.depthTexture.dispose();
+      room.dispose();
+      copy.dispose();
+      sheet.geometry.dispose();
     }
   };
 }

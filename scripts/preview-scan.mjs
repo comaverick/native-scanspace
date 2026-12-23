@@ -40,7 +40,7 @@ async function findScanDir(requestedId) {
   return dirs[0];
 }
 
-function renderPage(scanId, rooms = [], room = null) {
+function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -154,7 +154,7 @@ function renderPage(scanId, rooms = [], room = null) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { createSplatLayer, photosPerPiece, readSplats, splatOwners } from '/core/scanSplats.js';
+    import { createSplatFrame, createSplatLayer, photosPerPiece, readSplats, splatOwners } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -291,7 +291,9 @@ function renderPage(scanId, rooms = [], room = null) {
     }
 
     const container = document.getElementById('canvas');
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    // (a room with splats smooths its edges itself, without the splats: see createSplatFrame)
+    const WITH_SPLATS = ${hasSplats} && new URLSearchParams(location.search).get('splats') !== '0';
+    const renderer = new THREE.WebGLRenderer({ antialias: !WITH_SPLATS, powerPreference: 'high-performance' });
     window.scanRenderer = renderer;
     renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio));
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -1206,7 +1208,9 @@ function renderPage(scanId, rooms = [], room = null) {
       if (raw) showHoles(done[done.length - 1]);
       piecesState.rawHoles = null;
       if (piecesState.items.some(isAway)) applyPieces();   // (what lay on a piece that has gone is told by its colour)
-      else rebuildPieceGroup();
+      // (what the first drag needs is worked out now, not under the pointer)
+      else if (!piecesState.found || !checkFloorColour(floorFound())) rebuildPieceGroup();
+      if (piecesState.found && piecesState.polygon?.length > 2) dragOutline();
       if (solidTag && SOLID_IN_PLACE) solidTag.textContent = 'solid furniture';
       window.scanSolidReady = true;
       dirty(1000);
@@ -1433,6 +1437,7 @@ function renderPage(scanId, rooms = [], room = null) {
       outer.position.set(item.position.x, 0, item.position.z);
       outer.rotation.y = item.rotation - item.scanOrigin.rotation;
       outer.userData.item = item;
+      outer.userData.moved = isMovedFromScan(item);
       const inner = new THREE.Group();
       inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
       outer.add(inner);
@@ -1596,7 +1601,7 @@ function renderPage(scanId, rooms = [], room = null) {
     const SPLAT_MIN_PHOTOS = Number(viewerParams.get('minphotos') ?? 6);
     const splatState = { layer: null, ids: [], drawn: new Set(), loading: false };
     async function loadSplats() {
-      if (splatState.layer || splatState.loading || viewerParams.get('splats') === '0' || !piecesState.found) return;
+      if (splatState.layer || splatState.loading || !WITH_SPLATS || !piecesState.found) return;
       splatState.loading = true;
       const r = await fetch('/scan/splats/room.splats').catch(() => null);
       if (!r || !r.ok) return;
@@ -1613,7 +1618,6 @@ function renderPage(scanId, rooms = [], room = null) {
       for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
       splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
       splatState.layer = createSplatLayer(splats, owners, () => dirty(100));
-      scene.add(splatState.layer.mesh);
       window.scanSplats = splatState;
       applyPieces();
       dirty(2000);
@@ -1626,19 +1630,48 @@ function renderPage(scanId, rooms = [], room = null) {
         splatState.layer.place(n, outer ? outer.children[0].matrixWorld : null);
       });
     }
+    const cutKeyNow = () => [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
+    // While a piece is dragged only the places change: nothing is made again, unless one has just left its spot (or is back)
+    function movePieceGroup() {
+      const placed = placedItems(), outers = piecesState.group?.children || [];
+      const same = !piecesState.backs && piecesState.cutKey !== undefined && placed.length === outers.length
+        && placed.every((it, k) => outers[k].userData.item === it && outers[k].userData.moved === isMovedFromScan(it)) && cutKeyNow() === piecesState.cutKey;
+      if (!same) { rebuildPieceGroup(); return; }
+      placed.forEach((it, k) => { outers[k].position.set(it.position.x, 0, it.position.z); outers[k].rotation.y = it.rotation - it.scanOrigin.rotation; });
+      placeSplats();
+      dirty(100);
+    }
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
-      if (piecesState.found && piecesState.cutKey !== undefined) {
-        const key = [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
-        if (key !== piecesState.cutKey) { piecesState.cutKey = undefined; applyPieces(); return; }
+      if (piecesState.found && piecesState.cutKey !== undefined && cutKeyNow() !== piecesState.cutKey) { piecesState.cutKey = undefined; applyPieces(); return; }
+      if (piecesState.group) {
+        scene.remove(piecesState.group);
+        // each piece's box, grab box and shadow are its own (the scan's surfaces are shared, and stay)
+        for (const outer of piecesState.group.children) outer.children.at(-1).traverse(m => { if (m.geometry) { m.geometry.dispose(); m.material.alphaMap?.dispose(); m.material.dispose(); } });
       }
-      if (piecesState.group) scene.remove(piecesState.group);
       piecesState.group = new THREE.Group();
       piecesState.items.forEach((item, n) => { if (!item.stored) piecesState.group.add(buildPiece(item, n)); });
       showStorage();
       scene.add(piecesState.group);
       placeSplats();
       if (floorState.mesh && floorState.choice) floorShade();
+    }
+    // Triangles that stand off the walls, floor and ceiling inside these pieces' spots, per chunk
+    function standingIn(items) {
+      const spots = items.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation), s: Math.sin(o.rotation), w: d.width / 2 + 0.12, d: d.depth / 2 + 0.12, h: d.height + 0.15 }));
+      const poly = piecesState.polygon, ground = floorFound().height;
+      const offWall = (x, z) => Math.min(...poly.map((p, i) => { const q = poly[(i + 1) % poly.length], ex = q.x - p.x, ez = q.z - p.z, u = Math.max(0, Math.min(1, ((x - p.x) * ex + (z - p.z) * ez) / (ex * ex + ez * ez || 1))); return Math.hypot(x - p.x - u * ex, z - p.z - u * ez); }));
+      return piecesState.chunks.map(c => {
+        const P = c.positions, I = c.indices, out = [];
+        for (let t = 0; t < I.length / 3; t++) {
+          if (c.wallIndices?.[t] === -2) continue;
+          const mid = k => (P[I[t * 3] * 3 + k] + P[I[t * 3 + 1] * 3 + k] + P[I[t * 3 + 2] * 3 + k]) / 3;
+          const x = mid(0), y = mid(1), z = mid(2);
+          if (y > ceilingHeight - 0.1 || !spots.some(b => y < b.h && Math.abs((x - b.x) * b.c - (z - b.z) * b.s) < b.w && Math.abs((x - b.x) * b.s + (z - b.z) * b.c) < b.d)) continue;
+          if (y > ground(x, z) + 0.03 && offWall(x, z) > 0.05) out.push(t);
+        }
+        return out;
+      });
     }
     function applyPieces() {
       if (piecesState.group) { scene.remove(piecesState.group); piecesState.group = null; }
@@ -1767,19 +1800,9 @@ function renderPage(scanId, rooms = [], room = null) {
         piecesState.scraps = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
         for (const part of scraps) for (const t of part.triangles) piecesState.scraps[part.chunk][t] = 1;
         // and whatever stands off the walls, floor and ceiling inside a piece's spot
-        const spots = bySplat.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation), s: Math.sin(o.rotation), w: d.width / 2 + 0.12, d: d.depth / 2 + 0.12, h: d.height + 0.15 }));
-        const poly = piecesState.polygon, ground = floorFound().height;
-        const offWall = (x, z) => Math.min(...poly.map((p, i) => { const q = poly[(i + 1) % poly.length], ex = q.x - p.x, ez = q.z - p.z, u = Math.max(0, Math.min(1, ((x - p.x) * ex + (z - p.z) * ez) / (ex * ex + ez * ez || 1))); return Math.hypot(x - p.x - u * ex, z - p.z - u * ez); }));
-        piecesState.chunks.forEach((c, ci) => {
-          const P = c.positions, I = c.indices;
-          for (let t = 0; t < I.length / 3; t++) {
-            if (hidden[ci][t] || c.wallIndices?.[t] === -2) continue;
-            const mid = k => (P[I[t * 3] * 3 + k] + P[I[t * 3 + 1] * 3 + k] + P[I[t * 3 + 2] * 3 + k]) / 3;
-            const x = mid(0), y = mid(1), z = mid(2);
-            if (y > ceilingHeight - 0.1 || !spots.some(b => y < b.h && Math.abs((x - b.x) * b.c - (z - b.z) * b.s) < b.w && Math.abs((x - b.x) * b.s + (z - b.z) * b.c) < b.d)) continue;
-            if (y > ground(x, z) + 0.03 && offWall(x, z) > 0.05) piecesState.scraps[ci][t] = 1;
-          }
-        });
+        const key = bySplat.map(it => it.scanSourceId).join();
+        if (splatState.standing?.key !== key || splatState.standing.floor !== floorFound()) splatState.standing = { key, floor: floorFound(), of: standingIn(bySplat) };
+        splatState.standing.of.forEach((l, ci) => { for (const t of l) if (!hidden[ci][t]) piecesState.scraps[ci][t] = 1; });
         if (splatState.layer) piecesState.scraps.forEach((l, ci) => l.forEach((v, t) => { if (v) hidden[ci][t] = 1; }));
       }
       // and what lay on a mat that has gone, or its own edge, that joined no piece
@@ -2021,7 +2044,7 @@ function renderPage(scanId, rooms = [], room = null) {
       }
       carryJoined(placedItems(), item, before, SNAP_TO_WALL ? piecesState.polygon : ANYWHERE);
       if (!SNAP_TO_WALL) keepInRoom(item, before, d.room, Math.hypot(item.position.x - d.from.position.x, item.position.z - d.from.position.z));
-      rebuildPieceGroup();
+      movePieceGroup();
     });
     // A dragged piece goes where the pointer goes and stops at the walls. ?snap=1 is the old way: no stop at the walls,
     // and on letting go it turned its back to the nearest wall and went flush against it from up to a metre away
@@ -2399,8 +2422,28 @@ function renderPage(scanId, rooms = [], room = null) {
     elevRail.addEventListener('pointerup', endElev);
     elevRail.addEventListener('pointercancel', endElev);
 
-    function animate() {
+    // While the view or a piece moves the picture may be drawn a little coarser, only if this computer can't keep up
+    // otherwise, and sharp again as soon as it rests
+    const sharpness = { full: renderer.getPixelRatio(), scale: 1, last: 0, slow: 0, movedAt: 0, camera: '' };
+    function setScale(scale) {
+      sharpness.scale = scale;
+      sharpness.slow = 0;
+      renderer.setPixelRatio(sharpness.full * scale);
+      dirty(50);
+    }
+    function keepUp(now) {
+      const gap = now - sharpness.last, at = camera.matrixWorld.elements.map(v => v.toFixed(4)).join();
+      sharpness.last = now;
+      if (at !== sharpness.camera || piecesState.drag) sharpness.movedAt = now;
+      sharpness.camera = at;
+      if (now - sharpness.movedAt > 250) { if (sharpness.scale < 1) setScale(1); return; }
+      if (gap > 400) return;   // (a stop or a hidden tab, not a slow picture)
+      sharpness.slow = gap > 28 ? sharpness.slow + 1 : Math.max(0, sharpness.slow - 0.25);
+      if (sharpness.slow >= 3 && sharpness.scale > 0.6) setScale(sharpness.scale > 0.8 ? 0.75 : 0.6);
+    }
+    function animate(now) {
       requestAnimationFrame(animate);
+      if (now) keepUp(now);   // (first: a new size empties the canvas, and the frame fills it)
       frame(true);
     }
     // a still picture is not drawn again and again: only while the view moves, just after input or loading, and twice a
@@ -2472,7 +2515,8 @@ function renderPage(scanId, rooms = [], room = null) {
           splatState.layer.mesh.material.uniforms.uMaxY.value = patchClip.constant;
           splatState.layer.update(camera, renderer);
         }
-        renderer.render(scene, camera);
+        if (WITH_SPLATS) (splatState.frame ||= createSplatFrame(renderer)).draw(scene, camera, splatState.layer?.mesh);
+        else renderer.render(scene, camera);
       }
     }
     loadScan();
@@ -2499,8 +2543,8 @@ function renderPage(scanId, rooms = [], room = null) {
 }
 
 // With several rooms, each page asks for its own room's files
-function renderHtml(scanId, rooms, room) {
-  const html = renderPage(scanId, rooms, room);
+function renderHtml(scanId, rooms, room, hasSplats) {
+  const html = renderPage(scanId, rooms, room, hasSplats);
   return room ? html.replaceAll("'/scan/", `'/scan/${room.key}/`) : html;
 }
 
@@ -2553,9 +2597,10 @@ async function main() {
         const asked = rooms.find(r => r.key === reqUrl.searchParams.get('room'));
         const saved = /(?:^|;\s*)scanRoom=([^;]+)/.exec(req.headers.cookie || '')?.[1];
         const room = asked || rooms.find(r => r.key === saved) || rooms[0] || null;
+        const hasSplats = await fs.access(path.join(room?.dir || scanDir, 'splats', 'room.splats')).then(() => true, () => false);
         res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-store',
           ...(asked ? { 'Set-Cookie': `scanRoom=${asked.key}; Path=/; Max-Age=31536000; SameSite=Lax` } : {}) });
-        res.end(renderHtml(room?.scanId || scanId, rooms, room && { ...room, version: await roomVersion(room) }));
+        res.end(renderHtml(room?.scanId || scanId, rooms, room && { ...room, version: await roomVersion(room) }, hasSplats));
         return;
       }
       if (rooms.length && pathname.startsWith('/version/')) {

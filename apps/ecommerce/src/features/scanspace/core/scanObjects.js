@@ -2391,6 +2391,9 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces, fill = null) {
 const STRAY_MAX_TRIANGLES = 40;
 const STRAY_MARGIN_M = 0.1;
 const STRAY_GAP_M = 0.015;
+/** Loose scraps (looseScraps): smaller than this, and reaching higher than this. */
+const SCRAP_M2 = 0.02;
+const SCRAP_LOW_M = 0.06;
 
 /**
  * Bits of a moved piece the cut left behind: small loose islands of the scan (a few dozen triangles at most, joined to
@@ -2503,6 +2506,35 @@ export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keep
     }
   }
   return [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+}
+
+/**
+ * Loose scraps of the room's own surface: small islands joined to nothing else that still shows, once the furniture has
+ * been cut out (they float as dark or pale triangles in front of the walls). Lying on the floor they stay.
+ * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
+ * @returns {Array<{chunk: number, triangles: Uint32Array}>}
+ */
+export function looseScraps(chunks, hidden) {
+  const { of: spot, count } = cornerSpots(chunks);
+  const up = Int32Array.from({ length: count }, (_, v) => v);
+  const root = v => { while (up[v] !== v) v = up[v] = up[up[v]]; return v; };
+  const each = visit => chunks.forEach((c, ci) => {
+    for (let t = 0; t < c.indices.length / 3; t++) if (!hidden[ci]?.[t]) visit(c, ci, t);
+  });
+  each((c, ci, t) => {
+    const I = c.indices, V = spot[ci], r = root(V[I[t * 3]]);
+    up[root(V[I[t * 3 + 1]])] = r;
+    up[root(V[I[t * 3 + 2]])] = r;
+  });
+  const area = new Float32Array(count), top = new Float32Array(count).fill(-1);
+  each((c, ci, t) => {
+    const I = c.indices, P = c.positions, r = root(spot[ci][I[t * 3]]);
+    area[r] += triangleNormal(P, I[t * 3], I[t * 3 + 1], I[t * 3 + 2]).area;
+    top[r] = Math.max(top[r], P[I[t * 3] * 3 + 1], P[I[t * 3 + 1] * 3 + 1], P[I[t * 3 + 2] * 3 + 1]);
+  });
+  const out = chunks.map(() => []);
+  each((c, ci, t) => { const r = root(spot[ci][c.indices[t * 3]]); if (area[r] < SCRAP_M2 && top[r] > SCRAP_LOW_M) out[ci].push(t); });
+  return out.map((l, chunk) => ({ chunk, triangles: Uint32Array.from(l) })).filter(p => p.triangles.length);
 }
 
 /**

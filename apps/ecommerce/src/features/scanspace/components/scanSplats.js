@@ -157,6 +157,93 @@ function dropFloorSpecks(splats, owners, ground) {
   }
 }
 
+/** The wall nearest to a place: how far it is (m), its number, and how far along it. */
+function nearestWall(polygon, x, z) {
+  const best = { far: Infinity, wall: 0, along: 0 };
+  for (let k = 0; k < polygon.length; k++) {
+    const p = polygon[k];
+    const q = polygon[(k + 1) % polygon.length];
+    const [ex, ez] = [q.x - p.x, q.z - p.z];
+    const u = Math.max(0, Math.min(1, ((x - p.x) * ex + (z - p.z) * ez) / (ex * ex + ez * ez || 1)));
+    const far = Math.hypot(x - p.x - u * ex, z - p.z - u * ez);
+    if (far < best.far) { best.far = far; best.wall = k; best.along = u * Math.hypot(ex, ez); }
+  }
+  return best;
+}
+
+/**
+ * Bits of the wall that came along with the pieces in front of it (they hang behind a moved piece as grey wisps): close to
+ * the wall and coloured like the wall splats round there (WALL_SQUARE squares). They go back to the room, whose own wall or
+ * its fill shows there. So do lone specks off a piece's scanned surface with hardly anything of the piece round them.
+ * Further out than WALL_BAND a thing may well be wall coloured (a screen, a white board): it stays. Distances are from
+ * the room's outline, also where the wall itself stands further in (0938's doors): measured from there, things hanging on
+ * it lost parts of their own (tan trousers before a cream door). `owners` (changed in place), `loose`: from splatOwners.
+ */
+const WALL_SKIN = 0.1;
+const WALL_BAND = 0.18;
+const WALL_SQUARE = 0.25;
+const LONE_CUBE = 0.05;
+const LONE = 20;
+export function dropWallBits(splats, owners, loose, polygon) {
+  const P = splats.places;
+  const C = splats.colours;
+  const at = (wall, a, b) => `${wall},${a},${b}`;
+  const square = v => Math.floor(v / WALL_SQUARE);
+  const lists = new Map();
+  const bits = [];
+  for (let i = 0; i < splats.n; i++) {
+    const { far, wall, along } = nearestWall(polygon, P[i * 3], P[i * 3 + 2]);
+    if (owners[i]) {
+      if (far < WALL_SKIN || (far < WALL_BAND && loose[i])) bits.push([i, far, wall, square(along), square(P[i * 3 + 1])]);
+    } else if (far < 0.06 && C[i * 4 + 3] >= 150) {
+      const key = at(wall, square(along), square(P[i * 3 + 1]));
+      if (!lists.has(key)) lists.set(key, []);
+      lists.get(key).push(i);
+    }
+  }
+  const middle = (l, k) => l.map(i => C[i * 4 + k]).sort((a, b) => a - b)[l.length >> 1];
+  const tone = (r, g, b) => { const s = r + g + b + 3; return [(r + 1) / s, (b + 1) / s, Math.log(s)]; };
+  const walls = new Map([...lists].filter(([, l]) => l.length >= 15).map(([key, l]) => [key, tone(middle(l, 0), middle(l, 1), middle(l, 2))]));
+  // the wall's colours round a square: its own and its neighbours', further off where the piece hides the wall
+  const round = new Map();
+  const wallTones = (wall, a, b) => {
+    const key = at(wall, a, b);
+    if (round.has(key)) return round.get(key);
+    const found = [];
+    for (let r = 0; r <= 6 && found.length < 4; r++) {
+      for (let i = -r; i <= r; i++) {
+        for (let j = -r; j <= r; j++) {
+          const t = Math.max(Math.abs(i), Math.abs(j)) === r && walls.get(at(wall, a + i, b + j));
+          if (t) found.push(t);
+        }
+      }
+    }
+    round.set(key, found);
+    return found;
+  };
+  for (const [i, far, wall, a, b] of bits) {
+    const t = tone(C[i * 4], C[i * 4 + 1], C[i * 4 + 2]);
+    const light = far < WALL_SKIN ? 0.35 : 0.25;
+    if (wallTones(wall, a, b).some(w => Math.abs(t[0] - w[0]) + Math.abs(t[1] - w[1]) < 0.03 && Math.abs(t[2] - w[2]) < light)) owners[i] = 0;
+  }
+  // lone specks: how much of the piece is in the 15 cm round each
+  const cube = v => Math.floor(v / LONE_CUBE) + 500;
+  const place = (n, x, y, z) => ((n * 1000 + x) * 1000 + y) * 1000 + z;
+  const much = new Map();
+  for (let i = 0; i < splats.n; i++) {
+    if (!owners[i]) continue;
+    const key = place(owners[i], cube(P[i * 3]), cube(P[i * 3 + 1]), cube(P[i * 3 + 2]));
+    much.set(key, (much.get(key) || 0) + C[i * 4 + 3] / 255);
+  }
+  for (let i = 0; i < splats.n; i++) {
+    if (!owners[i] || loose[i] < 2) continue;
+    const [x, y, z] = [cube(P[i * 3]), cube(P[i * 3 + 1]), cube(P[i * 3 + 2])];
+    let round15 = 0;
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) round15 += much.get(place(owners[i], x + a, y + b, z + c)) || 0;
+    if (round15 < LONE) owners[i] = 0;
+  }
+}
+
 const CELL = 0.025;
 /** A splat this far (m) from every scanned surface belongs to the nearest piece still (a fan's grille is hardly scanned). */
 const REACH = 0.25;
@@ -216,7 +303,8 @@ function nearestSurface(chunks, owners, box, scraps) {
 }
 
 /**
- * The piece each splat belongs to: its number in `ids` + 1, or 0 for the room's own surface. `triangles` maps a piece's
+ * `owners`: the piece each splat belongs to, its number in `ids` + 1, or 0 for the room's own surface; `loose`: how far
+ * each lies from its piece's scanned surface, for dropWallBits. `triangles` maps a piece's
  * id to its [{ chunk, triangles }]; `polygon` is the room's outline, `ground(x, z)` its floor height;
  * `scraps[chunk][triangle]` marks bits of the room's mesh that are really furniture.
  */
@@ -227,6 +315,7 @@ export function splatOwners(splats, chunks, ids, triangles, polygon, ground, cei
   const zs = polygon.map(p => p.z);
   const near = nearestSurface(chunks, owners, { min: [Math.min(...xs) - 0.1, -0.1, Math.min(...zs) - 0.1], max: [Math.max(...xs) + 0.1, ceiling + 0.1, Math.max(...zs) + 0.1] }, scraps);
   const out = new Uint8Array(splats.n);
+  const loose = new Uint8Array(splats.n);      // how far (cells) from the piece's scanned surface
   const P = splats.places;
   for (let i = 0; i < splats.n; i++) {
     const [x, y, z] = [P[i * 3], P[i * 3 + 1], P[i * 3 + 2]];
@@ -235,19 +324,12 @@ export function splatOwners(splats, chunks, ids, triangles, polygon, ground, cei
     const own = near.pieces.far[cell];
     const room = near.room.far[cell];
     if (room < own && room <= 2) continue;
-    let wall = Infinity;
-    for (let k = 0; k < polygon.length && own > 0; k++) {
-      const p = polygon[k];
-      const q = polygon[(k + 1) % polygon.length];
-      const [ex, ez] = [q.x - p.x, q.z - p.z];
-      const u = Math.max(0, Math.min(1, ((x - p.x) * ex + (z - p.z) * ez) / (ex * ex + ez * ez || 1)));
-      wall = Math.min(wall, Math.hypot(x - p.x - u * ex, z - p.z - u * ez));
-    }
-    if (wall < 0.03) continue;
+    if (own > 0 && nearestWall(polygon, x, z).far < 0.03) continue;
     out[i] = near.pieces.who[cell];
+    loose[i] = own;
   }
   dropFloorSpecks(splats, out, ground);
-  return out;
+  return { owners: out, loose };
 }
 
 const VERTEX = `

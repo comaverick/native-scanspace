@@ -150,11 +150,11 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, trimScanShards, strayBits, looseScraps, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { createSplatFrame, createSplatLayer, createSplatViews, photosPerPiece, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
+    import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, photosPerPiece, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1616,7 +1616,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       const ids = [...piecesState.found.triangles.keys()].slice(0, 64);
       const all = new Map(ids.map(id => [id, [...piecesState.found.triangles.get(id), ...(piecesState.found.loose?.get(id) || []), ...(piecesState.found.extra?.get(id) || [])]]));
       const t0 = performance.now();
-      const owners = splatOwners(splats, piecesState.chunks, ids, all, piecesState.polygon, floorFound().height, ceilingHeight, piecesState.scraps);
+      const { owners, loose } = splatOwners(splats, piecesState.chunks, ids, all, piecesState.polygon, floorFound().height, ceilingHeight, piecesState.scraps);
       splatState.ids = ids;
       splatState.photos = photosPerPiece(splats, owners, ids.length);
       splatState.held = splatsHold(splats, owners, ids.length);
@@ -1624,6 +1624,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       splatState.views = views && createSplatViews(views, splats, owners, ids.length);
       splatState.unseen = splatState.views && splatsUnseen(splatState.views, ids.length, piecesState.polygon);
       ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS && splatState.held[n].holds && !(splatState.unseen?.[n] > SPLAT_MAX_UNSEEN)) splatState.drawn.add(id); });
+      // (after the pieces are judged: the wall's own bits must not count for or against them)
+      if (viewerParams.get('wallsplats') !== '1') dropWallBits(splats, owners, loose, piecesState.polygon);
       for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
       splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
       splatState.sides = [];
@@ -1632,22 +1634,17 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       applyPieces();
       dirty(2000);
     }
-    // Walking round a piece must not change its look: where it was scanned it is always drawn by splats. Once moved or
-    // turned it can show sides no photo took, where splats fall apart into smears: from there it is its solid model. The
-    // two are faded over a moment; a little slack keeps it from going back and forth. From outside and above (dollhouse,
-    // top down) no photo was taken at all: always the solid models.
-    const SIDES_ON = 0.72, SIDES_OFF = 0.62, SIDES_FADE_S = 0.25;
-    const sidesAt = new THREE.Vector3();
+    // Walking round a piece must not change its look, moved or not: it is always drawn by splats (its solid model looks
+    // worse, also from the sides no photo took). From outside and above (dollhouse, top down) no photo was taken at all:
+    // always the solid models. The two are faded over a moment.
+    const SIDES_FADE_S = 0.25;
     function chooseSides(dt) {
       if (!splatState.views || !piecesState.group) return;
       for (const outer of piecesState.group.children) {
         const n = splatState.ids.indexOf(outer.userData.item.scanSourceId);
         if (n < 0 || !splatState.drawn.has(splatState.ids[n])) continue;
         const side = splatState.sides[n] ||= { on: null, much: 0 };
-        outer.updateMatrixWorld(true);
-        const moved = isMovedFromScan(outer.userData.item);
-        side.covered = mode !== 'first' ? 0 : moved ? splatState.views.covered(n, outer.children[0].worldToLocal(sidesAt.copy(camera.position))) : 1;
-        const on = side.covered > (side.on ? SIDES_OFF : SIDES_ON);
+        const on = mode === 'first';
         if (side.on === null) side.much = on ? 1 : 0;
         side.on = on;
         const goal = on ? 1 : 0;
@@ -1848,6 +1845,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, placedItems(), piecesState.wallFill || null);
         for (const part of bulges) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       }
+      // and the scraps all this left loose, anywhere in the room (?scraps=0 keeps them)
+      if (viewerParams.get('scraps') !== '0') for (const part of looseScraps(piecesState.chunks, hidden)) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       cutFloor(hidden);
       // Soft edges around the gaps moved pieces left (pieces still in place count as there)
       if (piecesState.feather) {

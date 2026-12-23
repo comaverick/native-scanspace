@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Sheet } from './Sheet.jsx';
 
-/** A sheet with Cancel, a title and one main button. Stays open, with the message, when `onSubmit` fails. */
-export function SheetForm({ title, action, dismiss = 'Cancel', valid = true, onSubmit, onClose, children }) {
+/** A dialog with one main button, and `extra` buttons across from it. Stays open, with the message, when `onSubmit` fails. */
+export function SheetForm({ title, action, dismiss = 'Cancel', extra, valid = true, onSubmit, onClose, children }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function submit(e) {
     e.preventDefault();
-    if (busy || !valid) return;
+    if (busy || !valid || !action) return;
     setBusy(true);
     setError('');
     try {
@@ -19,16 +19,13 @@ export function SheetForm({ title, action, dismiss = 'Cancel', valid = true, onS
     }
   }
 
-  return <Sheet label={title} locked={busy} onClose={onClose}>
-      <form onSubmit={submit}>
-        <header className="sheet-bar">
-          <button type="button" className="plain" data-focus disabled={busy} onClick={onClose}>{action ? dismiss : 'Close'}</button>
-          <h1>{title}</h1>
-          {action ? <button className="plain strong" disabled={!valid || busy}>{busy ? 'Saving…' : action}</button> : <span />}
-        </header>
-        {children}
-        {error && <p className="error" role="alert">{error}</p>}
-      </form>
+  return <Sheet title={title} locked={busy} onClose={onClose} onSubmit={submit} footer={<>
+      {extra && <div className="extra">{extra}</div>}
+      <button type="button" className="secondary" disabled={busy} onClick={onClose}>{action ? dismiss : 'Close'}</button>
+      {action && <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : action}</button>}
+    </>}>
+      {children}
+      {error && <p className="error" role="alert">{error}</p>}
     </Sheet>;
 }
 
@@ -38,7 +35,7 @@ export function ConfirmButton({ label, confirm, onConfirm }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   return <div className="confirm">
-      <button type="button" className={`tinted${asking ? ' destructive' : ''}`} disabled={busy} onBlur={() => setAsking(false)} onClick={async () => {
+      <button type="button" className={`secondary${asking ? ' danger' : ''}`} disabled={busy} onBlur={() => setAsking(false)} onClick={async () => {
       if (!asking) return setAsking(true);
       setBusy(true);
       setError('');

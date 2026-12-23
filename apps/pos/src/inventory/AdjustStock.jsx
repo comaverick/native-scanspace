@@ -22,6 +22,7 @@ export function AdjustStock({ product, onSave, onClose }) {
 
   async function submit(e) {
     e.preventDefault();
+    if (!valid || busy) return;
     setBusy(true);
     setError('');
     try {
@@ -32,13 +33,10 @@ export function AdjustStock({ product, onSave, onClose }) {
     }
   }
 
-  return <Sheet label="Adjust stock" locked={busy} onClose={onClose}>
-      <form onSubmit={submit}>
-        <header className="sheet-bar">
-          <button type="button" className="plain" disabled={busy} onClick={onClose}>Cancel</button>
-          <h1>Adjust Stock</h1>
-          <button className="plain strong" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
-        </header>
+  return <Sheet title="Adjust Stock" locked={busy} onClose={onClose} onSubmit={submit} footer={<>
+      <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
+      <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
+    </>}>
         <p className="subject">{product.name}</p>
         <fieldset className="segments">
           <legend className="sr-only">Reason</legend>
@@ -56,6 +54,5 @@ export function AdjustStock({ product, onSave, onClose }) {
           <label className="field"><span>Note</span><input maxLength={200} placeholder="Optional" value={note} onChange={e => setNote(e.target.value)} /></label>
         </div>
         {error && <p className="error" role="alert">{error}</p>}
-      </form>
     </Sheet>;
 }

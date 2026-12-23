@@ -1,14 +1,15 @@
-/** One module's screen: a title, its buttons, and whatever it lists. */
+/** One module's page: a title, its buttons, and what it shows. */
 export function Pane({ title, action, error, loading, children }) {
-  return <div className="pane narrow">
-      <header className="pane-bar"><h1>{title}</h1>{action}</header>
+  return <div className="pane">
+      <header className="pane-bar"><h1>{title}</h1>{action && <div className="actions">{action}</div>}</header>
       {error && <p className="error" role="alert">{error}</p>}
       {loading && !error ? <p className="empty">Loading…</p> : children}
     </div>;
 }
 
-export function Group({ title, children }) {
-  return <section aria-label={title}><h2 className="group-title">{title}</h2><ul className="group">{children}</ul></section>;
+/** A titled box on a page. */
+export function Panel({ title, action, children }) {
+  return <section className="panel" aria-label={title}>{title && <header><h2>{title}</h2>{action}</header>}{children}</section>;
 }
 
 export function Segments({ label, options, value, onChange }) {

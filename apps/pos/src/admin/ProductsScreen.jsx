@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Icon } from '../Icon.jsx';
-import { Pane } from '../Pane.jsx';
-import { ProductList } from '../ProductList.jsx';
+import { Pane, Panel } from '../Pane.jsx';
+import { ProductFinder } from '../ProductFinder.jsx';
 import { SheetForm } from '../SheetForm.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
 const blank = () => ({
@@ -15,11 +15,16 @@ const blank = () => ({
 export function ProductsScreen({ refreshProducts }) {
   const { data, error, refresh } = useLoad(shop.catalog);
   const [editing, setEditing] = useState(null);
-  return <Pane title="Products" error={error} loading={!data} action={<button className="plain strong" onClick={() => setEditing(blank())}>Add Product</button>}>
-      {data && <ProductList products={data} row={p => <button className="row" onClick={() => setEditing(p)}>
-            <span className="row-text"><span>{p.name}</span><small>{p.sku}{!p.active && ' · Not sold'}</small></span>
-            <span className="row-end"><span>{formatPrice(p.price)}</span><small>per {p.unit}</small></span><Icon name="chevron" />
-          </button>} />}
+  return <Pane title="Products" error={error} loading={!data} action={<button className="primary" onClick={() => setEditing(blank())}>Add Product</button>}>
+      {data && <ProductFinder products={data}>{shown => <Panel><Table label="Products" rows={shown} onOpen={setEditing} columns={[
+          { label: 'Product', cell: p => p.name, sub: p => `${p.sku}${p.active ? '' : ' · Not sold'}` },
+          { label: 'SKU', wide: true, cell: p => p.sku },
+          { label: 'Barcode', wide: true, extraWide: true, cell: p => p.barcode || '–' },
+          { label: 'Brand', wide: true, extraWide: true, cell: p => p.brand || '–' },
+          { label: 'Category', wide: true, extraWide: true, cell: p => p.category || '–' },
+          { label: 'On sale', wide: true, cell: p => p.active ? 'Yes' : <span className="status">Not sold</span> },
+          { label: 'Price', end: true, cell: p => <><strong>{formatPrice(p.price)}</strong> <small>/ {p.unit}</small></> }
+        ]} /></Panel>}</ProductFinder>}
       {editing && <ProductSheet product={editing} categories={[...new Set(data.map(p => p.category).filter(Boolean))]} onClose={() => setEditing(null)} onDone={async () => {
         setEditing(null);
         await Promise.all([refresh(), refreshProducts().catch(() => {})]);

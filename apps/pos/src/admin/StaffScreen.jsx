@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Icon } from '../Icon.jsx';
-import { Group, Pane } from '../Pane.jsx';
+import { Pane, Panel } from '../Pane.jsx';
 import { SheetForm } from '../SheetForm.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
 const ROLES = { cashier: 'Cashier', manager: 'Branch manager', owner: 'Owner' };
@@ -19,20 +19,27 @@ export function StaffScreen({ me, refreshMe }) {
     await Promise.all([refresh(), refreshMe()]);
   };
   return <Pane title="Staff and Branches" error={error} loading={!data}
-    action={<button className="plain strong" onClick={() => setPerson({ email: '', name: '', role: 'cashier', branchId: me.branch.id, active: true })}>Add Person</button>}>
-      {data && <>
-          <Group title="Staff">
-            {data.staff.map(s => <li key={s.id}><button className="row" onClick={() => setPerson(s)}>
-                <span className="row-text"><span>{s.name}</span><small>{s.email}</small></span>
-                <span className="row-end"><span>{s.active ? ROLES[s.role] : 'No access'}</span><small>{branchName(s.branchId)}</small></span><Icon name="chevron" /></button></li>)}
-          </Group>
-          <Group title="Branches">
-            {me.branches.map(b => <li key={b.id}><button className="row" onClick={() => setBranch(b)}><span className="row-text"><span>{b.name}</span><small>{b.address}</small></span><Icon name="chevron" /></button></li>)}
-          </Group>
-          {data.activity.length > 0 && <Group title="Activity">
-              {data.activity.map(a => <li key={a.id} className="row"><span className="row-text"><span>{a.what}</span><small>{a.staff} · {a.branch} · {formatDateTime(a.createdAt)}</small></span></li>)}
-            </Group>}
-        </>}
+    action={<button className="primary" onClick={() => setPerson({ email: '', name: '', role: 'cashier', branchId: me.branch.id, active: true })}>Add Person</button>}>
+      {data && <div className="columns">
+          <div className="stack">
+            <Panel title="Staff"><Table label="Staff" rows={data.staff} onOpen={setPerson} columns={[
+              { label: 'Name', cell: s => s.name, sub: s => s.email },
+              { label: 'Email', wide: true, cell: s => s.email },
+              { label: 'Branch', wide: true, cell: s => branchName(s.branchId) },
+              { label: 'Role', cell: s => s.active ? ROLES[s.role] : <span className="status bad">No access</span> }
+            ]} /></Panel>
+            {data.activity.length > 0 && <Panel title="Activity"><Table label="Activity" rows={data.activity} columns={[
+              { label: 'What', cell: a => a.what, sub: a => `${a.staff} · ${a.branch} · ${formatDateTime(a.createdAt)}` },
+              { label: 'Who', wide: true, cell: a => a.staff },
+              { label: 'Branch', wide: true, extraWide: true, cell: a => a.branch },
+              { label: 'When', wide: true, cell: a => formatDateTime(a.createdAt) }
+            ]} /></Panel>}
+          </div>
+          <Panel title="Branches"><Table label="Branches" rows={me.branches} onOpen={setBranch} columns={[
+            { label: 'Name', cell: b => b.name, sub: b => b.address },
+            { label: 'Code', end: true, cell: b => b.code }
+          ]} /></Panel>
+        </div>}
       {person && <PersonSheet person={person} me={me} onClose={() => setPerson(null)} onDone={done} />}
       {branch && <BranchSheet branch={branch} onClose={() => setBranch(null)} onDone={done} />}
     </Pane>;

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
-import { ProductList } from '../ProductList.jsx';
+import { ProductFinder } from '../ProductFinder.jsx';
 import { isPaid, newPayment, PaymentFields, toPayment } from './Payment.jsx';
 import { SaleComplete } from './Receipt.jsx';
 
@@ -78,18 +78,23 @@ export function SellScreen({ products, refresh, shown }) {
 
   return <>
       <div className="pane">
-        <ProductList key={listKey} products={products} searchRef={searchRef} onPick={pick} row={p => <button className="row" disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
-              <span className="row-text"><span>{p.name}</span><small>{p.sku}</small></span>
-              {p.id in sale.lines && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
-              <span className="row-end"><span>{formatPrice(p.price)}</span>
-                <small className={p.available > 0 ? '' : 'error'}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small></span>
-            </button>} />
+        <ProductFinder key={listKey} products={products} searchRef={searchRef} onPick={pick}>
+          {shownProducts => <ul className="products">{shownProducts.map(p => {
+            const chosen = p.id in sale.lines;
+            return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
+                <span>{p.name}</span><small>{p.sku}</small>
+                <span className="foot"><strong>{formatPrice(p.price)}</strong>
+                  <small className={p.available <= 0 ? 'error' : ''}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small></span>
+                {chosen && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
+              </button></li>;
+          })}</ul>}
+        </ProductFinder>
       </div>
 
       <form className="ticket" onSubmit={finish}>
         <header>
           <h1>Current Sale</h1>
-          {lines.length > 0 && <button type="button" className="plain destructive" disabled={busy} onClick={() => {
+          {lines.length > 0 && <button type="button" className="plain danger" disabled={busy} onClick={() => {
           setSale(newSale());
           setError('');
         }}>Clear</button>}
@@ -114,7 +119,7 @@ export function SellScreen({ products, refresh, shown }) {
           <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
           <PaymentFields total={total} payment={sale.payment} disabled={busy} onChange={payment => setSale(s => ({ ...s, payment }))} />
           {error && <p className="error" role="alert">{error}</p>}
-          <button className="filled" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
+          <button className="primary" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete Sale'}</button>
         </footer>
       </form>
       {receipt && <SaleComplete receipt={receipt} done="New Sale" onClose={() => setReceipt(null)} />}

@@ -17,19 +17,21 @@ import { useLoad } from './useLoad.js';
 import './styles.css';
 
 const ROLES = ['cashier', 'manager', 'owner'];
-// The modules, and the lowest role that uses each. The database checks the role again on every call.
+// The modules, the lowest role that uses each, and the part of the sidebar it is in. The database checks the role again on
+// every call.
 const SCREENS = {
-  dashboard: ['Dashboard', 'manager'],
-  sell: ['Sell', 'cashier'],
-  orders: ['Orders', 'cashier'],
-  receipts: ['Receipts', 'cashier'],
-  cash: ['Cash Drawer', 'cashier'],
-  stock: ['Stock', 'cashier'],
-  transfers: ['Transfers', 'manager'],
-  purchasing: ['Purchasing', 'manager'],
-  products: ['Products', 'owner'],
-  staff: ['Staff', 'owner']
+  dashboard: ['Dashboard', 'manager', ''],
+  sell: ['Sell', 'cashier', 'Counter'],
+  orders: ['Orders', 'cashier', 'Counter'],
+  receipts: ['Receipts', 'cashier', 'Counter'],
+  cash: ['Cash Drawer', 'cashier', 'Counter'],
+  stock: ['Stock', 'cashier', 'Inventory'],
+  transfers: ['Transfers', 'manager', 'Inventory'],
+  purchasing: ['Purchasing', 'manager', 'Inventory'],
+  products: ['Products', 'owner', 'Shop'],
+  staff: ['Staff', 'owner', 'Shop']
 };
+const PARTS = [...new Set(Object.values(SCREENS).map(([, , part]) => part))];
 const allowed = (role, needed) => ROLES.indexOf(role) >= ROLES.indexOf(needed);
 const ORDERS_EVERY_MS = 30000;
 
@@ -74,7 +76,7 @@ function App() {
   if (status === 'failed') {
     return <main className="empty">
         <p role="alert">{error}</p>
-        <button className="tinted" onClick={open}>Try Again</button>
+        <button className="secondary" onClick={open}>Try Again</button>
         <button className="plain" onClick={leave}>Sign Out</button>
       </main>;
   }
@@ -116,21 +118,23 @@ function Shop({ me, products, refresh, reload, leave }) {
 
   return <div className="app">
       <header className="sidebar">
+        <p className="brand"><img src="/mark.png" alt="" width="36" height="36" />Multirays</p>
         <div className="where">
           {me.role === 'owner'
             ? <select aria-label="Branch you are working in" value={here} onChange={e => switchBranch(e.target.value)}>{me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select>
             : <strong>{me.branch.name}</strong>}
-          <span>{me.name}</span>
           {problem && <p className="error" role="alert">{problem}</p>}
         </div>
         <nav aria-label="Modules">
-          {Object.entries(SCREENS).filter(([, [, needed]]) => allowed(me.role, needed)).map(([key, [label]]) =>
-            <button key={key} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
-              <Icon name={key} /><span>{label}</span>
-              {key === 'orders' && waiting > 0 && <span className="count" aria-label={`${waiting} new`}>{waiting}</span>}
-            </button>)}
+          {PARTS.map(part => [part, Object.entries(SCREENS).filter(([, [, needed, of]]) => of === part && allowed(me.role, needed))]).filter(([, screens]) => screens.length).map(([part, screens]) => <div key={part}>
+              {part && <h2>{part}</h2>}
+              {screens.map(([key, [label]]) => <button key={key} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
+                  <Icon name={key} /><span>{label}</span>
+                  {key === 'orders' && waiting > 0 && <span className="count" aria-label={`${waiting} new`}>{waiting}</span>}
+                </button>)}
+            </div>)}
         </nav>
-        <button className="plain" onClick={leave}>Sign Out</button>
+        <div className="who"><span>{me.name}</span><button className="plain" onClick={leave}>Sign Out</button></div>
       </header>
       {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
       <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} refresh={refresh} /></main>
@@ -139,7 +143,7 @@ function Shop({ me, products, refresh, reload, leave }) {
           {shown === 'orders' && <OrdersScreen orders={orders.data} error={orders.error} refresh={orders.refresh} refreshProducts={refresh} />}
           {shown === 'receipts' && <ReceiptsScreen canRefund={isManager} refreshProducts={refresh} />}
           {shown === 'cash' && <CashScreen />}
-          {shown === 'stock' && <StockScreen products={products} branches={me.branches} refresh={refresh} canAdjust={isManager} />}
+          {shown === 'stock' && <StockScreen products={products} branches={me.branches} here={here} refresh={refresh} canAdjust={isManager} />}
           {shown === 'transfers' && <TransfersScreen me={me} products={products} refreshProducts={refresh} />}
           {shown === 'purchasing' && <PurchasingScreen me={me} products={products} refreshProducts={refresh} />}
           {shown === 'products' && <ProductsScreen refreshProducts={refresh} />}

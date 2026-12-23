@@ -4,7 +4,7 @@ const PATHS = {
   plus: 'M12 5v14M5 12h14',
   minus: 'M5 12h14',
   trash: 'M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7M10.3 10.5v5.5M13.7 10.5v5.5',
-  chevron: 'm9.5 5.5 6.5 6.5-6.5 6.5',
+  close: 'M6 6l12 12M18 6 6 18',
   dashboard: 'M5 20v-7M12 20V4M19 20v-11',
   sell: 'M4 5h2.2l2 10h9.6L20 8H7M9.5 19.5h.01M16.5 19.5h.01',
   orders: 'M6 8h12l1 12H5L6 8ZM9 10.5V7a3 3 0 0 1 6 0v3.5',

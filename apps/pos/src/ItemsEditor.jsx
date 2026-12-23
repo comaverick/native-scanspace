@@ -20,7 +20,7 @@ export function ItemsEditor({ products, lines, onChange, detail, withCost = fals
                 onClick={() => onChange(Object.fromEntries(Object.entries(lines).filter(([id]) => id !== p.id)))}><Icon name="trash" /></button>
             </li>)}
         </ul>}
-      <div>
+      <div className="pick">
         <label className="search"><Icon name="search" />
           <input type="search" aria-label="Add a product" placeholder="Add a product" value={search} onChange={e => setSearch(e.target.value)}
             onKeyDown={e => {

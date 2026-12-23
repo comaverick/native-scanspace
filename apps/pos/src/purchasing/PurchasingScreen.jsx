@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { formatDateTime, formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Icon } from '../Icon.jsx';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
-import { Group, Pane } from '../Pane.jsx';
+import { Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
 const STATUS = { ordered: 'Expected', closed: 'Closed', cancelled: 'Cancelled' };
@@ -23,30 +23,30 @@ export function PurchasingScreen({ me, products, refreshProducts }) {
   };
 
   return <Pane title="Purchasing" error={error} loading={!data}
-    action={isOwner && data && <button className="plain strong" disabled={!data.suppliers.some(s => s.active)} onClick={() => setSheet('new')}>New Purchase</button>}>
-      {data && <>
-          {data.purchases.length ? <Group title={`Deliveries to ${me.branch.name}`}>
-              {data.purchases.map(p => <li key={p.id}><button className="row" onClick={() => setSheet({ purchase: p.id })}>
-                  <span className="row-text"><span>{p.supplier}</span><small>{p.number} · {formatDateTime(p.createdAt)}</small></span>
-                  <span className="row-end"><span>{cost(p.items.map(i => ({ ...i, quantity: i.ordered })))}</span><small className={`status ${p.status}`}>{p.status === 'ordered' && p.items.some(i => i.received > 0) ? 'Partly received' : STATUS[p.status]}</small></span>
-                  <Icon name="chevron" />
-                </button></li>)}
-            </Group> : <p className="empty">No purchases yet</p>}
-          <Group title="Suppliers">
-            {data.suppliers.map(s => <li key={s.id}>{isOwner
-              ? <button className="row" onClick={() => setSheet({ supplier: s })}><SupplierText supplier={s} /><Icon name="chevron" /></button>
-              : <div className="row"><SupplierText supplier={s} /></div>}</li>)}
-            {isOwner ? <li><button className="row add" onClick={() => setSheet({ supplier: { id: crypto.randomUUID(), name: '', contact: '', phone: '', active: true } })}><Icon name="plus" />Add Supplier</button></li>
-              : !data.suppliers.length && <li className="field">None yet</li>}
-          </Group>
-        </>}
+    action={isOwner && data && <button className="primary" disabled={!data.suppliers.some(s => s.active)} onClick={() => setSheet('new')}>New Purchase</button>}>
+      {data && <div className="columns">
+          <Panel title={`Deliveries to ${me.branch.name}`}>
+            {data.purchases.length ? <Table label="Purchases" rows={data.purchases} onOpen={p => setSheet({ purchase: p.id })} columns={[
+              { label: 'Supplier', cell: p => p.supplier, sub: p => `${p.number} · ${formatDateTime(p.createdAt)}` },
+              { label: 'Number', wide: true, cell: p => p.number },
+              { label: 'Ordered', wide: true, cell: p => formatDateTime(p.createdAt) },
+              { label: 'Cost', wide: true, end: true, cell: p => cost(p.items.map(i => ({ ...i, quantity: i.ordered }))) },
+              { label: 'Status', cell: p => p.status === 'ordered' && p.items.some(i => i.received > 0)
+                ? <span className="status part">Partly received</span> : <span className={`status ${p.status}`}>{STATUS[p.status]}</span> }
+            ]} /> : <p className="empty">No purchases yet</p>}
+          </Panel>
+          <Panel title="Suppliers" action={isOwner && <button className="plain" onClick={() => setSheet({ supplier: { id: crypto.randomUUID(), name: '', contact: '', phone: '', active: true } })}>Add Supplier</button>}>
+            {data.suppliers.length ? <Table label="Suppliers" rows={data.suppliers} onOpen={isOwner ? s => setSheet({ supplier: s }) : undefined} columns={[
+              { label: 'Name', cell: s => s.name, sub: s => s.contact },
+              { label: 'Phone', end: true, cell: s => s.active ? s.phone || '–' : 'No longer used' }
+            ]} /> : <p className="empty">None yet</p>}
+          </Panel>
+        </div>}
       {sheet === 'new' && <NewPurchase me={me} products={products} suppliers={data.suppliers.filter(s => s.active)} onClose={close} onDone={done} />}
       {sheet?.supplier && <SupplierSheet supplier={sheet.supplier} onClose={close} onDone={done} />}
       {purchase && <PurchaseSheet purchase={purchase} isOwner={isOwner} onClose={close} onDone={done} />}
     </Pane>;
 }
-
-const SupplierText = ({ supplier: s }) => <span className="row-text"><span>{s.name}</span><small>{[s.contact, s.phone, !s.active && 'No longer used'].filter(Boolean).join(' · ')}</small></span>;
 
 function NewPurchase({ me, products, suppliers, onClose, onDone }) {
   const [id] = useState(() => crypto.randomUUID());
@@ -77,21 +77,18 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
   return <SheetForm title={p.number} dismiss="Close" action={open ? 'Receive' : undefined} valid={countsReady(waiting, counts, left)} onClose={onClose} onSubmit={async () => {
     await shop.receivePurchase({ requestId, id: p.id, items: countsToItems(counts) });
     await onDone();
-  }}>
+  }} extra={open && isOwner && <ConfirmButton label={p.items.some(i => i.received > 0) ? 'Close Without the Rest' : 'Cancel Purchase'} confirm="Stop waiting for these items?" onConfirm={async () => {
+      await shop.closePurchase(p.id);
+      await onDone();
+    }} />}>
       <div className="group">
         <p className="field"><span>Supplier</span><span>{p.supplier}</span></p>
         <p className="field"><span>Ordered by</span><span>{p.orderedBy}, {formatDateTime(p.createdAt)}</span></p>
         {p.note && <p className="field"><span>Note</span><span>{p.note}</span></p>}
       </div>
       <ul className="group">{p.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{i.received} of {i.ordered} {i.unit} received</small></span><span>{formatPrice(i.unitCost)}</span></li>)}</ul>
-      {open && <>
-          <h2 className="group-title">Arrived now</h2>
-          <CountItems items={waiting} counts={counts} onChange={setCounts} label="Arrived" limit={left} />
-          {isOwner && <ConfirmButton label={p.items.some(i => i.received > 0) ? 'Close Without the Rest' : 'Cancel Purchase'} confirm="Stop waiting for these items?" onConfirm={async () => {
-          await shop.closePurchase(p.id);
-          await onDone();
-        }} />}
-        </>}
+      {open && <section><h2>Arrived now</h2>
+          <CountItems items={waiting} counts={counts} onChange={setCounts} label="Arrived" limit={left} /></section>}
     </SheetForm>;
 }
 

@@ -1,8 +1,9 @@
 import { useCallback, useState } from 'react';
 import { formatPrice, manilaDay } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Group, Pane, Segments } from '../Pane.jsx';
+import { Pane, Panel, Segments } from '../Pane.jsx';
 import { PAYMENTS } from '../sales/Payment.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
 const PERIODS = { 1: 'Today', 7: '7 days', 30: '30 days' };
@@ -14,33 +15,46 @@ export function DashboardScreen({ me }) {
     shop.report({ from: manilaDay(Number(days) - 1), to: manilaDay(), branch: branch || null }), [days, branch]));
 
   return <Pane title="Dashboard" error={error} loading={!data}
-    action={me.role === 'owner' ? <select aria-label="Branch" value={branch} onChange={e => setBranch(e.target.value)}>
-        <option value="">All branches</option>
-        {me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
-      </select> : <span className="note">{me.branch.name}</span>}>
-      <Segments label="Period" options={PERIODS} value={days} onChange={setDays} />
+    action={<>
+        <Segments label="Period" options={PERIODS} value={days} onChange={setDays} />
+        {me.role === 'owner' ? <select aria-label="Branch" value={branch} onChange={e => setBranch(e.target.value)}>
+            <option value="">All branches</option>
+            {me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+          </select> : <span className="note">{me.branch.name}</span>}
+      </>}>
       {data && <>
-          <dl className="tiles">
+          <dl className="panel tiles">
             <div><dt>Net sales</dt><dd>{formatPrice(data.gross - data.refunds)}</dd></div>
             <div><dt>Sales made</dt><dd>{data.sales}</dd></div>
+            <div><dt>Average sale</dt><dd>{data.sales > 0 ? formatPrice(data.gross / data.sales) : '–'}</dd></div>
             <div><dt>Refunds</dt><dd>{formatPrice(data.refunds)}</dd></div>
           </dl>
-          {data.days.length > 1 && <DailySales days={data.days} />}
-          <Group title={data.branches.length > 1 ? 'Branches' : 'Branch'}>
-            {data.branches.map(b => <li key={b.id} className="row">
-                <span className="row-text"><span>{b.name}</span><small>{[`${b.sales} ${b.sales === 1 ? 'sale' : 'sales'}`, b.openOrders > 0 && `${b.openOrders} open orders`, b.incoming > 0 && `${b.incoming} transfers arriving`].filter(Boolean).join(' · ')}</small></span>
-                <span className="row-end">{formatPrice(b.net)}</span></li>)}
-          </Group>
-          <Group title="Payments">
-            {data.payments.map(p => <li key={p.method} className="field"><span>{PAYMENTS[p.method]}</span><span>{formatPrice(p.net)}</span></li>)}
-          </Group>
-          {data.top.length > 0 && <Group title="Best sellers">
-              {data.top.map(p => <li key={p.id} className="row"><span className="row-text"><span>{p.name}</span><small>{p.quantity} {p.unit} sold</small></span><span className="row-end">{formatPrice(p.total)}</span></li>)}
-            </Group>}
-          {data.low.length > 0 && <Group title="Low stock">
-              {data.low.map(p => <li key={p.id + p.branchId} className="row"><span className="row-text"><span>{p.name}</span><small>{p.branch}</small></span>
-                  <span className={`row-end ${p.available > 0 ? '' : 'error'}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></li>)}
-            </Group>}
+          <div className="columns">
+            <div className="stack">
+              {data.days.length > 1 && <DailySales days={data.days} />}
+              <Panel title="Best sellers">
+                {data.top.length > 0 ? <Table label="Best sellers" rows={data.top} columns={[
+                  { label: 'Product', cell: p => p.name, sub: p => `${p.quantity} ${p.unit} sold` },
+                  { label: 'Sold', wide: true, end: true, cell: p => `${p.quantity} ${p.unit}` },
+                  { label: 'Sales', end: true, cell: p => formatPrice(p.total) }
+                ]} /> : <p className="empty">No sales yet</p>}
+              </Panel>
+            </div>
+            <div className="stack">
+              <Panel title={data.branches.length > 1 ? 'Branches' : 'Branch'}><ul className="group">
+                {data.branches.map(b => <li key={b.id} className="field">
+                    <span className="row-text"><span>{b.name}</span><small>{[`${b.sales} ${b.sales === 1 ? 'sale' : 'sales'}`, b.openOrders > 0 && `${b.openOrders} open orders`, b.incoming > 0 && `${b.incoming} transfers arriving`].filter(Boolean).join(' · ')}</small></span>
+                    <strong>{formatPrice(b.net)}</strong></li>)}
+              </ul></Panel>
+              <Panel title="Payments"><ul className="group">
+                {data.payments.map(p => <li key={p.method} className="field"><span>{PAYMENTS[p.method]}</span><strong>{formatPrice(p.net)}</strong></li>)}
+              </ul></Panel>
+              {data.low.length > 0 && <Panel title="Low stock"><ul className="group scroll">
+                  {data.low.map(p => <li key={p.id + p.branchId} className="field"><span className="row-text"><span>{p.name}</span><small>{p.branch}</small></span>
+                      <span className={`status ${p.available > 0 ? 'part' : 'bad'}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></li>)}
+                </ul></Panel>}
+            </div>
+          </div>
         </>}
     </Pane>;
 }
@@ -54,8 +68,8 @@ function DailySales({ days }) {
   const best = most > 0 ? days.findIndex(d => d.net === most) : -1;
   const shown = days[at ?? best];
   const labels = new Set([0, Math.floor((days.length - 1) / 2), days.length - 1]);
-  return <figure className="chart">
-      <figcaption><span>Net sales by day</span>
+  return <figure className="panel chart">
+      <figcaption><h2>Net sales by day</h2>
         <span aria-live="polite">{shown ? <>{at === null && 'Best: '}{dayName(shown.day, { month: 'short', day: 'numeric' })} · <strong>{formatPrice(shown.net)}</strong></> : 'No sales yet'}</span></figcaption>
       <div className="bars" aria-hidden="true" onMouseLeave={() => setAt(null)}>
         {days.map((d, i) => <div key={d.day} className={at === null || at === i ? '' : 'dim'} onMouseEnter={() => setAt(i)} onClick={() => setAt(i)}>

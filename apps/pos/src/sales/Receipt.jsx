@@ -29,12 +29,10 @@ export function Receipt({ receipt }) {
 }
 
 export function SaleComplete({ receipt, done, onClose }) {
-  return <Sheet label="Sale complete" onClose={onClose}>
-      <header className="sheet-bar">
-        <button className="plain" onClick={() => window.print()}>Print</button>
-        <h1>Sale Complete</h1>
-        <button className="plain strong" data-focus onClick={onClose}>{done}</button>
-      </header>
+  return <Sheet title="Sale Complete" slim onClose={onClose} footer={<>
+      <button className="secondary" onClick={() => window.print()}>Print</button>
+      <button className="primary" data-focus onClick={onClose}>{done}</button>
+    </>}>
       <p className="change-due"><span>{receipt.payment === 'cash' ? 'Change' : `Paid with ${PAYMENTS[receipt.payment]}`}</span><strong>{formatPrice(receipt.payment === 'cash' ? receipt.change : receipt.total)}</strong></p>
       <Receipt receipt={receipt} />
     </Sheet>;

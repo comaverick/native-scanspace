@@ -1,15 +1,17 @@
 import { useCallback, useState } from 'react';
 import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Icon } from '../Icon.jsx';
-import { ProductList } from '../ProductList.jsx';
+import { Pane, Panel } from '../Pane.jsx';
+import { ProductFinder } from '../ProductFinder.jsx';
 import { Sheet } from '../Sheet.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 import { AdjustStock } from './AdjustStock.jsx';
 
+const reserved = p => Math.round((p.stock - p.available) * 1000) / 1000;
 const isLow = p => p.available <= p.lowStockAt;
 
-export function StockScreen({ products, branches, refresh, canAdjust }) {
+export function StockScreen({ products, branches, here, refresh, canAdjust }) {
   const [openId, setOpenId] = useState(null);
   const [adjusting, setAdjusting] = useState(false);
   const [lowOnly, setLowOnly] = useState(false);
@@ -25,36 +27,37 @@ export function StockScreen({ products, branches, refresh, canAdjust }) {
     await refresh().catch(() => setMessage('Saved, but the list could not be refreshed.'));
   }
 
-  return <div className="pane">
-      <ProductList products={lowOnly ? low : products}
-        action={<button className="plain" aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>{lowOnly ? 'Show All' : `Low (${low.length})`}</button>}
-        note={message && <p className="note" role="status">{message}</p>}
-        row={p => <button className="row" onClick={() => setOpenId(p.id)}>
-            <span className="row-text"><span>{p.name}</span><small>{p.sku}{p.available < p.stock && ` · ${Math.round((p.stock - p.available) * 1000) / 1000} reserved`}</small></span>
-            <span className="row-end"><span className={isLow(p) ? 'error' : ''}>{p.stock}</span><small>{p.unit}</small></span>
-            <Icon name="chevron" />
-          </button>} />
+  return <Pane title="Stock">
+      <ProductFinder products={lowOnly ? low : products} note={message && <p className="note" role="status">{message}</p>}
+        action={<button className="secondary" aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>{lowOnly ? 'Show All' : `Low Stock (${low.length})`}</button>}>
+        {shown => <Panel><Table label="Stock" rows={shown} onOpen={p => setOpenId(p.id)} columns={[
+          { label: 'Product', cell: p => p.name, sub: p => `${p.sku}${reserved(p) > 0 ? ` · ${reserved(p)} reserved` : ''}` },
+          { label: 'SKU', wide: true, cell: p => p.sku },
+          { label: 'Category', wide: true, extraWide: true, cell: p => p.category || '–' },
+          ...branches.filter(b => b.id !== here).map(b => ({ label: b.code, wide: true, extraWide: true, end: true, cell: p => p.branches[b.id] ?? 0 })),
+          { label: 'Reserved', wide: true, end: true, cell: p => reserved(p) || '–' },
+          { label: 'Available', wide: true, end: true, cell: p => p.available },
+          { label: 'In stock', end: true, cell: p => <span className={isLow(p) ? 'error' : ''}><strong>{p.stock}</strong> {p.unit}</span> }
+        ]} /></Panel>}
+      </ProductFinder>
       {product && !adjusting && <ProductStock product={product} branches={branches} onClose={() => setOpenId(null)} onAdjust={canAdjust && (() => setAdjusting(true))} />}
       {product && adjusting && <AdjustStock product={product} onSave={save} onClose={() => setAdjusting(false)} />}
-    </div>;
+    </Pane>;
 }
 
 function ProductStock({ product, branches, onClose, onAdjust }) {
   const { data, error } = useLoad(useCallback(() => shop.movements(product.id), [product.id]));
-  return <Sheet label={product.name} onClose={onClose}>
-      <header className="sheet-bar">
-        <button className="plain" data-focus onClick={onClose}>Close</button>
-        <h1>Stock</h1>
-        {onAdjust ? <button className="plain strong" onClick={onAdjust}>Adjust</button> : <span />}
-      </header>
-      <p className="subject">{product.name}</p>
-      <h2 className="group-title">Available at each branch</h2>
-      <ul className="group">{branches.map(b => <li key={b.id} className="field"><span>{b.name}</span><span>{product.branches[b.id] ?? 0} {product.unit}</span></li>)}</ul>
-      <h2 className="group-title">Changes at this branch</h2>
-      {error && <p className="error" role="alert">{error}</p>}
-      {data && (data.length ? <ul className="group">{data.map(m => <li key={m.id} className="row">
-          <span className="row-text"><span className="first-capital">{m.reason}{m.reference && ` · ${m.reference}`}</span><small>{formatDateTime(m.createdAt)} · {m.staff}{m.note && ` · ${m.note}`}</small></span>
-          <span className="row-end"><span>{m.change > 0 ? '+' : ''}{m.change}</span><small>{m.balance} left</small></span>
-        </li>)}</ul> : <p className="empty">No changes yet</p>)}
+  return <Sheet title={product.name} onClose={onClose} footer={<>
+      <button className="secondary" onClick={onClose}>Close</button>
+      {onAdjust && <button className="primary" data-focus onClick={onAdjust}>Adjust Stock</button>}
+    </>}>
+      <section><h2>Available at each branch</h2>
+        <ul className="group">{branches.map(b => <li key={b.id} className="field"><span>{b.name}</span><span>{product.branches[b.id] ?? 0} {product.unit}</span></li>)}</ul></section>
+      <section><h2>Changes at this branch</h2>
+        {error && <p className="error" role="alert">{error}</p>}
+        {data && (data.length ? <ul className="group">{data.map(m => <li key={m.id} className="row">
+            <span className="row-text"><span className="first-capital">{m.reason}{m.reference && ` · ${m.reference}`}</span><small>{formatDateTime(m.createdAt)} · {m.staff}{m.note && ` · ${m.note}`}</small></span>
+            <span className="row-end"><strong>{m.change > 0 ? '+' : ''}{m.change}</strong><small>{m.balance} left</small></span>
+          </li>)}</ul> : <p className="note">No changes yet</p>)}</section>
     </Sheet>;
 }

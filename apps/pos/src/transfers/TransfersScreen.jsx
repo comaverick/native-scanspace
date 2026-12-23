@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
-import { Icon } from '../Icon.jsx';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
-import { Group, Pane } from '../Pane.jsx';
+import { Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
+import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
 const STATUS = { requested: 'Requested', sent: 'On the way', received: 'Received', cancelled: 'Cancelled' };
@@ -26,14 +26,18 @@ export function TransfersScreen({ me, products, refreshProducts }) {
     ['Finished', data.filter(t => !open(t))]
   ].filter(([, list]) => list.length);
 
-  return <Pane title="Transfers" error={error} loading={!data} action={<button className="plain strong" onClick={() => setAsking(true)}>Request Stock</button>}>
-      {groups?.map(([title, list]) => <Group key={title} title={title}>
-          {list.map(t => <li key={t.id}><button className="row" onClick={() => setOpenId(t.id)}>
-              <span className="row-text"><span>{t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`}</span><small>{t.number} · {t.items.length} {t.items.length === 1 ? 'item' : 'items'} · {formatDateTime(t.createdAt)}</small></span>
-              <span className="row-end"><small className={`status ${t.status}`}>{STATUS[t.status]}</small>{t.items.some(i => i.received !== null && i.received < i.sent) && <small className="error">Items missing</small>}</span>
-              <Icon name="chevron" />
-            </button></li>)}
-        </Group>)}
+  return <Pane title="Transfers" error={error} loading={!data} action={<button className="primary" onClick={() => setAsking(true)}>Request Stock</button>}>
+      <div className="stack">{groups?.map(([title, list]) => <Panel key={title} title={title}>
+          <Table label={title} rows={list} onOpen={t => setOpenId(t.id)} columns={[
+            { label: 'Branch', cell: t => t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`, sub: t => `${t.number} · ${formatDateTime(t.createdAt)}` },
+            { label: 'Number', wide: true, cell: t => t.number },
+            { label: 'Requested', wide: true, cell: t => formatDateTime(t.createdAt) },
+            { label: 'By', wide: true, extraWide: true, cell: t => t.requestedBy },
+            { label: 'Items', wide: true, end: true, cell: t => t.items.length },
+            { label: 'Status', cell: t => t.items.some(i => i.received !== null && i.received < i.sent)
+              ? <span className="status bad">Items missing</span> : <span className={`status ${t.status}`}>{STATUS[t.status]}</span> }
+          ]} />
+        </Panel>)}</div>
       {groups && !groups.length && <p className="empty">No transfers yet</p>}
       {asking && <RequestSheet me={me} products={products} onClose={() => setAsking(false)} onDone={async () => {
         setAsking(false);
@@ -75,7 +79,10 @@ function TransferSheet({ transfer: t, here, name, onClose, onDone }) {
     valid={step === 'received' ? items.every(i => counts[i.productId] !== '' && Number(counts[i.productId]) >= 0 && Number(counts[i.productId]) <= limit(i)) : countsReady(items, counts, limit)} onClose={onClose} onSubmit={async () => {
     await shop.updateTransfer(t.id, step, countsToItems(counts));
     await onDone();
-  }}>
+  }} extra={t.status === 'requested' && <ConfirmButton label={step ? 'Decline Request' : 'Cancel Request'} confirm={step ? 'Decline this request?' : 'Cancel this request?'} onConfirm={async () => {
+      await shop.updateTransfer(t.id, 'cancelled');
+      await onDone();
+    }} />}>
       <div className="group">
         <p className="field"><span>From</span><span>{name(t.from)}</span></p>
         <p className="field"><span>To</span><span>{name(t.to)}</span></p>
@@ -87,9 +94,5 @@ function TransferSheet({ transfer: t, here, name, onClose, onDone }) {
       {step ? <CountItems items={items} counts={counts} onChange={setCounts} label={step === 'sent' ? 'Sending' : 'Arrived'} limit={limit} />
         : <ul className="group">{t.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br />
             <small className={i.received !== null && i.received < i.sent ? 'error' : ''}>{i.requested} requested{i.sent !== null && `, ${i.sent} sent`}{i.received !== null && `, ${i.received} arrived`}</small></span></li>)}</ul>}
-      {t.status === 'requested' && <ConfirmButton label={step ? 'Decline Request' : 'Cancel Request'} confirm={step ? 'Decline this request?' : 'Cancel this request?'} onConfirm={async () => {
-        await shop.updateTransfer(t.id, 'cancelled');
-        await onDone();
-      }} />}
     </SheetForm>;
 }

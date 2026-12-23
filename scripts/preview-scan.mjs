@@ -1630,8 +1630,10 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       applyPieces();
       dirty(2000);
     }
-    // Each piece drawn by splats from where photos show it that way, as its solid model from any other side (there splats
-    // fall apart into smears). The two are faded over a moment; a little slack keeps it from going back and forth.
+    // Walking round a piece must not change its look: where it was scanned it is always drawn by splats. Once moved or
+    // turned it can show sides no photo took, where splats fall apart into smears: from there it is its solid model. The
+    // two are faded over a moment; a little slack keeps it from going back and forth. From outside and above (dollhouse,
+    // top down) no photo was taken at all: always the solid models.
     const SIDES_ON = 0.72, SIDES_OFF = 0.62, SIDES_FADE_S = 0.25;
     const sidesAt = new THREE.Vector3();
     function chooseSides(dt) {
@@ -1641,7 +1643,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         if (n < 0 || !splatState.drawn.has(splatState.ids[n])) continue;
         const side = splatState.sides[n] ||= { on: null, much: 0 };
         outer.updateMatrixWorld(true);
-        side.covered = splatState.views.covered(n, outer.children[0].worldToLocal(sidesAt.copy(camera.position)));
+        const moved = isMovedFromScan(outer.userData.item);
+        side.covered = mode !== 'first' ? 0 : moved ? splatState.views.covered(n, outer.children[0].worldToLocal(sidesAt.copy(camera.position))) : 1;
         const on = side.covered > (side.on ? SIDES_OFF : SIDES_ON);
         if (side.on === null) side.much = on ? 1 : 0;
         side.on = on;

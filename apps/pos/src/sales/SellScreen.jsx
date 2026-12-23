@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
+import { Price } from '../Price.jsx';
 import { ProductName } from '../ProductName.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { isPaid, newPayment, PaymentFields, toPayment } from './Payment.jsx';
@@ -126,10 +127,4 @@ export function SellScreen({ products, refresh, shown }) {
       </form>
       {receipt && <SaleComplete receipt={receipt} done="New Sale" onClose={() => setReceipt(null)} />}
     </>;
-}
-
-/** A price as printed on a shelf label: large pesos, small sign and centavos. */
-function Price({ amount }) {
-  const [pesos, centavos] = formatPrice(amount).slice(1).split('.');
-  return <strong><sup>₱</sup>{pesos}<sup>.{centavos}</sup></strong>;
 }

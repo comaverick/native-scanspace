@@ -1,6 +1,6 @@
 /* The way an iPad app looks since iOS 26: controls are clear glass floating over what scrolls below them, buttons are capsules,
    corners are wide and follow each other, titles stand above their lists, and one blue marks everything that can be pressed.
-   The brass of the shop's mark is kept for the shelf labels on Sell. */
+   The brass of the shop's mark is kept for the shelf labels: the prices on Sell, and the net sales on the Dashboard. */
 :root {
   color-scheme: light dark;
   --bg: light-dark(#f2f2f7, #000);
@@ -19,7 +19,10 @@
   --brass: #ddb259;
   --on-brass: #0c2244;
   --label: light-dark(#f9eed5, #302816);
-  --chart: light-dark(#0066dc, #3d9bff);
+  /* One color for each branch, checked to be told apart by color-blind people too. Not the brass: that is the shop's total. */
+  --branch-1: light-dark(#0066dc, #3d8bf0);
+  --branch-2: light-dark(#d0532a, #d9663a);
+  --branch-3: light-dark(#0f8f7a, #1f9d85);
   --chart-rest: light-dark(#8f98a8, #6c6c72);
   --good: light-dark(#1c6b3c, #6fd694);
   --good-soft: light-dark(#e1f3e7, #16301f);
@@ -263,24 +266,74 @@ p.field > span:last-child { color: var(--muted); }
 .ticket .primary { min-height: 56px; font-size: var(--text-l); }
 
 /* ---- Dashboard ---- */
-.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 20px; }
-.tiles > div { padding: 16px 20px; }
-.tiles > div + div { background: linear-gradient(var(--line), var(--line)) 0 16px / 1px calc(100% - 32px) no-repeat; }
-.tiles dt { color: var(--muted); font-size: var(--text-m); }
-.tiles dd { margin: 4px 0 0; font-size: var(--text-xl); font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.chart { margin: 0; padding: 16px 20px 12px; }
-.chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
-.chart figcaption h2, .chart figcaption strong { color: var(--ink); }
-.bars { display: flex; height: 240px; margin-top: 20px; }
-.bars > div { flex: 1; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr) 28px; justify-items: center; align-items: end; background: linear-gradient(var(--line), var(--line)) 0 calc(100% - 28px) / 100% 1px no-repeat; }
-.bars i { width: min(28px, calc(100% - 2px)); border-radius: 8px 8px 0 0; background: var(--chart); }
-.bars .dim i { background: var(--chart-rest); }
-.bars small { align-self: end; white-space: nowrap; width: 0; display: flex; justify-content: center; }
-.chart details { margin-top: 8px; font-size: var(--text-m); }
-.chart summary { color: var(--link); cursor: pointer; padding: 8px 0; }
+/* The money taken is a shelf label, the one bright thing here. Beside it one chart, and below what sold and what ran out. */
+.dashboard { display: grid; grid-template-columns: 300px repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.takings { display: grid; gap: 20px; align-content: start; }
+.dashboard .chart { grid-column: 2 / -1; align-self: stretch; display: flex; flex-direction: column; }
+.dashboard > .panel:not(.chart) { grid-column: 1 / 3; }
+.dashboard > .section { grid-column: 3; }
+.dashboard .panel { border-radius: 20px; }
+.dashboard .panel > h2 { padding: 16px 20px 8px; font-size: var(--text-m); line-height: 20px; }
+.dashboard h2 small { margin-left: 8px; font-weight: 400; }
+.dashboard .empty { padding: 24px 20px 32px; text-align: left; }
+.dashboard .none { color: var(--muted); font-weight: 400; }
+.dashboard .amount { font-weight: 600; }
+
+.shelf-label { padding: 16px 20px; border-radius: 20px; background: var(--brass); color: var(--on-brass); font-variant-numeric: tabular-nums; }
+.shelf-label h2 { font-size: var(--text-m); line-height: 20px; }
+.shelf-label strong { display: block; margin: 16px 0 12px; font-size: 2.5rem; font-weight: 700; line-height: 1; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.shelf-label sup { font-size: 0.5em; line-height: 1; vertical-align: 0.7em; letter-spacing: 0; }
+.shelf-label p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; padding-top: 12px; border-top: 1px solid rgb(12 34 68 / 0.24); font-size: var(--text-s); }
+
+.figures { padding: 8px 20px; font-variant-numeric: tabular-nums; }
+h2 + .figures { padding-top: 0; }
+.figures > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
+.figures dt { color: var(--muted); }
+.figures dd { margin: 0; font-weight: 600; }
+
+.chart { margin: 0; padding: 16px 20px 8px; }
+.chart figcaption { display: flex; justify-content: space-between; gap: 12px; line-height: 20px; font-size: var(--text-m); font-variant-numeric: tabular-nums; color: var(--muted); }
+.chart figcaption h2 { font-size: inherit; }
+.chart figcaption :is(h2, strong) { color: var(--ink); }
+.plot { position: relative; flex: 1; min-height: 264px; margin-top: 24px; }
+.tick { position: absolute; left: 0; right: 0; height: 0; border-top: 1px solid var(--line); font-size: 0.75rem; line-height: 16px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.bars { position: absolute; inset: 0 0 0 52px; display: flex; }
+.bars > div { flex: 1; min-width: 0; display: grid; grid-template-rows: minmax(0, 1fr) 28px; justify-items: center; }
+.bars > div > div { width: min(40px, calc(100% - 4px)); height: 100%; display: flex; flex-direction: column-reverse; }
+.bars i { flex: none; min-height: 3px; transition: opacity var(--ease); }
+/* The gap is part of the bar, so a day is never taller than its amount. */
+.bars i + i { border-bottom: 2px solid var(--surface); }
+.bars i:last-child { border-radius: 4px 4px 0 0; }
+.bars .dim i { opacity: 0.35; }
+.bars small { align-self: end; width: 0; display: flex; justify-content: center; white-space: nowrap; }
+.branches { display: flex; flex-wrap: wrap; gap: 0 24px; margin-top: 16px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.branches li { flex: 1 1 180px; display: grid; align-content: start; gap: 4px; padding: 12px 0; }
+.branches .amount, .branches .none { font-size: var(--text-l); }
+.branch-name { display: flex; align-items: center; gap: 8px; font-size: var(--text-m); color: var(--muted); }
+.branch-name::before { content: ''; width: 12px; height: 12px; flex: none; border-radius: 4px; background: var(--color); }
+/* The number of sales is of the whole period, so it steps aside for a single day. */
+.branches .away { visibility: hidden; }
+.plot ~ .branches { margin-top: 12px; }
+.chart:not(:has(.plot)) .branches li { flex-basis: 100%; padding: 16px 0; }
+.share { height: 12px; border-radius: 4px; background: var(--fill); overflow: hidden; }
+.share i { display: block; height: 100%; border-radius: 0 4px 4px 0; background: var(--color); }
+.chart details { border-top: 1px solid var(--line); font-size: var(--text-m); overflow-x: auto; }
+.chart summary { padding: 12px 0; color: var(--muted); cursor: pointer; }
 .chart table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.chart th, .chart td { padding: 8px 0; text-align: left; border-top: 1px solid var(--line); }
-.chart :is(th, td):last-child { text-align: right; }
+.chart :is(th, td) { padding: 8px 0 8px 12px; text-align: right; border-top: 1px solid var(--line); }
+.chart :is(th, td):first-child { padding-left: 0; text-align: left; white-space: nowrap; }
+
+.shortages { padding: 0 20px 8px; }
+.shortages li { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; font-variant-numeric: tabular-nums; }
+.shortages li + li { border-top: 1px solid var(--line); }
+.shortages li > :first-child { min-width: 0; display: grid; gap: 2px; }
+.shortages li > :last-child { flex: none; font-weight: 500; }
+.dashboard .plain { width: 100%; border-top: 1px solid var(--line); border-radius: 0; }
+.dashboard .plain:focus-visible { outline-offset: -3px; }
+
+.from { display: flex; align-items: center; gap: 12px; color: var(--muted); }
+/* What is chosen here is not something to press: ink, and the blue is left to the buttons. */
+.pane:has(.dashboard) .actions :is(select, .segments [aria-pressed='true']) { color: var(--ink); }
 
 /* ---- Settings ---- */
 .settings { max-width: 720px; display: grid; gap: 24px; }
@@ -374,8 +427,12 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
   .chips button { flex: none; }
   .products { grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); }
   .columns, .columns.even { grid-template-columns: minmax(0, 1fr); }
-  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tiles > div:nth-child(3) { background: none; }
+  .dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dashboard .chart { grid-column: 1 / -1; }
+  .takings { grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .shelf-label { grid-column: 1 / -1; }
+  .dashboard > .panel:not(.chart) { grid-column: 1; }
+  .dashboard > .section { grid-column: 2; }
   .table .extra-wide { display: none; }
 }
 
@@ -401,6 +458,17 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
   .pane:not(:has(.tools)) > .pane-bar::before { display: none; }
   .tools::before { inset-inline: -16px; }
   .actions, .actions > * { flex: 1 1 auto; }
+  .from select { flex: 1; }
+  .dashboard, .takings { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .dashboard > .takings > *, .dashboard > :is(.panel, .panel:not(.chart), .section) { grid-column: 1; }
+  .takings { display: contents; }
+  .shelf-label { order: -2; }
+  .dashboard .chart { order: -1; }
+  .dashboard .table tr { padding-inline: 20px; }
+  .plot { min-height: 220px; }
+  .branches li { flex-basis: 100%; grid-template-columns: minmax(0, 1fr) auto; }
+  .branches li > small { grid-column: 1 / -1; padding-left: 20px; }
+  .share { grid-column: 1 / -1; }
   .actions select, .actions input[type='date'] { min-width: 0; }
   .search { min-width: 0; }
   .actions .search { width: 100%; }

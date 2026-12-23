@@ -19,6 +19,7 @@ if modal:
     NAME = os.environ.get("SPLAT_NAME", "d9ea")
     ITERS = int(os.environ.get("SPLAT_ITERS", "30000"))
     CAP = int(os.environ.get("SPLAT_CAP", "1200000"))
+    ALL = os.environ.get("SPLAT_ALL", "0") == "1"      # learn from every photo, none kept out: for a room with few
     GPU = os.environ.get("SPLAT_GPU", "A100-40GB")
 
     app = modal.App("scanspace-splat-test")
@@ -35,16 +36,16 @@ if modal:
         image = image.add_local_dir(str(SCRATCH / NAME), "/data")
 
     @app.function(image=image, gpu=GPU, cpu=4.0, memory=24576, timeout=2400)
-    def train(iters: int, cap: int) -> dict:
+    def train(iters: int, cap: int, every: bool = False) -> dict:
         import pickle
         import subprocess
 
-        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(iters), str(cap)], check=True)
+        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(iters), str(cap), str(int(every))], check=True)
         return pickle.loads(Path("/tmp/out.pkl").read_bytes())
 
     @app.local_entrypoint()
     def main():
-        r = train.remote(ITERS, CAP)
+        r = train.remote(ITERS, CAP, ALL)
         (SCRATCH / f"{NAME}_splats.npz").write_bytes(r["npz"])
         (SCRATCH / f"{NAME}_report.json").write_text(json.dumps(r["report"]))
         t = SCRATCH / f"{NAME}_test"
@@ -54,7 +55,7 @@ if modal:
         print({k: v for k, v in r["report"].items() if k not in ("log", "test")})
 
 
-def work(iters: int, cap: int) -> dict:
+def work(iters: int, cap: int, every: bool = False) -> dict:
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -70,7 +71,7 @@ def work(iters: int, cap: int) -> dict:
     D = np.load(d / "depths.npy", mmap_mode="r")
     n_cam = len(cams)
     test = {i for i in range(4, n_cam, 16) if cams[i]["file"].startswith("geo")}      # (the big photos are too few to spare)
-    train_ids = [i for i in range(n_cam) if i not in test]
+    train_ids = [i for i in range(n_cam) if every or i not in test]
     imgs, Ks, c2w = [], [], []
     for f in cams:
         im = Image.open(d / "images" / f["file"]).convert("RGB")
@@ -189,7 +190,7 @@ def work(iters: int, cap: int) -> dict:
         rgb = out[0, ..., :3] * torch.exp(tn[:3]) + tn[3:]
         strategy.step_pre_backward(params, opts, state, step, info)
         loss = 0.8 * (rgb - gt).abs().mean() + 0.2 * (1 - ssim(rgb, gt))
-        wd = 0.2 * 0.05 ** (step / iters)
+        wd = 0.2 * (0.25 if every else 0.05) ** (step / iters)      # (few photos: the measured depth holds the shape longer)
         dh, dw = depths.shape[1:]
         zd = F.interpolate(out[0, ..., 3][None, None], (dh, dw), mode="area")[0, 0].clamp(0.05, 50)
         m = trust[i]
@@ -255,4 +256,4 @@ def work(iters: int, cap: int) -> dict:
 
 if __name__ == "__main__" and not modal:
     import pickle
-    Path("/tmp/out.pkl").write_bytes(pickle.dumps(work(int(sys.argv[1]), int(sys.argv[2]))))
+    Path("/tmp/out.pkl").write_bytes(pickle.dumps(work(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3:] == ["1"])))

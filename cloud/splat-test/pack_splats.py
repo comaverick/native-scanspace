@@ -1,8 +1,10 @@
-"""Packs train_furniture.py's splats for the viewer: 40 bytes each, see scanSplats.js. usage: pack_splats.py in.npz out.splats photos_dir"""
+"""Packs train_furniture.py's splats for the viewer: 40 bytes each, see scanSplats.js; views.json beside it says which
+photos saw which 20 cm cube, and from where. usage: pack_splats.py in.npz out.splats photos_dir"""
 import json
 import sys
 from pathlib import Path
 import numpy as np
+from PIL import Image
 
 a = np.load(sys.argv[1])
 P = a["means"].astype(np.float32)
@@ -28,6 +30,14 @@ D = np.load(d / "depths.npy", mmap_mode="r")
 some = np.arange(0, n, 8)
 X = np.concatenate([P[some], np.ones((len(some), 1), np.float32)], 1)
 seen = np.zeros(len(some), int)
+through = np.zeros(len(some), int)      # photos that saw farther than it, straight through where it is
+look = np.zeros((len(some), 3), np.float32)  # the photos' own colour there, added up
+CUBE = 0.2
+cube = np.floor(P[some] / CUBE).astype(int)
+keys, at, many = np.unique(cube, axis=0, return_inverse=True, return_counts=True)
+at = at.reshape(-1)
+saw = [[] for _ in keys]
+eyes = []
 for i, f in enumerate(json.loads((d / "cameras.json").read_text())["frames"]):
     c = X @ a["w2c"][i][:3].astype(np.float32).T
     fx, fy, cx, cy = f["K"]
@@ -36,8 +46,22 @@ for i, f in enumerate(json.loads((d / "cameras.json").read_text())["frames"]):
     u, v = (c[:, 0] / zc * fx + cx) * w / f["w"], (c[:, 1] / zc * fy + cy) * h / f["h"]
     ok = np.flatnonzero((c[:, 2] > 0.15) & (u >= 0) & (v >= 0) & (u < w) & (v < h))
     z = np.asarray(D[i], np.float32)[v[ok].astype(int), u[ok].astype(int)]
-    seen[ok[np.abs(z - c[ok, 2]) < 0.03 + 0.04 * z]] += 1
+    hit = ok[np.abs(z - c[ok, 2]) < 0.03 + 0.04 * z]
+    seen[hit] += 1
+    through[ok[z - c[ok, 2] >= 0.03 + 0.04 * z]] += 1
+    pic = np.asarray(Image.open(d / "images" / f["file"]).convert("RGB"), np.float32) / 255
+    look[hit] += pic[(v[hit] / h * pic.shape[0]).astype(int), (u[hit] / w * pic.shape[1]).astype(int)]
+    eyes.append([round(float(v), 3) for v in np.linalg.inv(a["w2c"][i].astype(np.float64))[:3, 3]])
+    # (a photo counts for a cube when it shows a fair part of it: a piece's far side is never seen whole)
+    for k in np.flatnonzero(np.bincount(at[hit], minlength=len(keys)) >= np.maximum(2, 0.2 * many)):
+        saw[k].append(i)
 out["h"][:, 9] = -1
 out["h"][some, 9] = np.minimum(seen, 127)
+# and how far to trust it: the share of photos that saw through it, and how far its colour is from theirs (3+ photos)
+out["h"][:, 10:] = -1
+out["h"][some, 10] = np.where(seen + through > 0, through / np.maximum(seen + through, 1) * 127, -1)
+out["h"][some, 11] = np.where(seen >= 3, np.abs(np.clip(rgb[some], 0, 1) - look / np.maximum(seen, 1)[:, None]).mean(1) * 127, -1)
 out.tofile(sys.argv[2])
+views = {"cube": CUBE, "eyes": eyes, "saw": {",".join(map(str, k)): s for k, s in zip(keys.tolist(), saw) if s}}
+Path(sys.argv[2]).with_name("views.json").write_text(json.dumps(views, separators=(",", ":")))
 print(n, "splats", round(out.nbytes / 1e6, 1), "MB")

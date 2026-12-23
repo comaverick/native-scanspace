@@ -154,7 +154,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { createSplatFrame, createSplatLayer, photosPerPiece, readSplats, splatOwners } from '/core/scanSplats.js';
+    import { createSplatFrame, createSplatLayer, createSplatViews, photosPerPiece, readSplats, splatOwners, splatsHold } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -1442,12 +1442,16 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
       outer.add(inner);
       const bySplats = !!splatState.layer && splatState.drawn.has(item.scanSourceId);
-      const rebuilt = !bySplats && hasModel(item) ? rebuiltModel(item) : null;
+      // (a piece drawn by splats keeps its solid shape at hand, for the sides no photo took: see chooseSides)
+      const rebuilt = (!bySplats || splatState.views) && hasModel(item) ? rebuiltModel(item) : null;
+      const solid = new THREE.Group();
+      inner.add(solid);
+      outer.userData.solid = solid;
       if (rebuilt) {
         rebuilt.traverse(m => { m.userData.piece = outer; });
-        inner.add(rebuilt);
+        solid.add(rebuilt);
       }
-      if (bySplats) { /* drawn by the splat layer, see placeSplats */ }
+      if (bySplats && !splatState.views) { /* drawn by the splat layer, see placeSplats */ }
       else if (FAST && packed.pages) {
         const key = item.scanSourceId + (rebuilt ? '' : '|scan') + (cutsFloor(item) ? '|floor' : '');
         let parts = packed.parts.get(key);
@@ -1466,7 +1470,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           });
           packed.parts.set(key, parts);
         }
-        for (const [geo, mat] of parts) { const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.userData.piece = outer; inner.add(mesh); }
+        for (const [geo, mat] of parts) { const mesh = new THREE.Mesh(geo, mat); mesh.frustumCulled = false; mesh.userData.piece = outer; solid.add(mesh); }
       } else if (!FAST) for (const part of pieceParts(item, rebuilt ? piecesState.found.extra?.get(item.scanSourceId) || [] : piecesState.found.triangles.get(item.scanSourceId) || [])) {
         const src = meshGroup.children[part.chunk];
         if (!src) continue;
@@ -1475,7 +1479,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         geo.setIndex(new THREE.BufferAttribute(pickTriangles(src.userData.allIndices, part.triangles), 1));
         const mesh = new THREE.Mesh(geo, src.material);
         mesh.userData.piece = outer;
-        inner.add(mesh);
+        solid.add(mesh);
       }
       const { width, height, depth } = item.dimensions;
       const frame = new THREE.Group();
@@ -1597,7 +1601,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     // Cut the pieces again (after changing a setting from the console)
     piecesState.recut = () => { piecesState.found = null; applyPieces(); return piecesState.found; };
     // Furniture as Gaussian splats, when the scan has them (splats/room.splats; made by cloud/splat-test). ?splats=0: without
-    // (a piece fewer photos than SPLAT_MIN_PHOTOS saw keeps its scanned surface, which is sharper there)
+    // (a piece fewer photos than SPLAT_MIN_PHOTOS saw, or whose splats came out smeared, keeps its scanned surface)
     const SPLAT_MIN_PHOTOS = Number(viewerParams.get('minphotos') ?? 6);
     const splatState = { layer: null, ids: [], drawn: new Set(), loading: false };
     async function loadSplats() {
@@ -1614,13 +1618,38 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       const owners = splatOwners(splats, piecesState.chunks, ids, all, piecesState.polygon, floorFound().height, ceilingHeight, piecesState.scraps);
       splatState.ids = ids;
       splatState.photos = photosPerPiece(splats, owners, ids.length);
-      ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS) splatState.drawn.add(id); });
+      splatState.held = splatsHold(splats, owners, ids.length);
+      ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS && splatState.held[n].holds) splatState.drawn.add(id); });
       for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
       splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
+      const views = viewerParams.get('sides') === '0' ? null : await fetch('/scan/splats/views.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
+      splatState.views = views && createSplatViews(views, splats, owners, ids.length);
+      splatState.sides = [];
       splatState.layer = createSplatLayer(splats, owners, () => dirty(100));
       window.scanSplats = splatState;
       applyPieces();
       dirty(2000);
+    }
+    // Each piece drawn by splats from where photos show it that way, as its solid model from any other side (there splats
+    // fall apart into smears). The two are faded over a moment; a little slack keeps it from going back and forth.
+    const SIDES_ON = 0.72, SIDES_OFF = 0.62, SIDES_FADE_S = 0.25;
+    const sidesAt = new THREE.Vector3();
+    function chooseSides(dt) {
+      if (!splatState.views || !piecesState.group) return;
+      for (const outer of piecesState.group.children) {
+        const n = splatState.ids.indexOf(outer.userData.item.scanSourceId);
+        if (n < 0 || !splatState.drawn.has(splatState.ids[n])) continue;
+        const side = splatState.sides[n] ||= { on: null, much: 0 };
+        outer.updateMatrixWorld(true);
+        side.covered = splatState.views.covered(n, outer.children[0].worldToLocal(sidesAt.copy(camera.position)));
+        const on = side.covered > (side.on ? SIDES_OFF : SIDES_ON);
+        if (side.on === null) side.much = on ? 1 : 0;
+        side.on = on;
+        const goal = on ? 1 : 0;
+        if (side.much !== goal) { side.much = Math.max(0, Math.min(1, side.much + Math.sign(goal - side.much) * dt / SIDES_FADE_S)); dirty(100); }
+        splatState.layer.fade(n, side.much);
+        outer.userData.solid.visible = side.much < 1;
+      }
     }
     function placeSplats() {
       if (!splatState.layer) { loadSplats(); return; }
@@ -2511,6 +2540,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       if (!ifNeeded || needsDraw()) {
         if (splatState.layer) {
           camera.updateMatrixWorld();
+          chooseSides(dt);
           splatState.layer.mesh.visible = piecesState.on;
           splatState.layer.mesh.material.uniforms.uMaxY.value = patchClip.constant;
           splatState.layer.update(camera, renderer);

@@ -6,7 +6,7 @@ import * as THREE from 'three';
 
 const WIDTH = 2048;
 /** Bytes a splat in a .splats file: place 3 x float32, colour and opacity 4 x uint8, spread (cm2) 6 x float16, sheen 9 x int8, photos that
- * saw it int8 (-1: not counted) (+2). */
+ * saw it, share of photos that saw through it, how far its colour is from theirs: int8 each, of 127 (-1: not counted). */
 const STRIDE = 40;
 /** The file's sheen (first-order spherical harmonics) runs from -SHEEN to SHEEN. */
 const SHEEN = 1;
@@ -20,12 +20,16 @@ export function readSplats(buffer) {
   const places = new Float32Array(n * 3);
   const colours = new Uint8Array(n * 4);
   const seen = new Int8Array(n);
+  const through = new Int8Array(n);
+  const off = new Int8Array(n);
   for (let i = 0; i < n; i++) {
     places.set(floats.subarray(i * 10, i * 10 + 3), i * 3);
     colours.set(bytes.subarray(i * STRIDE + 12, i * STRIDE + 16), i * 4);
     seen[i] = bytes[i * STRIDE + 37] << 24 >> 24;
+    through[i] = bytes[i * STRIDE + 38] << 24 >> 24;
+    off[i] = bytes[i * STRIDE + 39] << 24 >> 24;
   }
-  return { n, places, words, colours, seen };
+  return { n, places, words, colours, seen, through, off };
 }
 
 /** How many photos saw each piece (the middle of its splats' counts), by piece number. */
@@ -33,6 +37,72 @@ export function photosPerPiece(splats, owners, count) {
   const lists = Array.from({ length: count }, () => []);
   for (let i = 0; i < splats.n; i++) if (owners[i] && splats.seen[i] >= 0) lists[owners[i] - 1].push(splats.seen[i]);
   return lists.map(l => (l.length ? l.sort((a, b) => a - b)[l.length >> 1] : 0));
+}
+
+/**
+ * Whether each piece's splats found its shape, by piece number. Where the photos disagree (few of them, or a thing moved
+ * while it was scanned) many see straight through the splats and the colours match no photo: those show as smears. A
+ * shelf or a fan is seen through as well, but its colours are right.
+ */
+const THROUGH = 0.15;
+const OFF = 0.14;
+export function splatsHold(splats, owners, count) {
+  const sums = Array.from({ length: count }, () => [0, 0, 0, 0]);
+  for (let i = 0; i < splats.n; i++) {
+    if (!owners[i] || splats.colours[i * 4 + 3] < 77) continue;
+    const s = sums[owners[i] - 1];
+    if (splats.through[i] >= 0) { s[0] += splats.through[i] / 127; s[1]++; }
+    if (splats.off[i] >= 0) { s[2] += splats.off[i] / 127; s[3]++; }
+  }
+  return sums.map(([through, n, off, m]) => {
+    const piece = { through: n ? through / n : 0, off: m ? off / m : 0 };
+    return { ...piece, holds: piece.through < THROUGH || piece.off < OFF };
+  });
+}
+
+/** Photos taken within this angle (cosine) of where one stands show a piece as one sees it. */
+const SAME_SIDE = Math.cos(40 * Math.PI / 180);
+
+/**
+ * Splats look right only from about where photos were taken: from any other side they fall apart into smears. This tells
+ * how well the photos cover each piece (by its number) from a spot: 0 not at all, 1 fully. `views`: views.json of
+ * pack_splats.py, which photos saw each cube of the room and where they were taken from.
+ */
+export function createSplatViews(views, splats, owners, count) {
+  const size = views.cube;
+  const P = splats.places;
+  const cubes = Array.from({ length: count }, () => new Map());
+  for (let i = 0; i < splats.n; i++) {
+    if (!owners[i] || splats.colours[i * 4 + 3] < 64) continue;
+    const key = `${Math.floor(P[i * 3] / size)},${Math.floor(P[i * 3 + 1] / size)},${Math.floor(P[i * 3 + 2] / size)}`;
+    cubes[owners[i] - 1].set(key, (cubes[owners[i] - 1].get(key) || 0) + 1);
+  }
+  // per cube: how much of the piece is in it, its middle, and the directions it was photographed from
+  const pieces = cubes.map(m => [...m].map(([key, share]) => {
+    const middle = key.split(',').map(v => (Number(v) + 0.5) * size);
+    const from = (views.saw[key] || []).map(e => {
+      const d = views.eyes[e].map((v, k) => v - middle[k]);
+      const l = Math.hypot(...d) || 1;
+      return d.map(v => v / l);
+    });
+    return { share, middle, from };
+  }));
+  return {
+    /** `eye`: where one stands, turned and shifted with the piece back to where it was scanned */
+    covered(n, eye) {
+      let all = 0;
+      let good = 0;
+      for (const { share, middle, from } of pieces[n]) {
+        const [x, y, z] = [eye.x - middle[0], eye.y - middle[1], eye.z - middle[2]];
+        const least = SAME_SIDE * Math.hypot(x, y, z);
+        let photos = 0;
+        for (let k = 0; k < from.length && photos < 2; k++) if (from[k][0] * x + from[k][1] * y + from[k][2] * z > least) photos++;
+        all += share;
+        good += share * photos / 2;
+      }
+      return all ? good / all : 0;
+    }
+  };
 }
 
 /**
@@ -171,6 +241,7 @@ uniform usampler2D uOwners;
 uniform mat4 uPieces[${64}];
 uniform vec2 uScreen;
 uniform float uMaxY;
+uniform float uFade[${64}];
 in uint aSplat;
 out vec4 vColor;
 out vec2 vAt;
@@ -211,7 +282,7 @@ void main() {
   vec2 axis = abs(uv) < 1e-6 ? (uu >= vv ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(uv, big - uu));
   // only as wide as it can be seen (down to 2 steps of 255): a faint one needs a smaller square
   vec4 rgba = bytes01(a.w);
-  rgba.a *= thin;
+  rgba.a *= thin * uFade[owner - 1u];
   if (rgba.a < 0.008) return;
   vec2 corner = position.xy * min(2.83, sqrt(2.0 * log(rgba.a / 0.008)));
   vec2 off = corner.x * min(sqrt(big), 512.0) * axis + corner.y * min(sqrt(small), 512.0) * vec2(-axis.y, axis.x);
@@ -292,7 +363,8 @@ export function createSplatLayer(splats, owners, onSorted) {
       uOwners: { value: ownersTexture },
       uPieces: { value: pieces },
       uScreen: { value: new THREE.Vector2(1, 1) },
-      uMaxY: { value: 999 }
+      uMaxY: { value: 999 },
+      uFade: { value: new Array(64).fill(1) }
     },
     vertexShader: VERTEX,
     fragmentShader: FRAGMENT,
@@ -334,6 +406,8 @@ export function createSplatLayer(splats, owners, onSorted) {
       else pieces[n].elements[15] = 0;
       last = '';
     },
+    /** How much of piece n shows: 1 whole, 0 nothing (its solid model stands there instead). */
+    fade(n, much) { material.uniforms.uFade.value[n] = much; },
     update(camera, renderer) {
       renderer.getDrawingBufferSize(material.uniforms.uScreen.value);
       if (busy) return;

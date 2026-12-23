@@ -5,7 +5,8 @@ import ImageIO
 import simd
 
 /// Extra photos for the cloud's shape step, besides the scan's texture photos: while the phone moves to a new view,
-/// the sharpest frame of a short moment every few hundred milliseconds, up to `maxPhotos`. Each photo is written to
+/// the sharpest frame of a short moment every few hundred milliseconds. At most `maxPhotos` are kept: past that, each new
+/// one takes the place of the photo most like another, so a long walk is covered to its end. Each photo is written to
 /// disk as soon as it is encoded; only its pose stays in memory. At the end they are packed into `raw_geo.scraw`
 /// (SCR1, header `kind: "geometry"`), uploaded beside `raw_scan.scraw`.
 ///
@@ -38,6 +39,8 @@ final class GeometryPhotoRecorder {
   private let ciContext = CIContext(options: [.cacheIntermediates: false])
   private let lock = NSLock()
   private var entries: [Entry] = []
+  /// Photos saved in this scan, dropped ones too: names are never used twice (the app sends photos while the scan runs).
+  private var savedCount = 0
   private var encoding = false
   private var lastAt: TimeInterval = 0
   private var lastPos: SIMD3<Float>?
@@ -65,6 +68,7 @@ final class GeometryPhotoRecorder {
     generation += 1
     let old = dir
     entries.removeAll()
+    savedCount = 0
     encoding = false
     dir = nil
     lock.unlock()
@@ -82,10 +86,8 @@ final class GeometryPhotoRecorder {
       return
     }
     lock.lock()
-    let full = entries.count >= Self.maxPhotos
     let isEncoding = encoding
     lock.unlock()
-    guard !full else { return }
 
     let now = frame.timestamp
     if !picker.isOpen {
@@ -136,7 +138,8 @@ final class GeometryPhotoRecorder {
       dir = d
     }
     let folder = dir
-    let index = entries.count
+    let index = savedCount
+    savedCount += 1
     lock.unlock()
 
     queue.async { [weak self] in
@@ -163,13 +166,51 @@ final class GeometryPhotoRecorder {
         entry = Entry(url: url, bytes: data.count, width: w, height: h, cameraTransform: transform, intrinsics: intrinsics,
                       imageWidth: imgW, imageHeight: imgH, orientation: orientation)
       }
+      var dropped: URL? = nil
       self.lock.lock()
       if self.generation == gen {
-        if let e = entry, self.entries.count < Self.maxPhotos { self.entries.append(e) }
+        if let e = entry {
+          self.entries.append(e)
+          if self.entries.count > Self.maxPhotos {
+            dropped = self.entries.remove(at: Self.mostRepeated(self.entries.map { $0.cameraTransform })).url
+          }
+        }
         self.encoding = false
       }
       self.lock.unlock()
+      if let url = dropped { try? FileManager.default.removeItem(at: url) }
     }
+  }
+
+  /// The photo the others can best do without: of the two views most alike (place and direction), the one that also
+  /// has the closer third view.
+  private static func mostRepeated(_ views: [simd_float4x4]) -> Int {
+    let places = views.map { SIMD3<Float>($0.columns.3.x, $0.columns.3.y, $0.columns.3.z) }
+    let looks = views.map { forward($0) }
+    var best = 0
+    var bestNearest = Float.greatestFiniteMagnitude
+    var bestSecond = Float.greatestFiniteMagnitude
+    for i in 0..<views.count {
+      var nearest = Float.greatestFiniteMagnitude
+      var second = Float.greatestFiniteMagnitude
+      for j in 0..<views.count where j != i {
+        // in steps of a "new view": 8 cm or 6 degrees
+        let turn = acos(max(-1, min(1, simd_dot(looks[i], looks[j])))) / acos(minTurnCos)
+        let d = simd_distance(places[i], places[j]) / minMoveM + turn
+        if d < nearest {
+          second = nearest
+          nearest = d
+        } else if d < second {
+          second = d
+        }
+      }
+      if nearest < bestNearest || (nearest == bestNearest && second < bestSecond) {
+        best = i
+        bestNearest = nearest
+        bestSecond = second
+      }
+    }
+    return best
   }
 
   /// Packs the photos into `raw_geo.scraw` in `scanDir`, streamed from disk. Positions are in the same room

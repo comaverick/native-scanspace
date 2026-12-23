@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { quantityOf } from './quantity.js';
 import { filterProducts, findByCode } from './filterProducts.js';
 import { Icon } from './Icon.jsx';
 
@@ -55,7 +56,7 @@ export const linesReady = (lines, withCost = false) => Object.keys(lines).length
 export function CountItems({ items, counts, onChange, label, limit }) {
   return <ul className="group">
       {items.map(i => <li key={i.productId} className="item-line">
-          <span className="row-text"><span>{i.name}</span><small className={Number(counts[i.productId]) > limit(i) ? 'error' : ''}>{limit(i)} {i.unit} at most</small></span>
+          <span className="row-text"><span>{i.name}</span><small className={Number(counts[i.productId]) > limit(i) ? 'error' : ''}>{quantityOf(limit(i), i.unit)} at most</small></span>
           <label><small>{label}</small><input type="number" min="0" max={limit(i)} step={i.allowFraction ? '0.001' : '1'} aria-label={`${label} of ${i.name}`} value={counts[i.productId]}
               onChange={e => onChange({ ...counts, [i.productId]: e.target.value })} /></label>
         </li>)}

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { quantityOf } from '../quantity.js';
 import { Sheet } from '../Sheet.jsx';
 
 const REASONS = {
@@ -44,11 +45,11 @@ export function AdjustStock({ product, onSave, onClose }) {
               <input type="radio" name="reason" checked={reason === key} onChange={() => setReason(key)} /><span>{label}</span></label>)}
         </fieldset>
         <div className="group">
-          <p className="field"><span>In stock now</span><span>{product.stock} {product.unit}</span></p>
+          <p className="field"><span>In stock now</span><span>{quantityOf(product.stock, product.unit)}</span></p>
           <label className="field"><span>{REASONS[reason].quantity}</span><input type="number" min="0" step={product.allowFraction ? '0.001' : '1'} placeholder="0" data-focus required value={typed} onChange={e => setTyped(e.target.value)} /></label>
           <p className="field"><span>New count</span>{typed !== '' && after < 0
             ? <span className="error">Only {product.stock} in stock</span>
-            : <strong>{typed === '' ? '–' : `${after} ${product.unit}`}</strong>}</p>
+            : <strong>{typed === '' ? '–' : quantityOf(after, product.unit)}</strong>}</p>
         </div>
         <div className="group">
           <label className="field"><span>Note</span><input maxLength={200} placeholder="Optional" value={note} onChange={e => setNote(e.target.value)} /></label>

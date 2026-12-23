@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { formatDateTime, formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
 import { Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
@@ -61,7 +62,7 @@ function NewPurchase({ me, products, suppliers, onClose, onDone }) {
         <label className="field"><span>Supplier</span><select value={supplierId} onChange={e => setSupplierId(e.target.value)}>{suppliers.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
         <p className="field"><span>Deliver to</span><span>{me.branch.name}</span></p>
       </div>
-      <ItemsEditor products={products} lines={lines} onChange={setLines} withCost detail={p => `${p.stock} ${p.unit} in stock`} />
+      <ItemsEditor products={products} lines={lines} onChange={setLines} withCost detail={p => `${quantityOf(p.stock, p.unit)} in stock`} />
       <div className="group">
         {linesReady(lines, true) && <p className="field"><span>Total cost</span><strong>{cost(toItems(lines, true))}</strong></p>}
         <label className="field"><span>Note</span><input maxLength={200} placeholder="Optional" value={note} onChange={e => setNote(e.target.value)} /></label>
@@ -86,7 +87,7 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
         <p className="field"><span>Ordered by</span><span>{p.orderedBy}, {formatDateTime(p.createdAt)}</span></p>
         {p.note && <p className="field"><span>Note</span><span>{p.note}</span></p>}
       </div>
-      <ul className="group">{p.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{i.received} of {i.ordered} {i.unit} received</small></span><span>{formatPrice(i.unitCost)}</span></li>)}</ul>
+      <ul className="group">{p.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{i.received} of {quantityOf(i.ordered, i.unit)} received</small></span><span>{formatPrice(i.unitCost)}</span></li>)}</ul>
       {open && <section><h2>Arrived now</h2>
           <CountItems items={waiting} counts={counts} onChange={setCounts} label="Arrived" limit={left} /></section>}
     </SheetForm>;

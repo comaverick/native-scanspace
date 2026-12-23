@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
 import { Pane, Panel } from '../Pane.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
@@ -64,7 +65,7 @@ function RequestSheet({ me, products, onClose, onDone }) {
         <label className="field"><span>From</span><select value={from} onChange={e => setFrom(e.target.value)}>{others.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
         <p className="field"><span>To</span><span>{me.branch.name}</span></p>
       </div>
-      <ItemsEditor products={products} lines={lines} onChange={setLines} detail={p => `${p.branches[from] ?? 0} ${p.unit} there, ${p.available} here`} />
+      <ItemsEditor products={products} lines={lines} onChange={setLines} detail={p => `${quantityOf(p.branches[from] ?? 0, p.unit)} there, ${p.available} here`} />
       <div className="group"><label className="field"><span>Note</span><input maxLength={200} placeholder="Optional" value={note} onChange={e => setNote(e.target.value)} /></label></div>
     </SheetForm>;
 }

@@ -1,4 +1,5 @@
 import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
+import { quantityOf } from '../quantity.js';
 import { PAYMENTS } from './Payment.jsx';
 import { Sheet } from '../Sheet.jsx';
 
@@ -10,7 +11,7 @@ export function Receipt({ receipt }) {
       <table>
         <tbody>
           {receipt.items.map(item => <tr key={item.productId}>
-              <td>{item.name}<br /><small>{item.quantity} {item.unit} × {formatPrice(item.unitPrice)}{item.returned > 0 && `, ${item.returned} returned`}</small></td>
+              <td>{item.name}<br /><small>{quantityOf(item.quantity, item.unit)} × {formatPrice(item.unitPrice)}{item.returned > 0 && `, ${item.returned} returned`}</small></td>
               <td>{formatPrice(item.total)}</td>
             </tr>)}
         </tbody>

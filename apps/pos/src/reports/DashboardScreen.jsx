@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { formatPrice, manilaDay } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { quantityOf } from '../quantity.js';
 import { Pane, Panel, Segments } from '../Pane.jsx';
 import { PAYMENTS } from '../sales/Payment.jsx';
 import { Table } from '../Table.jsx';
@@ -34,8 +35,8 @@ export function DashboardScreen({ me }) {
               {data.days.length > 1 && <DailySales days={data.days} />}
               <Panel title="Best sellers">
                 {data.top.length > 0 ? <Table label="Best sellers" rows={data.top} columns={[
-                  { label: 'Product', cell: p => p.name, sub: p => `${p.quantity} ${p.unit} sold` },
-                  { label: 'Sold', wide: true, end: true, cell: p => `${p.quantity} ${p.unit}` },
+                  { label: 'Product', cell: p => p.name, sub: p => `${quantityOf(p.quantity, p.unit)} sold` },
+                  { label: 'Sold', wide: true, end: true, cell: p => quantityOf(p.quantity, p.unit) },
                   { label: 'Sales', end: true, cell: p => formatPrice(p.total) }
                 ]} /> : <p className="empty">No sales yet</p>}
               </Panel>

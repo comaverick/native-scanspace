@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test local/shop.test.mjs local/modules.test.mjs local/live-setup.test.mjs",
+    "test": "node --test src/quantity.test.mjs local/shop.test.mjs local/modules.test.mjs local/live-setup.test.mjs",
     "live-setup": "node live-setup.mjs"
   },
   "dependencies": {

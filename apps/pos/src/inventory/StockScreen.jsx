@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { quantityOf } from '../quantity.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { Sheet } from '../Sheet.jsx';
@@ -37,7 +38,7 @@ export function StockScreen({ products, branches, here, refresh, canAdjust }) {
           ...branches.filter(b => b.id !== here).map(b => ({ label: b.code, wide: true, extraWide: true, end: true, cell: p => p.branches[b.id] ?? 0 })),
           { label: 'Reserved', wide: true, end: true, cell: p => reserved(p) || '–' },
           { label: 'Available', wide: true, end: true, cell: p => p.available },
-          { label: 'In stock', end: true, cell: p => <span className={isLow(p) ? 'error' : ''}><strong>{p.stock}</strong> {p.unit}</span> }
+          { label: 'In stock', end: true, cell: p => <span className={isLow(p) ? 'error' : ''}>{quantityOf(p.stock, p.unit)}</span> }
         ]} /></Panel>}
       </ProductFinder>
       {product && !adjusting && <ProductStock product={product} branches={branches} onClose={() => setOpenId(null)} onAdjust={canAdjust && (() => setAdjusting(true))} />}
@@ -52,7 +53,7 @@ function ProductStock({ product, branches, onClose, onAdjust }) {
       {onAdjust && <button className="primary" data-focus onClick={onAdjust}>Adjust Stock</button>}
     </>}>
       <section><h2>Available at each branch</h2>
-        <ul className="group">{branches.map(b => <li key={b.id} className="field"><span>{b.name}</span><span>{product.branches[b.id] ?? 0} {product.unit}</span></li>)}</ul></section>
+        <ul className="group">{branches.map(b => <li key={b.id} className="field"><span>{b.name}</span><span>{quantityOf(product.branches[b.id] ?? 0, product.unit)}</span></li>)}</ul></section>
       <section><h2>Changes at this branch</h2>
         {error && <p className="error" role="alert">{error}</p>}
         {data && (data.length ? <ul className="group">{data.map(m => <li key={m.id} className="row">

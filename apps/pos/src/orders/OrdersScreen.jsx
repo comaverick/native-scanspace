@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { quantityOf } from '../quantity.js';
 import { Pane, Panel, Segments } from '../Pane.jsx';
 import { isPaid, newPayment, PaymentFields, toPayment } from '../sales/Payment.jsx';
 import { SaleComplete } from '../sales/Receipt.jsx';
@@ -66,7 +67,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
         {open && <p className="field"><span>Held until</span><span>{formatDateTime(order.expiresAt)}</span></p>}
       </div>
       <ul className="group">
-        {order.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{i.quantity} {i.unit} × {formatPrice(i.unitPrice)}</small></span><span>{formatPrice(i.total)}</span></li>)}
+        {order.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{quantityOf(i.quantity, i.unit)} × {formatPrice(i.unitPrice)}</small></span><span>{formatPrice(i.total)}</span></li>)}
         <li className="field"><strong>Total</strong><strong>{formatPrice(order.total)}</strong></li>
       </ul>
       {open && <PaymentFields total={total} payment={payment} onChange={setPayment} />}

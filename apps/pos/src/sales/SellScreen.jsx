@@ -82,9 +82,10 @@ export function SellScreen({ products, refresh, shown }) {
           {shownProducts => <ul className="products">{shownProducts.map(p => {
             const chosen = p.id in sale.lines;
             return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
-                <span>{p.name}</span><small>{p.sku}</small>
-                <span className="foot"><strong>{formatPrice(p.price)}</strong>
-                  <small className={p.available <= 0 ? 'error' : ''}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small></span>
+                <span className="label-name">{p.name}</span>
+                <span className="label-code"><span>{p.sku}</span>
+                  <span className={p.available <= 0 ? 'error' : ''}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></span>
+                <span className="label-price"><Price amount={p.price} /><small>per {p.unit}</small></span>
                 {chosen && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
               </button></li>;
           })}</ul>}
@@ -124,4 +125,10 @@ export function SellScreen({ products, refresh, shown }) {
       </form>
       {receipt && <SaleComplete receipt={receipt} done="New Sale" onClose={() => setReceipt(null)} />}
     </>;
+}
+
+/** A price as printed on a shelf label: large pesos, small sign and centavos. */
+function Price({ amount }) {
+  const [pesos, centavos] = formatPrice(amount).slice(1).split('.');
+  return <strong><sup>₱</sup>{pesos}<sup>.{centavos}</sup></strong>;
 }

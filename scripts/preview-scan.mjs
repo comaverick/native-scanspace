@@ -154,6 +154,8 @@ function renderPage(scanId, rooms = [], room = null) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
+    import { createSplatLayer, photosPerPiece, readSplats, splatOwners } from '/core/scanSplats.js';
+
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
       attribute float aPaintMask;
@@ -1434,12 +1436,14 @@ function renderPage(scanId, rooms = [], room = null) {
       const inner = new THREE.Group();
       inner.position.set(-item.scanOrigin.x, 0, -item.scanOrigin.z);
       outer.add(inner);
-      const rebuilt = hasModel(item) ? rebuiltModel(item) : null;
+      const bySplats = !!splatState.layer && splatState.drawn.has(item.scanSourceId);
+      const rebuilt = !bySplats && hasModel(item) ? rebuiltModel(item) : null;
       if (rebuilt) {
         rebuilt.traverse(m => { m.userData.piece = outer; });
         inner.add(rebuilt);
       }
-      if (FAST && packed.pages) {
+      if (bySplats) { /* drawn by the splat layer, see placeSplats */ }
+      else if (FAST && packed.pages) {
         const key = item.scanSourceId + (rebuilt ? '' : '|scan') + (cutsFloor(item) ? '|floor' : '');
         let parts = packed.parts.get(key);
         if (!parts) {
@@ -1587,6 +1591,41 @@ function renderPage(scanId, rooms = [], room = null) {
     piecesState.rebuild = () => rebuildPieceGroup();
     // Cut the pieces again (after changing a setting from the console)
     piecesState.recut = () => { piecesState.found = null; applyPieces(); return piecesState.found; };
+    // Furniture as Gaussian splats, when the scan has them (splats/room.splats; made by cloud/splat-test). ?splats=0: without
+    // (a piece fewer photos than SPLAT_MIN_PHOTOS saw keeps its scanned surface, which is sharper there)
+    const SPLAT_MIN_PHOTOS = Number(viewerParams.get('minphotos') ?? 6);
+    const splatState = { layer: null, ids: [], drawn: new Set(), loading: false };
+    async function loadSplats() {
+      if (splatState.layer || splatState.loading || viewerParams.get('splats') === '0' || !piecesState.found) return;
+      splatState.loading = true;
+      const r = await fetch('/scan/splats/room.splats').catch(() => null);
+      if (!r || !r.ok) return;
+      const splats = readSplats(await r.arrayBuffer());
+      splatState.found = true;
+      applyPieces();   // (finds the scraps the splats replace)
+      const ids = [...piecesState.found.triangles.keys()].slice(0, 64);
+      const all = new Map(ids.map(id => [id, [...piecesState.found.triangles.get(id), ...(piecesState.found.loose?.get(id) || []), ...(piecesState.found.extra?.get(id) || [])]]));
+      const t0 = performance.now();
+      const owners = splatOwners(splats, piecesState.chunks, ids, all, piecesState.polygon, floorFound().height, ceilingHeight, piecesState.scraps);
+      splatState.ids = ids;
+      splatState.photos = photosPerPiece(splats, owners, ids.length);
+      ids.forEach((id, n) => { if (splatState.photos[n] >= SPLAT_MIN_PHOTOS) splatState.drawn.add(id); });
+      for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
+      splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
+      splatState.layer = createSplatLayer(splats, owners, () => dirty(100));
+      scene.add(splatState.layer.mesh);
+      window.scanSplats = splatState;
+      applyPieces();
+      dirty(2000);
+    }
+    function placeSplats() {
+      if (!splatState.layer) { loadSplats(); return; }
+      splatState.ids.forEach((id, n) => {
+        const outer = piecesState.group.children.find(o => o.userData.item?.scanSourceId === id);
+        if (outer) outer.updateMatrixWorld(true);
+        splatState.layer.place(n, outer ? outer.children[0].matrixWorld : null);
+      });
+    }
     function rebuildPieceGroup() {
       // A piece left its spot: cut the floor it stood on again
       if (piecesState.found && piecesState.cutKey !== undefined) {
@@ -1598,6 +1637,7 @@ function renderPage(scanId, rooms = [], room = null) {
       piecesState.items.forEach((item, n) => { if (!item.stored) piecesState.group.add(buildPiece(item, n)); });
       showStorage();
       scene.add(piecesState.group);
+      placeSplats();
       if (floorState.mesh && floorState.choice) floorShade();
     }
     function applyPieces() {
@@ -1720,6 +1760,28 @@ function renderPage(scanId, rooms = [], room = null) {
       // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
       const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId) && !(floorState.found?.colourChecked && it.dimensions.height < LYING_PIECE_M)));
       for (const part of strays) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      // splats draw the furniture whole: the mesh's own scraps in its spots go too, also with the piece in place
+      if (splatState.found) {
+        const bySplat = piecesState.items.filter(it => !splatState.layer || splatState.drawn.has(it.scanSourceId));
+        const scraps = strayBits(piecesState.chunks, hidden, bySplat, { keepFlush: false });
+        piecesState.scraps = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
+        for (const part of scraps) for (const t of part.triangles) piecesState.scraps[part.chunk][t] = 1;
+        // and whatever stands off the walls, floor and ceiling inside a piece's spot
+        const spots = bySplat.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation), s: Math.sin(o.rotation), w: d.width / 2 + 0.12, d: d.depth / 2 + 0.12, h: d.height + 0.15 }));
+        const poly = piecesState.polygon, ground = floorFound().height;
+        const offWall = (x, z) => Math.min(...poly.map((p, i) => { const q = poly[(i + 1) % poly.length], ex = q.x - p.x, ez = q.z - p.z, u = Math.max(0, Math.min(1, ((x - p.x) * ex + (z - p.z) * ez) / (ex * ex + ez * ez || 1))); return Math.hypot(x - p.x - u * ex, z - p.z - u * ez); }));
+        piecesState.chunks.forEach((c, ci) => {
+          const P = c.positions, I = c.indices;
+          for (let t = 0; t < I.length / 3; t++) {
+            if (hidden[ci][t] || c.wallIndices?.[t] === -2) continue;
+            const mid = k => (P[I[t * 3] * 3 + k] + P[I[t * 3 + 1] * 3 + k] + P[I[t * 3 + 2] * 3 + k]) / 3;
+            const x = mid(0), y = mid(1), z = mid(2);
+            if (y > ceilingHeight - 0.1 || !spots.some(b => y < b.h && Math.abs((x - b.x) * b.c - (z - b.z) * b.s) < b.w && Math.abs((x - b.x) * b.s + (z - b.z) * b.c) < b.d)) continue;
+            if (y > ground(x, z) + 0.03 && offWall(x, z) > 0.05) piecesState.scraps[ci][t] = 1;
+          }
+        });
+        if (splatState.layer) piecesState.scraps.forEach((l, ci) => l.forEach((v, t) => { if (v) hidden[ci][t] = 1; }));
+      }
       // and what lay on a mat that has gone, or its own edge, that joined no piece
       const goneItems = piecesState.items.filter(it => isLeft(it.scanSourceId));
       if (goneItems.length && checkFloorColour(floorFound())) return; // (all made again, now that flat things are known)
@@ -2403,7 +2465,15 @@ function renderPage(scanId, rooms = [], room = null) {
       } else {
         controls.update();
       }
-      if (!ifNeeded || needsDraw()) renderer.render(scene, camera);
+      if (!ifNeeded || needsDraw()) {
+        if (splatState.layer) {
+          camera.updateMatrixWorld();
+          splatState.layer.mesh.visible = piecesState.on;
+          splatState.layer.mesh.material.uniforms.uMaxY.value = patchClip.constant;
+          splatState.layer.update(camera, renderer);
+        }
+        renderer.render(scene, camera);
+      }
     }
     loadScan();
     animate();
@@ -2512,6 +2582,9 @@ async function main() {
         // (the app's own floor drawing; it asks for '../core/scanFloor', served above)
         baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'components');
         relPath = 'scanFloorMaterial.js';
+      } else if (pathname === '/core/scanSplats.js') {
+        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'components');
+        relPath = 'scanSplats.js';
       } else if (pathname.startsWith('/flooring/')) {
         baseDir = path.resolve(APP_DIR, 'assets', 'scanspace', 'flooring');
         relPath = pathname.slice('/flooring/'.length);

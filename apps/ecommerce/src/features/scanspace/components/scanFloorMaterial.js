@@ -341,6 +341,9 @@ const THING_CELL = 0.03;
 const THING_AREA = 0.02;
 const THING_CHROMA = 0.11;
 const THING_LIGHT = 0.2;
+/** Darker than this, and of the floor's own hue (this close in direction, no paler), it is floor in a hard shadow. */
+const SHADOW_LIGHT = 0.4;
+const SHADOW_HUE = 0.93;
 
 /** Turns patches of `value` in `cells` smaller than `least` cells into the other value. */
 function dropSmallPatches(cells, w, h, value, least) {
@@ -373,6 +376,14 @@ function thingsOnFloor(picture, usual) {
   const total = usual[0] + usual[1] + usual[2] + 3;
   const luma = (red, green, blue) => 0.299 * red + 0.587 * green + 0.114 * blue + 1;
   const least = THING_LIGHT * luma(...usual);
+  const hue = usual.map(v => (v + 1) / total - 1 / 3);
+  const strong = Math.hypot(...hue);
+  const shadowed = (rgb, sum) => {
+    if (luma(...rgb) > SHADOW_LIGHT * luma(...usual)) return false;
+    const own = rgb.map(v => (v + 1) / sum - 1 / 3);
+    const size = Math.hypot(...own);
+    return size > 0.8 * strong && own[0] * hue[0] + own[1] * hue[1] + own[2] * hue[2] > SHADOW_HUE * size * strong;
+  };
   const unlike = new Float32Array(w * h);
   const seen = new Float32Array(w * h);
   for (let j = 0; j < picture.h; j++) {
@@ -383,7 +394,7 @@ function thingsOnFloor(picture, usual) {
       seen[cell]++;
       const sum = pixels[o] + pixels[o + 1] + pixels[o + 2] + 3;
       const far = Math.hypot(...[0, 1, 2].map(c => (pixels[o + c] + 1) / sum - (usual[c] + 1) / total));
-      if (far > THING_CHROMA && luma(pixels[o], pixels[o + 1], pixels[o + 2]) > least) unlike[cell]++;
+      if (far > THING_CHROMA && luma(pixels[o], pixels[o + 1], pixels[o + 2]) > least && !shadowed([pixels[o], pixels[o + 1], pixels[o + 2]], sum)) unlike[cell]++;
     }
   }
   const a = boxBlur(unlike, w, h, 1);

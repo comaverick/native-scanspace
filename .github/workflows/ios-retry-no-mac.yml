@@ -1,0 +1,31 @@
+name: Retry iPhone build when no Mac was free
+
+# GitHub gives up on a build after 15 minutes when it has no free Mac. That is not an error in the code: it is started
+# again here, up to 5 tries in all. A build that did get a Mac and failed is left alone, and so is an older one.
+on:
+  workflow_run:
+    workflows: ['Build Standalone iOS IPA (Unsigned)']
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+    steps:
+      - name: Start it again
+        run: |
+          GOT_MAC=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs" --jq '[.jobs[] | select((.runner_name // "") != "")] | length')
+          NEWEST=$(gh api "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs?per_page=1" --jq '.workflow_runs[0].id')
+          if [ "$GOT_MAC" != "0" ]; then echo "It had a Mac: a real failure."; exit 0; fi
+          if [ "$NEWEST" != "$RUN" ]; then echo "A newer build has taken over."; exit 0; fi
+          gh run rerun "$RUN"

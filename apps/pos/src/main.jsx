@@ -14,6 +14,7 @@ import { SellScreen } from './sales/SellScreen.jsx';
 import { SignIn } from './SignIn.jsx';
 import { TransfersScreen } from './transfers/TransfersScreen.jsx';
 import { useLoad } from './useLoad.js';
+import '@fontsource-variable/inter';
 import './styles.css';
 
 const ROLES = ['cashier', 'manager', 'owner'];

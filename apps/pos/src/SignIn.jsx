@@ -44,8 +44,10 @@ export function SignIn({ onSignedIn, problem }) {
       else enter({ email, password });
     }}>
         <h1>{isNew ? 'New staff' : 'Staff sign-in'}</h1>
-        <label>Email<input type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>
-        <label>Password<input type="password" autoComplete={isNew ? 'new-password' : 'current-password'} minLength={isNew ? 8 : undefined} required value={password} onChange={e => setPassword(e.target.value)} /></label>
+        <div className="group">
+          <label className="field"><span>Email</span><input type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>
+          <label className="field"><span>Password</span><input type="password" autoComplete={isNew ? 'new-password' : 'current-password'} minLength={isNew ? 8 : undefined} required value={password} onChange={e => setPassword(e.target.value)} /></label>
+        </div>
         {(error || problem) && <p className="error" role="alert">{error || problem}</p>}
         {done && <p className="note" role="status">{done}</p>}
         <button className="primary" disabled={busy}>{isNew ? 'Create Sign-In' : 'Sign In'}</button>

@@ -13,9 +13,11 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { useStoreAppearance } from '@/store/appearanceStore';
 import { useReservationCart } from '@/store/cartStore';
 import { isShopOnline } from '@/lib/shopApi';
+import { addInterOnWeb } from '@/lib/webFont';
 import { useReservationsStore } from '@/store/reservationsStore';
 
 void SplashScreen.preventAutoHideAsync();
+addInterOnWeb();
 
 function RootNavigator() {
   const {

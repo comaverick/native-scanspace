@@ -5,17 +5,12 @@ import { formatPrice } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { isReservationHeld } from '@/store/reservationsStore';
 
-export function formatPickupDeadline(isoDate) {
+function formatPickupDeadline(isoDate) {
   const date = new Date(isoDate);
   if (!Number.isFinite(date.getTime())) return isoDate;
-  return date.toLocaleString('en-PH', {
-    timeZone: 'Asia/Manila',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit'
-  });
+  // The day, then the time below it
+  const show = options => date.toLocaleString('en-PH', { timeZone: 'Asia/Manila', ...options });
+  return `${show({ month: 'short', day: 'numeric', year: 'numeric' })}\n${show({ hour: 'numeric', minute: '2-digit' })}`;
 }
 
 const STATUS_LABELS = {
@@ -83,7 +78,7 @@ export function ReservationReceiptCard({
             color: colors.muted
           }]}>Branch</Text>
             {reservation.branch.code ? <Text style={[Type.caption2, Type.tabular, {
-            color: colors.accent
+            color: colors.link
           }]}>
                 {reservation.branch.code}
               </Text> : null}
@@ -124,7 +119,7 @@ export function ReservationReceiptCard({
             color: colors.muted
           }]}>Hold Expires</Text>
             <Text style={[Type.footnote, Type.tabular, styles.detailValue, {
-            color: held ? colors.accent : colors.muted
+            color: held ? colors.link : colors.muted
           }]}>
               {formatPickupDeadline(reservation.expiresAt)}
             </Text>
@@ -178,7 +173,7 @@ export function ReservationReceiptCard({
 
 const styles = StyleSheet.create({
   card: {
-    borderRadius: 18,
+    borderRadius: Radii.card,
     borderCurve: 'continuous',
     padding: Spacing.xl,
     gap: Spacing.lg
@@ -190,7 +185,7 @@ const styles = StyleSheet.create({
     gap: Spacing.md
   },
   statusPill: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     paddingVertical: 4,
     borderRadius: Radii.pill,
     flexDirection: 'row',

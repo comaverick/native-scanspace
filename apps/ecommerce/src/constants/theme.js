@@ -14,13 +14,14 @@ export const ShopColors = {
     fill: '#E9E9EE',
     fillStrong: '#D1D1D6',
     ink: '#1C1C1E',
-    muted: '#636366',
-    tertiary: '#8E8E93',
+    muted: '#5F5F66',
+    tertiary: '#6E6E73',
     line: 'rgba(60, 60, 67, 0.12)',
-    // systemIndigo: one tint for the whole app, as Apple's guidelines ask
-    accent: '#5856D6',
-    accentHover: '#4B49C4',
-    accentSoft: 'rgba(88, 86, 214, 0.12)',
+    // One blue for the whole shop, the same as the staff system's: accent under white text, link for text and icons
+    accent: '#0066DC',
+    link: '#005BC7',
+    accentHover: '#0057BE',
+    accentSoft: 'rgba(0, 102, 220, 0.12)',
     onAccent: '#FFFFFF',
     brandNavy: '#0F2D5E',
     brandBrass: '#DDB259',
@@ -40,7 +41,7 @@ export const ShopColors = {
     warning: '#B25000',
     warningSoft: 'rgba(178, 80, 0, 0.12)',
     imageBackdrop: '#F2F2F7',
-    tabBarBg: 'rgba(249, 249, 251, 0.94)'
+    tabBarBg: 'rgba(255, 255, 255, 0.72)'
   },
   dark: {
     background: '#000000',
@@ -52,9 +53,10 @@ export const ShopColors = {
     muted: '#AEAEB2',
     tertiary: '#8E8E93',
     line: 'rgba(84, 84, 88, 0.45)',
-    accent: '#5E5CE6',
-    accentHover: '#7472EA',
-    accentSoft: 'rgba(94, 92, 230, 0.2)',
+    accent: '#0A6CE0',
+    link: '#6CB6FF',
+    accentHover: '#005EC8',
+    accentSoft: 'rgba(61, 155, 255, 0.2)',
     onAccent: '#FFFFFF',
     brandNavy: '#0F2D5E',
     brandBrass: '#DDB259',
@@ -74,18 +76,18 @@ export const ShopColors = {
     warning: '#FF9F0A',
     warningSoft: 'rgba(255, 159, 10, 0.16)',
     imageBackdrop: '#2C2C2E',
-    tabBarBg: 'rgba(22, 22, 24, 0.94)'
+    tabBarBg: 'rgba(44, 44, 48, 0.76)'
   }
 };
 
 /** Continuous iOS squircle radii. */
 export const Radii = {
-  panel: 20,
-  card: 16,
-  cardSm: 12,
-  row: 12,
-  field: 12,
-  chip: 10,
+  panel: 32,
+  card: 24,
+  cardSm: 20,
+  row: 16,
+  field: 16,
+  chip: 18,
   pill: 999
 };
 
@@ -121,14 +123,14 @@ export const Fonts = {
 
 /** Apple HIG Dynamic-Type-inspired scale. */
 export const Type = {
-  largeTitle: { fontFamily: Fonts.sansBold, fontSize: 30, lineHeight: 36, fontWeight: '700', letterSpacing: -0.5 },
-  title1: { fontFamily: Fonts.sansBold, fontSize: 22, lineHeight: 28, fontWeight: '700', letterSpacing: -0.35 },
-  title2: { fontFamily: Fonts.sansSemi, fontSize: 19, lineHeight: 24, fontWeight: '600', letterSpacing: -0.3 },
+  largeTitle: { fontFamily: Fonts.sansBold, fontSize: 34, lineHeight: 41, fontWeight: '700', letterSpacing: -0.6 },
+  title1: { fontFamily: Fonts.sansBold, fontSize: 24, lineHeight: 30, fontWeight: '700', letterSpacing: -0.4 },
+  title2: { fontFamily: Fonts.sansBold, fontSize: 22, lineHeight: 28, fontWeight: '700', letterSpacing: -0.35 },
   title3: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.15 },
-  headline: { fontFamily: Fonts.sansSemi, fontSize: 15, lineHeight: 21, fontWeight: '600', letterSpacing: 0 },
-  body: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 22, fontWeight: '400', letterSpacing: 0 },
-  callout: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 21, fontWeight: '400', letterSpacing: 0 },
-  subhead: { fontFamily: Fonts.sans, fontSize: 14, lineHeight: 20, fontWeight: '400', letterSpacing: 0 },
+  headline: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.2 },
+  body: { fontFamily: Fonts.sans, fontSize: 17, lineHeight: 24, fontWeight: '400', letterSpacing: -0.2 },
+  callout: { fontFamily: Fonts.sans, fontSize: 16, lineHeight: 22, fontWeight: '400', letterSpacing: 0 },
+  subhead: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 20, fontWeight: '400', letterSpacing: 0 },
   footnote: { fontFamily: Fonts.sans, fontSize: 13, lineHeight: 18, fontWeight: '400', letterSpacing: 0 },
   caption: { fontFamily: Fonts.sans, fontSize: 12, lineHeight: 16, fontWeight: '400', letterSpacing: 0 },
   caption2: { fontFamily: Fonts.sansSemi, fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0 },

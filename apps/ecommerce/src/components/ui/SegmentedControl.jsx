@@ -73,8 +73,8 @@ export function SegmentedControl({
 
 const styles = StyleSheet.create({
   track: {
-    height: 36,
-    borderRadius: 10,
+    height: 44,
+    borderRadius: 22,
     borderCurve: 'continuous',
     padding: 2,
     flexDirection: 'row',
@@ -85,7 +85,7 @@ const styles = StyleSheet.create({
     top: 2,
     left: 2,
     bottom: 2,
-    borderRadius: 8,
+    borderRadius: 20,
     borderCurve: 'continuous'
   },
   thumbShadow: Platform.select({
@@ -112,7 +112,7 @@ const styles = StyleSheet.create({
     zIndex: 1
   },
   label: {
-    fontSize: 13,
-    lineHeight: 18
+    fontSize: 15,
+    lineHeight: 20
   }
 });

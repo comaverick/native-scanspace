@@ -23,7 +23,7 @@ export function PickupSchedulePicker({
       <Text style={[Type.caption, styles.fieldLabel, {
       color: colors.muted
     }]}>Pickup Date</Text>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.bleed} contentContainerStyle={styles.chipsRow}>
         {upcomingDates.map(d => {
         const selected = date === d;
         return <Pressable key={d} onPress={() => {
@@ -87,7 +87,11 @@ const styles = StyleSheet.create({
     fontFamily: Fonts.sansMedium,
     fontWeight: '500'
   },
+  bleed: {
+    marginHorizontal: -Spacing.lg
+  },
   chipsRow: {
+    paddingHorizontal: Spacing.lg,
     gap: Spacing.sm
   },
   chip: {

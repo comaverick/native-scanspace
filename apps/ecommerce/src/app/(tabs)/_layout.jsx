@@ -1,5 +1,5 @@
 import React from 'react';
-import { DynamicColorIOS, Platform, StyleSheet } from 'react-native';
+import { DynamicColorIOS, Platform } from 'react-native';
 import { Tabs } from 'expo-router';
 import { NativeTabs } from 'expo-router/native-tabs';
 import { House, LayoutGrid, Scan, ShoppingBag } from 'lucide-react-native';
@@ -24,26 +24,35 @@ export default function TabsLayout() {
       sceneStyle: {
         backgroundColor: colors.background
       },
-      tabBarActiveTintColor: colors.accent,
+      tabBarActiveTintColor: colors.link,
       tabBarInactiveTintColor: colors.muted,
       tabBarStyle: {
+        // A glass capsule over the page, as iOS 26 draws it on the phone
+        position: 'absolute',
+        left: 12,
+        right: 12,
+        bottom: 12,
+        maxWidth: 440,
+        marginHorizontal: 'auto',
         height: 64,
         paddingTop: 4,
-        paddingBottom: 8,
+        paddingBottom: 4,
+        borderRadius: 32,
+        borderTopWidth: 0,
         backgroundColor: colors.tabBarBg,
-        backdropFilter: 'blur(20px)',
-        WebkitBackdropFilter: 'blur(20px)',
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: colors.line
+        backdropFilter: 'blur(20px) saturate(1.8)',
+        WebkitBackdropFilter: 'blur(20px) saturate(1.8)',
+        boxShadow: `inset 0 0 0 1px ${colors.glassBorder}, 0 8px 32px rgba(0, 0, 0, 0.12)`
       },
+      tabBarLabelPosition: 'below-icon',
       tabBarIconStyle: {
         height: 22,
         marginTop: 2
       },
       tabBarLabelStyle: {
         fontFamily: 'Inter_500Medium',
-        fontSize: 10,
-        lineHeight: 13,
+        fontSize: 11,
+        lineHeight: 14,
         fontWeight: '500',
         letterSpacing: 0,
         marginBottom: 4
@@ -88,9 +97,9 @@ export default function TabsLayout() {
   }
 
   const tintColor = Platform.OS === 'ios' ? DynamicColorIOS({
-    light: ShopColors.light.accent,
-    dark: ShopColors.dark.accent
-  }) : colors.accent;
+    light: ShopColors.light.link,
+    dark: ShopColors.dark.link
+  }) : colors.link;
 
   const contentStyle = {
     backgroundColor: colors.background
@@ -98,7 +107,7 @@ export default function TabsLayout() {
 
   return <NativeTabs minimizeBehavior="onScrollDown" disableTransparentOnScrollEdge tintColor={tintColor} badgeBackgroundColor={colors.accent} backgroundColor={Platform.OS === 'ios' ? undefined : colors.tabBarBg} indicatorColor={Platform.OS === 'android' ? colors.accentSoft : undefined} iconColor={Platform.OS === 'ios' ? undefined : {
     default: colors.muted,
-    selected: colors.accent
+    selected: colors.link
   }}>
       {cartCount > 0 ? <NativeTabs.BottomAccessory>
           <MiniCartAccessory />

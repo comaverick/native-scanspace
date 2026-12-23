@@ -39,7 +39,7 @@ export function TransfersScreen({ me, products, refreshProducts }) {
               ? <span className="status bad">Items missing</span> : <span className={`status ${t.status}`}>{STATUS[t.status]}</span> }
           ]} />
         </Panel>)}</div>
-      {groups && !groups.length && <p className="empty">No transfers yet</p>}
+      {groups && !groups.length && <Panel><p className="empty">No transfers yet</p></Panel>}
       {asking && <RequestSheet me={me} products={products} onClose={() => setAsking(false)} onDone={async () => {
         setAsking(false);
         await refresh();

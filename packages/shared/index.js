@@ -11,6 +11,12 @@ export function formatPrice(amount) {
   return `₱${Number(amount || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/** "Claw Hammer · 16 oz" is the product and its size, so a list can show each on its own line. */
+export function splitName(name) {
+  const [, title, size, bracket] = name.match(/^(.*?)(?: · (.*)| \(([^()]*)\))?$/);
+  return { title, detail: size || bracket || '' };
+}
+
 export function formatDateTime(iso) {
   return new Date(iso).toLocaleString('en-PH', { timeZone: 'Asia/Manila', dateStyle: 'medium', timeStyle: 'short' });
 }

@@ -36,7 +36,7 @@ export function MiniCartAccessory() {
     }) => [styles.inlineRow, pressed && {
       opacity: 0.65
     }]}>
-        <Icon sf="bag.fill" ion="bag" size={14} color={colors.accent} />
+        <Icon sf="bag.fill" ion="bag" size={14} color={colors.link} />
         <Text style={[styles.inlineText, Type.tabular, {
         color: colors.ink
       }]} numberOfLines={1}>
@@ -50,7 +50,7 @@ export function MiniCartAccessory() {
   }) => [styles.regularRow, pressed && {
     opacity: 0.65
   }]}>
-      <Icon sf="bag.fill" ion="bag" size={18} color={colors.accent} />
+      <Icon sf="bag.fill" ion="bag" size={18} color={colors.link} />
 
       <View style={styles.copy}>
         <Text style={[styles.title, Type.tabular, {
@@ -67,9 +67,9 @@ export function MiniCartAccessory() {
 
       <View style={styles.action}>
         <Text style={[styles.actionText, {
-        color: colors.accent
+        color: colors.link
       }]}>Review</Text>
-        <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="medium" color={colors.accent} />
+        <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="medium" color={colors.link} />
       </View>
     </Pressable>;
 }

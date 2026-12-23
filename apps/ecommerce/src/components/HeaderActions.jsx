@@ -8,6 +8,7 @@ import DarkModeIcon from '@expo/material-symbols/dark_mode.xml';
 import LightModeIcon from '@expo/material-symbols/light_mode.xml';
 import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
 import { Fonts, Radii, Type } from '@/constants/theme';
+import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useStoreAppearance } from '@/store/appearanceStore';
@@ -28,13 +29,15 @@ export function HeaderActions({
   showSearch = false,
   onSearchPress,
   left,
-  webLeft,
+  title,
   extra
 }) {
-  const leftContent = left ?? webLeft;
+  const { gutter } = usePage();
   const {
     colors
   } = useShopTheme();
+  // Native screens have their own large title; a browser gets the same one here.
+  const leftContent = left ?? (title && Platform.OS === 'web' ? <Text accessibilityRole="header" style={[Type.largeTitle, { color: colors.ink, fontSize: 28 }]}>{title}</Text> : null);
   const appearance = useStoreAppearance(s => s.appearance);
   const setAppearance = useStoreAppearance(s => s.setAppearance);
   const showCart = useReservationCart(s => s.show);
@@ -59,9 +62,9 @@ export function HeaderActions({
       ...(leftContent ? {
         title: 'Multirays',
         headerTitle: () => null,
-        headerLeft: () => <View style={styles.webLeftWrap}>{leftContent}</View>
+        headerLeft: () => <View style={[styles.webLeftWrap, { marginLeft: gutter }]}>{leftContent}</View>
       } : {}),
-      headerRight: () => <View style={styles.webRow}>
+      headerRight: () => <View style={[styles.webRow, { marginRight: gutter - 8 }]}>
             {showSearch && onSearchPress ? <Pressable onPress={onSearchPress} accessibilityRole="search" accessibilityLabel="Search catalog" style={({
           pressed
         }) => [styles.webIconBtn, pressed && {
@@ -142,7 +145,6 @@ export function HeaderActions({
 
 const styles = StyleSheet.create({
   webLeftWrap: {
-    marginLeft: 20,
     justifyContent: 'center'
   },
   nativeLeftWrap: {
@@ -152,8 +154,7 @@ const styles = StyleSheet.create({
   webRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    marginRight: 12
+    gap: 4
   },
   webIconBtn: {
     width: 36,

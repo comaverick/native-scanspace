@@ -1,19 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Platform, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { ShoppingBag } from 'lucide-react-native';
+import { ChevronLeft, ShoppingBag } from 'lucide-react-native';
 import ShareIcon from '@expo/material-symbols/share.xml';
 import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
+import { ProductCard } from '@/components/ProductCard';
 import { ProductVisual } from '@/components/ProductVisual';
 import { GlassSurface, hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { EmptyState, GroupedSection, ListRow, SectionHeading } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
-import { QuickAddButton } from '@/components/ui/QuickAddButton';
 import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
-import { formatPrice, getBranchById, getCatalogForBranch, getProductById } from '@/data/catalog';
+import { formatPrice, getBranchById, getCatalogForBranch, getProductById, splitName } from '@/data/catalog';
+import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useReservationCart } from '@/store/cartStore';
@@ -23,6 +24,7 @@ export default function ProductDetailsScreen() {
   const {
     id
   } = useLocalSearchParams();
+  const { wide, gutter, page } = usePage();
   const insets = useSafeAreaInsets();
   const {
     colors
@@ -92,12 +94,22 @@ export default function ProductDetailsScreen() {
 
   const headerToolbar = Platform.OS === 'web' ? <Stack.Screen options={{
     title: product?.category || 'Product',
+    headerLeft: () => <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={() => router.canGoBack() ? router.back() : router.replace('/products')} style={({
+      pressed
+    }) => [styles.webBack, {
+      marginLeft: gutter,
+      backgroundColor: colors.surface,
+      opacity: pressed ? 0.6 : 1
+    }]}>
+          <ChevronLeft size={22} color={colors.ink} strokeWidth={1.8} />
+        </Pressable>,
     headerRight: () => <Pressable onPress={() => {
       haptics.tap();
       showCart();
     }} style={({
       pressed
     }) => [styles.webCartBtn, {
+      marginRight: gutter - 8,
       opacity: pressed ? 0.6 : 1
     }]}>
           <ShoppingBag size={19} color={colors.ink} strokeWidth={1.6} />
@@ -142,6 +154,7 @@ export default function ProductDetailsScreen() {
   }
 
   const stockColor = !branchId ? colors.tertiary : isOutOfStock ? colors.danger : colors.success;
+  const { title, detail } = splitName(product.name);
   const lineTotal = product.sellingPrice * quantity;
 
   const dockInner = <>
@@ -182,16 +195,18 @@ export default function ProductDetailsScreen() {
   }]}>
       {headerToolbar}
 
-      <ScrollView style={styles.scroll} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, {
+      <ScrollView style={styles.scroll} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page, {
       paddingBottom: Math.max(insets.bottom, 16) + 96
     }]} showsVerticalScrollIndicator={false}>
+        <View style={wide ? styles.split : styles.half}>
         {/* Product Photo Card */}
-        <View style={[styles.stage, {
+        <View style={[styles.stage, wide && styles.stageWide, {
         backgroundColor: colors.surface
       }]}>
           <ProductVisual product={product} size={96} />
         </View>
 
+        <View style={[styles.half, wide && styles.halfWide]}>
         {/* Title & Price Card */}
         <View style={[styles.titleCard, {
         backgroundColor: colors.surface
@@ -212,7 +227,8 @@ export default function ProductDetailsScreen() {
 
           <Text style={[Type.title1, {
           color: colors.ink
-        }]}>{product.name}</Text>
+        }]}>{title}</Text>
+          {detail ? <Text style={[Type.subhead, { color: colors.muted }]}>{detail}</Text> : null}
 
           <View style={styles.priceRow}>
             <Text style={[styles.priceValue, Type.tabular, {
@@ -278,40 +294,14 @@ export default function ProductDetailsScreen() {
           <ListRow sf="checkmark.shield.fill" icon="shield-checkmark-outline" title="Trade-Tested Quality" subtitle="Authentic hardware backed by store warranty" />
         </GroupedSection>
 
+        </View>
+        </View>
+
         {/* Related Products */}
         {relatedProducts.length > 0 ? <View style={styles.relatedSection}>
-            <SectionHeading title="You May Also Need" />
+            <SectionHeading title="You may also need" />
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.relatedScroll} style={styles.bleedHorizontal}>
-              {relatedProducts.map(item => {
-            const relOut = Boolean(branchId && item.availableQuantity === 0);
-            return <View key={item._id} style={[styles.relatedCard, {
-              backgroundColor: colors.surface
-            }]}>
-                    <PressableScale haptic scaleTo={0.98} onPress={() => router.push(`/product/${item._id}`)} style={styles.relatedThumb}>
-                      <ProductVisual product={item} size={44} />
-                      <View style={styles.quickAddCorner}>
-                        <QuickAddButton variant="floating" size={30} disabled={relOut} onPress={() => addItem({
-                    id: item._id,
-                    name: item.name,
-                    price: item.sellingPrice,
-                    unit: item.unit
-                  }, 1, false)} accessibilityLabel={`Add ${item.name} to bag`} />
-                      </View>
-                    </PressableScale>
-                    <Pressable onPress={() => router.push(`/product/${item._id}`)} style={styles.relatedCopy}>
-                      <Text style={[Type.footnote, styles.relatedName, {
-                  color: colors.ink
-                }]} numberOfLines={2}>
-                        {item.name}
-                      </Text>
-                      <Text style={[Type.subhead, Type.tabular, styles.relatedPrice, {
-                  color: colors.ink
-                }]}>
-                        {formatPrice(item.sellingPrice)}
-                      </Text>
-                    </Pressable>
-                  </View>;
-          })}
+              {relatedProducts.map(item => <ProductCard key={item._id} product={item} pictureHeight={172} style={styles.relatedCard} />)}
             </ScrollView>
           </View> : null}
       </ScrollView>
@@ -322,10 +312,12 @@ export default function ProductDetailsScreen() {
       borderTopColor: colors.line
     }], {
       paddingBottom: Math.max(insets.bottom, 14)
+    }, wide && {
+      paddingHorizontal: gutter
     }]}>
         {hasLiquidGlass ? <GlassSurface style={styles.dock} glassStyle="regular">
             {dockInner}
-          </GlassSurface> : <View style={styles.dockSolidRow}>
+          </GlassSurface> : <View style={[styles.dockSolidRow, wide && styles.dockWide]}>
             {dockInner}
           </View>}
       </View>
@@ -344,7 +336,7 @@ const styles = StyleSheet.create({
   content: {
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
-    gap: Spacing.lg
+    gap: Spacing.xl
   },
   stage: {
     aspectRatio: 1,
@@ -403,34 +395,21 @@ const styles = StyleSheet.create({
     gap: Spacing.md
   },
   relatedCard: {
-    width: 152,
-    borderRadius: Radii.card,
-    borderCurve: 'continuous',
-    overflow: 'hidden'
+    width: 172
   },
-  relatedThumb: {
-    width: 152,
-    height: 152,
-    overflow: 'hidden',
-    position: 'relative'
+  half: {
+    gap: Spacing.xl
   },
-  quickAddCorner: {
-    position: 'absolute',
-    right: Spacing.sm,
-    bottom: Spacing.sm
+  halfWide: {
+    flex: 1
   },
-  relatedCopy: {
-    padding: Spacing.md,
-    gap: 4
+  split: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: Spacing.xxl
   },
-  relatedName: {
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500',
-    minHeight: 34
-  },
-  relatedPrice: {
-    fontFamily: Fonts.sansBold,
-    fontWeight: '700'
+  stageWide: {
+    width: '46%'
   },
   dockWrap: {
     position: 'absolute',
@@ -448,6 +427,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: Spacing.sm
   },
+  dockWide: {
+    width: 480,
+    alignSelf: 'flex-end'
+  },
   dock: {
     borderRadius: Radii.pill,
     padding: 8,
@@ -456,15 +439,15 @@ const styles = StyleSheet.create({
     gap: Spacing.sm
   },
   stepper: {
-    height: 46,
+    height: 48,
     borderRadius: Radii.pill,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 4
   },
   stepBtn: {
-    width: 34,
-    height: 46,
+    width: 40,
+    height: 48,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -480,7 +463,7 @@ const styles = StyleSheet.create({
   },
   addBtn: {
     flex: 1,
-    height: 46,
+    height: 48,
     borderRadius: Radii.pill,
     flexDirection: 'row',
     alignItems: 'center',
@@ -504,12 +487,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center'
   },
+  webBack: {
+    width: 40,
+    height: 40,
+    marginRight: Spacing.md,
+    borderRadius: Radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
   webCartBtn: {
     width: 36,
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
     position: 'relative'
   },
   webBadge: {

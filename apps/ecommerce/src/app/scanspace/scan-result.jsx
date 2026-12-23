@@ -251,7 +251,7 @@ export default function ScanResultScreen() {
               borderColor: selections.walls.finish === finish ? colors.accent : colors.line
             }]}>
                     <Text style={[styles.finishPillText, {
-                color: selections.walls.finish === finish ? colors.accent : colors.ink
+                color: selections.walls.finish === finish ? colors.link : colors.ink
               }]}>
                       {finish}
                     </Text>
@@ -304,7 +304,7 @@ export default function ScanResultScreen() {
               borderColor: selections.floor.direction === dir ? colors.accent : colors.line
             }]}>
                     <Text style={[styles.finishPillText, {
-                color: selections.floor.direction === dir ? colors.accent : colors.ink
+                color: selections.floor.direction === dir ? colors.link : colors.ink
               }]}>
                       {dir[0].toUpperCase() + dir.slice(1)}
                     </Text>

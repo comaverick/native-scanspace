@@ -5,12 +5,12 @@ import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { BrandLogo } from '@/components/BrandLogo';
 import { CategoryIcon } from '@/components/CategoryIcon';
 import { HeaderActions } from '@/components/HeaderActions';
-import { ProductVisual } from '@/components/ProductVisual';
+import { ProductCard, ProductGrid } from '@/components/ProductCard';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
-import { QuickAddButton } from '@/components/ui/QuickAddButton';
-import { Fonts, Spacing, Type } from '@/constants/theme';
-import { formatPrice, getBranchById, getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
+import { getBranchById, getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
+import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useReservationCart } from '@/store/cartStore';
@@ -22,27 +22,11 @@ const POPULAR_IDS = ['prod-drill-18v', 'prod-claw-hammer', 'prod-fastener-kit', 
 
 const CATEGORY_ORDER = ['Power Tools', 'Hand Tools', 'Paint', 'Flooring', 'Fasteners', 'Electrical', 'Plumbing', 'Hardware', 'Safety'];
 
-function shortPaintName(name) {
-  return name.replace(/\s*Interior.*$/i, '').replace(/\s*·.*$/i, '').trim();
-}
-
-function shortFloorName(name) {
-  return name.replace(/\s*·.*$/i, '').trim();
-}
-
-function chunkPairs(items) {
-  const rows = [];
-  for (let i = 0; i < items.length; i += 2) {
-    rows.push(items.slice(i, i + 2));
-  }
-  return rows;
-}
-
 export default function HomeScreen() {
   const { colors } = useShopTheme();
+  const { wide, columns, page } = usePage();
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
-  const addItem = useReservationCart(s => s.addItem);
   const reservations = useReservationsStore(s => s.records);
 
   const [branchModalOpen, setBranchModalOpen] = useState(false);
@@ -52,10 +36,10 @@ export default function HomeScreen() {
   const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
   const catalog = useMemo(() => getCatalogForBranch(branchId, reservedMap), [branchId, reservedMap]);
 
-  const popularRows = useMemo(() => {
+  const popular = useMemo(() => {
     const byId = new Map(catalog.map(p => [p._id, p]));
     const picked = POPULAR_IDS.map(id => byId.get(id)).filter(Boolean);
-    return chunkPairs(picked.length ? picked : catalog.slice(0, 4));
+    return picked.length ? picked : catalog.slice(0, 4);
   }, [catalog]);
 
   const paintProducts = useMemo(() => {
@@ -90,26 +74,16 @@ export default function HomeScreen() {
     });
   }
 
-  function handleAdd(product) {
-    if (!product) return;
-    addItem({
-      id: product._id,
-      name: product.name,
-      price: product.sellingPrice,
-      unit: product.unit
-    }, 1, false);
-  }
-
   return <>
       <HeaderActions left={<BrandLogo width={118} />} />
 
       <ScrollView
         style={[styles.screen, { backgroundColor: colors.background }]}
         contentInsetAdjustmentBehavior="automatic"
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.content, page]}
         showsVerticalScrollIndicator={false}
       >
-        {/* Search field (iOS search bar look: 36 pt, filled, 10 pt corners) */}
+        {/* Search field */}
         <PressableScale
           onPress={openSearch}
           scaleTo={0.99}
@@ -194,7 +168,7 @@ export default function HomeScreen() {
                 style={styles.catTile}
               >
                 <View style={[styles.catSquircle, { backgroundColor: colors.surface }]}>
-                  <CategoryIcon category={category} size={24} color={colors.accent} strokeWidth={1.6} />
+                  <CategoryIcon category={category} size={24} color={colors.link} strokeWidth={1.6} />
                 </View>
                 <Text style={[styles.footnote, styles.catLabel, { color: colors.ink }]} numberOfLines={1}>
                   {category}
@@ -210,16 +184,16 @@ export default function HomeScreen() {
           scaleTo={0.99}
           onPress={() => router.push('/scanspace')}
           accessibilityLabel="Open ScanSpace"
-          style={[styles.heroCard, { backgroundColor: colors.surface }]}
+          style={[styles.heroCard, wide && styles.heroWide, { backgroundColor: colors.surface }]}
         >
           <Image
             source={scanSpaceImage}
             resizeMode="cover"
-            style={styles.heroImage}
+            style={[styles.heroImage, wide && styles.heroImageWide]}
             accessibilityLabel="Living room preview with oak flooring and matte paint"
           />
-          <View style={styles.heroBody}>
-            <Text style={[styles.eyebrow, { color: colors.accent }]}>SCANSPACE 3D</Text>
+          <View style={[styles.heroBody, wide && styles.heroBodyWide]}>
+            <Text style={[styles.eyebrow, { color: colors.link }]}>ScanSpace</Text>
             <Text style={[styles.title2, { color: colors.ink }]}>See paints and floors in your own room</Text>
             <Text style={[styles.subhead, { color: colors.muted }]}>
               Scan a room with your iPhone, then try finishes at real scale.
@@ -234,60 +208,7 @@ export default function HomeScreen() {
         {/* Popular products, two columns */}
         <View style={styles.section}>
           <SectionTitle title="Popular products" onSeeAll={() => router.push('/products')} colors={colors} />
-          <View style={styles.productGrid}>
-            {popularRows.map((row, rowIndex) => (
-              <View key={rowIndex} style={styles.productRow}>
-                {row.map(product => {
-                  const outOfStock = Boolean(branchId && product.availableQuantity === 0);
-                  const stockLabel = !branchId ? 'Select branch' : outOfStock ? 'Out of stock' : `${product.availableQuantity} in stock`;
-                  return (
-                    <View key={product._id} style={[styles.productCard, { backgroundColor: colors.surface }]}>
-                      <PressableScale
-                        haptic
-                        scaleTo={0.98}
-                        onPress={() => router.push(`/product/${product._id}`)}
-                        style={styles.productStage}
-                      >
-                        <ProductVisual product={product} size={52} />
-                        <View style={styles.quickAddCorner}>
-                          <QuickAddButton
-                            variant="floating"
-                            size={36}
-                            disabled={outOfStock}
-                            onPress={() => handleAdd(product)}
-                            accessibilityLabel={`Add ${product.name} to bag`}
-                          />
-                        </View>
-                      </PressableScale>
-
-                      <Pressable
-                        onPress={() => {
-                          haptics.tap();
-                          router.push(`/product/${product._id}`);
-                        }}
-                        style={styles.productBody}
-                      >
-                        <Text style={[styles.itemName, styles.itemNameTwoLine, { color: colors.ink }]} numberOfLines={2}>
-                          {product.name}
-                        </Text>
-                        <View style={styles.stockRow}>
-                          <View style={[styles.stockDot, { backgroundColor: !branchId ? colors.tertiary : outOfStock ? colors.danger : colors.success }]} />
-                          <Text style={[styles.caption, Type.tabular, { color: outOfStock ? colors.danger : colors.muted }]} numberOfLines={1}>
-                            {stockLabel}
-                          </Text>
-                        </View>
-                        <View style={styles.priceRow}>
-                          <Text style={[styles.headline, Type.tabular, { color: colors.ink }]}>{formatPrice(product.sellingPrice)}</Text>
-                          <Text style={[styles.caption, { color: colors.tertiary }]}>/ {product.unit}</Text>
-                        </View>
-                      </Pressable>
-                    </View>
-                  );
-                })}
-                {row.length === 1 ? <View style={styles.productCardSpacer} /> : null}
-              </View>
-            ))}
-          </View>
+          <ProductGrid products={popular} columns={columns === 3 ? 2 : columns} />
         </View>
 
         {/* Paint & wall colours */}
@@ -300,40 +221,7 @@ export default function HomeScreen() {
               colors={colors}
             />
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfScroll} style={styles.bleedHorizontal}>
-              {paintProducts.map(paint => {
-                const outOfStock = Boolean(branchId && paint.availableQuantity === 0);
-                return (
-                  <View key={paint._id} style={[styles.shelfCard, { backgroundColor: colors.surface }]}>
-                    <PressableScale
-                      haptic
-                      scaleTo={0.98}
-                      onPress={() => router.push(`/product/${paint._id}`)}
-                      style={[styles.paintTop, { backgroundColor: paint.scanSpace.color }]}
-                    >
-                      <View style={styles.sizeTag}>
-                        <Text style={[styles.sizeTagText, Type.tabular]}>{paint.scanSpace.packageVolume} L</Text>
-                      </View>
-                      <View style={styles.quickAddCorner}>
-                        <QuickAddButton variant="floating" size={36} disabled={outOfStock} onPress={() => handleAdd(paint)} accessibilityLabel={`Add ${paint.name} to bag`} />
-                      </View>
-                    </PressableScale>
-                    <Pressable
-                      onPress={() => {
-                        haptics.tap();
-                        router.push(`/product/${paint._id}`);
-                      }}
-                      style={styles.shelfBody}
-                    >
-                      <Text style={[styles.itemName, { color: colors.ink }]} numberOfLines={1}>{shortPaintName(paint.name)}</Text>
-                      <Text style={[styles.caption, { color: colors.muted }]} numberOfLines={1}>{paint.scanSpace.paintFinish || 'Matte'} finish</Text>
-                      <View style={styles.priceRow}>
-                        <Text style={[styles.headline, Type.tabular, { color: colors.ink }]}>{formatPrice(paint.sellingPrice)}</Text>
-                        <Text style={[styles.caption, { color: colors.tertiary }]}>/ {paint.unit}</Text>
-                      </View>
-                    </Pressable>
-                  </View>
-                );
-              })}
+              {paintProducts.map(paint => <ProductCard key={paint._id} product={paint} swatch pictureHeight={112} style={styles.shelfCard} />)}
             </ScrollView>
           </View>
         ) : null}
@@ -343,39 +231,14 @@ export default function HomeScreen() {
           <View style={styles.section}>
             <SectionTitle title="Flooring & tiles" onSeeAll={() => router.push({ pathname: '/products', params: { category: 'Flooring' } })} colors={colors} />
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfScroll} style={styles.bleedHorizontal}>
-              {flooringProducts.map(floor => {
-                const outOfStock = Boolean(branchId && floor.availableQuantity === 0);
-                return (
-                  <View key={floor._id} style={[styles.shelfCard, { backgroundColor: colors.surface }]}>
-                    <PressableScale haptic scaleTo={0.98} onPress={() => router.push(`/product/${floor._id}`)} style={styles.floorTop}>
-                      <ProductVisual product={floor} size={44} />
-                      <View style={styles.quickAddCorner}>
-                        <QuickAddButton variant="floating" size={36} disabled={outOfStock} onPress={() => handleAdd(floor)} accessibilityLabel={`Add ${floor.name} to bag`} />
-                      </View>
-                    </PressableScale>
-                    <Pressable
-                      onPress={() => {
-                        haptics.tap();
-                        router.push(`/product/${floor._id}`);
-                      }}
-                      style={styles.shelfBody}
-                    >
-                      <Text style={[styles.itemName, styles.itemNameTwoLine, { color: colors.ink }]} numberOfLines={2}>{shortFloorName(floor.name)}</Text>
-                      <View style={styles.priceRow}>
-                        <Text style={[styles.headline, Type.tabular, { color: colors.ink }]}>{formatPrice(floor.sellingPrice)}</Text>
-                        <Text style={[styles.caption, { color: colors.tertiary }]}>/ {floor.unit}</Text>
-                      </View>
-                    </Pressable>
-                  </View>
-                );
-              })}
+              {flooringProducts.map(floor => <ProductCard key={floor._id} product={floor} pictureHeight={112} style={styles.shelfCard} />)}
             </ScrollView>
           </View>
         ) : null}
 
         {/* Same-day pickup: how it works, then the catalog */}
         <View style={styles.section}>
-          <Text style={[styles.groupHeader, { color: colors.muted }]}>SAME-DAY PICKUP</Text>
+          <Text style={[styles.title2, { color: colors.ink }]}>Same-day pickup</Text>
           <View style={[styles.group, { backgroundColor: colors.surface }]}>
             {[['bag.badge.plus', 'bag-add-outline', 'Add items to your bag', 'See live stock at your branch'], ['clock.fill', 'time-outline', 'Pick a pickup time', 'Free 2-hour hold, no account needed'], ['storefront.fill', 'storefront-outline', 'Pay at the counter', 'Check your order in store']].map(([sf, ion, title, sub], i) => <React.Fragment key={title}>
                 {i > 0 ? <View style={[styles.separator, { backgroundColor: colors.line }]} /> : null}
@@ -401,7 +264,7 @@ export default function HomeScreen() {
               <View style={[styles.iconTile, { backgroundColor: colors.accent }]}>
                 <Icon sf="square.grid.2x2" ion="grid-outline" size={16} strokeWidth={1.75} color="#FFFFFF" />
               </View>
-              <Text style={[styles.body, styles.rowText, { color: colors.accent }]}>Browse the catalog</Text>
+              <Text style={[styles.body, styles.rowText, { color: colors.link }]}>Browse the catalog</Text>
               <Icon sf="chevron.right" ion="chevron-forward" size={15} strokeWidth={2} color={colors.tertiary} />
             </Pressable>
           </View>
@@ -439,7 +302,7 @@ function SectionTitle({ title, subtitle, onSeeAll, colors }) {
         accessibilityLabel={`See all ${title}`}
         style={({ pressed }) => [styles.seeAll, pressed && { opacity: 0.5 }]}
       >
-        <Text style={[styles.body, { color: colors.accent }]}>See all</Text>
+        <Text style={[styles.body, { color: colors.link }]}>See all</Text>
       </Pressable>
     </View>;
 }
@@ -461,11 +324,11 @@ const styles = StyleSheet.create({
   subhead: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 20, letterSpacing: -0.23 },
   footnote: { fontFamily: Fonts.sans, fontSize: 13, lineHeight: 18, letterSpacing: -0.08 },
   caption: { fontFamily: Fonts.sans, fontSize: 12, lineHeight: 16 },
-  eyebrow: { ...sansSemi, fontSize: 13, lineHeight: 18, letterSpacing: 0.4 },
+  eyebrow: { ...sansSemi, fontSize: 15, lineHeight: 20, letterSpacing: -0.23 },
   searchBar: {
-    height: 40,
-    paddingHorizontal: 10,
-    borderRadius: 10,
+    height: 44,
+    paddingHorizontal: 16,
+    borderRadius: 22,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
@@ -473,17 +336,9 @@ const styles = StyleSheet.create({
     marginBottom: -12
   },
   group: {
-    borderRadius: 12,
+    borderRadius: Radii.card,
     borderCurve: 'continuous',
     overflow: 'hidden'
-  },
-  groupHeader: {
-    fontFamily: Fonts.sans,
-    fontSize: 13,
-    lineHeight: 18,
-    letterSpacing: -0.08,
-    paddingHorizontal: 16,
-    marginBottom: -6
   },
   row: {
     minHeight: 60,
@@ -497,7 +352,7 @@ const styles = StyleSheet.create({
   iconTile: {
     width: 30,
     height: 30,
-    borderRadius: 7,
+    borderRadius: 10,
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center'
@@ -508,60 +363,38 @@ const styles = StyleSheet.create({
   sectionTitleCopy: { flex: 1, gap: 2 },
   seeAll: { minHeight: 44, justifyContent: 'flex-end', paddingBottom: 3 },
   bleedHorizontal: { marginHorizontal: -Spacing.lg },
-  categoryScroll: { paddingHorizontal: Spacing.lg, gap: 12 },
+  categoryScroll: { paddingHorizontal: 10, gap: 12 },
   catTile: { width: 76, alignItems: 'center', gap: 8 },
   catSquircle: {
     width: 64,
     height: 64,
-    borderRadius: 16,
+    borderRadius: 20,
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center'
   },
   catLabel: { textAlign: 'center' },
   heroCard: {
-    borderRadius: 12,
+    borderRadius: Radii.card,
     borderCurve: 'continuous',
     overflow: 'hidden'
   },
-  heroImage: { width: '100%', height: 168 },
+  heroImage: { width: '100%', height: 184 },
   heroBody: { padding: 16, gap: 6 },
+  heroWide: { flexDirection: 'row' },
+  heroImageWide: { width: '56%', height: 320 },
+  heroBodyWide: { flex: 1, padding: 32, justifyContent: 'center' },
   filledButton: {
     marginTop: 10,
-    height: 50,
-    borderRadius: 12,
+    height: 52,
+    borderRadius: 26,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8
   },
-  productGrid: { gap: 12 },
-  productRow: { flexDirection: 'row', gap: 12 },
-  productCard: { flex: 1, borderRadius: 12, borderCurve: 'continuous', overflow: 'hidden' },
-  productCardSpacer: { flex: 1 },
-  productStage: { width: '100%', aspectRatio: 1, overflow: 'hidden', position: 'relative' },
-  quickAddCorner: { position: 'absolute', right: 8, bottom: 8 },
-  productBody: { padding: 12, gap: 4 },
-  itemName: { ...sansSemi, fontSize: 15, lineHeight: 20, letterSpacing: -0.23 },
-  itemNameTwoLine: { minHeight: 40 },
-  stockRow: { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  stockDot: { width: 6, height: 6, borderRadius: 3 },
-  priceRow: { flexDirection: 'row', alignItems: 'baseline', gap: 4, marginTop: 4 },
   shelfScroll: { paddingHorizontal: Spacing.lg, gap: 12 },
-  shelfCard: { width: 160, borderRadius: 12, borderCurve: 'continuous', overflow: 'hidden' },
-  paintTop: { width: '100%', height: 96, position: 'relative' },
-  sizeTag: {
-    position: 'absolute',
-    left: 8,
-    bottom: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 8,
-    backgroundColor: 'rgba(20, 19, 17, 0.72)'
-  },
-  sizeTagText: { color: '#FFFFFF', ...sansSemi, fontSize: 12, lineHeight: 15 },
-  floorTop: { width: '100%', height: 96, overflow: 'hidden', position: 'relative' },
-  shelfBody: { padding: 12, gap: 4 },
+  shelfCard: { width: 172 },
   signOff: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 4 }
 });

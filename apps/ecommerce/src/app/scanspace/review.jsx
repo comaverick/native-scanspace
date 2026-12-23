@@ -83,14 +83,14 @@ export default function RoomReviewScreen() {
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         <View style={styles.intro}>
           <Text style={[styles.kicker, {
-          color: colors.accent
+          color: colors.link
         }]}>
             Confirm your measurements
           </Text>
           <Text style={[styles.title, {
           color: colors.ink
         }]}>
-            Make room for your ideas.
+            Check your room
           </Text>
           <Text style={[styles.subtitle, {
           color: colors.muted
@@ -352,7 +352,7 @@ export default function RoomReviewScreen() {
                   });
                 })}>
                         <Text style={[styles.addOpeningLink, {
-                    color: colors.accent
+                    color: colors.link
                   }]}>
                           + Add opening
                         </Text>
@@ -488,7 +488,7 @@ export default function RoomReviewScreen() {
             backgroundColor: isErr ? colors.dangerSoft : colors.surface,
             borderColor: isErr ? colors.danger : colors.line
           }]}>
-            <Ionicons name={iconName} size={16} color={isErr ? colors.danger : colors.accent} />
+            <Ionicons name={iconName} size={16} color={isErr ? colors.danger : colors.link} />
             <Text style={[styles.cloudSyncText, {
               color: isErr ? colors.danger : colors.ink
             }]}>
@@ -553,10 +553,8 @@ const styles = StyleSheet.create({
     gap: 6
   },
   kicker: {
-    fontSize: 12,
-    fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.6
+    fontSize: 15,
+    fontWeight: '600'
   },
   title: {
     fontSize: 26,

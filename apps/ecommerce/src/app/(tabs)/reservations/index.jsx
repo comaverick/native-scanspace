@@ -8,6 +8,7 @@ import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
+import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { isReservationHeld, useReservationsStore } from '@/store/reservationsStore';
@@ -16,6 +17,7 @@ export default function ReservationsScreen() {
   const {
     colors
   } = useShopTheme();
+  const { page } = usePage(672);
   const records = useReservationsStore(s => s.records);
   const cancelReservation = useReservationsStore(s => s.cancelReservation);
 
@@ -84,12 +86,12 @@ export default function ReservationsScreen() {
   }
 
   return <>
-      <Stack.Title large>Pickups</Stack.Title>
-      <HeaderActions />
+      {Platform.OS !== 'web' ? <Stack.Title large>Pickups</Stack.Title> : null}
+      <HeaderActions title="Pickups" />
 
       <ScrollView style={[styles.screen, {
       backgroundColor: colors.background
-    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} showsVerticalScrollIndicator={false}>
         <SegmentedControl segments={[activeRecords.length > 0 ? `Active (${activeRecords.length})` : 'Active', pastRecords.length > 0 ? `History (${pastRecords.length})` : 'History']} selectedIndex={segment} onChange={setSegment} />
 
         {Boolean(message) && <View style={[styles.feedbackBanner, {
@@ -121,7 +123,7 @@ export default function ReservationsScreen() {
                     </Pressable> : null}
                 </ReservationReceiptCard>;
         })}
-          </View> : <EmptyState sf={segment === 0 ? 'bag' : 'clock'} icon={segment === 0 ? 'bag-handle-outline' : 'time-outline'} title={segment === 0 ? 'No Active Pickups' : 'No Past Reservations'} message={segment === 0 ? 'Reserve tools and supplies from your bag to hold branch stock.' : 'Cancelled and expired reservation receipts appear here.'} action={segment === 0 ? <PressableScale haptic onPress={() => router.push('/products')} style={[styles.primaryBtn, {
+          </View> : <EmptyState sf={segment === 0 ? 'bag' : 'clock'} icon={segment === 0 ? 'bag-handle-outline' : 'time-outline'} title={segment === 0 ? 'No active pickups' : 'No past reservations'} message={segment === 0 ? 'Reserve tools and supplies from your bag to hold branch stock.' : 'Cancelled and expired reservation receipts appear here.'} action={segment === 0 ? <PressableScale haptic onPress={() => router.push('/products')} style={[styles.primaryBtn, {
         backgroundColor: colors.accent
       }]}>
                 <Text style={[Type.subhead, styles.primaryBtnText, {
@@ -151,7 +153,7 @@ const styles = StyleSheet.create({
   feedbackBanner: {
     paddingHorizontal: Spacing.md,
     paddingVertical: Spacing.md,
-    borderRadius: 12,
+    borderRadius: Radii.field,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center',

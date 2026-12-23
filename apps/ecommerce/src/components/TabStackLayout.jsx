@@ -29,7 +29,7 @@ export function TabStackLayout({
     headerStyle: isIOS ? undefined : {
       backgroundColor: colors.background
     },
-    headerTintColor: isIOS ? colors.accent : colors.ink,
+    headerTintColor: isIOS ? colors.link : colors.ink,
     headerTitleStyle: isIOS ? undefined : {
       color: colors.ink,
       fontFamily: 'Inter_600SemiBold',

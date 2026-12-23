@@ -465,7 +465,7 @@ export default function RoomEditorScreen() {
             backgroundColor: colors.accentSoft
           }]}>
                 <Text style={[styles.selectionEditText, {
-              color: colors.accent
+              color: colors.link
             }]}>
                   {selectedObject ? 'Edit' : 'Finish'}
                 </Text>
@@ -662,7 +662,7 @@ export default function RoomEditorScreen() {
                 borderWidth: 1
               }]}>
                           <Text style={[styles.smallChipText, {
-                  color: activeSurface.rotation === deg ? colors.accent : colors.ink
+                  color: activeSurface.rotation === deg ? colors.link : colors.ink
                 }]}>
                             {deg}°
                           </Text>
@@ -723,7 +723,7 @@ export default function RoomEditorScreen() {
                               {formatPrice(p.sellingPrice)} / {p.unit}
                             </Text>
                           </View>
-                          <Ionicons name={isChosen ? 'checkmark-circle' : 'add-circle-outline'} size={20} color={isChosen ? colors.accent : colors.muted} />
+                          <Ionicons name={isChosen ? 'checkmark-circle' : 'add-circle-outline'} size={20} color={isChosen ? colors.link : colors.muted} />
                         </Pressable>;
             })}
                 </View>
@@ -749,7 +749,7 @@ export default function RoomEditorScreen() {
             backgroundColor: snap ? colors.accentSoft : colors.surface,
             borderColor: snap ? colors.accent : colors.line
           }]}>
-                <Ionicons name={snap ? 'checkbox' : 'square-outline'} size={16} color={snap ? colors.accent : colors.muted} />
+                <Ionicons name={snap ? 'checkbox' : 'square-outline'} size={16} color={snap ? colors.link : colors.muted} />
                 <Text style={[styles.toggleText, {
               color: colors.ink
             }]}>
@@ -761,7 +761,7 @@ export default function RoomEditorScreen() {
             backgroundColor: snapWall ? colors.accentSoft : colors.surface,
             borderColor: snapWall ? colors.accent : colors.line
           }]}>
-                <Ionicons name={snapWall ? 'checkbox' : 'square-outline'} size={16} color={snapWall ? colors.accent : colors.muted} />
+                <Ionicons name={snapWall ? 'checkbox' : 'square-outline'} size={16} color={snapWall ? colors.link : colors.muted} />
                 <Text style={[styles.toggleText, {
               color: colors.ink
             }]}>
@@ -974,7 +974,7 @@ export default function RoomEditorScreen() {
                         {formatPrice(p.sellingPrice)}
                       </Text>
                     </View>
-                    <Ionicons name="add-circle-outline" size={20} color={colors.accent} />
+                    <Ionicons name="add-circle-outline" size={20} color={colors.link} />
                   </Pressable>)}
             </View>
           </View>}
@@ -1105,7 +1105,7 @@ export default function RoomEditorScreen() {
           backgroundColor: colors.surface,
           borderColor: colors.line
         }]}>
-              <Ionicons name="location-outline" size={18} color={colors.accent} />
+              <Ionicons name="location-outline" size={18} color={colors.link} />
               <Text style={[styles.selectBoxText, {
             color: colors.ink
           }]}>
@@ -1306,7 +1306,7 @@ export default function RoomEditorScreen() {
           <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingNavBar}>
             {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
             const active = sheetOpen && tab === id;
-            const tint = active ? colors.accent : colors.ink;
+            const tint = active ? colors.link : colors.ink;
             return <Pressable key={id} onPress={() => {
               if (sheetOpen && tab === id) {
                 setSheetOpen(false);

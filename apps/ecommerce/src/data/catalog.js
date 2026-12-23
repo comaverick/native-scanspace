@@ -686,6 +686,12 @@ export function getBranchById(branchId) {
   return STORE_BRANCHES.find(b => b._id === branchId);
 }
 
+/** "Claw Hammer · 16 oz" is the product and its size, so a card can show each on its own line. The staff system has the same in packages/shared. */
+export function splitName(name) {
+  const [, title, size, bracket] = name.match(/^(.*?)(?: · (.*)| \(([^()]*)\))?$/);
+  return { title, detail: size || bracket || '' };
+}
+
 export function formatPrice(price) {
   return `₱${Number(price || 0).toLocaleString('en-PH', {
     minimumFractionDigits: 2,

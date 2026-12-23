@@ -4,6 +4,7 @@ import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
 import { Pane, Panel, Segments } from '../Pane.jsx';
 import { PAYMENTS } from '../sales/Payment.jsx';
+import { ProductName } from '../ProductName.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
@@ -35,7 +36,7 @@ export function DashboardScreen({ me }) {
               {data.days.length > 1 && <DailySales days={data.days} />}
               <Panel title="Best sellers">
                 {data.top.length > 0 ? <Table label="Best sellers" rows={data.top} columns={[
-                  { label: 'Product', cell: p => p.name, sub: p => `${quantityOf(p.quantity, p.unit)} sold` },
+                  { label: 'Product', cell: p => <ProductName name={p.name} />, sub: p => `${quantityOf(p.quantity, p.unit)} sold` },
                   { label: 'Sold', wide: true, end: true, cell: p => quantityOf(p.quantity, p.unit) },
                   { label: 'Sales', end: true, cell: p => formatPrice(p.total) }
                 ]} /> : <p className="empty">No sales yet</p>}
@@ -51,7 +52,7 @@ export function DashboardScreen({ me }) {
                 {data.payments.map(p => <li key={p.method} className="field"><span>{PAYMENTS[p.method]}</span><strong>{formatPrice(p.net)}</strong></li>)}
               </ul></Panel>
               {data.low.length > 0 && <Panel title="Low stock"><ul className="group scroll">
-                  {data.low.map(p => <li key={p.id + p.branchId} className="field"><span className="row-text"><span>{p.name}</span><small>{p.branch}</small></span>
+                  {data.low.map(p => <li key={p.id + p.branchId} className="field"><span className="row-text"><ProductName name={p.name} /><small>{p.branch}</small></span>
                       <span className={`status ${p.available > 0 ? 'part' : 'bad'}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></li>)}
                 </ul></Panel>}
             </div>

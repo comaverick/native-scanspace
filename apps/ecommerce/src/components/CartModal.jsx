@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
@@ -22,6 +22,10 @@ export function CartModal() {
   const {
     colors
   } = useShopTheme();
+
+  const { width } = useWindowDimensions();
+  // On a wide window the bag stays a readable column in the middle.
+  const side = width >= 760 && { paddingHorizontal: (width - 640) / 2 };
 
   const open = useReservationCart(s => s.open);
   const draft = useReservationCart(s => s.draft);
@@ -189,13 +193,13 @@ export function CartModal() {
             backgroundColor: colors.fill,
             opacity: pressed ? 0.65 : 1
           }]}>
-              <Icon sf="xmark" ion="close" size={14} weight="bold" color={colors.muted} />
+              <Icon sf="xmark" ion="close" size={18} weight="semibold" color={colors.ink} />
             </Pressable>
           </View>
         </View>
 
         {confirmation ? <>
-            <ScrollView contentContainerStyle={styles.bodyContent} showsVerticalScrollIndicator={false}>
+            <ScrollView contentContainerStyle={[styles.bodyContent, side]} showsVerticalScrollIndicator={false}>
               <View style={styles.confirmHero}>
                 <Icon sf="checkmark.circle.fill" ion="checkmark-circle" size={48} color={colors.success} />
                 <Text style={[Type.title2, {
@@ -216,7 +220,7 @@ export function CartModal() {
               <ReservationReceiptCard reservation={confirmation} />
             </ScrollView>
 
-            <View style={[styles.footer, {
+            <View style={[styles.footer, side, {
           backgroundColor: colors.surface,
           borderTopColor: colors.line,
           paddingBottom: Math.max(insets.bottom, 16)
@@ -230,13 +234,13 @@ export function CartModal() {
               </PressableScale>
               <Pressable onPress={continueShopping} style={styles.secondaryBtn}>
                 <Text style={[Type.subhead, {
-              color: colors.accent,
+              color: colors.link,
               fontFamily: Fonts.sansSemi
             }]}>Continue Shopping</Text>
               </Pressable>
             </View>
           </> : items.length > 0 ? <>
-            <ScrollView contentContainerStyle={styles.bodyContent} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
+            <ScrollView contentContainerStyle={[styles.bodyContent, side]} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
               {/* Pickup Branch */}
               <GroupedSection header="Pickup Branch" footer="Available stock is held at your chosen branch once reserved.">
                 <ListRow sf="mappin.and.ellipse" icon="location-outline" title={selectedBranch ? selectedBranch.name : 'Choose a Branch'} subtitle={selectedBranch ? `${selectedBranch.address} · ${selectedBranch.phone}` : 'Required to check stock and reserve'} trailing={selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
@@ -331,7 +335,7 @@ export function CartModal() {
               </GroupedSection>
 
               {/* Pickup Details */}
-              <GroupedSection header="Pickup Details" footer="Reservations are saved on this device — no sign-in required.">
+              <GroupedSection header="Pickup Details" footer="Reservations are saved on this device. No sign-in needed.">
                 <View style={styles.inputRow}>
                   <Text style={[Type.subhead, styles.inputLabel, {
                 color: colors.ink
@@ -355,7 +359,7 @@ export function CartModal() {
             </ScrollView>
 
             {/* Bottom Checkout Bar */}
-            <View style={[styles.footer, {
+            <View style={[styles.footer, side, {
           backgroundColor: colors.surface,
           borderTopColor: colors.line,
           paddingBottom: Math.max(insets.bottom, 16)
@@ -384,17 +388,17 @@ export function CartModal() {
                 </View>}
 
               <PressableScale disabled={!canReserve || sending} onPress={handleReserve} style={[styles.primaryBtn, {
-            backgroundColor: colors.accent
+            backgroundColor: canReserve ? colors.accent : colors.fill
           }]}>
                 <Text style={[Type.headline, {
-              color: colors.onAccent
+              color: canReserve ? colors.onAccent : colors.muted
             }]} numberOfLines={1}>
                   {!selectedBranch ? 'Choose a Pickup Branch' : lines.some(l => l.issue) ? 'Check Branch Stock' : scheduleError ? 'Choose Date & Time' : !pickupName.trim() ? 'Enter Pickup Name' : `Reserve at ${selectedBranch.code}`}
                 </Text>
               </PressableScale>
             </View>
           </> : <View style={styles.emptyWrap}>
-            <EmptyState sf="bag" icon="bag-outline" title="Your Bag Is Empty" message="Browse tools, paint, and supplies to hold stock at your branch." action={<View style={styles.emptyActions}>
+            <EmptyState sf="bag" icon="bag-outline" title="Your bag is empty" message="Browse tools, paint, and supplies to hold stock at your branch." action={<View style={styles.emptyActions}>
                   <PressableScale haptic onPress={continueShopping} style={[styles.primaryBtn, {
             backgroundColor: colors.accent,
             paddingHorizontal: Spacing.xxl
@@ -405,7 +409,7 @@ export function CartModal() {
                   </PressableScale>
                   <Pressable onPress={viewReservations} style={styles.secondaryBtn}>
                     <Text style={[Type.subhead, {
-              color: colors.accent,
+              color: colors.link,
               fontFamily: Fonts.sansSemi
             }]}>View Pickups</Text>
                   </Pressable>
@@ -432,7 +436,7 @@ const styles = StyleSheet.create({
     marginBottom: 4
   },
   navBar: {
-    height: 54,
+    height: 60,
     paddingHorizontal: Spacing.lg,
     flexDirection: 'row',
     alignItems: 'center',
@@ -445,8 +449,8 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end'
   },
   closeCircle: {
-    width: 30,
-    height: 30,
+    width: 40,
+    height: 40,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'
@@ -489,15 +493,15 @@ const styles = StyleSheet.create({
     gap: Spacing.sm
   },
   stepper: {
-    height: 30,
-    borderRadius: 8,
+    height: 36,
+    borderRadius: 18,
     borderCurve: 'continuous',
     flexDirection: 'row',
     alignItems: 'center'
   },
   stepBtn: {
-    width: 30,
-    height: 30,
+    width: 40,
+    height: 36,
     alignItems: 'center',
     justifyContent: 'center'
   },
@@ -555,8 +559,8 @@ const styles = StyleSheet.create({
     borderCurve: 'continuous'
   },
   primaryBtn: {
-    height: 50,
-    borderRadius: 14,
+    height: 52,
+    borderRadius: 26,
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center',

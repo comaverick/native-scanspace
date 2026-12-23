@@ -48,12 +48,12 @@ export function BranchPickerModal({
             backgroundColor: colors.fill,
             opacity: pressed ? 0.65 : 1
           }]}>
-              <Icon sf="xmark" ion="close" size={14} weight="bold" color={colors.muted} />
+              <Icon sf="xmark" ion="close" size={18} weight="semibold" color={colors.ink} />
             </Pressable>
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={[styles.list, {
+        <ScrollView contentContainerStyle={[styles.list, styles.narrow, {
         paddingBottom: Math.max(insets.bottom, 28)
       }]} showsVerticalScrollIndicator={false}>
           {allowEmpty ? <GroupedSection header="Catalog View">
@@ -62,7 +62,7 @@ export function BranchPickerModal({
 
           <GroupedSection header="Store Locations" footer="Stock counts and pickup holds update immediately for your selected branch.">
             {STORE_BRANCHES.map(branch => <ListRow key={branch._id} sf="mappin.and.ellipse" icon="location-outline" title={branch.name} subtitle={`${branch.address}\n${branch.phone}`} trailing={<Text style={[Type.caption, Type.tabular, {
-            color: selectedBranchId === branch._id ? colors.accent : colors.muted,
+            color: selectedBranchId === branch._id ? colors.link : colors.muted,
             fontFamily: Fonts.sansSemi
           }]}>{branch.code}</Text>} checked={selectedBranchId === branch._id} onPress={() => pick(branch._id)} />)}
           </GroupedSection>
@@ -83,7 +83,7 @@ const styles = StyleSheet.create({
     marginBottom: 4
   },
   navBar: {
-    height: 54,
+    height: 60,
     paddingHorizontal: Spacing.lg,
     flexDirection: 'row',
     alignItems: 'center',
@@ -96,11 +96,16 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end'
   },
   closeCircle: {
-    width: 30,
-    height: 30,
+    width: 40,
+    height: 40,
     borderRadius: Radii.pill,
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  narrow: {
+    width: '100%',
+    maxWidth: 672,
+    alignSelf: 'center'
   },
   list: {
     paddingHorizontal: Spacing.lg,

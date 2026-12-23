@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Icon } from '../Icon.jsx';
+import { ProductName } from '../ProductName.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { isPaid, newPayment, PaymentFields, toPayment } from './Payment.jsx';
 import { SaleComplete } from './Receipt.jsx';
@@ -82,7 +83,7 @@ export function SellScreen({ products, refresh, shown }) {
           {shownProducts => <ul className="products">{shownProducts.map(p => {
             const chosen = p.id in sale.lines;
             return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
-                <span className="label-name">{p.name}</span>
+                <span className="label-name"><ProductName name={p.name} /></span>
                 <span className="label-code"><span>{p.sku}</span>
                   <span className={p.available <= 0 ? 'error' : ''}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</span></span>
                 <span className="label-price"><Price amount={p.price} /><small>per {p.unit}</small></span>

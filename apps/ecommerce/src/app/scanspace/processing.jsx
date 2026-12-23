@@ -199,7 +199,7 @@ export default function ScanProcessingScreen() {
                   {formatElapsed(elapsedMs)} elapsed · about 6 minutes in all. Keep the app open.
                 </Text>
               </> : <>
-                <ActivityIndicator size="large" color={colors.accent} />
+                <ActivityIndicator size="large" color={colors.link} />
                 <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
               </>}
           </View>

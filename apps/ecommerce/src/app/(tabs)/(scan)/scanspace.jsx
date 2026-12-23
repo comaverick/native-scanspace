@@ -8,10 +8,10 @@ import { HeaderActions } from '@/components/HeaderActions';
 import { EmptyState, GroupedSection, ListRow } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
-import { Radii, Spacing, Type } from '@/constants/theme';
-import { detectIPhoneScanCapabilities } from '@/features/scanspace/core/iphoneMath';
+import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
 import { listLaptopRooms, openLaptopRoom } from '@/features/scanspace/core/laptopRooms';
 import { exportJsonFile, formatBytes, parseImportedScanSpaceJson, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
+import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { getNativeARCapabilities } from '@/modules/scanspace-arkit';
@@ -27,6 +27,7 @@ function formatSavedDate(value) {
 }
 
 export default function ScanSpaceHubScreen() {
+  const { page } = usePage(720);
   const insets = useSafeAreaInsets();
   const {
     colors
@@ -38,7 +39,6 @@ export default function ScanSpaceHubScreen() {
   const setReviewDraft = useScanSpaceStore(s => s.setReviewDraft);
   const deleteSavedSpace = useScanSpaceStore(s => s.deleteSavedSpace);
 
-  const [capabilities, setCapabilities] = useState(null);
   const [nativeArCaps] = useState(() => getNativeARCapabilities());
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [error, setError] = useState('');
@@ -64,16 +64,6 @@ export default function ScanSpaceHubScreen() {
       setError(err instanceof Error ? err.message : 'This room could not be opened.');
     }
   }
-
-  useEffect(() => {
-    let active = true;
-    void detectIPhoneScanCapabilities().then(caps => {
-      if (active) setCapabilities(caps);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   function handleOpenCameraScan() {
     setStartModalOpen(false);
@@ -221,24 +211,24 @@ export default function ScanSpaceHubScreen() {
     }
   }
 
-  const deviceStatus = nativeArCaps.roomPlanSupported ? 'ROOMPLAN LIDAR · ARKIT READY' : nativeArCaps.arkitSupported ? (nativeArCaps.neuralDepthAvailable ? 'ARKIT + NEURAL DEPTH READY' : 'ARKIT 3D SCAN READY') : (capabilities?.captureLabel || 'IPHONE ROOM SCANNER').toUpperCase();
+  const deviceStatus = nativeArCaps.roomPlanSupported ? 'LiDAR scanning ready' : nativeArCaps.arkitSupported ? (nativeArCaps.neuralDepthAvailable ? '3D scanning ready' : '3D scanning ready') : 'Camera scanning';
 
   return <>
-      <Stack.Title large>ScanSpace</Stack.Title>
-      <HeaderActions />
+      {Platform.OS !== 'web' ? <Stack.Title large>ScanSpace</Stack.Title> : null}
+      <HeaderActions title="ScanSpace" />
 
       <ScrollView style={[styles.screen, {
       backgroundColor: colors.background
-    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} showsVerticalScrollIndicator={false}>
         {/* Unboxed Editorial Intro */}
         <View style={styles.intro}>
-          <Text style={[Type.caption2, styles.eyebrow, {
-          color: colors.accent
+          <Text style={[Type.subhead, styles.eyebrow, {
+          color: colors.link
         }]}>{deviceStatus}</Text>
           <Text style={[Type.title2, {
           color: colors.ink
         }]}>
-            Measure, preview, and estimate in 3D.
+            Measure, preview and estimate
           </Text>
           <Text style={[Type.callout, {
           color: colors.muted
@@ -312,14 +302,14 @@ export default function ScanSpaceHubScreen() {
           </PressableScale>
         </View>
 
-        {laptopRooms.length > 0 ? <GroupedSection header="Laptop Rooms" footer="The rooms of the laptop viewer, opened as the phone opens a cloud room." separatorInset={36}>
+        {laptopRooms.length > 0 ? <GroupedSection header="Laptop Rooms" footer="The rooms of the laptop viewer, opened as the phone opens a cloud room.">
             {laptopRooms.map(entry => <ListRow key={entry.key} sf="viewfinder" icon="scan-outline" title={entry.name} subtitle="Cloud scan · laptop files" chevron onPress={() => {
           haptics.tap();
           void handleOpenLaptopRoom(entry);
         }} />)}
           </GroupedSection> : null}
 
-        {latestScan ? <GroupedSection header="Latest Scan" separatorInset={36}>
+        {latestScan ? <GroupedSection header="Latest Scan">
             <ListRow sf="viewfinder" icon="scan-outline" title="View Latest Scan" subtitle={`${latestScan.room.name || 'Your room'} · newest pieces from the cloud`} chevron onPress={() => {
           haptics.tap();
           handleViewLatestScan();
@@ -327,7 +317,7 @@ export default function ScanSpaceHubScreen() {
           </GroupedSection> : null}
 
         {/* Continue Last Session */}
-        {draft ? <GroupedSection header="Recent Draft" separatorInset={36}>
+        {draft ? <GroupedSection header="Recent Draft">
             <ListRow sf="cube" icon="cube-outline" title="Continue Last Session" subtitle={`${draft.name || 'Your room'} · Saved on this device`} chevron onPress={() => {
           haptics.tap();
           handleContinueDraft();
@@ -335,7 +325,7 @@ export default function ScanSpaceHubScreen() {
           </GroupedSection> : null}
 
         {/* Saved Spaces */}
-        {savedSpaces.length > 0 ? <GroupedSection header={`Saved Spaces · ${savedSpaces.length} of 30`} footer="Tap a space to open it in 3D, or tap ••• to export JSON or delete." separatorInset={52}>
+        {savedSpaces.length > 0 ? <GroupedSection header={`Saved Spaces · ${savedSpaces.length} of 30`} footer="Tap a space to open it in 3D, or tap ••• to export JSON or delete." separatorInset={68}>
             {savedSpaces.map(space => <Pressable key={space.id} onPress={() => {
           haptics.tap();
           handleOpenSaved(space);
@@ -345,7 +335,7 @@ export default function ScanSpaceHubScreen() {
           opacity: 0.6
         }]}>
                 <View style={[styles.spaceIcon, {
-            backgroundColor: colors.surface
+            backgroundColor: colors.fill
           }]}>
                   <Icon sf={space.kind === 'scan' ? 'viewfinder' : 'square.split.2x2'} ion={space.kind === 'scan' ? 'scan-outline' : 'grid-outline'} size={18} color={colors.ink} />
                 </View>
@@ -368,7 +358,7 @@ export default function ScanSpaceHubScreen() {
                   <Icon sf="ellipsis" ion="ellipsis-horizontal" size={18} color={colors.muted} />
                 </Pressable>
               </Pressable>)}
-          </GroupedSection> : <EmptyState sf="cube" icon="cube-outline" title="No Saved Spaces Yet" message="Scan a room with your iPhone camera, enter measurements, or open the Studio sample." />}
+          </GroupedSection> : <EmptyState sf="cube" icon="cube-outline" title="No saved spaces yet" message="Scan a room with your iPhone camera, enter measurements, or open the Studio sample." />}
       </ScrollView>
 
       {/* New Space Sheet (Clean Minimal Native Page Sheet) */}
@@ -390,7 +380,7 @@ export default function ScanSpaceHubScreen() {
           }]}>New Space</Text>
             <Pressable onPress={() => setStartModalOpen(false)} hitSlop={10} style={[styles.sheetSide, styles.sheetRight]}>
               <Text style={[Type.subhead, {
-              color: colors.accent,
+              color: colors.link,
               fontWeight: '600'
             }]}>Cancel</Text>
             </Pressable>
@@ -399,7 +389,7 @@ export default function ScanSpaceHubScreen() {
           <ScrollView contentContainerStyle={[styles.sheetBody, {
           paddingBottom: Math.max(insets.bottom, 28)
         }]} showsVerticalScrollIndicator={false}>
-            <GroupedSection header="Measure" separatorInset={36}>
+            <GroupedSection header="Measure">
               <ListRow sf="camera.viewfinder" icon="camera-outline" title="Scan a Room (Camera AR)" subtitle="Capture floor corners and ceiling height using ARKit and motion sensors." chevron onPress={() => {
               haptics.tap();
               handleOpenCameraScan();
@@ -410,7 +400,7 @@ export default function ScanSpaceHubScreen() {
             }} />
             </GroupedSection>
 
-            <GroupedSection header="Sample & Import" separatorInset={36}>
+            <GroupedSection header="Sample & Import">
               <ListRow sf="cube.transparent" icon="cube-outline" title="Studio Sample Room" subtitle="Explore the 3D editor, finishes, furniture, and estimates right away." chevron onPress={() => {
               haptics.tap();
               handleTrySample();
@@ -431,7 +421,7 @@ const styles = StyleSheet.create({
     flex: 1
   },
   content: {
-    paddingHorizontal: Spacing.xl,
+    paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
     paddingBottom: 60,
     gap: 24
@@ -440,7 +430,7 @@ const styles = StyleSheet.create({
     gap: 8
   },
   eyebrow: {
-    letterSpacing: 0.7,
+    fontFamily: Fonts.sansSemi,
     fontWeight: '600'
   },
   primaryBtn: {
@@ -476,7 +466,7 @@ const styles = StyleSheet.create({
   quickCard: {
     flex: 1,
     padding: Spacing.lg,
-    borderRadius: Radii.cardSm,
+    borderRadius: Radii.card,
     borderCurve: 'continuous',
     gap: 14
   },
@@ -486,13 +476,14 @@ const styles = StyleSheet.create({
   spaceRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 13,
+    paddingHorizontal: Spacing.lg,
+    paddingVertical: 12,
     gap: 12
   },
   spaceIcon: {
     width: 40,
     height: 40,
-    borderRadius: 11,
+    borderRadius: 12,
     borderCurve: 'continuous',
     alignItems: 'center',
     justifyContent: 'center'

@@ -509,9 +509,9 @@ export default function IPhoneScannerScreen() {
           <View style={[styles.sensorPill, {
           backgroundColor: colors.accentSoft
         }]}>
-            <MaterialCommunityIcons name="cube-scan" size={18} color={colors.accent} />
+            <MaterialCommunityIcons name="cube-scan" size={18} color={colors.link} />
             <Text style={[styles.sensorPillText, {
-            color: colors.accent
+            color: colors.link
           }]}>
               {sensorBadge}
             </Text>
@@ -563,7 +563,7 @@ export default function IPhoneScannerScreen() {
                 <View style={[styles.guideStepIcon, {
               backgroundColor: colors.background
             }]}>
-                  <Ionicons name={step.icon} size={20} color={colors.accent} />
+                  <Ionicons name={step.icon} size={20} color={colors.link} />
                 </View>
                 <View style={{
               flex: 1,

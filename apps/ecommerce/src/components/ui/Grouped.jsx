@@ -22,7 +22,7 @@ export function GroupedSection({
   const rows = Children.toArray(children).filter(isValidElement);
   return <View style={[styles.section, style]}>
       {header ? <Text style={[styles.header, {
-      color: colors.muted
+      color: colors.ink
     }]}>{header}</Text> : null}
       <View style={[styles.card, {
       backgroundColor: colors.surface
@@ -76,7 +76,7 @@ export function ListRow({
           <Icon sf={sf} ion={icon} size={18} strokeWidth={1.5} color={resolvedIconColor} />
         </View> : null}
       <View style={styles.rowText}>
-        <Text style={[Type.body, styles.rowTitle, {
+        <Text style={[Type.body, {
         color: destructive ? colors.danger : colors.ink
       }]} numberOfLines={2}>
           {title}
@@ -93,7 +93,7 @@ export function ListRow({
           {value}
         </Text> : null}
       {trailing}
-      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.75} color={colors.accent} /> : null}
+      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.75} color={colors.link} /> : null}
       {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.tertiary} /> : null}
     </>;
 
@@ -140,11 +140,11 @@ export function SectionHeading({
       opacity: 0.55
     }]}>
           <Text style={[Type.subhead, {
-        color: colors.accent,
+        color: colors.link,
         fontFamily: Fonts.sansMedium,
         fontWeight: '500'
       }]}>{actionLabel}</Text>
-          <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.accent} />
+          <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.link} />
         </Pressable> : null}
     </View>;
 }
@@ -184,13 +184,11 @@ const styles = StyleSheet.create({
     gap: Spacing.sm
   },
   header: {
-    ...Type.footnote,
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500',
+    ...Type.headline,
     paddingLeft: Spacing.lg
   },
   footer: {
-    ...Type.caption,
+    ...Type.footnote,
     paddingHorizontal: Spacing.lg
   },
   card: {
@@ -217,10 +215,6 @@ const styles = StyleSheet.create({
   rowText: {
     flex: 1,
     gap: Spacing.xs
-  },
-  rowTitle: {
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500'
   },
   headingRow: {
     flexDirection: 'row',

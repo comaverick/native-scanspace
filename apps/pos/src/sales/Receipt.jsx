@@ -1,6 +1,8 @@
+import { useEffect, useRef } from 'react';
 import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
 import { quantityOf } from '../quantity.js';
 import { PAYMENTS } from './Payment.jsx';
+import { getSettings } from '../settings.js';
 import { Sheet } from '../Sheet.jsx';
 
 export function Receipt({ receipt }) {
@@ -30,6 +32,12 @@ export function Receipt({ receipt }) {
 }
 
 export function SaleComplete({ receipt, done, onClose }) {
+  const printed = useRef(false);
+  useEffect(() => {
+    if (printed.current || !getSettings().autoPrint) return;
+    printed.current = true;
+    window.print();
+  }, []);
   return <Sheet title="Sale Complete" slim onClose={onClose} footer={<>
       <button className="secondary" onClick={() => window.print()}>Print</button>
       <button className="primary" data-focus onClick={onClose}>{done}</button>

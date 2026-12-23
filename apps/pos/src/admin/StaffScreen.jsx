@@ -6,7 +6,7 @@ import { SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
-const ROLES = { cashier: 'Cashier', manager: 'Branch manager', owner: 'Owner' };
+export const ROLES = { cashier: 'Cashier', manager: 'Branch manager', owner: 'Owner' };
 
 export function StaffScreen({ me, refreshMe }) {
   const { data, error, refresh } = useLoad(shop.staff);
@@ -64,7 +64,7 @@ function PersonSheet({ person, me, onClose, onDone }) {
     </SheetForm>;
 }
 
-function BranchSheet({ branch, onClose, onDone }) {
+export function BranchSheet({ branch, onClose, onDone }) {
   const [b, setB] = useState(branch);
   const set = key => e => setB({ ...b, [key]: e.target.value });
   return <SheetForm title={branch.code} action="Save" valid={b.name.trim() !== ''} onClose={onClose} onSubmit={async () => {

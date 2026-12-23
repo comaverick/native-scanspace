@@ -3,34 +3,34 @@
    shelf labels on Sell. */
 :root {
   color-scheme: light dark;
-  --bg: #f2f2f7;
-  --surface: #fff;
-  --raised: #fff;
-  --fill: #e5e5eb;
-  --hover: #f5f5f9;
-  --ink: #1c1c1e;
-  --muted: #5f5f66;
-  --line: #e2e2e7;
-  --tint: #1f56b0;
-  --tint-press: #19478f;
+  --bg: light-dark(#f2f2f7, #000);
+  --surface: light-dark(#fff, #1c1c1e);
+  --raised: light-dark(#fff, #636366);
+  --fill: light-dark(#e5e5eb, #2c2c2e);
+  --hover: light-dark(#f5f5f9, #262629);
+  --ink: light-dark(#1c1c1e, #fff);
+  --muted: light-dark(#5f5f66, #a5a5ac);
+  --line: light-dark(#e2e2e7, #333336);
+  --tint: light-dark(#1f56b0, #2f6bd0);
+  --tint-press: light-dark(#19478f, #2559b0);
   --on-tint: #fff;
-  --link: #1f56b0;
-  --soft: #e3eaf7;
+  --link: light-dark(#1f56b0, #8ab4ff);
+  --soft: light-dark(#e3eaf7, #1e2d49);
   --brass: #ddb259;
   --on-brass: #0c2244;
-  --label: #f9eed5;
-  --chart: #1f56b0;
-  --chart-rest: #8f98a8;
-  --good: #1c6b3c;
-  --good-soft: #e1f3e7;
-  --switch: #34c759;
-  --warn: #7a4f00;
-  --warn-soft: #faeed3;
-  --danger: #c4001a;
-  --danger-soft: #fde8ea;
-  --glass: rgb(242 242 247 / 0.82);
-  --float: 0 0 0 1px rgb(0 0 0 / 0.04), 0 4px 20px rgb(0 0 0 / 0.06);
-  --shadow: 0 16px 48px rgb(0 0 0 / 0.24);
+  --label: light-dark(#f9eed5, #302816);
+  --chart: light-dark(#1f56b0, #5b92ee);
+  --chart-rest: light-dark(#8f98a8, #6c6c72);
+  --good: light-dark(#1c6b3c, #6fd694);
+  --good-soft: light-dark(#e1f3e7, #16301f);
+  --switch: light-dark(#34c759, #30d158);
+  --warn: light-dark(#7a4f00, #f0c56b);
+  --warn-soft: light-dark(#faeed3, #362b12);
+  --danger: light-dark(#c4001a, #ff8a84);
+  --danger-soft: light-dark(#fde8ea, #401d1e);
+  --glass: light-dark(rgb(242 242 247 / 0.82), rgb(0 0 0 / 0.78));
+  --float: 0 0 0 1px light-dark(rgb(0 0 0 / 0.04), rgb(255 255 255 / 0.06)), 0 4px 20px light-dark(rgb(0 0 0 / 0.06), transparent);
+  --shadow: 0 16px 48px light-dark(rgb(0 0 0 / 0.24), rgb(0 0 0 / 0.7));
 
   /* 13 for details, 14 and 15 to read, 17 for titles in a box, 22 for figures, 32 for the page and money, 48 for change due. */
   --text-s: 0.8125rem;
@@ -46,35 +46,8 @@
   --radius: 12px;
   --ease: 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #000;
-    --surface: #1c1c1e;
-    --raised: #636366;
-    --fill: #2c2c2e;
-    --hover: #262629;
-    --ink: #fff;
-    --muted: #a5a5ac;
-    --line: #333336;
-    --tint: #2f6bd0;
-    --tint-press: #2559b0;
-    --link: #8ab4ff;
-    --soft: #1e2d49;
-    --label: #302816;
-    --chart: #5b92ee;
-    --chart-rest: #6c6c72;
-    --good: #6fd694;
-    --good-soft: #16301f;
-    --switch: #30d158;
-    --warn: #f0c56b;
-    --warn-soft: #362b12;
-    --danger: #ff8a84;
-    --danger-soft: #401d1e;
-    --glass: rgb(0 0 0 / 0.78);
-    --float: 0 0 0 1px rgb(255 255 255 / 0.06);
-    --shadow: 0 16px 48px rgb(0 0 0 / 0.7);
-  }
-}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
 /* Fingers need more room than a mouse. */
 @media (pointer: coarse) { :root { --control: 44px; --nav-row: 44px; } }
 
@@ -296,6 +269,10 @@ p.field > span:last-child { color: var(--muted); }
 .chart th, .chart td { padding: 8px 0; text-align: left; border-top: 1px solid var(--line); }
 .chart :is(th, td):last-child { text-align: right; }
 
+/* ---- Settings ---- */
+.settings { max-width: 720px; display: grid; gap: 20px; }
+.settings .field > .segments { flex: none; margin-left: auto; }
+
 /* ---- Sign in ---- */
 .sign-in { min-height: 100dvh; display: grid; align-content: center; justify-items: center; gap: 24px; padding: 32px 24px; }
 .sign-in > div { display: grid; justify-items: center; gap: 16px; }
@@ -315,12 +292,9 @@ dialog { width: min(600px, calc(100vw - 32px)); max-height: calc(100dvh - 48px);
 dialog[open] { display: flex; }
 dialog.slim { width: min(440px, calc(100vw - 32px)); }
 dialog::backdrop { background: rgb(0 0 0 / 0.36); }
-@media (prefers-color-scheme: dark) {
-  dialog { background: #1c1c1e; }
-  dialog :is(.group, .receipt) { background-color: #2c2c2e; }
-  dialog :is(.secondary, .segments, .icon-button, .search input, .item-line input) { background-color: #3a3a3c; }
-  dialog .group { --line: #434347; }
-}
+/* In the dark, a dialog and what is on it are each a step lighter than the page */
+dialog { --bg: light-dark(#f2f2f7, #1c1c1e); --surface: light-dark(#fff, #2c2c2e); --fill: light-dark(#e5e5eb, #3a3a3c); }
+dialog .group { --line: light-dark(#e2e2e7, #434347); }
 .sheet { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .sheet > header { display: grid; grid-template-columns: 36px minmax(0, 1fr) 36px; align-items: center; gap: 12px; padding: 16px 16px 12px; }
 .sheet > header h1 { grid-column: 2; font-size: var(--text-l); font-weight: 600; letter-spacing: 0; text-align: center; }
@@ -419,6 +393,7 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
   .table td:first-child::before { left: 16px; }
   .panel:not(:has(header)) .table tr:first-child td::before { display: none; }
   label.field > span:first-child { width: 112px; }
+  .settings .field:has(.segments) { flex-wrap: wrap; }
   .sheet-body { padding: 8px 16px 16px; }
   .sheet > footer { padding: 12px 16px 16px; }
   .item-line { flex-wrap: wrap; }
@@ -428,11 +403,15 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
 
 @media print {
   @page { margin: 4mm; }
-  :root { --bg: #fff; --surface: #fff; --ink: #000; --muted: #000; --line: #000; color-scheme: light; }
+  :root, dialog { --bg: #fff; --surface: #fff; --ink: #000; --muted: #000; --line: #000; }
+  :root, :root[data-theme] { color-scheme: light; }
   .sidebar, .pane > :not(dialog), .ticket, .sheet > header, .sheet > footer, .change-due { display: none !important; }
   .app { display: block; height: auto; }
   .sell:not([hidden]), .module, .pane, .sheet, .sheet-body { display: block; overflow: visible; padding: 0 !important; }
   dialog, dialog.slim { position: static; width: 72mm; max-width: none; max-height: none; margin: 0; overflow: visible; border-radius: 0; box-shadow: none; background: #fff; }
+  [data-paper='58'] dialog { width: 48mm; }
+  [data-paper='58'] :is(.receipt, .receipt small) { font-size: 0.75rem; }
+  [data-paper='58'] .receipt tfoot th { font-size: var(--text-m); }
   dialog[open] { display: block; }
   dialog::backdrop { display: none; }
   dialog .receipt { padding: 0; background: #fff; }

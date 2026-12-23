@@ -11,6 +11,7 @@ import { DashboardScreen } from './reports/DashboardScreen.jsx';
 import { CashScreen } from './sales/CashScreen.jsx';
 import { ReceiptsScreen } from './sales/ReceiptsScreen.jsx';
 import { SellScreen } from './sales/SellScreen.jsx';
+import { SettingsScreen } from './SettingsScreen.jsx';
 import { SignIn } from './SignIn.jsx';
 import { TransfersScreen } from './transfers/TransfersScreen.jsx';
 import { useLoad } from './useLoad.js';
@@ -30,7 +31,8 @@ const SCREENS = {
   transfers: ['Transfers', 'manager', 'Inventory'],
   purchasing: ['Purchasing', 'manager', 'Inventory'],
   products: ['Products', 'owner', 'Shop'],
-  staff: ['Staff', 'owner', 'Shop']
+  staff: ['Staff', 'owner', 'Shop'],
+  settings: ['Settings', 'cashier', 'Shop']
 };
 const PARTS = [...new Set(Object.values(SCREENS).map(([, , part]) => part))];
 const allowed = (role, needed) => ROLES.indexOf(role) >= ROLES.indexOf(needed);
@@ -149,6 +151,7 @@ function Shop({ me, products, refresh, reload, leave }) {
           {shown === 'purchasing' && <PurchasingScreen me={me} products={products} refreshProducts={refresh} />}
           {shown === 'products' && <ProductsScreen refreshProducts={refresh} />}
           {shown === 'staff' && <StaffScreen me={me} refreshMe={reload} />}
+          {shown === 'settings' && <SettingsScreen me={me} refreshMe={reload} leave={leave} />}
         </main>}
     </div>;
 }

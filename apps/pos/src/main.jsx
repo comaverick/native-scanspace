@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { hasSession, shop, signOut, whenSignedOut } from './backend.js';
 import { ProductsScreen } from './admin/ProductsScreen.jsx';
@@ -119,6 +119,8 @@ function Shop({ me, products, refresh, reload, leave }) {
   const isManager = allowed(me.role, 'manager');
   const shown = allowed(me.role, SCREENS[screen][1]) ? screen : 'sell';
 
+  const [nav, spot] = useSpot(shown);
+
   return <div className="app">
       <header className="sidebar">
         <p className="brand"><img src="/mark.png" alt="" width="36" height="36" />Multirays</p>
@@ -128,12 +130,13 @@ function Shop({ me, products, refresh, reload, leave }) {
             : <strong>{me.branch.name}</strong>}
           {problem && <p className="error" role="alert">{problem}</p>}
         </div>
-        <nav aria-label="Modules">
+        <nav aria-label="Modules" ref={nav}>
+          {spot && <span className="spot" aria-hidden="true" style={spot} />}
           {PARTS.map(part => [part, Object.entries(SCREENS).filter(([, [, needed, of]]) => of === part && allowed(me.role, needed))]).filter(([, screens]) => screens.length).map(([part, screens]) => <div key={part}>
               {part && <h2>{part}</h2>}
               {screens.map(([key, [label]]) => <button key={key} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
                   <Icon name={key} /><span>{label}</span>
-                  {key === 'orders' && waiting > 0 && <span className="count" aria-label={`${waiting} new`}>{waiting}</span>}
+                  {key === 'orders' && waiting > 0 && <span key={waiting} className="count" aria-label={`${waiting} new`}>{waiting}</span>}
                 </button>)}
             </div>)}
         </nav>
@@ -154,6 +157,26 @@ function Shop({ me, products, refresh, reload, leave }) {
           {shown === 'settings' && <SettingsScreen me={me} refreshMe={reload} leave={leave} />}
         </main>}
     </div>;
+}
+
+/** Where the highlight behind the open module goes. It is one element that slides, so the eye can follow it. */
+function useSpot(shown) {
+  const nav = useRef(null);
+  const [spot, setSpot] = useState(null);
+  useLayoutEffect(() => {
+    const el = nav.current;
+    const place = () => {
+      const { offsetLeft: x, offsetTop: y, offsetWidth: width, offsetHeight: height } = el.querySelector('[aria-current]');
+      setSpot({ width, height, transform: `translate(${x}px, ${y}px)` });
+      // On a phone the modules are a bar that slides sideways: bring the open one to the middle.
+      el.scrollLeft = x - (el.clientWidth - width) / 2;
+    };
+    place();
+    const watch = new ResizeObserver(place);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [shown]);
+  return [nav, spot];
 }
 
 createRoot(document.getElementById('root')).render(<StrictMode><App /></StrictMode>);

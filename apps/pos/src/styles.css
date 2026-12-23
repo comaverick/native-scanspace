@@ -136,11 +136,12 @@ input[type='checkbox']:disabled { opacity: 0.5; cursor: default; }
 .brand img { border-radius: 10px; }
 .where strong { display: block; padding: 0 8px; }
 .where p { margin-top: 8px; }
-.sidebar nav { flex: 1; display: grid; align-content: start; }
+.sidebar nav { position: relative; flex: 1; display: grid; align-content: start; }
 .sidebar h2 { padding: 16px 12px 4px; font-size: var(--text-s); color: var(--muted); }
-.sidebar nav button { width: 100%; min-height: var(--nav-row); padding: 0 12px; display: flex; align-items: center; gap: 12px; border-radius: var(--radius); text-align: left; }
+.sidebar nav button { position: relative; width: 100%; min-height: var(--nav-row); padding: 0 12px; display: flex; align-items: center; gap: 12px; border-radius: var(--radius); text-align: left; }
 .sidebar nav button > span:not(.count) { flex: 1; }
-.sidebar nav [aria-current] { background: var(--fill); color: var(--link); font-weight: 600; }
+.spot { position: absolute; top: 0; left: 0; border-radius: var(--radius); background: var(--fill); transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1), width 320ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sidebar nav [aria-current] { color: var(--link); font-weight: 600; }
 .sidebar nav :focus-visible { outline-offset: -3px; }
 .count { min-width: 24px; padding: 0 8px; border-radius: 12px; background: var(--tint); color: var(--on-tint); font-size: var(--text-s); font-weight: 600; line-height: 24px; text-align: center; }
 .who { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-left: 12px; font-size: var(--text-m); }
@@ -344,12 +345,17 @@ dialog .group { --line: light-dark(#e2e2e7, #434347); }
   .product:hover:enabled { background: var(--hover); }
 }
 
-/* ---- Motion: quick answers to a hover or a press, and dialogs that rise into place ---- */
+/* ---- Motion: quick answers to a hover or a press, dialogs that rise into place, and a sidebar that shows where you went ---- */
 :is(button, input) { transition: background-color var(--ease), color var(--ease), transform var(--ease); }
-:is(.primary, .secondary, .product):active:enabled { transform: scale(0.97); }
+:is(.primary, .secondary, .product, .sidebar nav button):active:enabled { transform: scale(0.97); }
 dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sidebar nav [aria-current] .icon { animation: settle 320ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sidebar nav .count { animation: settle 320ms cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes settle { from { transform: scale(0.8); } }
+@media (min-width: 721px) { .sidebar { animation: slide-in 320ms cubic-bezier(0.22, 1, 0.36, 1); } }
+@keyframes slide-in { from { opacity: 0; transform: translateX(-12px); } }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
-@media (prefers-reduced-motion: reduce) { *, *::before, dialog[open] { transition: none !important; animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, dialog[open] { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 @media (prefers-reduced-transparency: reduce) { :root { --glass: var(--surface); } dialog { background: var(--bg); } }
 
 /* ---- Small laptops and tablets ---- */
@@ -375,9 +381,10 @@ dialog[open] { animation: rise 300ms cubic-bezier(0.22, 1, 0.36, 1); }
   .brand, .sidebar h2, .who span { display: none; }
   .who { padding: 0; }
   /* The modules are a glass tab bar at the thumb. It slides sideways. */
-  .sidebar nav { position: fixed; z-index: 3; inset: auto 12px 12px; display: flex; padding: 4px; border-radius: 32px; background: var(--glass); backdrop-filter: var(--blur); box-shadow: var(--lift); overflow-x: auto; scrollbar-width: none; }
+  .sidebar nav { position: fixed; z-index: 3; inset: auto 12px 12px; display: flex; padding: 4px; border-radius: 32px; background: var(--glass); backdrop-filter: var(--blur); box-shadow: var(--lift); overflow-x: auto; scroll-behavior: smooth; scrollbar-width: none; }
   .sidebar nav > div { display: flex; }
-  .sidebar nav button { position: relative; flex-direction: column; justify-content: center; gap: 2px; width: auto; min-width: 72px; min-height: 56px; padding: 0 8px; border-radius: 28px; font-size: 0.6875rem; font-weight: 500; white-space: nowrap; }
+  .spot { border-radius: 28px; }
+  .sidebar nav button { flex-direction: column; justify-content: center; gap: 2px; width: auto; min-width: 72px; min-height: 56px; padding: 0 8px; border-radius: 28px; font-size: 0.6875rem; font-weight: 500; white-space: nowrap; }
   .sidebar nav button > span:not(.count) { flex: none; }
   .sidebar nav .icon { width: 24px; height: 24px; }
   .sidebar nav .count { position: absolute; top: 4px; left: calc(50% + 4px); min-width: 20px; padding: 0 4px; font-size: 0.6875rem; line-height: 20px; }

@@ -179,6 +179,7 @@ function nearestWall(polygon, x, z) {
  * the room's outline, also where the wall itself stands further in (0938's doors): measured from there, things hanging on
  * it lost parts of their own (tan trousers before a cream door). `owners` (changed in place), `loose`: from splatOwners.
  */
+const WALL_FLAT = 0.06;      // on the wall itself and off the piece: the wall, whatever its colour
 const WALL_SKIN = 0.1;
 const WALL_BAND = 0.18;
 const WALL_SQUARE = 0.25;
@@ -194,7 +195,8 @@ export function dropWallBits(splats, owners, loose, polygon) {
   for (let i = 0; i < splats.n; i++) {
     const { far, wall, along } = nearestWall(polygon, P[i * 3], P[i * 3 + 2]);
     if (owners[i]) {
-      if (far < WALL_SKIN || (far < WALL_BAND && loose[i])) bits.push([i, far, wall, square(along), square(P[i * 3 + 1])]);
+      if (far < WALL_FLAT && loose[i] > 1) owners[i] = 0;
+      else if (far < WALL_SKIN || (far < WALL_BAND && loose[i])) bits.push([i, far, wall, square(along), square(P[i * 3 + 1])]);
     } else if (far < 0.06 && C[i * 4 + 3] >= 150) {
       const key = at(wall, square(along), square(P[i * 3 + 1]));
       if (!lists.has(key)) lists.set(key, []);

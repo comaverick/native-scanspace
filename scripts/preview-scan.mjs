@@ -180,7 +180,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { ALL_WALLS, createWallPaintUniforms, createWallSheet, PAINT_WALLS, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
+    import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, PAINT_WALLS, roomForGlow, setWallPaint, wallGlowSteps, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
     import { wallAt, wallFrames } from '/core/wallPaint.js';
     import { floorFinishes, paintColors } from '/core/finishCatalog.js';
     import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
@@ -1735,6 +1735,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     const cutKeyNow = () => [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
     // While a piece is dragged only the places change: nothing is made again, unless one has just left its spot (or is back)
     function movePieceGroup() {
+      clearTimeout(piecesState.settled);
+      piecesState.settled = setTimeout(lightWalls, 250);
       const placed = placedItems(), outers = piecesState.group?.children || [];
       const same = !piecesState.backs && piecesState.cutKey !== undefined && placed.length === outers.length
         && placed.every((it, k) => outers[k].userData.item === it && outers[k].userData.moved === isMovedFromScan(it)) && cutKeyNow() === piecesState.cutKey;
@@ -2104,6 +2106,23 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     // colours: each wall's new paint, by its number; before: the room as it was is shown for now
     const surfaces = { open: false, target: '', slot: -1, colours: [], floor: null, before: false, frames: null, map: null, failed: false, pickedAt: 0 };
     window.scanSurfaces = surfaces;
+    async function inSteps(steps) {
+      let step, until = performance.now() + 8;
+      while (!(step = steps.next()).done) if (performance.now() > until) { await new Promise(res => setTimeout(res, 0)); until = performance.now() + (document.hidden ? 400 : 8); }
+      return step.value;
+    }
+    // The light on the walls (core/wallGlow.js), again when a piece was put down elsewhere
+    async function lightWalls() {
+      if (!surfaces.room) return;
+      const places = glowPlaces(placedItems()), key = JSON.stringify([...places]);
+      if (surfaces.lit === key) return;
+      surfaces.lit = key;
+      const t0 = performance.now();
+      const run = surfaces.lighting = wallGlowSteps(surfaces.map, surfaces.room, surfaces.frames, ceilingHeight, places);
+      await inSteps(function* () { while (surfaces.lighting === run && !run.next().done) yield; }());
+      surfaces.glowMs = Math.round(performance.now() - t0);
+      dirty(300);
+    }
     // What the walls are painted from (core/wallPaint.js), worked out once, a little at a time, when the room stands
     async function readWalls() {
       const wait = ms => new Promise(res => setTimeout(res, ms));
@@ -2120,9 +2139,10 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         const { splats, owners, ids } = splatState;
         const crisp = splats && readPackedSplats(packSplats(splats, owners, ids, []));
         const steps = wallPaintSteps(renderer, scan, patches, frames, ceilingHeight, openings, crisp);
-        let step, until = performance.now() + 8;
-        while (!(step = steps.next()).done) if (performance.now() > until) { await wait(0); until = performance.now() + (document.hidden ? 400 : 8); }
-        const map = step.value;
+        const map = await inSteps(steps);
+        const at = packed.pages[0].mesh.geometry.attributes.uv.array;
+        const sections = piecesState.chunks.map((c, ci) => (meshGroup.children[ci].userData.holeFill ? null : { positions: c.positions, uvs: at.subarray(packed.base[ci] * 2, packed.base[ci] * 2 + c.uvs.length), vertGains: c.vertGains, indices: c.indices, textures: packed.pages.map(p => p.tex), page: packed.vertPage[ci] })).filter(Boolean);
+        surfaces.room = await inSteps(roomForGlow(renderer, sections, piecesState.found, map, frames, ceilingHeight));
         if (map.smudges) {
           // the packed copy leaves out the specks nobody sees, the layer keeps them: its own numbers
           const from = map.smudges.image.data, to = new Uint8Array(Math.ceil(owners.reduce((n, o) => n + (o ? 1 : 0), 0) / 1024 + 1) * 1024);
@@ -2134,6 +2154,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         splatState.splats = null;
         setWallPaint(wallPaint, frames, ceilingHeight, map);
         Object.assign(surfaces, { frames, map, ms: Math.round(performance.now() - t0) });
+        await lightWalls();
       } catch (err) {
         console.warn('The walls stay unpainted', err);
         surfaces.failed = true;
@@ -2442,6 +2463,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       rebuildPieceGroup();
     }
     window.scanBackToWall = backToWall;
+    window.scanMoved = movePieceGroup;
     window.scanOutline = dragOutline;
     function endPieceDrag(e) {
       if (!piecesState.drag || e.pointerId !== piecesState.drag.id) return;

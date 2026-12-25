@@ -1,10 +1,8 @@
 /**
  * New paint on a scanned room's walls. Each wall is looked at straight on, as a flat picture (WALL_PIXEL a pixel) of what
  * the scan and the cloud's patches show there and how far in front of the room's outline it stands. From that picture:
- * - its light: what is left of its brightness once every step in colour is taken out (old paint, stains, a door's edge
- *   are steps; a lamp's glow and a dim corner change slowly), so a wall that was half black and half grey comes out in
- *   one new colour under the room's own light. How light it is as a whole, beside the other walls, the ceiling tells
- *   (roomLight.js): a hallway's walls stay dim, those round a lamp bright;
+ * - its shade in corners and round what hangs there; the room's light on it comes from the room itself (wallGlow.js);
+ * - its old colour, and how clean it was: a clean wall's own surface, its cables and seams, shows through the new paint;
  * - which of it is wall: not what hangs on it or stands before it.
  * The scan and the patches are both painted from it, so they always match. Same rules for every room.
  */
@@ -88,15 +86,13 @@ export function wallLayout(frames, height) {
   return { width, height: y, tiles };
 }
 
-/** Block (pixels) the wall's surface and light are worked out in. */
+/** Block (pixels) the wall's surface is worked out in. */
 const SURFACE_BLOCK = 6;
-const LIGHT_BLOCK = 2;
 /** A thing's front stands this far off the wall (m); steps in depth larger than JUMP (m a pixel) part it from the wall. */
 const THING_OFF = 0.06;
 const THING_IN = 0.1;
 const JUMP = 0.018;
-/** Change of brightness (log, a light block) that is a change of colour, not of light. */
-const EDGE = 0.05;
+/** No colour is told darker than this. */
 export const DARKEST = 0.035;
 
 /** The value `share` of the way through the counted `values` (`count` of them). */
@@ -409,6 +405,157 @@ function likeWall({ cells: [red, blue, tone], w: bw }, colourOf, w) {
   };
 }
 
+/** Where the old wall's marks (log of their brightness) are this faint it was clean, and its own surface, with the fine
+ * shades on it, shows through new paint; where they are this strong nothing of it does. Told over so many cells. */
+const CLEAN = [0.03, 0.085];
+/** In a photo darker than this there is more noise than wall. */
+const TOO_DARK = [Math.log(0.06), Math.log(0.13)];
+const CLEAN_ROUND = 3;
+
+/** How clean the wall was round every cell of its colours (wallColours): 1 to 0. */
+function* cleanness({ cells: [, , tone], w: bw, h: bh }, isWall, colourOf, w, h) {
+  const marks = new Float32Array(bw * bh).fill(NaN);
+  const seen = [0, 0, 0];
+  const some = [];
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      some.length = 0;
+      for (let q = y * COLOUR_BLOCK; q < Math.min(h, (y + 1) * COLOUR_BLOCK); q++) {
+        for (let i = x * COLOUR_BLOCK; i < Math.min(w, (x + 1) * COLOUR_BLOCK); i++) {
+          if (!isWall(q * w + i)) continue;
+          colourOf(q * w + i, seen);
+          some.push(Math.abs(seen[2] - between(tone, bw, bh, (i + 0.5) / COLOUR_BLOCK - 0.5, (q + 0.5) / COLOUR_BLOCK - 0.5)));
+        }
+      }
+      if (some.length > 5) marks[y * bw + x] = some.sort((a, b) => a - b)[Math.floor(some.length * 0.6)];
+    }
+    if (y % 8 === 7) yield;
+  }
+  const clean = new Float32Array(bw * bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      some.length = 0;
+      for (let q = Math.max(0, y - CLEAN_ROUND); q <= Math.min(bh - 1, y + CLEAN_ROUND); q++) {
+        for (let i = Math.max(0, x - CLEAN_ROUND); i <= Math.min(bw - 1, x + CLEAN_ROUND); i++) if (!Number.isNaN(marks[q * bw + i])) some.push(marks[q * bw + i]);
+      }
+      if (some.length < 8) continue;
+      const usual = some.sort((a, b) => a - b)[Math.floor(some.length * 0.6)];
+      const lit = Math.max(0, Math.min(1, (tone[y * bw + x] - TOO_DARK[0]) / (TOO_DARK[1] - TOO_DARK[0]))) || 0;
+      clean[y * bw + x] = lit * (1 - Math.max(0, Math.min(1, (usual - CLEAN[0]) / (CLEAN[1] - CLEAN[0]))));
+    }
+    if (y % 8 === 7) yield;
+  }
+  return yield* soften(clean, bw, bh, 1);
+}
+
+/** A switch, a curtain's rod, a strip of trim: what is flat on the wall and not in its colour. A pixel belongs to one from
+ * this far off the wall's hue (shares of red and blue together); one is as far off as the second on average, and by its
+ * brightness (0 to 1) times that as much as the third (a dark spot's hue is noise), of so many pixels at least. One
+ * thicker than so many pixels fills this share of its box and has so many pixels at most: else it is the wall in another
+ * colour. */
+const FLAT_HUE = [0.05, 0.085, 0.028];
+const FLAT_LEAST = 9;
+const FLAT_THICK = 2.6;
+const FLAT_FILLS = 0.6;
+const FLAT_MOST = 260;
+const FLAT_CORNER = 20;
+
+/** Which pixels of a wall are something flat on it (1), with a rim of one pixel. `ends`: its corners are so far in. */
+function* flatThings({ cells: [red, blue], w: bw, h: bh }, isWall, colourOf, w, h, ends) {
+  const hue = new Float32Array(w * h);
+  const seen = [0, 0, 0];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const k = y * w + x;
+      if (!isWall(k)) continue;
+      colourOf(k, seen);
+      const [cx, cy] = [(x + 0.5) / COLOUR_BLOCK - 0.5, (y + 0.5) / COLOUR_BLOCK - 0.5];
+      hue[k] = Math.abs(seen[0] - between(red, bw, bh, cx, cy)) + Math.abs(seen[1] - between(blue, bw, bh, cx, cy));
+    }
+    if (y % 24 === 23) yield;
+  }
+  const flat = new Uint8Array(w * h);
+  const had = new Uint8Array(w * h);
+  const list = [];
+  for (let start = 0; start < w * h; start++) {
+    if (had[start] || hue[start] < FLAT_HUE[0]) continue;
+    list.length = 0;
+    list.push(start);
+    had[start] = 1;
+    let sum = 0;
+    let strong = 0;
+    let [x0, x1, y0, y1] = [w, 0, h, 0];
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i] % w;
+      const y = (list[i] - x) / w;
+      sum += hue[list[i]];
+      colourOf(list[i], seen);
+      strong += hue[list[i]] * Math.exp(seen[2]);
+      [x0, x1, y0, y1] = [Math.min(x0, x), Math.max(x1, x), Math.min(y0, y), Math.max(y1, y)];
+      for (let q = Math.max(0, y - 1); q <= Math.min(h - 1, y + 1); q++) {
+        for (let p = Math.max(0, x - 1); p <= Math.min(w - 1, x + 1); p++) {
+          const k = q * w + p;
+          if (had[k] || hue[k] < FLAT_HUE[0]) continue;
+          had[k] = 1;
+          list.push(k);
+        }
+      }
+    }
+    const [wide, tall] = [x1 - x0 + 1, y1 - y0 + 1];
+    if (list.length < FLAT_LEAST || sum < FLAT_HUE[1] * list.length || strong < FLAT_HUE[2] * list.length) continue;
+    // (a streak in a corner is the other wall's, or its shade)
+    if (tall > 3 * wide && (x0 < ends[0] + FLAT_CORNER || x1 >= w - ends[1] - FLAT_CORNER)) continue;
+    if (list.length > FLAT_THICK * Math.max(wide, tall) && (list.length > FLAT_MOST || list.length < FLAT_FILLS * wide * tall)) continue;
+    for (const k of list) {
+      const x = k % w;
+      const y = (k - x) / w;
+      for (let q = Math.max(0, y - 1); q <= Math.min(h - 1, y + 1); q++) for (let p = Math.max(0, x - 1); p <= Math.min(w - 1, x + 1); p++) flat[q * w + p] = 1;
+    }
+    yield;
+  }
+  return flat;
+}
+
+/** A pipe that runs up a corner is painted with the walls: a thing at the wall's end, at most so many pixels wide, in at
+ * least so many rows. */
+const PIPE_WIDE = 11;
+const PIPE_ROWS = 18;
+
+function paintPipes(thing, w, h, ends) {
+  for (const atEnd of [false, true]) {
+    const at = (x, y) => y * w + (atEnd ? w - 1 - ends[1] - x : ends[0] + x);
+    const rows = [];
+    for (let y = 0; y < h; y++) {
+      let far = 0;
+      for (let x = 0; x <= PIPE_WIDE; x++) if (thing[at(x, y)]) far = x + 1;
+      if (far && far <= PIPE_WIDE) rows.push([y, far]);
+    }
+    if (rows.length >= PIPE_ROWS) for (const [y, far] of rows) for (let x = 0; x < far; x++) thing[at(x, y)] = 0;
+  }
+}
+
+/** Colours of a wall (wallColours) without what is small on it, a switch or a stain: each cell the middle one of so many
+ * cells round it. */
+const PLAIN_ROUND = 2;
+
+function* plainColours({ cells, w: bw, h: bh }) {
+  const plain = [];
+  const some = new Float32Array((PLAIN_ROUND * 2 + 1) ** 2);
+  for (const cell of cells) {
+    const to = new Float32Array(bw * bh);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        let n = 0;
+        for (let q = Math.max(0, y - PLAIN_ROUND); q <= Math.min(bh - 1, y + PLAIN_ROUND); q++) for (let i = Math.max(0, x - PLAIN_ROUND); i <= Math.min(bw - 1, x + PLAIN_ROUND); i++) some[n++] = cell[q * bw + i];
+        to[y * bw + x] = some.subarray(0, n).sort()[n >> 1];
+      }
+      if (y % 6 === 5) yield;
+    }
+    plain.push(yield* soften(to, bw, bh, 1));
+  }
+  return { cells: plain, w: bw, h: bh };
+}
+
 /** The wall's own colour round every spot of it (shares of red and blue, brightness as a log), also behind things. */
 function* wallColours(w, h, isWall, colourOf) {
   const b = COLOUR_BLOCK;
@@ -549,209 +696,8 @@ function* thingsOnWall(depth, surface, w, h, colourOf) {
   return { cells, colours };
 }
 
-/** No old paint threw back more of its light than this: a wall that looks brighter stands in more light than the ceiling
- * beside it says. (Told by the brighter part of the wall round each spot, this far (cells) to both sides.) */
-const WHITEST = 0.86;
-const BRIGHT_ROUND = 14;
-
-/** How firmly a wall's light is held to the room's beside it (roomLight): over more than about a metre, that one tells. */
-const HOLD = 0.004;
-/** Light on a wall changes slowly: over this many cells to both sides, twice (about a metre). What the photos show that
- * is smaller is one photo beside another, a stain, or the shadow of something that may be moved. So much of it (log) at
- * most is told by the photos. */
-const CALM = 12;
-const MOST_OWN = 0.22;
-
-/**
- * The light on the wall (log, 0 = its usual light), in LIGHT_BLOCK cells: its brightness put together again from the
- * slow changes only. Solved from coarse to fine. `beside(m)`: the room's light along the wall, where it is known: then 0
- * is the room's usual light.
- */
-function* wallLight(pixels, at, stride, isThing, w, h, beside) {
-  const b = LIGHT_BLOCK;
-  const bw = Math.ceil(w / b);
-  const bh = Math.ceil(h / b);
-  const n = bw * bh;
-  const tone = new Float32Array(n).fill(NaN);
-  const red = new Float32Array(n);
-  const blue = new Float32Array(n);
-  for (let y = 0; y < bh; y++) {
-    for (let x = 0; x < bw; x++) {
-      let sum = 0;
-      let r = 0;
-      let g = 0;
-      let bl = 0;
-      for (let q = y * b; q < Math.min(h, y * b + b); q++) {
-        for (let i = x * b; i < Math.min(w, x * b + b); i++) {
-          const o = at + (q * stride + i) * 4;
-          if (!pixels[o + 3] || isThing(q * w + i)) continue;
-          r += pixels[o];
-          g += pixels[o + 1];
-          bl += pixels[o + 2];
-          sum++;
-        }
-      }
-      if (!sum) continue;
-      const all = r + g + bl + 1;
-      tone[y * bw + x] = Math.log(Math.max(DARKEST, (0.299 * r + 0.587 * g + 0.114 * bl) / sum / 255));
-      red[y * bw + x] = r / all;
-      blue[y * bw + x] = bl / all;
-    }
-  }
-  yield;
-  // the change from each cell to the next, across and up: none where the colour changes, or where nothing was seen
-  let level = { w: bw, h: bh, across: new Float32Array(n), up: new Float32Array(n), trust: new Float32Array(n).fill(0.02), trustUp: new Float32Array(n).fill(0.02) };
-  const change = (a, c) => {
-    const d = tone[c] - tone[a];
-    if (Number.isNaN(d) || Math.abs(d) > EDGE || Math.abs(red[a] - red[c]) + Math.abs(blue[a] - blue[c]) > 0.03) return NaN;
-    return d;
-  };
-  for (let y = 0; y < bh; y++) {
-    for (let x = 0; x < bw; x++) {
-      const k = y * bw + x;
-      if (x < bw - 1) {
-        const d = change(k, k + 1);
-        if (!Number.isNaN(d)) {
-          level.across[k] = d;
-          level.trust[k] = 1;
-        } else if (!Number.isNaN(tone[k]) && !Number.isNaN(tone[k + 1])) level.trust[k] = 0.35;
-      }
-      if (y < bh - 1) {
-        const d = change(k, k + bw);
-        if (!Number.isNaN(d)) {
-          level.up[k] = d;
-          level.trustUp[k] = 1;
-        } else if (!Number.isNaN(tone[k]) && !Number.isNaN(tone[k + bw])) level.trustUp[k] = 0.35;
-      }
-    }
-  }
-  yield;
-  const levels = [level];
-  while (Math.min(level.w, level.h) > 6) {
-    const { w: fw, h: fh, across, up, trust, trustUp } = level;
-    const cw = Math.ceil(fw / 2);
-    const ch = Math.ceil(fh / 2);
-    const next = { w: cw, h: ch, across: new Float32Array(cw * ch), up: new Float32Array(cw * ch), trust: new Float32Array(cw * ch).fill(0.02), trustUp: new Float32Array(cw * ch).fill(0.02) };
-    for (let y = 0; y < ch; y++) {
-      for (let x = 0; x < cw; x++) {
-        // (a coarse step is two fine ones, on both of its rows)
-        let sum = 0;
-        let weight = 0;
-        for (let r = 0; r < 2; r++) {
-          const k = Math.min(fh - 1, y * 2 + r) * fw + x * 2;
-          if (x * 2 + 2 >= fw) continue;
-          const t = Math.min(trust[k], trust[k + 1]) * 0.5 + (trust[k] + trust[k + 1]) * 0.25;
-          sum += (across[k] + across[k + 1]) * t;
-          weight += t;
-        }
-        if (weight > 0) {
-          next.across[y * cw + x] = sum / weight;
-          next.trust[y * cw + x] = weight / 2;
-        }
-        sum = 0;
-        weight = 0;
-        for (let r = 0; r < 2; r++) {
-          const k = y * 2 * fw + Math.min(fw - 1, x * 2 + r);
-          if (y * 2 + 2 >= fh) continue;
-          const t = Math.min(trustUp[k], trustUp[k + fw]) * 0.5 + (trustUp[k] + trustUp[k + fw]) * 0.25;
-          sum += (up[k] + up[k + fw]) * t;
-          weight += t;
-        }
-        if (weight > 0) {
-          next.up[y * cw + x] = sum / weight;
-          next.trustUp[y * cw + x] = weight / 2;
-        }
-      }
-    }
-    levels.push(next);
-    level = next;
-  }
-  yield;
-  const target = new Float32Array(bw);
-  if (beside) {
-    const some = new Float32Array(bh * (BRIGHT_ROUND * 2 + 1));
-    for (let x = 0; x < bw; x++) {
-      let count = 0;
-      for (let i = Math.max(0, x - BRIGHT_ROUND); i <= Math.min(bw - 1, x + BRIGHT_ROUND); i += 2) for (let y = 0; y < bh; y += 2) if (!Number.isNaN(tone[y * bw + i])) some[count++] = tone[y * bw + i];
-      const least = count > bh ? shareOf(some, count, 0.75) - Math.log(WHITEST) : -Infinity;
-      target[x] = Math.max(least, beside((x + 0.5) * b * WALL_PIXEL));
-      if (x % 8 === 7) yield;
-    }
-  }
-  const heldTo = (lw, x) => target[Math.min(bw - 1, Math.floor((x + 0.5) / lw * bw))];
-  let light = new Float32Array(level.w * level.h);
-  for (let k = 0; k < light.length; k++) light[k] = heldTo(level.w, k % level.w);
-  let was = level;
-  for (let l = levels.length - 1; l >= 0; l--) {
-    const { w: lw, h: lh, across, up, trust, trustUp } = levels[l];
-    if (levels[l] !== was) {
-      const finer = new Float32Array(lw * lh);
-      for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) finer[y * lw + x] = between(light, was.w, was.h, (x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5);
-      light = finer;
-      was = levels[l];
-    }
-    const passes = l === levels.length - 1 ? 60 : l ? 16 : 6;
-    const hold = beside ? HOLD * 4 ** l : 0.0004;
-    const held = Float32Array.from({ length: lw }, (_, x) => heldTo(lw, x) * hold);
-    for (let pass = 0; pass < passes; pass++) {
-      for (let y = 0; y < lh; y++) {
-        for (let x = 0; x < lw; x++) {
-          const k = y * lw + x;
-          let sum = held[x];
-          let weight = hold; // (held to the usual light, faintly)
-          if (x > 0) { const t = trust[k - 1]; sum += t * (light[k - 1] + across[k - 1]); weight += t; }
-          if (x < lw - 1) { const t = trust[k]; sum += t * (light[k + 1] - across[k]); weight += t; }
-          if (y > 0) { const t = trustUp[k - lw]; sum += t * (light[k - lw] + up[k - lw]); weight += t; }
-          if (y < lh - 1) { const t = trustUp[k]; sum += t * (light[k + lw] - up[k]); weight += t; }
-          light[k] = sum / weight;
-        }
-      }
-      if (lw * lh > 4000) yield;
-    }
-  }
-  return { cells: yield* calmed(light, tone, bw, bh, beside ? target : null), w: bw, h: bh };
-}
-
-/** `light` as it falls on a wall: slow changes only, told by what was seen of it (`tone`), round the room's own light. */
-function* calmed(light, tone, w, h, target) {
-  const base = new Float32Array(w * h);
-  if (target) {
-    const line = yield* soften(target, w, 1, CALM);
-    for (let k = 0; k < w * h; k++) base[k] = line[k % w];
-  }
-  yield;
-  const own = light.map((v, k) => (v - base[k]) * (Number.isNaN(tone[k]) ? 0.03 : 1));
-  const count = tone.map(v => (Number.isNaN(v) ? 0.03 : 1));
-  yield;
-  const sum = yield* soften(own, w, h, CALM);
-  const seen = yield* soften(count, w, h, CALM);
-  yield;
-  if (!target) return sum.map((v, k) => v / seen[k]);
-  return base.map((v, k) => v + MOST_OWN * Math.tanh(sum[k] / seen[k] / MOST_OWN));
-}
-
-/** Where two walls meet, their light does too: cells of each brought to their mean over about this many (0.7 m). */
-const CORNER_MEET = 18;
 /** An opening's edge this near (pixels) a corner that stands inside the outline is the corner's. */
 const AT_CORNER = 6;
-/** So much of the difference stays: one wall of a corner is a little lighter than the other. */
-const CORNER_STEP = 0.05;
-
-function meetAtCorners(walls) {
-  walls.forEach((wall, i) => {
-    const next = walls[(i + 1) % walls.length];
-    if (!wall.light || !next.light || next === wall) return;
-    const [a, b] = [wall.light, next.light];
-    // (where the corner is on each, in cells)
-    const atA = Math.max(0, a.w - 1 - Math.round(wall.ends[1] / LIGHT_BLOCK));
-    const atB = Math.min(b.w - 1, Math.round(next.ends[0] / LIGHT_BLOCK));
-    for (let y = 0; y < Math.min(a.h, b.h); y++) {
-      const gap = (b.cells[y * b.w + atB] - next.usual - a.cells[y * a.w + atA] + wall.usual) * (1 - CORNER_STEP) / 2;
-      for (let x = 0; x < a.w; x++) a.cells[y * a.w + x] += gap * Math.exp(-Math.abs(x - atA) / CORNER_MEET);
-      for (let x = 0; x < b.w; x++) b.cells[y * b.w + x] -= gap * Math.exp(-Math.abs(x - atB) / CORNER_MEET);
-    }
-  });
-}
 
 /** How far (pixels) from an outline's end a wall ends: where the next wall's own surface stands (before a window's bay it
  * stands well inside the outline). `ends`: [at its start, at its end]. */
@@ -922,6 +868,8 @@ const HANG_WIDE = 3;
  * side the wall is seen behind it); and what the map keeps of it. */
 const STANDS_OFF = 4;
 export const OPEN_BYTE = [0, 255, 255, 255, 160];
+/** ... and where something flat is on the wall (flatThings). */
+export const FLAT_BYTE = 60;
 
 /** The ceiling's height is told this far (m) above and below the room's. */
 export const TOP_RANGE = 0.3;
@@ -937,6 +885,56 @@ export const outerCorners = frames => frames.map((f, i) => {
 const EDGE_OFF = 7;
 const RAIL = 22;
 const WIDER = 50;
+
+/** A door's or window's frame goes on at most this far (pixels) past it; the wall is looked up this far off, in thirds of
+ * the side; and this share of a line of it does not look like that wall. */
+const FRAME_MOST = 9;
+const FRAME_WALL = [11, 20];
+const FRAME_LIKE = 0.6;
+
+/** An opening's edges ([left, right, foot, top], pixels) with the frame round it: what is still unlike the wall. */
+function withFrame(edges, pixels, at, stride, w, h) {
+  const colour = (x, y) => {
+    const o = at + (y * stride + x) * 4;
+    if (x < 0 || y < 0 || x >= w || y >= h || !pixels[o + 3]) return null;
+    const [r, g, b] = [pixels[o], pixels[o + 1], pixels[o + 2]];
+    return [r / (r + g + b + 1), b / (r + g + b + 1), Math.log(Math.max(DARKEST, (0.299 * r + 0.587 * g + 0.114 * b) / 255))];
+  };
+  const out = edges.slice();
+  for (const side of [0, 1, 3]) {
+    const way = side === 0 ? -1 : 1;
+    const up = side === 3;
+    const [start, end] = up ? [edges[0], edges[1]] : [edges[2], edges[3]];
+    const spot = (n, j) => (up ? colour(j, edges[side] + n - 1) : colour(way < 0 ? edges[side] - n : edges[side] + n - 1, j));
+    const third = Math.max(1, (end - start) / 3);
+    const walls = [0, 1, 2].map(i => {
+      const some = [];
+      for (let j = Math.round(start + i * third); j < start + (i + 1) * third; j += 2) for (let n = FRAME_WALL[0]; n < FRAME_WALL[1]; n += 2) some.push(spot(n, j));
+      const seen = some.filter(Boolean);
+      return seen.length < 0.3 * some.length || !seen.length ? null : [0, 1, 2].map(c => seen.map(v => v[c]).sort((a, b) => a - b)[seen.length >> 1]);
+    });
+    let far = 0;
+    for (let n = 1, miss = 0; n <= FRAME_MOST + 1 && miss < 2; n++) {
+      const [other, all] = [[0, 0, 0], [0, 0, 0]];
+      for (let j = start; j < end; j += 2) {
+        const part = Math.min(2, Math.floor((j - start) / third));
+        const wall = walls[part];
+        const here = wall && spot(n, j);
+        if (!here) continue;
+        all[part]++;
+        if (Math.abs(here[0] - wall[0]) + Math.abs(here[1] - wall[1]) > LIKE_HUE * 1.6 || Math.abs(here[2] - wall[2]) > LIKE_TONE * 1.2) other[part]++;
+      }
+      // (along all of the side: half of it is a shadow)
+      if (all.some(v => v > third / 8) && all.every((v, part) => other[part] >= v * FRAME_LIKE)) {
+        far = n;
+        miss = 0;
+      } else miss++;
+    }
+    // (what goes on and on is no frame: the light changes there)
+    if (far <= FRAME_MOST) out[side] = Math.max(0, Math.min(up ? h : w, edges[side] + way * far));
+  }
+  return out;
+}
 
 /** An opening's edges in its wall's picture (pixels: left, right, foot, top), each where the colours step most near it. */
 function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
@@ -967,6 +965,7 @@ function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
     }
     return best;
   });
+  if (kind === 'door' || kind === 'window') return withFrame(edges, pixels, at, stride, w, h);
   if (kind !== 'curtain') return edges;
   // a curtain goes on as long as it looks like itself under its rail, and unlike the wall above
   const [x0, x1, y0, y1] = edges;
@@ -1006,19 +1005,14 @@ const CORNER_SHADES = [[0.08, 0.035], [0.09, 0.25]];
 /** The map's light is stored as a byte: this many for the wall's usual light. */
 export const LIGHT_BYTE = 200;
 
-/** Light (log) as an eye takes it in: a dim wall is seen as the same paint in less light, not as a darker paint, and a
- * lamp's glow does not turn a colour into white. At most this far below and above the usual (it nears them slowly). */
-const DIMMEST = 0.7;
-const BRIGHTEST = 0.12;
-const eased = light => Math.exp(light < 0 ? -DIMMEST * (1 - Math.exp(light / DIMMEST)) : BRIGHTEST * (1 - Math.exp(-light / BRIGHTEST)));
-
 /**
  * The map the walls are painted from, in steps. `pixels`: RGBA of the picture of all walls (wallLayout; rows from the
  * floor up): its colour, alpha 0 where nothing is. `depths`: RGBA of the same: how far in front of the outline it is
  * (-WALL_REACH..WALL_REACH, as red * 256 + green), blue 255 where it is the scan (0: a patch).
- * `openings`: doors, curtains and windows (openingsOn): left as they are. `lit`: the room's light along each wall
- * (roomLight), if known. `outer`: whether the corner each wall starts at stands out into the room (outerCorners).
- * Returns { width, height, data, old, ends, flat, bright }: a pixel's red is its light (LIGHT_BYTE: usual), green how much of it is
+ * `openings`: doors, curtains and windows (openingsOn): left as they are. `ceiling`: its height and colour along each
+ * wall (ceilingLine), if known. `outer`: whether the corner each wall starts at stands out into the room (outerCorners).
+ * Returns { width, height, data, old, ends, flat, bright }: a pixel's red is its shade in corners
+ * and round things (LIGHT_BYTE: none; wallGlowSteps puts the room's light on it), green how much of it is
  * wall, blue where the wall's surface is (-WALL_REACH..WALL_REACH), alpha what of it is a door, window, picture or curtain (OPEN_BYTE); `old` is
  * the walls' old colours, a quarter the size (shares of red and blue, brightness as 1 + log / 4), and in as many rows
  * after them, in the lower half of a wall's, the tint of the light there (red and blue, 128: none) and in green how much
@@ -1026,7 +1020,7 @@ const eased = light => Math.exp(light < 0 ? -DIMMEST * (1 - Math.exp(light / DIM
  * it (alpha 0: not seen); `ends`
  * how far (m) from each wall's outline's ends its corners are; `flat` the plane it lies about (planeOf); `bright` how bright white paint looks in these photos.
  */
-export function* wallPaintMap(pixels, depths, layout, openings = null, lit = null, outer = null) {
+export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling = null, outer = null) {
   const { width, height, tiles } = layout;
   const data = new Uint8Array(width * height * 4);
   const walls = [];
@@ -1088,10 +1082,8 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
     yield;
     yield* wallRoundThings(open, thing, boxes, behind, depth, surface, colours, colourOf, w, h);
     yield;
-    const beside = lit?.[i]?.tone ? m => alongAt(lit[i].tone, m / lit[i].step) : null;
-    const light = yield* wallLight(pixels, at, width, k => thing[k] || open[k], w, h, beside);
-    // its usual light: the brighter part of it
-    const some = light.cells.slice();
+    const plain = yield* plainColours(colours);
+    const clean = yield* cleanness(colours, k => !thing[k] && !open[k] && !Number.isNaN(depth[k]), colourOf, w, h);
     const like = likeWall(colours, colourOf, w);
     // where the wall stands: as it was seen, its bulges and panels too; behind a thing, the wall round it
     for (let y = 0; y < h; y++) {
@@ -1102,16 +1094,15 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
       }
       if (y % 48 === 47) yield;
     }
-    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colours, light, usual: beside ? 0 : shareOf(some, some.length, 0.75) });
+    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colourOf, colours: plain, clean });
     yield;
   }
   endsOf(walls, tiles);
-  meetAtCorners(walls);
   // (a window in a bay's side starts behind the corner, not on it)
   walls.forEach(({ open, ends }, i) => {
     const { w, h } = tiles[i];
-    for (const at of [ends[0], ends[1] && w - 1 - ends[1]]) {
-      if (at) for (let y = 0; y < h; y++) open.fill(0, y * w + Math.max(0, at - AT_CORNER), y * w + Math.min(w, at + AT_CORNER + 1));
+    for (const [at, before, after] of [[ends[0], 0, FRAME_MOST], [ends[1] && w - 1 - ends[1], FRAME_MOST, 0]]) {
+      if (at) for (let y = 0; y < h; y++) open.fill(0, y * w + Math.max(0, at - AT_CORNER - before), y * w + Math.min(w, at + AT_CORNER + after + 1));
     }
   });
   // (a corner that stands out into the room gathers no shade)
@@ -1119,6 +1110,13 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
   for (let i = 0; i < tiles.length; i++) {
     const { x: left, y: low, w, h } = tiles[i];
     const wall = walls[i];
+    if (wall.thing) {
+      paintPipes(wall.thing, w, h, wall.ends);
+      const at = (low * width + left) * 4 + 3;
+      // (a TV's own rim, or the light it throws)
+      const besideTv = (open, k) => [-4, 4, -4 * w, 4 * w].some(d => open[k + d] === 2 || open[k + d] === STANDS_OFF);
+      wall.flat = yield* flatThings(wall.colours, k => !wall.thing[k] && !wall.open[k] && pixels[at + ((k - k % w) / w * width + k % w) * 4] > 0 && !besideTv(wall.open, k), wall.colourOf, w, h, wall.ends);
+    }
     const things = wall.thing ? yield* soften(Float32Array.from(wall.thing), w, h, 1) : null;
     const hangs = wall.thing ? yield* soften(Float32Array.from(wall.thing, (v, k) => (v || wall.open[k] > 1 ? 1 : 0)), w, h, HANG_WIDE) : null;
     yield;
@@ -1132,18 +1130,13 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
         const px = Math.max(0, Math.min(w - 1, x));
         const py = Math.max(0, Math.min(h - 1, y));
         const o = ((low + y) * width + left + x) * 4;
-        let light = 1;
-        let surface = 0;
-        if (wall.light) {
-          light = eased(between(wall.light.cells, wall.light.w, wall.light.h, (px + 0.5) / LIGHT_BLOCK - 0.5, (py + 0.5) / LIGHT_BLOCK - 0.5) - wall.usual);
-          surface = wall.place[py * w + px];
-        }
-        light *= shadeX[px] * shadeY[py];
+        const surface = wall.place ? wall.place[py * w + px] : 0;
+        let light = shadeX[px] * shadeY[py];
         if (hangs) light *= 1 - HANG_SHADE * hangs[Math.min(h - 1, py + HANG_DOWN) * w + px];
         data[o] = Math.round(Math.min(255, light * LIGHT_BYTE));
         data[o + 1] = Math.round(255 * (things ? 1 - things[py * w + px] : 1));
         data[o + 2] = Math.round((surface / WALL_REACH + 1) / 2 * 255);
-        data[o + 3] = OPEN_BYTE[wall.open[py * w + px]];
+        data[o + 3] = OPEN_BYTE[wall.open[py * w + px]] || (wall.flat?.[py * w + px] ? FLAT_BYTE : 0);
       }
     }
     yield;
@@ -1157,16 +1150,13 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
     const i = tiles.findIndex(t => gy < t.y + t.h + WALL_GAP);
     if (i < 0) continue;
     const { x: left, y: low, w, h } = tiles[i];
-    for (let x = 0; lit?.[i] && x < old.width; x++) {
-      const step = ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / lit[i].step;
-      const warm = lit[i].warm ? alongAt(lit[i].warm, step) : 0;
+    for (let x = 0; ceiling && x < old.width; x++) {
+      const step = ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / ceiling[i].step;
       const o = ((y + old.height) * old.width + x) * 4;
-      old.data[o] = Math.round(128 * Math.exp(warm));
-      old.data[o + 1] = Math.round(128 + Math.max(-1, Math.min(1, alongAt(lit[i].top, step) / TOP_RANGE)) * 127);
-      old.data[o + 2] = Math.round(128 * Math.exp(-warm));
+      old.data[o + 1] = Math.round(128 + Math.max(-1, Math.min(1, alongAt(ceiling[i].top, step) / TOP_RANGE)) * 127);
       if (gy - low < h / 2) continue;
-      const at = Math.max(0, Math.min(lit[i].top.length - 1, Math.round(step))) * 3;
-      const sky = lit[i].sky?.subarray(at, at + 3);
+      const at = Math.max(0, Math.min(ceiling[i].top.length - 1, Math.round(step))) * 3;
+      const sky = ceiling[i].sky?.subarray(at, at + 3);
       const known = sky && sky[0] + sky[1] + sky[2] > 0;
       for (let c = 0; c < 3; c++) old.data[o + c] = known ? sky[c] : 0;
       old.data[o + 3] = known ? 255 : 0;
@@ -1181,7 +1171,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
       old.data[o] = Math.round(red[c] * 255);
       old.data[o + 1] = Math.round(blue[c] * 255);
       old.data[o + 2] = Math.round(Math.max(0, 1 + tone[c] / 4) * 255);
-      old.data[o + 3] = 255;
+      old.data[o + 3] = 1 + Math.round(walls[i].clean[c] * 254);
     }
   }
   // white in these photos: near their brightest

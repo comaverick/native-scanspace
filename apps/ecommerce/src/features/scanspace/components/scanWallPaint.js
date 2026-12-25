@@ -1,6 +1,8 @@
 import * as THREE from 'three';
-import { roomLight } from '../core/roomLight';
-import { COLOUR_BLOCK, cornersByColour, LIGHT_BYTE, openingsOn, outerCorners, TOP_RANGE, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { ceilingLine } from '../core/ceilingLine';
+import { isMovedFromScan } from '../core/scanObjects';
+import { glowAt, roomBlocks, wallGlow } from '../core/wallGlow';
+import { COLOUR_BLOCK, cornersByColour, FLAT_BYTE, LIGHT_BYTE, openingsOn, outerCorners, TOP_RANGE, WALL_GAP, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -102,7 +104,7 @@ bool wallBit(vec3 at, int id) {
 /** A cloud patch this far (m) off the wall it names is painted as the wall it lies on. What looks like the old wall is
  * painted up to this much (m) above the ceiling's line. */
 const PATCH_OFF = 0.2;
-const TOP_BIT = 0.04;
+const TOP_BIT = 0.1;
 /** The light of a bit that stands off the flat wall is the wall's this far (m) aside at most. */
 const MOST_ASIDE = 0.4;
 
@@ -115,6 +117,13 @@ const SHEET_ACROSS = 32;
 const SHEET_UP = 16;
 const SHEET_BEHIND = 0.05;
 
+/** The most (log) that the old wall's surface makes new paint darker or lighter. */
+const MARK_DARK = '0.6';
+const MARK_LIGHT = '0.05';
+/** What is this far from the old wall's hue (shares of red and blue together), where something flat is on it, is no wall. */
+const OTHER_HUE = ['0.025', '0.05'];
+const TINT_EDGE = (COLOUR_BLOCK * WALL_PIXEL / 2 + 0.01).toFixed(3);
+
 /** For a fragment shader: `paintWall(colour, at, normal, eye, slot)`; slot -1: whichever wall it lies on, if any (-2: the
  * same for a patch, which is no thing on the wall). */
 export const WALL_PAINT_GLSL = `
@@ -124,6 +133,7 @@ uniform vec4 uWallAt[${PAINT_WALLS}];
 uniform vec4 uWallBox[${PAINT_WALLS}];
 uniform vec2 uWallEnds[${PAINT_WALLS}];
 uniform vec3 uWallFlat[${PAINT_WALLS}];
+uniform vec2 uWallTrim[${PAINT_WALLS}];
 uniform vec4 uWallScale;
 uniform sampler2D uWallOld;
 uniform vec2 uWallOldScale;
@@ -183,7 +193,19 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
     float turned_ = dot(normal.xz, n) - abs(normal.y);
     if (slot < -0.5 && turned_ < 0.0 && (at.y < 0.1 || gap > 0.15)) continue;
     // (in a corner it is on the wall whose way it looks, not on the one it happens to be nearer to)
-    float score = slot < -0.5 ? gap - 0.12 * clamp(turned_, -0.5, 1.0) : gap;
+    // (round one that stands out into the room its place tells, which gives a straight edge)
+    float out_ = max(step(0.01, uWallTrim[i].x) * (1.0 - smoothstep(0.06, 0.14, along)), step(0.01, uWallTrim[i].y) * (1.0 - smoothstep(0.06, 0.14, uWallBox[i].x - along)));
+    float score = slot < -0.5 ? gap - 0.12 * clamp(turned_, -0.5, 1.0) * (1.0 - out_) : gap;
+    // (and the scan's layers there, one behind the other, all change walls where the eye sees the flat walls meet)
+    bool first_ = uWallTrim[i].x > 0.01 && along < 0.3;
+    bool last_ = uWallTrim[i].y > 0.01 && along > uWallBox[i].x - 0.3;
+    if (slot < -0.5 && (first_ || last_)) {
+      vec2 from_ = eye.xz - uWallAt[i].xy;
+      float start_ = dot(from_, uWallAt[i].zw);
+      float off_ = dot(from_, n) - dot(uWallFlat[i], vec3(1.0, start_, eye.y));
+      float hit_ = start_ + (along - start_) * off_ / max(off_ - front + dot(uWallFlat[i], vec3(1.0, along, at.y)), 0.001);
+      if (off_ < 0.0 || (first_ && hit_ < uWallEnds[i].x) || (last_ && hit_ > uWallBox[i].x - uWallEnds[i].y)) score += 0.5;
+    }
     if (gap < limit && score < best) {
       best = score;
       nearest = gap;
@@ -236,18 +258,33 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
       else if (past.y > 0.0) lit_.x = reach_ - ends.y - min(clamp(reach_ - ends.y - ahead, min(nearest, 0.2), 0.2), past.y);
       float over_ = lit_.y - below - at.y;
       if (over_ > 0.0) lit_.y = below + at.y - min(clamp(below, min(nearest, 0.2), 0.2), over_);
+      // (the shade under the ceiling lies under the real one, which is not everywhere at the room's height)
+      lit_.y -= (below + at.y - uWallScale.z) * (1.0 - smoothstep(0.1, 0.6, below));
       lit_ = clamp(lit_, vec2(0.0), vec2(reach_, uWallScale.z));
       float light = texture2D(uWallMap, corner + lit_ * uWallScale.xy).r * ${(255 / LIGHT_BYTE).toFixed(4)};
       float sheen = texture2D(uWallPalette, vec2((wall + 0.5) / ${PAINT_WALLS}.0, 0.75)).r;
-      vec3 tone = texture2D(uWallOld, (corner + vec2(lit_.x, 0.25 * uWallScale.z) * uWallScale.xy) * uWallOldScale + vec2(0.0, 0.5)).rgb;
+      vec3 tone = texture2D(uWallOld, (corner + vec2(lit_.x, clamp(0.5 * lit_.y, ${TINT_EDGE}, 0.5 * uWallScale.z - ${TINT_EDGE})) * uWallScale.xy) * uWallOldScale + vec2(0.0, 0.5)).rgb;
       // a roller's fine grain, gone before it would shimmer, and the faint unevenness of a hand-painted wall (the old
       // wall's marks are covered)
       float grain = (paintNoise(lit_ * 420.0) - 0.5) * 0.014 * (1.0 - smoothstep(0.0003, 0.0008, pixel)) + (paintNoise(lit_ * 2.3 + wall * 7.0) - 0.5) * 0.012;
+      // where the old wall was clean its own surface shows, as it does under paint: its fine shades, cables and dents.
+      // Little of what is brighter (chips, the photos' seams). A switch or a hook on it is not painted at all
+      vec4 kept = texture2D(uWallOld, (corner + place * uWallScale.xy) * uWallOldScale);
+      vec3 was = paintOld(kept.rgb);
+      float mark = log((dot(seen, vec3(0.299, 0.587, 0.114)) + 0.015) / (dot(was, vec3(0.299, 0.587, 0.114)) + 0.015));
+      mark = mark < 0.0 ? -${MARK_DARK} * (1.0 - exp(mark / ${MARK_DARK})) : ${MARK_LIGHT} * (1.0 - exp(-mark / ${MARK_LIGHT}));
+      float clean = dot(seen, vec3(1.0)) > 0.02 ? kept.a * smoothstep(0.02, 0.2, below) : 0.0;
+      light *= exp(mark * clean);
+      vec3 hue_ = abs(seen / (seen.r + seen.g + seen.b + 0.01) - was / (was.r + was.g + was.b + 0.01));
+      share *= 1.0 - smoothstep(${OTHER_HUE[0]}, ${OTHER_HUE[1]}, hue_.r + hue_.b) * smoothstep(${(FLAT_BYTE / 510).toFixed(3)}, ${(FLAT_BYTE / 255).toFixed(3)}, map.a);
       vec3 tint = vec3(tone.r * ${(255 / 128).toFixed(5)}, 1.0, tone.b * ${(255 / 128).toFixed(5)});
       vec3 view = normalize(eye - at);
       float glance = pow(1.0 - clamp(dot(view.xz, inward), 0.0, 1.0), 4.0);
       vec3 paint = pal.rgb * light * tint * uWallBright * (1.0 + grain) + sheen * light * light * (0.05 + 0.45 * glance);
-      col = mix(seen, clamp(paint, 0.0, 1.0), share);
+      // (near white it gets lighter ever more slowly, as in a photo, and stays that colour)
+      float most_ = max(0.001, max(paint.r, max(paint.g, paint.b)));
+      paint = max(paint, 0.0) * (most_ < 0.8 ? 1.0 : (1.0 - 0.2 * exp((0.8 - most_) / 0.2)) / most_);
+      col = mix(seen, paint, share);
     }
   }
   if (abs(uWallPick - wall) < 0.5 || uWallPick > ${ALL_WALLS - 1}.5) {
@@ -432,7 +469,7 @@ void main() {
 }
 `;
 
-// The ceiling (seen from below) or the floor, laid flat: across the picture along x, up it along z; its height in alpha
+// The ceiling, seen from below and laid flat: across the picture along x, up it along z; its height in alpha
 const ABOVE_VERTEX = `
 precision highp float;
 uniform vec4 uBox;
@@ -459,10 +496,9 @@ void main() {
   gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), (128.0 + 127.0 * (vHow.x - uLevel.x) / (uLevel.y - uLevel.x)) / 255.0);
 }
 `;
-/** The ceiling and floor are looked at in cells this wide (m), and this far below and above their height. */
+/** The ceiling is looked at in cells this wide (m), and this far below and above its height. */
 const ABOVE_CELL = 0.04;
 const CEILING_NEAR = [-0.3, 0.4];
-const FLOOR_NEAR = [-0.15, 0.1];
 
 /** Draws `scene` into a part of `target` and reads it back (RGBA, rows bottom first). */
 function drawn(renderer, scene, camera, target, { x, y, w, h }) {
@@ -494,8 +530,8 @@ const flatTarget = (w, h) => {
   return target;
 };
 
-/** The light along each wall, told by the scan's ceiling and floor (core/roomLight.js), in steps. */
-function* lightOfRoom(renderer, scan, frames, height) {
+/** The scan's ceiling along each wall (core/ceilingLine.js). */
+function ceilingOf(renderer, scan, frames, height) {
   const [xs, zs] = [frames.map(f => f.x), frames.map(f => f.z)];
   const [minX, minZ] = [Math.min(...xs), Math.min(...zs)];
   const w = Math.max(4, Math.min(512, Math.ceil((Math.max(...xs) - minX) / ABOVE_CELL)));
@@ -513,18 +549,114 @@ function* lightOfRoom(renderer, scan, frames, height) {
     scene.add(mesh);
   }
   const target = flatTarget(w, h);
-  const pictures = [];
   try {
-    for (const [near, at, way] of [[CEILING_NEAR, height, -1], [FLOOR_NEAR, 0, 1]]) {
-      level.value.set(at + near[0], at + near[1], way);
-      pictures.push({ data: drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w, h }), w, h, minX, minZ, cell: ABOVE_CELL, low: near[0], high: near[1] });
-      yield;
-    }
+    level.value.set(height + CEILING_NEAR[0], height + CEILING_NEAR[1], -1);
+    const data = drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w, h });
+    return ceilingLine({ data, w, h, minX, minZ, cell: ABOVE_CELL, low: CEILING_NEAR[0], high: CEILING_NEAR[1] }, frames);
   } finally {
     target.dispose();
     for (const material of materials) material.dispose();
   }
-  return yield* roomLight(pictures[0], pictures[1], frames);
+}
+
+/** Each photo is read back this small (pixels a side): enough for the light it throws. */
+const PHOTO_SMALL = 128;
+
+/** The photos of `textures`, small ([{ data: RGBA, w, h }], rows as in their uv), in steps. */
+function* smallPhotos(renderer, textures) {
+  const target = flatTarget(PHOTO_SMALL, PHOTO_SMALL);
+  const material = new THREE.ShaderMaterial({ uniforms: { uMap: { value: null } }, vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }', fragmentShader: 'precision highp float; uniform sampler2D uMap; varying vec2 vUv; void main() { gl_FragColor = texture2D(uMap, vUv); }', depthTest: false, depthWrite: false });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+  mesh.frustumCulled = false;
+  const scene = new THREE.Scene().add(mesh);
+  const photos = new Map();
+  try {
+    for (const texture of textures) {
+      if (!texture || photos.has(texture)) continue;
+      material.uniforms.uMap.value = texture;
+      photos.set(texture, { data: drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w: PHOTO_SMALL, h: PHOTO_SMALL }), w: PHOTO_SMALL, h: PHOTO_SMALL });
+      yield;
+    }
+  } finally {
+    target.dispose();
+    material.dispose();
+    mesh.geometry.dispose();
+  }
+  return photos;
+}
+
+/**
+ * What wallGlowSteps needs of the room, in steps. `sections`: [{ positions, uvs, vertGains, indices, textures, page }] of
+ * all the photo sections, furniture too (`page`: each corner's texture, or null: the first); `found`: the scan's pieces
+ * (segmentScanObjects), or null.
+ */
+export function* roomForGlow(renderer, sections, found, paint, frames, height) {
+  const photos = yield* smallPhotos(renderer, sections.flatMap(s => s.textures));
+  const owners = sections.map(s => new Uint8Array(s.indices.length / 3));
+  const ids = [null];
+  for (const id of found?.triangles.keys() || []) {
+    ids.push(id);
+    for (const parts of [found.triangles, found.loose, found.extra]) {
+      for (const { chunk, triangles } of parts?.get(id) || []) if (owners[chunk]) for (const t of triangles) owners[chunk][t] = Math.min(255, ids.length - 1);
+    }
+  }
+  yield;
+  const parts = sections.map((s, i) => ({ positions: s.positions, uvs: s.uvs, gains: s.vertGains, indices: s.indices, page: s.page, owner: owners[i], pictures: s.textures.map(texture => photos.get(texture)) }));
+  const blocks = yield* roomBlocks(parts, frames, paint.layout, paint, height);
+  return { ...blocks, pieces: new Map([...blocks.pieces].map(([n, bits]) => [ids[n], bits])) };
+}
+
+/** Where each of the scan's pieces stands now, for wallGlowSteps: `items` those in the room (one not in it is gone). */
+export const glowPlaces = items => new Map(items.filter(item => item.scanSourceId !== undefined && !item.stored).map(item => [
+  item.scanSourceId,
+  item.scanOrigin && isMovedFromScan(item) ? { x: item.position.x, z: item.position.z, turn: item.rotation - item.scanOrigin.rotation, fromX: item.scanOrigin.x, fromZ: item.scanOrigin.z } : null
+]));
+
+/** A photo's middle grey is not its white: paint in the usual light shows this share of its colour, in the brightest at
+ * most so much (log) more than all of it. Deep shade is lighter to the eye than it is: at most so much (log) darker. */
+const GLOW_LEVEL = 0.8;
+const GLOW_MOST = 0.16;
+const GLOW_LEAST = 0.9;
+const glowShown = glow => {
+  const light = Math.log(glow * GLOW_LEVEL);
+  return Math.exp(light < 0 ? -GLOW_LEAST * (1 - Math.exp(light / GLOW_LEAST)) : GLOW_MOST * (1 - Math.exp(-light / GLOW_MOST)));
+};
+
+/** The light on the walls as the room stands (`places`: glowPlaces), put into `paint` in steps. `room`: roomForGlow's. */
+export function* wallGlowSteps(paint, room, frames, height, places) {
+  const { layout, data, old } = paint;
+  const walls = yield* wallGlow(room, frames, layout, paint, height, places);
+  if (!walls) return;
+  paint.shade ||= Uint8Array.from({ length: data.length / 4 }, (_, i) => data[i * 4]);
+  const { width } = layout;
+  const small = old.image;
+  const now = data.slice();
+  const tints = small.data.slice();
+  const to = [0, 0, 0];
+  for (const [i, { x: left, y: low, w, h }] of layout.tiles.entries()) {
+    for (let y = -WALL_GAP; y < h + WALL_GAP; y++) {
+      if (y % 12 === 11) yield;
+      for (let x = -WALL_GAP; x < w + WALL_GAP; x++) {
+        const k = (low + y) * width + left + x;
+        if (left + x < 0 || left + x >= width || k < 0 || k >= paint.shade.length) continue;
+        glowAt(walls[i], (x + 0.5) / w, (y + 0.5) / h, to);
+        now[k * 4] = Math.min(255, Math.round(paint.shade[k] * glowShown(to[0])));
+      }
+    }
+    for (let y = Math.floor(low / COLOUR_BLOCK); y < (low + h / 2) / COLOUR_BLOCK; y++) {
+      for (let x = Math.floor(left / COLOUR_BLOCK); x < Math.min(small.width, (left + w) / COLOUR_BLOCK); x++) {
+        glowAt(walls[i], ((x + 0.5) * COLOUR_BLOCK - left) / w, ((y + 0.5) * COLOUR_BLOCK - low) * 2 / h, to);
+        const o = ((y + small.height / 2) * small.width + x) * 4;
+        tints[o] = Math.round(128 * to[1]);
+        tints[o + 2] = Math.round(128 * to[2]);
+      }
+    }
+    yield;
+  }
+  data.set(now);
+  small.data.set(tints);
+  paint.texture.needsUpdate = true;
+  old.needsUpdate = true;
 }
 
 /**
@@ -535,7 +667,8 @@ function* lightOfRoom(renderer, scan, frames, height) {
 export function* wallPaintSteps(renderer, scan, patches, allFrames, height, openings, crisp) {
   const frames = allFrames.slice(0, PAINT_WALLS);
   const layout = wallLayout(frames, height);
-  const lit = yield* lightOfRoom(renderer, scan, frames, height);
+  const ceiling = ceilingOf(renderer, scan, frames, height);
+  yield;
   const target = flatTarget(layout.width, layout.height);
   const scene = new THREE.Scene();
   const wall = { value: new THREE.Vector4() };
@@ -579,7 +712,7 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     target.dispose();
     for (const material of materials) material.dispose();
   }
-  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), lit, outerCorners(frames));
+  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), ceiling, outerCorners(frames));
   yield* cornersByColour(map, frames, layout, pixels, places);
   const smooth = (data, w, h) => {
     const made = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);

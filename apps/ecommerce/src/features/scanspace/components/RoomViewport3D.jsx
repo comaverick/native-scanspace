@@ -12,7 +12,7 @@ import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, j
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
-import { ALL_WALLS, createWallPaintUniforms, createWallSheet, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from './scanWallPaint';
+import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, roomForGlow, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallGlowSteps, wallPaintSteps } from './scanWallPaint';
 import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { joinParts, packStage2 } from '../core/stage2Atlas';
@@ -620,6 +620,26 @@ function* wallPaintAhead(map, { wallPaintRef, rendererRef, builtScanRef, builtPa
     console.warn('The walls stay unpainted', err);
   }
   setWallPaint(wallPaintRef.current, map.frames, height, map.paint);
+  dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 500);
+}
+
+/**
+ * The light on the walls (core/wallGlow.js) once they can be painted, as the furniture stands (`places`: glowPlaces): again
+ * whenever a piece was put down elsewhere.
+ */
+function* wallLightAhead(map, { rendererRef, dirtyUntilRef }, height, scanObjects, places) {
+  const key = JSON.stringify([...places]);
+  if (!map.paint || (map.litKey === key && map.litOf === scanObjects)) return;
+  try {
+    if (!map.room || map.litOf !== scanObjects) {
+      map.room = yield* roomForGlow(rendererRef.current, map.assets.chunks.map(chunk => ({ ...chunk, textures: [chunk.texture] })), scanObjects, map.paint, map.frames, height);
+      map.litOf = scanObjects;
+    }
+    yield* wallGlowSteps(map.paint, map.room, map.frames, height, places);
+  } catch (err) {
+    console.warn('The walls keep their light', err);
+  }
+  map.litKey = key;
   dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 500);
 }
 
@@ -2550,8 +2570,12 @@ export function RoomViewport3D({
         wallMapRef.current.steps = wallPaintAhead(wallMapRef.current, { wallPaintRef, rendererRef, builtScanRef, builtPatchesRef, dirtyUntilRef }, room.floorPolygon, room.ceilingHeight, scanObjects, openings);
       }
       const { steps } = wallMapRef.current;
-      if (!aheadRef.current || !scanObjects || (!before && room.walls.some((wall, i) => isPainted(wall, originalRoom?.walls?.[i])))) finish(steps);
+      const painted = !before && room.walls.some((wall, i) => isPainted(wall, originalRoom?.walls?.[i]));
+      if (!aheadRef.current || !scanObjects || painted) finish(steps);
       else aheadRef.current.work.paint = steps;
+      const light = wallLightAhead(wallMapRef.current, { rendererRef, dirtyUntilRef }, room.ceilingHeight, scanObjects, glowPlaces(room.placedProducts.filter(item => item.kind === 'scanned')));
+      if (aheadRef.current && scanObjects) aheadRef.current.work.light = light;
+      else if (painted) finish(light);
     }
     // what was kept and is not shown any more
     if (keptPatches && keptPatches !== builtPatchesRef.current) disposePatches(keptPatches);

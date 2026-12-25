@@ -627,6 +627,26 @@ if modal is not None:
 
         return looker.parts(jpegs)
 
+    # What looks like wall to those labels but is a door, a cabinet, shelves or a pipe (Qwen3.5-9B, Apache-2.0 licence, in the
+    # image): see wall_look.py. (transformers 5.8.0: later ones need `kernels`, which needs the network)
+    look_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .pip_install("torch==2.8.0", "torchvision==0.23.0", index_url="https://download.pytorch.org/whl/cu126")
+        .pip_install("transformers==5.8.0", "accelerate", "pillow", "numpy", "huggingface_hub")
+        .run_commands("python -c \"from huggingface_hub import snapshot_download as d; d('Qwen/Qwen3.5-9B', ignore_patterns=['*.gguf'])\"")
+        .env({"HF_HUB_OFFLINE": "1"})
+        .add_local_file(str(REPO_ROOT / "cloud" / "recognize" / "wall_look.py"), "/opt/scanspace/cloud/recognize/wall_look.py")
+    )
+
+    # (48 GB: a long wall with its photos is more than 24 GB holds. One at a time: the account has 10 GPUs in all.
+    # No questions: only loads the model, ahead of the first one)
+    @app.function(image=look_image, gpu="L40S", memory=16384, timeout=300, scaledown_window=30, max_containers=1)
+    def wall_look(questions):
+        sys.path.insert(0, "/opt/scanspace/cloud/recognize")
+        import wall_look as looker
+
+        return looker.answer(questions)
+
     # The AI fill (LaMa) of the walls, ceiling and the floors with little real floor to copy: patch_holes.py (second
     # stage) sends each surface as an image + mask and keeps the filled pixels only where it patched. ~25 s on an L4.
     lama_image = (
@@ -728,13 +748,18 @@ if modal is not None:
                 parts_fn = wall_parts.object_id
             except Exception:  # noqa: BLE001 - the app then finds the wall's things by shape and colour alone
                 parts_fn = ""
+            try:
+                look_fn = wall_look.object_id
+                wall_look.spawn([])      # (a head start)
+            except Exception:  # noqa: BLE001 - the list is then made of the photos' labels alone
+                look_fn = ""
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
                                   + (["--seam"] if seam else []) + (["--recognize"] if recognize else [])
                                   + (["--openings"] if parts_fn else []), capture_output=True,
                                   text=True, timeout=880,
                                   env={**os.environ, "LAMA_APP": gpu_app or APP_NAME, "OUTLINE_APP": gpu_app or APP_NAME,
                                        "PATCH_CORES": str(STAGE2_CORES),
-                                       "DINO_THREADS": str(STAGE2_CORES), "DINO_FN": dino_fn, "PARTS_FN": parts_fn, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
+                                       "DINO_THREADS": str(STAGE2_CORES), "DINO_FN": dino_fn, "PARTS_FN": parts_fn, "LOOK_FN": look_fn, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"
@@ -763,7 +788,7 @@ if modal is not None:
             # madeAt + triangleCount: the app takes a newer result for a room it already has, if it is for the same mesh
             done = {"madeAt": int(time.time()), "triangleCount": manifest.get("triangleCount"),
                     "cut": report.get("cut"),
-                    # doors, windows, curtains and pictures in the walls: a painted wall leaves them as they are
+                    # doors, windows, curtains, cabinets, shelves, pipes and pictures in the walls: a painted wall leaves them as they are
                     **({"openings": json.loads((work / "openings.json").read_text())} if report["steps"].get("openings", {}).get("ok") else {}),
                     "files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
                     "sec": {"download": round(t_dl, 1), "outlinesWait": round(t_wait, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),

@@ -15,6 +15,7 @@ import { fetchNewerStage2, pickUpFinishedCloudResult } from '@/features/scanspac
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
+import { isCabinetWall } from '@/features/scanspace/core/wallPaint';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
 import { acceptScanSpaceCart, useReservationCart } from '@/store/cartStore';
@@ -113,6 +114,7 @@ export default function RoomEditorScreen() {
   const target = selected === 'floor' ? 'floor' : selected === 'walls' ? 'walls' : selectedWall ? 'wall' : '';
   const activeSurface = target === 'floor' ? activeRoom.floorMaterial : target === 'walls' ? activeRoom.walls[0]?.material : selectedWall?.material;
   const sameLook = (a, b) => Boolean(a && b) && a.color.toLowerCase() === b.color.toLowerCase() && a.kind === b.kind && (a.rotation || 0) === (b.rotation || 0) && (a.productId || '') === (b.productId || '');
+  const cabinetWall = useMemo(() => Boolean(selectedWall) && isCabinetWall(activeRoom.floorPolygon, activeRoom.ceilingHeight, activeRoom.scanMesh?.wallOpenings, activeRoom.walls.indexOf(selectedWall)), [activeRoom, selectedWall]);
   const wallsAlike = target !== 'walls' || activeRoom.walls.every(w => sameLook(w.material, activeSurface));
   const surfaceChanged = target === 'floor' ? !sameLook(activeSurface, original?.floorMaterial) : activeRoom.walls.some((w, i) => (target === 'walls' || w.id === selected) && !sameLook(w.material, original?.walls?.[i]?.material));
   const selectedBranch = getBranchById(branchId);
@@ -1298,7 +1300,7 @@ export default function RoomEditorScreen() {
         left: 10,
         right: 10
       }]}>
-            <PaintStrip target={target} material={wallsAlike ? activeSurface : null} changed={surfaceChanged} wide={landscape} tint={hudGlassTint} onTarget={chooseTarget} onChoose={choice => chooseMaterial({
+            <PaintStrip target={target} note={cabinetWall ? 'This wall is a built-in cabinet, so it keeps its look' : ''} material={wallsAlike ? activeSurface : null} changed={surfaceChanged} wide={landscape} tint={hudGlassTint} onTarget={chooseTarget} onChoose={choice => chooseMaterial({
           color: choice.color,
           kind: target === 'floor' ? choice.kind.toLowerCase() : 'paint',
           productId: '',

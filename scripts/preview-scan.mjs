@@ -181,7 +181,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
     import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, PAINT_WALLS, roomForGlow, setWallPaint, wallGlowSteps, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
-    import { wallAt, wallFrames } from '/core/wallPaint.js';
+    import { isCabinetWall, wallAt, wallFrames } from '/core/wallPaint.js';
     import { floorFinishes, paintColors } from '/core/finishCatalog.js';
     import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
@@ -2134,6 +2134,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         const t0 = performance.now();
         const frames = wallFrames(dragOutline(), piecesState.polygon);
         const openings = await fetch('/scan/rebuilt/openings.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
+        surfaces.openings = openings;
         const scan = packed.pages.map(({ mesh, tex }) => ({ geometry: mesh.geometry, texture: tex }));
         const patches = (holesGroup?.children || []).filter(m => m.geometry.attributes.aSlot?.array[0] >= 0).map(m => ({ geometry: m.geometry, texture: m.material.uniforms.uMap.value }));
         const { splats, owners, ids } = splatState;
@@ -2188,11 +2189,13 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       document.querySelector('[data-target="wall"]').textContent = target === 'wall' ? 'This wall' : 'One wall';
       document.getElementById('btn-turn').style.display = floor && surfaces.floor ? '' : 'none';
       document.getElementById('btn-was').classList.toggle('active', surfaces.before);
+      const cabinet = target === 'wall' && isCabinetWall(piecesState.polygon, ceilingHeight, surfaces.openings, surfaces.slot);
       document.getElementById('paint-note').textContent = !target ? 'Click a wall in the room to choose it'
+        : cabinet ? 'This wall is a built-in cabinet, so it keeps its look'
         : floor || surfaces.map ? '' : !FAST || surfaces.failed ? 'The walls of this room could not be read, so they cannot be painted' : 'Getting the walls ready…';
       const now = floor ? surfaces.floor : wallsMeant().map(i => surfaces.colours[i] || null).reduce((a, b) => (a === b ? a : undefined), surfaces.colours[wallsMeant()[0]] || null);
       const list = document.getElementById('paint-list');
-      list.replaceChildren(...(target ? [{ id: null, name: 'As it was' }, ...(floor ? floorFinishes : paintColors)] : []).map(c => {
+      list.replaceChildren(...(target && !cabinet ? [{ id: null, name: 'As it was' }, ...(floor ? floorFinishes : paintColors)] : []).map(c => {
         const b = document.createElement('button'), dot = document.createElement('i'), value = c.id && (floor ? c.id : c.color);
         dot.className = !c.id ? 'was' : !floor ? '' : c.pattern === 'tile' ? 'tile' : 'wood';
         if (c.id) dot.style.backgroundColor = c.color;

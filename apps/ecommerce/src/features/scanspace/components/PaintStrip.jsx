@@ -44,8 +44,9 @@ function FloorPicture({ finish }) {
 /**
  * What to paint and with what, in a strip under the room: the room stays in sight while a colour is tried.
  * `material`: what the chosen surface has now (null: several differ); `changed`: it is not as it was scanned.
+ * `note`: why the chosen wall takes no colour.
  */
-export function PaintStrip({ target, material, changed, wide, tint, onTarget, onChoose, onOriginal, onTurn, onMore, onClose }) {
+export function PaintStrip({ target, note, material, changed, wide, tint, onTarget, onChoose, onOriginal, onTurn, onMore, onClose }) {
   const { colors } = useShopTheme();
   const floor = target === 'floor';
   const choices = floor ? floorFinishes : paintColors;
@@ -67,11 +68,11 @@ export function PaintStrip({ target, material, changed, wide, tint, onTarget, on
         <Ionicons name="close" size={20} color={colors.ink} />
       </Pressable>
     </View>;
-  const list = target ? <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={styles.list} contentContainerStyle={wide ? styles.listInWide : styles.listIn}>
+  const list = target && !note ? <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={styles.list} contentContainerStyle={wide ? styles.listInWide : styles.listIn}>
       {swatch('original', 'As it was', 'As it was scanned', !changed, onOriginal, { backgroundColor: 'transparent', borderStyle: 'dashed', borderColor: colors.muted }, <Ionicons name="arrow-undo" size={15} color={colors.ink} />)}
       {choices.map(choice => swatch(choice.id, choice.name, choice.name, isChosen(choice), () => onChoose(choice), { backgroundColor: choice.color }, floor ? <FloorPicture finish={choice} /> : null))}
     </ScrollView> : <View style={[styles.list, styles.prompt, !wide && { height: 66 }]}>
-      <Text style={[styles.promptText, { color: colors.ink }]}>Tap a wall in the room to choose it</Text>
+      <Text style={[styles.promptText, { color: colors.ink }]}>{note || 'Tap a wall in the room to choose it'}</Text>
     </View>;
   if (wide) {
     return <GlassSurface interactive tintColor={tint} style={styles.stripWide}>

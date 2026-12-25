@@ -13,8 +13,8 @@ outline job made it, photo_labels.json) this lays the scan out the way the lapto
                      bits a model lost are drawn with it (regroup.json)
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
 
-  wall_openings.mjs, wall_parts.py  where the doors, windows, curtains and pictures are in the walls, for the app's wall
-                     paint: openings.json                                                               [--openings]
+  wall_openings.mjs, wall_parts.py, wall_look.py  where the doors, windows, curtains, cabinets, shelves, pipes and pictures
+                     are in the walls, for the app's wall paint: openings.json                          [--openings]
 usage: stage2.py <work dir> <tools dir> [--seam] [--recognize] [--openings] [--no-pieces] [--no-holes]
   tools dir holds holefill/*.py, splat-test/*.{py,mjs} ; ../apps/ecommerce/src/features/scanspace/core/*.js beside it (repo layout)
 """
@@ -121,7 +121,13 @@ if '--openings' in flags and report['steps']['layout']['ok']:
     def look():
         print(run(['node', tools / 'recognize' / 'wall_openings.mjs', 'photos', scan, work / 'wall_photos.json'], 90)[-300:])
         print(run([py, tools / 'recognize' / 'wall_parts.py', scan, work / 'wall_photos.json', work / 'wall_labels.json'], 300)[-300:])
-    looking = ThreadPoolExecutor(1).submit(look)
+    def look_closer():
+        # (what looks like wall to the photos' labels: a flat door, cabinets, shelves, pipes)
+        print(run(['node', tools / 'recognize' / 'wall_openings.mjs', 'flat', scan, work / 'wall_flat.json', labels], 90)[-300:])
+        print(run([py, tools / 'recognize' / 'wall_look.py', scan, work / 'wall_flat.json', work / 'wall_look.json'], 330)[-300:])
+    two = ThreadPoolExecutor(2)
+    looking = two.submit(look)
+    closer = two.submit(look_closer) if os.environ.get('LOOK_FN') else None
 # the simplified pieces and the hole patches need nothing from each other: both at once, on their own cores
 recognized = False
 if '--recognize' in flags and report['steps'].get('pieces', {}).get('ok'):
@@ -170,7 +176,9 @@ if looking:
     def openings():
         looking.result()
         print(run(['node', tools / 'recognize' / 'wall_openings.mjs', 'find', scan, work / 'wall_labels.json', work / 'openings.json',
-                   labels, work / 'regroup.json'], 120)[-300:])
+                   labels, work / 'regroup.json', work / 'wall_look.json'], 120)[-300:])
+    if closer:
+        step('look_closer', closer.result)      # (without it the list is made of the photos' labels alone)
     step('openings', openings)
 report['sec'] = round(time.time() - t_all, 1)
 (work / 'stage2.json').write_text(json.dumps(report, indent=1))

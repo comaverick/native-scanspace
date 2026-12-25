@@ -2563,7 +2563,7 @@ export function RoomViewport3D({
     if (builtScanRef.current) {
       const assets = scanMeshAssetsRef.current;
       const openings = room.scanMesh?.wallOpenings;
-      const key = `${outlineKey(room.floorPolygon)}|${room.ceilingHeight}|${openings?.length || 0}`;
+      const key = `${outlineKey(room.floorPolygon)}|${room.ceilingHeight}|${JSON.stringify(openings || [])}`;
       if (wallMapRef.current?.assets !== assets || wallMapRef.current.key !== key) {
         dropWallMap(wallMapRef.current);
         wallMapRef.current = { assets, key, paint: undefined, steps: null };

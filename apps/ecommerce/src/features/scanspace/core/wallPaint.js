@@ -12,6 +12,8 @@ export const WALL_PIXEL = 0.02;
 export const WALL_REACH = 0.8;
 /** Pixels between two walls in the picture of all. */
 export const WALL_GAP = 2;
+/** A cabinet that fills this share of a wall is all there is to it. */
+const CABINET_WALL = 0.8;
 
 /**
  * Each wall's own frame: along (ux, uz) from its start, (nx, nz) into the room. `slot`: which of the room's walls
@@ -55,8 +57,8 @@ function framesOf(polygon) {
 }
 
 /**
- * The doors, windows and curtains the cloud knew in the photos ([{ kind, a: [x, z], b: [x, z], low, high }], on the wall's
- * line) as they lie on `frames`: [{ wall, kind, from, to, low, high }] in metres along and up.
+ * The doors, windows, curtains, cabinets, shelves and pipes the cloud knew in the photos ([{ kind, a: [x, z], b: [x, z],
+ * low, high }], on the wall's line) as they lie on `frames`: [{ wall, kind, from, to, low, high }] in metres along and up.
  */
 export function openingsOn(frames, openings) {
   const found = [];
@@ -72,6 +74,19 @@ export function openingsOn(frames, openings) {
 }
 
 /** Where each wall lies in the picture of all: one above the other. { width, height, tiles: [{ x, y, w, h }] } */
+/** Whether wall `slot` of the room is a built-in cabinet nearly from end to end: there is nothing on it to paint. */
+export function isCabinetWall(polygon, height, openings, slot) {
+  if (!openings?.some(o => o.kind === 'cabinet')) return false;
+  const frames = wallFrames(polygon);
+  const whole = frames.reduce((sum, f) => sum + (f.slot === slot ? f.length * height : 0), 0);
+  const filled = openingsOn(frames, openings).reduce((sum, o) => {
+    const f = frames[o.wall];
+    if (o.kind !== 'cabinet' || f.slot !== slot) return sum;
+    return sum + (Math.min(f.length, o.to) - Math.max(0, o.from)) * (Math.min(height, o.high) - Math.max(0, o.low));
+  }, 0);
+  return whole > 0 && filled > CABINET_WALL * whole;
+}
+
 export function wallLayout(frames, height) {
   const h = Math.max(8, Math.round(height / WALL_PIXEL));
   let y = WALL_GAP;
@@ -244,24 +259,33 @@ function between(cells, w, h, fx, fy) {
 /** Depths (m) that count as one when the wall's own is looked for, and how much the whole wall's says about a spot. */
 const DEPTH_BIN = 0.04;
 const WHOLE_COUNTS = 0.45;
+/** What a filled hole counts beside the scan: it was put where the room's outline is, and the wall may stand before that. */
+const FILLED_COUNTS = 0.2;
 
-/** The wall's own surface: how far (m) in front of the outline it lies, in blocks, behind whatever stands before it. */
-function* wallSurface(depth, w, h) {
+/** The wall's own surface: how far (m) in front of the outline it lies, in blocks, behind whatever stands before it.
+ * `scanned` is 1 where the scan saw it, 0 where a hole was filled. */
+function* wallSurface(depth, scanned, w, h) {
   const b = SURFACE_BLOCK;
   const bw = Math.ceil(w / b);
   const bh = Math.ceil(h / b);
   const cells = new Float32Array(bw * bh).fill(NaN);
+  const counts = new Float32Array(bw * bh);
   const some = new Float32Array(b * b);
   for (let y = 0; y < bh; y++) {
     for (let x = 0; x < bw; x++) {
       let n = 0;
+      let own = 0;
       for (let r = y * b; r < Math.min(h, y * b + b); r++) {
         for (let i = x * b; i < Math.min(w, x * b + b); i++) {
           const d = depth[r * w + i];
-          if (!Number.isNaN(d)) some[n++] = d;
+          if (Number.isNaN(d)) continue;
+          some[n++] = d;
+          own += scanned[r * w + i];
         }
       }
-      if (n >= 6) cells[y * bw + x] = shareOf(some, n, 0.4);
+      if (n < 6) continue;
+      cells[y * bw + x] = shareOf(some, n, 0.4);
+      counts[y * bw + x] = own * 2 >= n ? 1 : FILLED_COUNTS;
     }
   }
   yield;
@@ -272,11 +296,11 @@ function* wallSurface(depth, w, h) {
   const binOf = d => Math.max(0, Math.min(bins - 1, Math.floor((d + WALL_REACH) / DEPTH_BIN)));
   const whole = new Float32Array(bins);
   let seen = 0;
-  for (const d of cells) {
-    if (Number.isNaN(d)) continue;
-    whole[binOf(d)]++;
-    seen++;
-  }
+  cells.forEach((d, k) => {
+    if (Number.isNaN(d)) return;
+    whole[binOf(d)] += counts[k];
+    seen += counts[k];
+  });
   const count = new Float32Array(bins);
   const near = (list, k) => list[k] + ((list[k - 1] || 0) + (list[k + 1] || 0)) * 0.8;
   const surface = new Float32Array(bw * bh).fill(NaN);
@@ -284,12 +308,14 @@ function* wallSurface(depth, w, h) {
     for (let x = 0; x < bw; x++) {
       const [y0, y1, x0, x1] = [Math.max(0, y - reach), Math.min(bh - 1, y + reach), Math.max(0, x - reach), Math.min(bw - 1, x + reach)];
       let n = 0;
+      let all = 0;
       count.fill(0);
       for (let r = y0; r <= y1; r++) {
         for (let i = x0; i <= x1; i++) {
           const d = cells[r * bw + i];
           if (Number.isNaN(d)) continue;
-          count[binOf(d)]++;
+          count[binOf(d)] += counts[r * bw + i];
+          all += counts[r * bw + i];
           n++;
         }
       }
@@ -298,7 +324,7 @@ function* wallSurface(depth, w, h) {
       let most = -1;
       for (let k = 0; k < bins; k++) {
         if (!count[k]) continue;
-        const score = near(count, k) / n + WHOLE_COUNTS * near(whole, k) / seen;
+        const score = near(count, k) / all + WHOLE_COUNTS * near(whole, k) / seen;
         if (score > most) {
           most = score;
           best = k;
@@ -698,6 +724,8 @@ function* thingsOnWall(depth, surface, w, h, colourOf) {
 
 /** An opening's edge this near (pixels) a corner that stands inside the outline is the corner's. */
 const AT_CORNER = 6;
+/** How far a cabinet stands out is measured on so many pixels beside the corner. */
+const CABINET_SIDE = 7;
 
 /** How far (pixels) from an outline's end a wall ends: where the next wall's own surface stands (before a window's bay it
  * stands well inside the outline). `ends`: [at its start, at its end]. */
@@ -865,9 +893,21 @@ const HANG_DOWN = 2;
 const HANG_WIDE = 3;
 
 /** What `open` holds: nothing, a door or window, a picture, a curtain, a picture that stands off the wall (a TV: from the
- * side the wall is seen behind it); and what the map keeps of it. */
+ * side the wall is seen behind it), a pipe; and what the map keeps of it. */
 const STANDS_OFF = 4;
-export const OPEN_BYTE = [0, 255, 255, 255, 160];
+const PIPE = 5;
+/** A pipe's sides are looked for this far (pixels) from where the cloud saw them. */
+const PIPE_SIDE = 4;
+/** A window or shelves in the wall: what stands in there is no other wall's either. */
+const RECESS = 6;
+/** (a pipe's is low: from it to the wall's 0 the map passes no mark that would leave the wall beside it unpainted) */
+export const OPEN_BYTE = [0, 255, 255, 255, 160, 40, 245];
+/** From so far (m) behind the wall's surface to so far. */
+export const RECESS_IN = [0.03, 0.45];
+/** How far (m) a pipe comes out of its wall, at least and at most: what is there, in a corner too, is the pipe and not the
+ * next wall. */
+export const PIPE_OFF = 0.025;
+export const PIPE_OUT = 0.22;
 /** ... and where something flat is on the wall (flatThings). */
 export const FLAT_BYTE = 60;
 
@@ -883,6 +923,8 @@ export const outerCorners = frames => frames.map((f, i) => {
 /** How far (pixels) an opening's edge may be from where the cloud saw it; the strip under a curtain's rail, and how
  * much wider the curtain may be there. */
 const EDGE_OFF = 7;
+/** Openings this near (pixels) over each other are one (joinOpenings). */
+const JOIN = 14;
 const RAIL = 22;
 const WIDER = 50;
 
@@ -936,9 +978,61 @@ function withFrame(edges, pixels, at, stride, w, h) {
   return out;
 }
 
+/** A pipe's two sides, as (row => pixel from the left): a straight line each, which may lean, along where the colours change
+ * from the pipe's to the wall's near `box`'s sides. */
+function pipeSides(pixels, at, stride, w, [x0, x1, y0, y1]) {
+  const middle = list => list.sort((a, b) => a - b)[list.length >> 1];
+  const seen = (x, y) => x >= 0 && x < w && pixels[at + (y * stride + x) * 4 + 3] > 0;
+  const colour = (x, y, c) => pixels[at + (y * stride + x) * 4 + c];
+  const third = Math.max(1, (y1 - y0) / 3);
+  const wide = x1 - x0;
+  return [x0, x1].map((edge, side) => {
+    const way = side ? 1 : -1;
+    const goes = [0, 1, 2].map(part => {
+      const found = [];
+      for (let y = Math.round(y0 + part * third); y < Math.min(y1, y0 + (part + 1) * third); y++) {
+        // (the pipe's colour in its middle there; its side is where half the way to the wall's is gone)
+        const own = [0, 1, 2].map(c => middle(Array.from({ length: Math.max(1, wide >> 1) }, (_, i) => x0 + (wide >> 2) + i).filter(x => seen(x, y)).map(x => colour(x, y, c))));
+        const off = x => Math.abs(colour(x, y, 0) - own[0]) + Math.abs(colour(x, y, 1) - own[1]) + Math.abs(colour(x, y, 2) - own[2]);
+        const out = edge + way * PIPE_SIDE - side;
+        if (own[0] === undefined || !seen(out, y) || off(out) < 40) continue;
+        const half = off(out) / 2;
+        let x = out;
+        while ((x - (x0 + x1) / 2) * way > 0 && (!seen(x, y) || off(x) > half)) x -= way;
+        found.push(side ? x + 1 : x);
+      }
+      return found.length > 4 ? middle(found) : NaN;
+    });
+    const known = goes.map((x, i) => [i, x]).filter(([, x]) => !Number.isNaN(x));
+    if (!known.length) return () => edge;
+    // (the straight line nearest to what the thirds say)
+    const [mi, mx] = [0, 1].map(k => known.reduce((sum, v) => sum + v[k], 0) / known.length);
+    const over = known.reduce((sum, [i]) => sum + (i - mi) ** 2, 0);
+    const slope = over ? known.reduce((sum, [i, x]) => sum + (i - mi) * (x - mx), 0) / over : 0;
+    return y => mx + slope * ((y - y0) / third - 0.5 - mi);
+  });
+}
+
+/** A window over shelves in the wall is one opening with them: no strip of wall between, and the same sides (`edges`: see
+ * openingEdges; changed). */
+function joinOpenings(openings, edges) {
+  openings.forEach(({ kind }, n) => {
+    if (kind !== 'niche') return;
+    openings.forEach((other, m) => {
+      const [low, high] = edges[n][2] < edges[m][2] ? [edges[n], edges[m]] : [edges[m], edges[n]];
+      const both = Math.min(low[1], high[1]) - Math.max(low[0], high[0]);
+      if (m === n || (other.kind !== 'window' && other.kind !== 'niche') || Math.abs(high[2] - low[3]) > JOIN || both < 0.7 * Math.max(low[1] - low[0], high[1] - high[0])) return;
+      low[3] = Math.max(low[3], high[2]);
+      for (const [side, most] of [[0, Math.min], [1, Math.max]]) low[side] = high[side] = most(low[side], high[side]);
+    });
+  });
+}
+
 /** An opening's edges in its wall's picture (pixels: left, right, foot, top), each where the colours step most near it. */
 function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
   const box = [[from, w], [to, w], [low, h], [high, h]].map(([v, most]) => Math.max(0, Math.min(most, Math.round(v / WALL_PIXEL))));
+  // (its sides are looked for along it: pipeSides)
+  if (kind === 'pipe') return box;
   const step = (x, y, dx, dy) => {
     const a = at + ((y - dy) * stride + x - dx) * 4;
     const b = at + ((y + dy) * stride + x + dx) * 4;
@@ -965,7 +1059,7 @@ function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
     }
     return best;
   });
-  if (kind === 'door' || kind === 'window') return withFrame(edges, pixels, at, stride, w, h);
+  if (kind === 'door' || kind === 'window' || kind === 'niche') return withFrame(edges, pixels, at, stride, w, h);
   if (kind !== 'curtain') return edges;
   // a curtain goes on as long as it looks like itself under its rail, and unlike the wall above
   const [x0, x1, y0, y1] = edges;
@@ -1020,6 +1114,36 @@ export const LIGHT_BYTE = 200;
  * it (alpha 0: not seen); `ends`
  * how far (m) from each wall's outline's ends its corners are; `flat` the plane it lies about (planeOf); `bright` how bright white paint looks in these photos.
  */
+/** Cabinets that fill a wall up to its corner stand out before it there: the next wall ends at their front, in one straight
+ * line, and what the scan shows of it beside them is left. */
+function endAtCabinets(walls, tiles, outward) {
+  walls.forEach(({ cabinets, behind }, i) => {
+    const { w } = tiles[i];
+    for (const [x0, x1, y0, y1] of cabinets) {
+      for (const atEnd of [false, true]) {
+        if (atEnd ? x1 < w - AT_CORNER || outward[(i + 1) % walls.length] : x0 > AT_CORNER || outward[i]) continue;
+        const some = new Float32Array(CABINET_SIDE * (y1 - y0));
+        let count = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let n = 0; n < CABINET_SIDE; n++) {
+            const front = behind[y * w + (atEnd ? w - 1 - n : n)];
+            if (front > 0) some[count++] = front;
+          }
+        }
+        const out = count > some.length / 4 ? Math.round(shareOf(some, count, 0.75) / WALL_PIXEL) : 0;
+        const next = (i + (atEnd ? 1 : walls.length - 1)) % walls.length;
+        if (out < 3 || out > tiles[next].w >> 2) continue;
+        for (let y = y0; y < y1; y++) {
+          for (let n = 0; n < out; n++) {
+            const k = y * tiles[next].w + (atEnd ? n : tiles[next].w - 1 - n);
+            if (!walls[next].open[k]) walls[next].open[k] = 1;
+          }
+        }
+      }
+    }
+  });
+}
+
 export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling = null, outer = null) {
   const { width, height, tiles } = layout;
   const data = new Uint8Array(width * height * 4);
@@ -1030,12 +1154,14 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
     const { x: left, y: low, w, h } = tiles[i];
     const at = (low * width + left) * 4;
     const depth = new Float32Array(w * h).fill(NaN);
+    const scanned = new Uint8Array(w * h);
     let seen = 0;
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const o = at + (y * width + x) * 4;
         if (!pixels[o + 3]) continue;
         if (depths[o + 2] > 127) {
+          scanned[y * w + x] = 1;
           lumas[Math.round(0.299 * pixels[o] + 0.587 * pixels[o + 1] + 0.114 * pixels[o + 2])]++;
           all++;
         }
@@ -1048,26 +1174,32 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
     const open = new Uint8Array(w * h);
     const behind = depth.slice();
     const boxes = [];
-    for (const opening of openings || []) {
-      if (opening.wall !== i) continue;
-      const [x0, x1, y0, y1] = openingEdges(pixels, at, width, w, h, opening);
+    const cabinets = [];
+    const here = (openings || []).filter(opening => opening.wall === i);
+    const edges = here.map(opening => openingEdges(pixels, at, width, w, h, opening));
+    joinOpenings(here, edges);
+    for (const [n, opening] of here.entries()) {
+      const [x0, x1, y0, y1] = edges[n];
       if (opening.kind === 'picture' || opening.kind === 'door') boxes.push([x0, x1, y0, y1]);
+      if (opening.kind === 'cabinet') cabinets.push(edges[n]);
+      const sides = opening.kind === 'pipe' ? pipeSides(pixels, at, width, w, edges[n]) : null;
       yield;
       for (let y = y0; y < y1; y++) {
-        for (let x = x0; x < x1; x++) {
-          if (open[y * w + x]) continue;
-          open[y * w + x] = opening.kind === 'picture' ? 2 : opening.kind === 'curtain' ? 3 : 1;
+        const [from, to] = sides ? sides.map(side => Math.max(0, Math.min(w, Math.round(side(y))))) : [x0, x1];
+        for (let x = from; x < to; x++) {
+          if (!open[y * w + x]) seen--;
+          else if (opening.kind !== 'pipe') continue;
+          open[y * w + x] = { picture: 2, curtain: 3, pipe: PIPE, window: RECESS, niche: RECESS }[opening.kind] || 1;
           depth[y * w + x] = NaN;
-          seen--;
         }
       }
     }
     yield;
     if (seen < 60) {
-      walls.push({ open });
+      walls.push({ open, behind, cabinets });
       continue;
     }
-    const surface = yield* wallSurface(depth, w, h);
+    const surface = yield* wallSurface(depth, scanned, w, h);
     const colourOf = (k, to) => {
       const x = k % w;
       const o = at + ((k - x) / w * width + x) * 4;
@@ -1094,19 +1226,20 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
       }
       if (y % 48 === 47) yield;
     }
-    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colourOf, colours: plain, clean });
+    walls.push({ open, behind, cabinets, place: yield* soften(depth, w, h, 1), thing, colourOf, colours: plain, clean });
     yield;
   }
   endsOf(walls, tiles);
-  // (a window in a bay's side starts behind the corner, not on it)
+  // (a window in a bay's side starts behind the corner, not on it; a pipe stands in it)
   walls.forEach(({ open, ends }, i) => {
     const { w, h } = tiles[i];
     for (const [at, before, after] of [[ends[0], 0, FRAME_MOST], [ends[1] && w - 1 - ends[1], FRAME_MOST, 0]]) {
-      if (at) for (let y = 0; y < h; y++) open.fill(0, y * w + Math.max(0, at - AT_CORNER - before), y * w + Math.min(w, at + AT_CORNER + after + 1));
+      if (at) for (let y = 0; y < h; y++) for (let x = Math.max(0, at - AT_CORNER - before); x < Math.min(w, at + AT_CORNER + after + 1); x++) if (open[y * w + x] !== PIPE) open[y * w + x] = 0;
     }
   });
   // (a corner that stands out into the room gathers no shade)
   const outward = tiles.map((_, i) => outer?.[i] ?? false);
+  endAtCabinets(walls, tiles, outward);
   for (let i = 0; i < tiles.length; i++) {
     const { x: left, y: low, w, h } = tiles[i];
     const wall = walls[i];
@@ -1118,7 +1251,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
       wall.flat = yield* flatThings(wall.colours, k => !wall.thing[k] && !wall.open[k] && pixels[at + ((k - k % w) / w * width + k % w) * 4] > 0 && !besideTv(wall.open, k), wall.colourOf, w, h, wall.ends);
     }
     const things = wall.thing ? yield* soften(Float32Array.from(wall.thing), w, h, 1) : null;
-    const hangs = wall.thing ? yield* soften(Float32Array.from(wall.thing, (v, k) => (v || wall.open[k] > 1 ? 1 : 0)), w, h, HANG_WIDE) : null;
+    const hangs = wall.thing ? yield* soften(Float32Array.from(wall.thing, (v, k) => (v || (wall.open[k] > 1 && wall.open[k] !== RECESS) ? 1 : 0)), w, h, HANG_WIDE) : null;
     yield;
     const near = d => CORNER_SHADES.reduce((left, [share, wide]) => left * (1 - share * Math.exp(-d * WALL_PIXEL / wide)), 1);
     const shadeX = Float32Array.from({ length: w }, (_, x) => (outward[i] ? 1 : near(Math.max(0, x - wall.ends[0]))) * (outward[(i + 1) % tiles.length] ? 1 : near(Math.max(0, w - 1 - x - wall.ends[1]))));
@@ -1229,7 +1362,7 @@ export function* cornersByColour(map, frames, { width, tiles }, pixels, depths) 
         for (let n = 0; n < reach; n++) {
           const x = end ? tile.w - 1 - n : n;
           const o = ((tile.y + y) * width + tile.x + x) * 4;
-          if (data[o + 3] > 127) break;
+          if (data[o + 3] > 127 || data[o + 3] === OPEN_BYTE[PIPE]) break;
           if (!pixels[o + 3] || depths[o + 2] < 128) continue;
           const place = placeAt(tile, x, y);
           const along = (x + 0.5) * WALL_PIXEL;

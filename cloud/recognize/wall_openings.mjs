@@ -1,7 +1,10 @@
-// Where the doors, windows, curtains and pictures are in the walls, from what the photos show there: the app leaves them
-// as they are when a wall is painted. Uses the app's own code for the walls (inner ones too) and the pieces.
+// Where the doors, windows, curtains and pictures are in the walls, from what the photos show there, and the built-in
+// cabinets, shelves and pipes, and doors in the wall's own colour, from what a vision model saw (wall_look.py): the app
+// leaves them as they are when a wall is painted. Uses the app's own code for the walls (inner ones too) and the pieces.
 // usage: wall_openings.mjs photos <scan dir> <out.json>              the photos that show the walls, most of them first
-//        wall_openings.mjs find <scan dir> <labels.json> <out.json> [photo_labels.json] [regroup.json]
+//        wall_openings.mjs flat <scan dir> <out.json> [photo_labels.json]   each wall straight on: which photo shows each
+//          spot, and where the surface is there (for wall_look.py)
+//        wall_openings.mjs find <scan dir> <labels.json> <out.json> [photo_labels.json] [regroup.json] [wall_look.json]
 //   labels.json: { names: { id: name }, photos: { file: { w, h, at } } }, beside it labels.bin: at each `at` w x h bytes
 //   of what each spot is and w x h bytes of how sure (0..255), rows from the top
 import fs from 'node:fs';
@@ -9,7 +12,7 @@ import path from 'node:path';
 import { parseScanMeshBinary } from '../../apps/ecommerce/src/features/scanspace/core/scanMeshBinary.js';
 import { applyRegroup, dragOutline, keepWallBits } from '../../apps/ecommerce/src/features/scanspace/core/pieceLayout.js';
 import { segmentScanObjects, trimScanShards } from '../../apps/ecommerce/src/features/scanspace/core/scanObjects.js';
-import { wallFrames } from '../../apps/ecommerce/src/features/scanspace/core/wallPaint.js';
+import { openingsOn, wallFrames } from '../../apps/ecommerce/src/features/scanspace/core/wallPaint.js';
 
 const [what, dir, ...rest] = process.argv.slice(2);
 const json = f => JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -78,15 +81,42 @@ if (what === 'photos') {
   process.exit(0);
 }
 
-const [labelsFile, outFile, outlinesFile, regroupFile] = rest;
+/** The walls as the app sees them, and which triangles are furniture. */
+function wallsOf(outlinesFile, regroupFile) {
+  const found = segmentScanObjects(chunks, polygon, height, outlinesFile && fs.existsSync(outlinesFile) ? json(outlinesFile) : null);
+  keepWallBits(found, chunks);
+  if (regroupFile && fs.existsSync(regroupFile)) applyRegroup(found, chunks, json(regroupFile));
+  const skip = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  for (const m of [found.triangles, found.loose, found.extra]) if (m) for (const parts of m.values()) for (const p of parts) for (const t of p.triangles) skip[p.chunk][t] = 1;
+  return { frames: wallFrames(dragOutline(polygon, chunks, found), polygon), skip };
+}
+
+if (what === 'flat') {
+  // beside the json a .bin: for each wall w x h rows from the floor up of how far the surface is before the wall's line
+  // (m, -9: not seen), then w x h x 3 of the photo's number (-1: none) and the place in it (0..1)
+  const FLAT = 0.008;
+  const { frames, skip } = wallsOf(rest[1]);
+  const walls = frames.map(f => {
+    const [w, h] = [Math.max(1, Math.ceil(f.length / FLAT)), Math.ceil(height / FLAT)];
+    return { w, h, front: new Float32Array(w * h).fill(-9), shown: new Float32Array(w * h * 3).fill(-1) };
+  });
+  onWalls(frames, FLAT * 0.6, skip, (n, along, y, front, ci, u, v) => {
+    const { w, h, front: at, shown } = walls[n];
+    const k = Math.min(h - 1, Math.floor(y / FLAT)) * w + Math.min(w - 1, Math.floor(along / FLAT));
+    if (front < at[k]) return;
+    at[k] = front;
+    shown.set([ci, u, v], k * 3);
+  });
+  fs.writeFileSync(rest[0], JSON.stringify({ frames, height, cell: FLAT, files: fileOf, walls: walls.map(q => [q.w, q.h]) }));
+  fs.writeFileSync(rest[0].replace(/\.json$/, '.bin'), Buffer.concat(walls.flatMap(q => [Buffer.from(q.front.buffer), Buffer.from(q.shown.buffer)])));
+  console.log(`${walls.length} walls`);
+  process.exit(0);
+}
+
+const [labelsFile, outFile, outlinesFile, regroupFile, lookFile] = rest;
 const labels = json(labelsFile);
 const bytes = fs.readFileSync(labelsFile.replace(/\.json$/, '.bin'));
-const found = segmentScanObjects(chunks, polygon, height, outlinesFile && fs.existsSync(outlinesFile) ? json(outlinesFile) : null);
-keepWallBits(found, chunks);
-if (regroupFile && fs.existsSync(regroupFile)) applyRegroup(found, chunks, json(regroupFile));
-const skip = chunks.map(c => new Uint8Array(c.indices.length / 3));
-for (const m of [found.triangles, found.loose, found.extra]) if (m) for (const parts of m.values()) for (const p of parts) for (const t of p.triangles) skip[p.chunk][t] = 1;
-const frames = wallFrames(dragOutline(polygon, chunks, found), polygon);
+const { frames, skip } = wallsOf(outlinesFile, regroupFile);
 
 /** What is looked for: its names, its least and largest size (m), and how sure and how full it has to be. */
 const KINDS = {
@@ -112,13 +142,14 @@ const RAIL = 0.5;
 const CELL = 0.02;
 const grids = frames.map(f => {
   const [w, h] = [Math.max(1, Math.ceil(f.length / CELL)), Math.ceil(height / CELL)];
-  return { w, h, front: new Float32Array(w * h).fill(-9), label: new Int16Array(w * h).fill(-1), sure: new Float32Array(w * h) };
+  return { w, h, front: new Float32Array(w * h).fill(-9), top: new Float32Array(w * h).fill(-9), label: new Int16Array(w * h).fill(-1), sure: new Float32Array(w * h) };
 });
 onWalls(frames, 0.012, skip, (n, along, y, front, ci, u, v) => {
-  const photo = labels.photos[fileOf[ci]];
-  if (!photo) return;
   const g = grids[n];
   const k = Math.min(g.h - 1, Math.floor(y / CELL)) * g.w + Math.min(g.w - 1, Math.floor(along / CELL));
+  g.top[k] = Math.max(g.top[k], front);
+  const photo = labels.photos[fileOf[ci]];
+  if (!photo) return;
   if (front < g.front[k]) return;
   const at = photo.at + Math.max(0, Math.min(photo.h - 1, Math.floor(v * photo.h))) * photo.w + Math.max(0, Math.min(photo.w - 1, Math.floor(u * photo.w)));
   g.front[k] = front;
@@ -149,8 +180,81 @@ function bestRectangle(score, w, h) {
   return best;
 }
 
+/** What the vision model saw, on `frames` ([{ wall, kind, from, to, low, high }] in m). */
+const look = lookFile && fs.existsSync(lookFile) ? json(lookFile) : null;
+const seenThings = openingsOn(frames, (look?.walls || []).flatMap((list, n) => {
+  const f = look.frames[n];
+  const at = s => [f.x + f.ux * s, f.z + f.uz * s];
+  return list.map(({ label, from, to, low, high }) => ({ kind: label, a: at(from), b: at(to), low, high }));
+}));
+
+/** Flush with the wall (m), or a recess at least so deep; seen this much of it at least; and this near to the floor, the
+ * ceiling or the wall's end it goes on to there. */
+const FLUSH = 0.25;
+const RECESS = 0.08;
+const SEEN = 0.55;
+const TO_END = 0.35;
+const areaOf = o => Math.max(0, o.to - o.from) * Math.max(0, o.high - o.low);
+const shared = (a, b) => areaOf({ from: Math.max(a.from, b.from), to: Math.min(a.to, b.to), low: Math.max(a.low, b.low), high: Math.min(a.high, b.high) });
+
+/** The things of wall `n` that are no plain wall by what the vision model saw and the scan's shape agrees with, beside
+ * those already `known`: [{ kind, from, to, low, high }]. */
+function lookedOn(n, wallAt, known) {
+  const f = frames[n];
+  const g = grids[n];
+  const all = seenThings.filter(o => o.wall === n).map(o => {
+    const [from, to, low, high] = [Math.max(0, o.from), Math.min(f.length, o.to), Math.max(0, o.low), Math.min(height, o.high)];
+    const fronts = [];
+    let cells = 0;
+    for (let y = Math.floor(low / CELL); y < Math.min(g.h, high / CELL); y++) {
+      for (let x = Math.floor(from / CELL); x < Math.min(g.w, to / CELL); x++) {
+        cells++;
+        if (g.top[y * g.w + x] > -5) fronts.push(g.top[y * g.w + x]);
+      }
+    }
+    const seen = fronts.length / Math.max(1, cells);
+    const proud = middle(fronts) - wallAt;
+    if (process.env.SHOW) console.log('looked', f.slot, n, o.kind, [from, to, low, high].map(v => v.toFixed(2)).join(' '), 'seen', seen.toFixed(2), 'proud', proud.toFixed(2));
+    return { kind: o.kind, from, to, low, high, seen, proud };
+  });
+  const toEnds = o => ({ ...o, low: o.low < TO_END ? 0 : o.low, high: o.high > height - TO_END ? height : o.high });
+  const fits = (o, { wide, high }) => o.to - o.from >= wide[0] && o.to - o.from <= wide[1] && o.high - o.low >= high[0] && o.high - o.low <= high[1];
+  const out = [];
+  const free = o => [...known, ...out].every(k => k.kind === 'pipe' || shared(k, o) < 0.3 * Math.min(areaOf(o), areaOf(k)));
+  for (const o of all) {
+    if (o.kind !== 'cabinet' || o.seen < SEEN || Math.abs(o.proud) > FLUSH) continue;
+    const whole = toEnds(o);
+    if (whole.from < TO_END / 2) whole.from = 0;
+    if (whole.to > f.length - TO_END / 2) whole.to = f.length;
+    if (whole.to - whole.from > 0.4 && whole.high - whole.low > 0.4) out.push(whole);
+  }
+  for (const o of all) {
+    const whole = toEnds(o);
+    if (o.kind === 'door' && o.seen >= SEEN && Math.abs(o.proud) < FLUSH && whole.low === 0 && fits(whole, KINDS.door) && free(whole)) out.push(whole);
+    if (o.kind === 'shelf niche' && o.seen >= 0.4 && o.proud < -RECESS && o.to - o.from > 0.3 && o.high - o.low > 0.25 && free(whole)) out.push({ ...whole, kind: 'niche' });
+    if ((o.kind === 'window' || o.kind === 'curtain') && o.seen >= SEEN && fits(o, KINDS[o.kind]) && free(o)) out.push(o);
+    if (o.kind === 'television' && o.seen >= SEEN && Math.abs(o.proud) < FLUSH && fits(o, KINDS.picture) && free(o)) out.push({ ...o, kind: 'picture' });
+  }
+  // a window's box that goes on below the window itself, where the wall is set back: the shelves under it
+  for (const o of all.filter(o => o.kind === 'window')) {
+    const over = known.find(k => k.kind === 'window' && k.low - o.low > 0.3 && Math.min(k.to, o.to) - Math.max(k.from, o.from) > 0.7 * (o.to - o.from));
+    if (!over) continue;
+    const under = toEnds({ kind: 'niche', from: Math.min(o.from, over.from), to: Math.max(o.to, over.to), low: o.low, high: over.low });
+    const fronts = [];
+    for (let y = Math.floor(under.low / CELL); y < under.high / CELL; y++) for (let x = Math.floor(under.from / CELL); x < Math.min(g.w, under.to / CELL); x++) if (g.top[y * g.w + x] > -5) fronts.push(g.top[y * g.w + x]);
+    if (fronts.length > 100 && middle(fronts) - wallAt < -RECESS && free(under)) out.push(under);
+  }
+  for (const o of all) {
+    if (o.kind !== 'pipe') continue;
+    const whole = toEnds(o);
+    if ([...known, ...out].every(k => shared(k, whole) < 0.5 * areaOf(whole))) out.push(whole);
+  }
+  return out;
+}
+
 const openings = [];
 frames.forEach((f, n) => {
+  const known = [];
   // (cells of 4 cm are enough for looking: the app finds the exact edges in the colours)
   const S = 2;
   const g = grids[n];
@@ -222,9 +326,16 @@ frames.forEach((f, n) => {
       if (process.env.SHOW) console.log('proud', proud.toFixed(2), f.slot, n, kind, fits && mine >= rule.full * seen ? 'YES' : 'no', [from, to, low, high].map(v => v.toFixed(2)).join(' '), 'full', (mine / seen).toFixed(2), 'wall', (wall / seen).toFixed(2));
       if (!fits || mine < rule.full * seen || proud > (PROUD[kind] ?? 9)) continue;
       for (let y = Math.round(low / S / CELL); y < r.y1; y++) for (let x = Math.round(from / S / CELL); x < Math.min(w, Math.round(to / S / CELL)); x++) taken[y * w + x] = 1;
-      const on = s => [f.x + f.ux * s, f.z + f.uz * s].map(v => Math.round(v * 1000) / 1000);
-      openings.push({ kind, a: on(from), b: on(Math.min(f.length, to)), low: Math.round(low * 100) / 100, high: Math.round(Math.min(height, high) * 100) / 100 });
+      known.push({ kind, from, to: Math.min(f.length, to), low, high: Math.min(height, high) });
     }
+  }
+  const surface = middle(Array.from(g.top).filter(v => v > -5));
+  const looked = lookedOn(n, Number.isFinite(wallAt) && wallAt ? wallAt : surface, known);
+  // (a wall that is a cabinet has no other doors)
+  const cabinets = looked.filter(o => o.kind === 'cabinet');
+  const on = s => [f.x + f.ux * s, f.z + f.uz * s].map(v => Math.round(v * 1000) / 1000);
+  for (const { kind, from, to, low, high } of [...known.filter(k => k.kind !== 'door' || cabinets.every(c => shared(c, k) < 0.7 * areaOf(k))), ...looked]) {
+    openings.push({ kind, a: on(from), b: on(to), low: Math.round(low * 100) / 100, high: Math.round(high * 100) / 100 });
   }
 });
 fs.writeFileSync(outFile, JSON.stringify(openings));

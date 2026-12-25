@@ -49,7 +49,7 @@ function sanitizePieceCut(raw) {
   return pts.every(p => Math.abs(p.x) < 100 && Math.abs(p.z) < 100) ? { floorPolygon: pts, ceilingHeight } : null;
 }
 
-function sanitizeWallOpenings(list) {
+export function sanitizeWallOpenings(list) {
   const spot = p => (Array.isArray(p) && p.length === 2 && p.every(v => Number.isFinite(v) && Math.abs(v) < 100) ? [p[0], p[1]] : null);
   return list.slice(0, 60)
     .map(o => ({ kind: sanitizeText(o?.kind, 20), a: spot(o?.a), b: spot(o?.b), low: Number(o?.low), high: Number(o?.high) }))

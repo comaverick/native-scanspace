@@ -1,7 +1,7 @@
 import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import { randomUuid } from '@/lib/crypto';
-import { surfaceAreas } from './domain';
+import { sanitizeWallOpenings, surfaceAreas } from './domain';
 import { SCAN_DEBUG_RECORDING } from './scanDebug';
 
 export const SUPABASE_URL =
@@ -329,7 +329,7 @@ const stage2StampOf = done => Math.max(0, Math.round(Number(done?.madeAt) || 0))
 const crispStampOf = done => (done?.files?.includes?.('crisp.bin') ? Math.max(0, Math.round(Number(done.crispAt) || 0)) || stage2StampOf(done) : 0);
 
 /** The doors, windows and curtains in the walls: in the result's own list, so there is nothing to download. */
-const openingsOf = done => (Array.isArray(done?.openings) ? done.openings : []);
+const openingsOf = done => (Array.isArray(done?.openings) ? sanitizeWallOpenings(done.openings) : []);
 
 /** Saves the crisp furniture (what Walk draws the pieces with) beside the mesh. */
 async function downloadCrisp(folder, scanDir, done) {
@@ -418,8 +418,9 @@ export async function fetchNewerStage2(room, onProgress) {
     const scanDir = String(sm.meshUri).slice(0, String(sm.meshUri).lastIndexOf('/'));
     if (!stamp || stamp <= (sm.stage2Stamp || 0)) {
       if (!stamp || stamp !== sm.stage2Stamp) return null;
-      // the same result, its doors and windows found since: they are in the list just read
-      const openings = openingsOf(done).length && !sm.wallOpenings?.length ? { cloudScanId: scanId, wallOpenings: openingsOf(done) } : null;
+      // the same result, its doors and windows found since, or found better: they are in the list just read
+      const list = openingsOf(done);
+      const openings = list.length && JSON.stringify(list) !== JSON.stringify(sm.wallOpenings || []) ? { cloudScanId: scanId, wallOpenings: list } : null;
       // ... or its crisp furniture made since: only that is fetched
       if (crispStampOf(done) <= (sm.crispStamp || 0)) return openings;
       found = true;

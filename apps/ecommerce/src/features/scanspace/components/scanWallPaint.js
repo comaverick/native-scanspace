@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ceilingLine } from '../core/ceilingLine';
 import { isMovedFromScan } from '../core/scanObjects';
 import { glowAt, roomBlocks, wallGlow } from '../core/wallGlow';
-import { COLOUR_BLOCK, cornersByColour, FLAT_BYTE, LIGHT_BYTE, openingsOn, outerCorners, TOP_RANGE, WALL_GAP, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { COLOUR_BLOCK, cornersByColour, FLAT_BYTE, LIGHT_BYTE, OPEN_BYTE, openingsOn, outerCorners, PIPE_OFF, PIPE_OUT, RECESS_IN, TOP_RANGE, WALL_GAP, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -92,7 +92,7 @@ bool wallBit(vec3 at, int id) {
     if (abs(front) > ${(WALL_REACH + NEAR_WALL).toFixed(2)}) continue;
     vec4 map = textureLod(uWallMap, uWallBox[i].zw + vec2(along, clamp(at.y, 0.0, uWallScale.z)) * uWallScale.xy, 0.0);
     float gap = abs(front - (map.b * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)});
-    if (gap < nearest && map.a < 0.5) {
+    if (gap < nearest && map.a < 0.5 && abs(map.a - ${(OPEN_BYTE[5] / 255).toFixed(4)}) > 0.03) {
       nearest = gap;
       own = abs(uWallBox[i].y) - 1.0;
     }
@@ -185,7 +185,15 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
     if (abs(front) > ${(WALL_REACH + 0.1).toFixed(2)}) continue;
     vec2 spot = vec2(clamp(along, 0.0, uWallBox[i].x), clamp(at.y, 0.0, uWallScale.z));
     vec4 here = texture2D(uWallMap, uWallBox[i].zw + spot * uWallScale.xy);
-    float gap = abs(front - (here.b * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)});
+    float gap = front - (here.b * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)};
+    // (a pipe is no part of the next wall either, in whose corner it stands; what lies on the wall behind it is wall)
+    if (abs(here.a - ${(OPEN_BYTE[5] / 255).toFixed(4)}) < 0.03) {
+      if (slot < -0.5 && gap > ${PIPE_OFF.toFixed(3)} && gap < ${PIPE_OUT.toFixed(2)}) return seen;
+      here.a = 0.0;
+    }
+    // (nor is what stands in a window or on shelves in the wall)
+    if (slot < -0.5 && abs(here.a - ${(OPEN_BYTE[6] / 255).toFixed(4)}) < 0.015 && gap < -${RECESS_IN[0].toFixed(2)} && gap > -${RECESS_IN[1].toFixed(2)}) return seen;
+    gap = abs(gap);
     // (a patch says which of the room's walls it is on: that one, unless it lies well off it)
     if (slot > -0.5) gap += abs(along - spot.x) + (abs(own - slot) > 0.5 ? ${PATCH_OFF.toFixed(2)} : 0.0);
     // it looks into the room, and more so than up or down (a clean line along the floor); right on the wall, away from

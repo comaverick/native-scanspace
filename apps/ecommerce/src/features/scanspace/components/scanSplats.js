@@ -10,6 +10,9 @@ const WIDTH = 2048;
 const STRIDE = 40;
 /** The file's sheen (first-order spherical harmonics) runs from -SHEEN to SHEEN. */
 const SHEEN = 1;
+/** A piece is drawn by its splats when at least this many photos saw it, and no more than this share of the room sees it badly. */
+export const SPLAT_MIN_PHOTOS = 6;
+export const SPLAT_MAX_UNSEEN = 0.35;
 
 /** A .splats file: { n, places (xyz), words (10 x uint32 a splat), colours (rgb + opacity), seen }. */
 export function readSplats(buffer) {
@@ -334,17 +337,17 @@ export function splatOwners(splats, chunks, ids, triangles, polygon, ground, cei
   return { owners: out, loose };
 }
 
-const VERTEX = `
+// `read` gives a splat's: owner, place (at), colour, spread (s0 s1 s2) and sheen (h0 h1 h2), from `inputs`
+const vertexShader = (pieces, inputs, read) => `
 precision highp float;
 precision highp int;
 precision highp usampler2D;
 uniform usampler2D uSplats;
-uniform usampler2D uOwners;
-uniform mat4 uPieces[${64}];
+uniform mat4 uPieces[${pieces}];
 uniform vec2 uScreen;
 uniform float uMaxY;
-uniform float uFade[${64}];
-in uint aSplat;
+uniform float uFade[${pieces}];
+${inputs}
 out vec4 vColor;
 out vec2 vAt;
 uvec4 bytes(uint v) { return uvec4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24); }
@@ -352,23 +355,16 @@ vec4 bytes01(uint v) { return vec4(bytes(v)) / 255.0; }
 vec4 bytes11(uint v) { return vec4((ivec4(bytes(v)) ^ 128) - 128) / 127.0; }
 void main() {
   gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
-  int id = int(aSplat);
-  uint owner = texelFetch(uOwners, ivec2(id % ${WIDTH}, id / ${WIDTH}), 0).r;
-  if (owner == 0u) return;
-  int at = id * 3;
-  uvec4 a = texelFetch(uSplats, ivec2(at % ${WIDTH * 3}, at / ${WIDTH * 3}), 0);
-  uvec4 b = texelFetch(uSplats, ivec2((at + 1) % ${WIDTH * 3}, at / ${WIDTH * 3}), 0);
-  uvec4 c = texelFetch(uSplats, ivec2((at + 2) % ${WIDTH * 3}, at / ${WIDTH * 3}), 0);
+  ${read}
   mat4 place = uPieces[owner - 1u];
   if (place[3][3] < 0.5) return;
-  vec4 world = place * vec4(uintBitsToFloat(a.xyz), 1.0);
+  vec4 world = place * vec4(at, 1.0);
   if (world.y > uMaxY) return;
   vec3 eye = (viewMatrix * world).xyz;
   float depth = -eye.z;
   if (depth < 0.08) return;
   vec4 clip = projectionMatrix * vec4(eye, 1.0);
   if (abs(clip.x) > clip.w * 1.3 || abs(clip.y) > clip.w * 1.3) return;
-  vec2 s0 = unpackHalf2x16(b.x), s1 = unpackHalf2x16(b.y), s2 = unpackHalf2x16(b.z);
   mat3 spread = mat3(s0.x, s0.y, s1.x, s0.y, s1.y, s2.x, s1.x, s2.x, s2.y);
   mat3 turn = mat3(viewMatrix) * mat3(place);
   spread = turn * (spread * 1e-4) * transpose(turn);
@@ -383,7 +379,7 @@ void main() {
   float big = mid + part, small = max(mid - part, 0.05);
   vec2 axis = abs(uv) < 1e-6 ? (uu >= vv ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(uv, big - uu));
   // only as wide as it can be seen (down to 2 steps of 255): a faint one needs a smaller square
-  vec4 rgba = bytes01(a.w);
+  vec4 rgba = colour;
   rgba.a *= thin * uFade[owner - 1u];
   if (rgba.a < 0.008) return;
   vec2 corner = position.xy * min(2.83, sqrt(2.0 * log(rgba.a / 0.008)));
@@ -392,10 +388,19 @@ void main() {
   vAt = corner;
   // sheen: how the colour turns with the side it is seen from
   vec3 dir = normalize(transpose(mat3(place)) * (world.xyz - cameraPosition));
-  vec4 h0 = bytes11(b.w), h1 = bytes11(c.x), h2 = bytes11(c.y);
   vec3 sheen = 0.4886025 * ${SHEEN.toFixed(1)} * (-dir.y * h0.xyz + dir.z * vec3(h0.w, h1.xy) - dir.x * vec3(h1.zw, h2.x));
   vColor = vec4(clamp(rgba.rgb + sheen, 0.0, 1.0), rgba.a);
 }`;
+const VERTEX = vertexShader(64, 'uniform usampler2D uOwners;\nin uint aSplat;', `int id = int(aSplat);
+  uint owner = texelFetch(uOwners, ivec2(id % ${WIDTH}, id / ${WIDTH}), 0).r;
+  if (owner == 0u) return;
+  int first = id * 3;
+  uvec4 a = texelFetch(uSplats, ivec2(first % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
+  uvec4 b = texelFetch(uSplats, ivec2((first + 1) % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
+  uvec4 c = texelFetch(uSplats, ivec2((first + 2) % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
+  vec3 at = uintBitsToFloat(a.xyz);
+  vec4 colour = bytes01(a.w), h0 = bytes11(b.w), h1 = bytes11(c.x), h2 = bytes11(c.y);
+  vec2 s0 = unpackHalf2x16(b.x), s1 = unpackHalf2x16(b.y), s2 = unpackHalf2x16(b.z);`);
 const FRAGMENT = `
 precision highp float;
 in vec4 vColor;
@@ -582,6 +587,356 @@ void main() {
       room.dispose();
       copy.dispose();
       sheet.geometry.dispose();
+    }
+  };
+}
+
+/**
+ * Triangles that stand off the walls, floor and ceiling inside these pieces' spots, per chunk: leftovers of the scanned
+ * surface that would stick out of pieces drawn by splats. `ground(x, z)`: the floor's height.
+ */
+export function standingInSpots(chunks, items, polygon, ground, ceiling) {
+  const spots = items.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation), s: Math.sin(o.rotation), w: d.width / 2 + 0.12, d: d.depth / 2 + 0.12, h: d.height + 0.15 }));
+  return chunks.map(c => {
+    const P = c.positions;
+    const I = c.indices;
+    const out = [];
+    for (let t = 0; t < I.length / 3; t++) {
+      if (c.wallIndices?.[t] === -2) continue;
+      const mid = k => (P[I[t * 3] * 3 + k] + P[I[t * 3 + 1] * 3 + k] + P[I[t * 3 + 2] * 3 + k]) / 3;
+      const [x, y, z] = [mid(0), mid(1), mid(2)];
+      if (y > ceiling - 0.1 || !spots.some(b => y < b.h && Math.abs((x - b.x) * b.c - (z - b.z) * b.s) < b.w && Math.abs((x - b.x) * b.s + (z - b.z) * b.c) < b.d)) continue;
+      if (y > ground(x, z) + 0.03 && nearestWall(polygon, x, z).far > 0.05) out.push(t);
+    }
+    return out;
+  });
+}
+
+/*
+ * The phone's file (splats/crisp.bin, made by cloud/splat-test/phone_splats.mjs): only the splats that are drawn, 32 bytes
+ * each, laid out as the texture they become, so the phone has nothing to work out:
+ *   4 x uint32: 'CRS1', splats, bytes of the text, hidden triangles
+ *   text (JSON, padded to 4 bytes): { ids: the pieces' ids, box: [min x y z, size x y z] (m) }
+ *   hidden triangles: chunk and its 3 vertex numbers, uint16 each: scraps of the scanned surface the splats replace
+ *   splats, whole rows of PACKED: place in the box 3 x uint16, piece number (from 1; 0: none) uint8, sheen's 9th int8,
+ *   colour and opacity 4 x uint8, spread (cm2) 6 x float16, sheen's first 8 x int8
+ */
+const MAGIC = 0x31535243;
+const PACKED = 1024;
+const PACKED_WORDS = 8;
+
+/** `owners` count into `ids`; `hide`: [chunk, a, b, c] of each hidden triangle. */
+export function packSplats(splats, owners, ids, hide) {
+  const drawn = [];
+  for (let i = 0; i < splats.n; i++) if (owners[i] && splats.colours[i * 4 + 3] > 2) drawn.push(i);
+  const used = ids.filter((_, n) => drawn.some(i => owners[i] === n + 1));
+  const numbers = ids.map(id => used.indexOf(id) + 1);
+  const P = splats.places;
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const i of drawn) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], P[i * 3 + k]); max[k] = Math.max(max[k], P[i * 3 + k]); }
+  const size = max.map((v, k) => v - min[k] || 1);
+  let text = JSON.stringify({ ids: used, box: [...min, ...size] });
+  while (text.length % 4) text += ' ';
+  const rows = Math.max(1, Math.ceil(drawn.length / PACKED));
+  const start = 16 + text.length + hide.length * 8;
+  const buffer = new ArrayBuffer(start + rows * PACKED * PACKED_WORDS * 4);
+  new Uint32Array(buffer, 0, 4).set([MAGIC, drawn.length, text.length, hide.length]);
+  new Uint8Array(buffer, 16, text.length).set(Array.from(text, c => c.charCodeAt(0)));
+  new Uint16Array(buffer, 16 + text.length, hide.length * 4).set(hide.flat());
+  const words = new Uint32Array(buffer, start);
+  const halves = new Uint16Array(buffer, start);
+  const bytes = new Uint8Array(buffer, start);
+  const from = new Uint8Array(splats.words.buffer, splats.words.byteOffset);
+  drawn.forEach((i, n) => {
+    for (let k = 0; k < 3; k++) halves[n * 16 + k] = Math.round((P[i * 3 + k] - min[k]) / size[k] * 65535);
+    bytes[n * 32 + 6] = numbers[owners[i] - 1];
+    bytes[n * 32 + 7] = from[i * STRIDE + 36];
+    words.set(splats.words.subarray(i * 10 + 3, i * 10 + 9), n * PACKED_WORDS + 2);
+  });
+  return new Uint8Array(buffer);
+}
+
+/** The phone's file as read: { n, ids, box, hide, words } or null when it is none. */
+export function readPackedSplats(file) {
+  if (!file || file.byteLength < 16) return null;
+  const bytes = file.byteOffset % 4 ? file.slice() : file;
+  const [magic, n, textLength, hidden] = new Uint32Array(bytes.buffer, bytes.byteOffset, 4);
+  const start = 16 + textLength + hidden * 8;
+  const rows = Math.max(1, Math.ceil(n / PACKED));
+  if (magic !== MAGIC || !n || bytes.byteLength !== start + rows * PACKED * PACKED_WORDS * 4) return null;
+  let text = '';
+  for (let i = 0; i < textLength; i++) text += String.fromCharCode(bytes[16 + i]);
+  const { ids, box } = JSON.parse(text);
+  if (!Array.isArray(ids) || !ids.length || ids.length > 64 || box?.length !== 6) return null;
+  const H = new Uint16Array(bytes.buffer, bytes.byteOffset + 16 + textLength, hidden * 4);
+  const hide = Array.from({ length: hidden }, (_, t) => [H[t * 4], H[t * 4 + 1], H[t * 4 + 2], H[t * 4 + 3]]);
+  return { n, ids, box, hide, words: new Uint32Array(bytes.buffer, bytes.byteOffset + start, rows * PACKED * PACKED_WORDS) };
+}
+
+/** Steps the sort tells apart, over this distance (m): 1.5 mm each. */
+const STEPS = 8192;
+const FARTHEST = 12;
+
+/**
+ * Sorts splats from far to near a few milliseconds at a time: a phone has no background worker, and a whole sort would
+ * hold up its frames. By distance from the eye, which turning round does not change: only walking (or moving a piece)
+ * asks for a new order.
+ */
+export function createSlicedSort({ n, ids, box, words }) {
+  const Q = new Uint16Array(words.buffer, words.byteOffset, n * 16);
+  const B = new Uint8Array(words.buffer, words.byteOffset, n * 32);
+  const keys = new Uint16Array(n);
+  const counts = new Uint32Array(STEPS + 1);
+  const order = new Float32Array(n);
+  const eyes = new Float32Array(ids.length * 3);
+  const [sx, sy, sz] = [box[3] / 65535, box[4] / 65535, box[5] / 65535];
+  let stage = 0;      // 0 at rest, 1 measuring, 2 placing
+  let at = 0;
+  return {
+    order,
+    get busy() { return stage > 0; },
+    /** `eyeOf(piece, k)`: where one stands, in the piece's scanned place */
+    start(eyeOf) {
+      for (let p = 0; p < ids.length; p++) for (let k = 0; k < 3; k++) eyes[p * 3 + k] = eyeOf(p, k) - box[k];
+      counts.fill(0);
+      stage = 1;
+      at = 0;
+    },
+    /** Goes on for about `ms`; true once a whole new order is ready. */
+    step(ms) {
+      const until = Date.now() + ms;
+      const perStep = STEPS / FARTHEST;
+      while (stage) {
+        const end = Math.min(n, at + 2048);
+        if (stage === 1) {
+          for (let i = at; i < end; i++) {
+            const e = (B[i * 32 + 6] - 1) * 3;
+            const dx = Q[i * 16] * sx - eyes[e];
+            const dy = Q[i * 16 + 1] * sy - eyes[e + 1];
+            const dz = Q[i * 16 + 2] * sz - eyes[e + 2];
+            const d = (Math.sqrt(dx * dx + dy * dy + dz * dz) * perStep) | 0;
+            const key = d >= STEPS ? 0 : STEPS - 1 - d;
+            keys[i] = key;
+            counts[key + 1]++;
+          }
+        } else for (let i = at; i < end; i++) order[counts[keys[i]]++] = i;
+        at = end;
+        if (at >= n) {
+          at = 0;
+          if (stage === 2) {
+            stage = 0;
+            return true;
+          }
+          for (let k = 0; k < STEPS; k++) counts[k + 1] += counts[k];
+          stage = 2;
+        }
+        if (Date.now() >= until) return false;
+      }
+      return false;
+    }
+  };
+}
+
+const MOVED = 0.015;
+/**
+ * Specks lie many deep, so on a phone's whole screen (3 million dots) they take far too long. They are drawn in a picture
+ * of at most DOTS dots, which then goes over the room; a phone where frames still take over SLOW_MS gets half the dots,
+ * down to FEWEST.
+ */
+const DOTS = 800000;
+const FEWEST = 200000;
+const SLOW_MS = 45;
+const SLOW_FRAMES = 20;
+/** The three.js layer of what hides things behind it. */
+const HIDES = 9;
+
+/**
+ * Draws the phone's file. `mesh` goes in the scene: it shows the picture `draw(renderer, scene, camera, now)` makes, to
+ * be called right before each frame it is visible in. `place(n, matrix | null)` puts piece n (null: away); `update(camera,
+ * ms)` before each frame sorts for up to `ms`, true when a new order is in (draw again); `ready` once there is a first
+ * one. `works(renderer)`: whether this phone really draws them, before the solid models are taken away for them.
+ */
+export function createPackedLayer(packed) {
+  const { n, ids, box, words } = packed;
+  const texture = new THREE.DataTexture(words, PACKED * 2, words.length / (PACKED * PACKED_WORDS), THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
+  texture.internalFormat = 'RGBA32UI';
+  texture.minFilter = texture.magFilter = THREE.NearestFilter;
+  texture.needsUpdate = true;
+  const pieces = ids.map(() => new THREE.Matrix4());
+  const material = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: {
+      uSplats: { value: texture },
+      uBoxMin: { value: new THREE.Vector3(box[0], box[1], box[2]) },
+      uBoxSize: { value: new THREE.Vector3(box[3], box[4], box[5]) },
+      uPieces: { value: pieces },
+      uScreen: { value: new THREE.Vector2(1, 1) },
+      uMaxY: { value: 999 },
+      uFade: { value: ids.map(() => 1) }
+    },
+    // (the splat's number as a float: whole up to 16 million, and every phone takes it)
+    vertexShader: vertexShader(ids.length, 'uniform vec3 uBoxMin;\nuniform vec3 uBoxSize;\nin float aSplat;', `int id = int(aSplat + 0.5);
+  ivec2 first = ivec2(id % ${PACKED} * 2, id / ${PACKED});
+  uvec4 a = texelFetch(uSplats, first, 0);
+  uint owner = (a.y >> 16) & 255u;
+  if (owner == 0u) return;
+  uvec4 b = texelFetch(uSplats, first + ivec2(1, 0), 0);
+  vec3 at = uBoxMin + uBoxSize * vec3(uvec3(a.x & 65535u, a.x >> 16, a.y & 65535u)) / 65535.0;
+  vec4 colour = bytes01(a.z), h0 = bytes11(b.z), h1 = bytes11(b.w), h2 = bytes11(a.y >> 24);
+  vec2 s0 = unpackHalf2x16(a.w), s1 = unpackHalf2x16(b.x), s2 = unpackHalf2x16(b.y);`),
+    fragmentShader: FRAGMENT,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendEquation: THREE.AddEquation
+  });
+  const geometry = new THREE.InstancedBufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  const sort = createSlicedSort(packed);
+  const order = new THREE.InstancedBufferAttribute(Float32Array.from({ length: n }, (_, i) => i), 1);
+  order.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute('aSplat', order);
+  geometry.instanceCount = n;
+  const specks = new THREE.Mesh(geometry, material);
+  specks.frustumCulled = false;
+  const alone = new THREE.Scene();
+  alone.add(specks);
+  const picture = new THREE.WebGLRenderTarget(1, 1);
+  const depth = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide, fog: false, toneMapped: false });
+  // the picture over the whole screen: one triangle
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    uniforms: { uPicture: { value: picture.texture } },
+    vertexShader: 'out vec2 vAt; void main() { vAt = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: 'precision highp float; uniform sampler2D uPicture; in vec2 vAt; out vec4 outColor; void main() { outColor = texture(uPicture, vAt); }',
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendEquation: THREE.AddEquation
+  }));
+  mesh.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 5;
+  mesh.visible = false;
+  const screen = new THREE.Vector2();
+  const clear = new THREE.Color();
+  let dots = DOTS;
+  let slow = 0;
+  let last = 0;
+  /** The specks into the picture (w x h), behind what `scene` has in front of them. */
+  const paint = (renderer, w, h, camera, scene) => {
+    if (picture.width !== w || picture.height !== h) picture.setSize(w, h);
+    material.uniforms.uScreen.value.set(w, h);
+    const before = { target: renderer.getRenderTarget(), alpha: renderer.getClearAlpha(), auto: renderer.autoClear, sees: camera.layers.mask };
+    renderer.getClearColor(clear);
+    try {
+      renderer.setRenderTarget(picture);
+      renderer.setClearColor(0x000000, 0);
+      renderer.autoClear = false;
+      renderer.clear();
+      if (scene) {
+        scene.traverse(o => {
+          if (!o.material) return;
+          if ((Array.isArray(o.material) ? o.material[0] : o.material).depthWrite) o.layers.enable(HIDES);
+          else o.layers.disable(HIDES);
+        });
+        const { background } = scene;
+        scene.background = null;
+        scene.overrideMaterial = depth;
+        camera.layers.set(HIDES);
+        try {
+          renderer.render(scene, camera);
+        } finally {
+          scene.background = background;
+          scene.overrideMaterial = null;
+          camera.layers.mask = before.sees;
+        }
+      }
+      renderer.render(alone, camera);
+    } finally {
+      renderer.autoClear = before.auto;
+      renderer.setClearColor(clear, before.alpha);
+      renderer.setRenderTarget(before.target);
+    }
+  };
+  const eye = new THREE.Vector3();
+  const was = new THREE.Vector3(Infinity, 0, 0);
+  const local = ids.map(() => new THREE.Vector3());
+  const back = new THREE.Matrix4();
+  let moved = true;
+  let ready = false;
+  return {
+    mesh,
+    ids,
+    get ready() { return ready; },
+    place(p, matrix) {
+      const M = pieces[p];
+      if (!matrix) {
+        M.elements[15] = 0;
+        return;
+      }
+      if (M.elements.every((v, k) => Math.abs(v - matrix.elements[k]) < 1e-5)) return;
+      M.copy(matrix);
+      moved = true;
+    },
+    get dots() { return dots; },
+    draw(renderer, scene, camera, now) {
+      const took = now - last;
+      last = now;
+      // (a longer gap: nothing moved in between)
+      if (took < 900) slow = took > SLOW_MS ? slow + 1 : Math.max(0, slow - 1);
+      if (slow >= SLOW_FRAMES && dots > FEWEST) {
+        dots = Math.max(FEWEST, dots / 2);
+        slow = 0;
+      }
+      renderer.getDrawingBufferSize(screen);
+      const share = Math.min(1, Math.sqrt(dots / (screen.x * screen.y)));
+      paint(renderer, Math.max(1, Math.round(screen.x * share)), Math.max(1, Math.round(screen.y * share)), camera, scene);
+    },
+    update(camera, ms) {
+      if (!sort.busy) {
+        eye.setFromMatrixPosition(camera.matrixWorld);
+        if (!moved && eye.distanceTo(was) < MOVED) return false;
+        was.copy(eye);
+        moved = false;
+        pieces.forEach((M, p) => {
+          if (M.elements[15] > 0.5) local[p].copy(eye).applyMatrix4(back.copy(M).invert());
+        });
+        sort.start((p, k) => local[p].getComponent(k));
+      }
+      if (!sort.step(ms)) return false;
+      order.array.set(sort.order);
+      order.needsUpdate = true;
+      ready = true;
+      return true;
+    },
+    works(renderer) {
+      const size = 32;
+      const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+      const middle = new THREE.Vector3(box[0] + box[3] / 2, box[1] + box[4] / 2, box[2] + box[5] / 2);
+      camera.position.set(middle.x, middle.y, middle.z + box[5] / 2 + Math.max(box[3], box[4]));
+      camera.updateMatrixWorld();
+      const pixels = new Uint8Array(size * size * 4);
+      let drawn = 0;
+      try {
+        paint(renderer, size, size, camera, null);
+        renderer.readRenderTargetPixels(picture, 0, 0, size, size, pixels);
+        for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 100) drawn++;
+      } catch {
+        drawn = 0;
+      }
+      return drawn >= size;
+    },
+    dispose() {
+      mesh.removeFromParent();
+      for (const it of [mesh.geometry, mesh.material, geometry, material, depth, texture, picture]) it.dispose();
     }
   };
 }

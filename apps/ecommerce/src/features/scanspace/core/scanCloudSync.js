@@ -325,6 +325,16 @@ async function waitForStage2(folder, scanDir, since = 0) {
 }
 
 const stage2StampOf = done => Math.max(0, Math.round(Number(done?.madeAt) || 0));
+/** When the crisp furniture was made (it can come later than the rest); 0 without any. */
+const crispStampOf = done => (done?.files?.includes?.('crisp.bin') ? Math.max(0, Math.round(Number(done.crispAt) || 0)) || stage2StampOf(done) : 0);
+
+/** Saves the crisp furniture (what Walk draws the pieces with) beside the mesh. */
+async function downloadCrisp(folder, scanDir, done) {
+  const crispStamp = crispStampOf(done);
+  const crispUri = `${scanDir}/da3_crisp_${crispStamp}.bin`;
+  await new File(crispUri).write(await downloadStorageBinary(`${folder}/crisp.bin`, true));
+  return { crispUri, crispStamp };
+}
 
 /** Saves a finished second stage beside the mesh: { fields: what arrived, complete: whether that is everything }. */
 async function downloadStage2(folder, scanDir, done) {
@@ -362,6 +372,8 @@ async function downloadStage2(folder, scanDir, done) {
     } else if (pieces.length || out.holePatchesUri) {
       out.regroupUri = ''; // (a newer result without one: the phone cuts the pieces itself)
     }
+    if (crispStampOf(done)) Object.assign(out, await downloadCrisp(folder, scanDir, done));
+    else out.crispUri = ''; // (made for other pieces than these)
     complete = true;
   } catch {
     // whatever arrived is used; the rest keeps the plain look
@@ -382,27 +394,41 @@ async function findCloudScanId(sm) {
 /**
  * A room the cloud has worked on again since this phone got it: fetches the newer hole patches and pieces, and the
  * mesh when that is another one too. Returns the manifest fields to change, or null when there is nothing newer or
- * not everything arrived (tried again next time the app runs).
+ * not everything arrived (tried again next time the room is opened). `onProgress`: 'found' when there is something newer
+ * to fetch, 'failed' when it did not all arrive.
  */
-export async function fetchNewerStage2(room) {
+export async function fetchNewerStage2(room, onProgress) {
   const sm = room?.scanMesh;
   if (Platform.OS === 'web' || !sm?.cloudEnhanced || !sm.meshUri) return null;
+  let found = false;
+  const failed = () => {
+    if (found) onProgress?.('failed');
+    return null;
+  };
   try {
     const scanId = await findCloudScanId(sm);
     if (!scanId) return null;
     const folder = `${scanId}/stage2`;
     const done = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${folder}/stage2.json`, true)));
     const stamp = stage2StampOf(done);
-    if (!stamp || stamp <= (sm.stage2Stamp || 0)) return null;
     const scanDir = String(sm.meshUri).slice(0, String(sm.meshUri).lastIndexOf('/'));
+    if (!stamp || stamp <= (sm.stage2Stamp || 0)) {
+      // the same result, its crisp furniture made since: only that is fetched
+      if (!stamp || stamp !== sm.stage2Stamp || crispStampOf(done) <= (sm.crispStamp || 0)) return null;
+      found = true;
+      onProgress?.('found');
+      return { cloudScanId: scanId, ...await downloadCrisp(folder, scanDir, done) };
+    }
+    found = true;
+    onProgress?.('found');
     const { fields, complete } = await downloadStage2(folder, scanDir, done);
-    if (!complete || !fields.holePatchesUri) return null;
+    if (!complete || !fields.holePatchesUri) return failed();
     let mesh = null;
     // (earlier app versions kept only a room's first 80 photo sections: those rooms get the whole mesh again)
     const kept = sm.keyframes?.reduce((n, kf) => n + kf.indexCount / 3, 0) || 0;
     if (Number(done.triangleCount) !== sm.triangleCount || kept < sm.triangleCount) {
       const manifest = JSON.parse(new TextDecoder().decode(await downloadStorageBinary(`${scanId}/manifest_da3.json`, true)));
-      if (manifest.triangleCount !== done.triangleCount || !sm.rawCaptureUri) return null;
+      if (manifest.triangleCount !== done.triangleCount || !sm.rawCaptureUri) return failed();
       // (the separate jobs' results are fetched here, not waited for: everything is swapped in at once)
       const { photoLabels: _l, stage2: _s, filledSurfaces: _f, ...plain } = manifest;
       mesh = await enhanceScanWithCloudDA3({
@@ -412,7 +438,7 @@ export async function fetchNewerStage2(room) {
         finishedResult: { ok: true, meshPath: `${scanId}/mesh_da3.bin`, manifest: plain },
         meshTag: `_${stamp}`
       });
-      if (!mesh) return null;
+      if (!mesh) return failed();
     }
     // The cloud cut the pieces with the photo outlines when there are any: the phone must cut them the same way
     let photoLabelsUri = mesh ? '' : sm.photoLabelsUri;
@@ -434,7 +460,7 @@ export async function fetchNewerStage2(room) {
       ...(photoLabelsUri ? { photoLabelsUri } : {})
     };
   } catch {
-    return null;
+    return failed();
   }
 }
 

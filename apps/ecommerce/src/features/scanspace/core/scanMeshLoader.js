@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
 import { trimCeilingFringe, trimScanShards } from './scanObjects';
 import { loadStage2Assets } from './stage2Assets';
+import { readPackedSplats } from '../components/scanSplats';
 import { storageGet, storageRemove, storageSet } from '@/lib/storage';
 
 // Hole-filled walls/floor are paused: they repainted whole walls unlike the scan. The data still arrives; flip to show it.
@@ -59,6 +60,19 @@ function loadKeyframeTexture(textureUri, width, height) {
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.needsUpdate = true;
   return Promise.resolve(tex);
+}
+
+/** The crisp furniture (crisp.bin), or null: the pieces then stand as their solid models. */
+async function loadCrisp(uri) {
+  try {
+    if (Platform.OS === 'web') {
+      const resp = await fetch(uri);
+      return resp.ok ? readPackedSplats(new Uint8Array(await resp.arrayBuffer())) : null;
+    }
+    return readPackedSplats(await new File(uri).bytes());
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -125,6 +139,8 @@ export async function loadScanMeshAssets(manifest) {
     if (!loadedChunks.length) return null;
     // The cloud's second stage, once it has arrived: hole and spot patches, simplified pieces
     const stage2 = manifest.cloudEnhanced ? await loadStage2Assets(manifest).catch(() => null) : null;
+    // (a phone short of memory goes without)
+    const crisp = manifest.cloudEnhanced && manifest.crispUri && !light ? await loadCrisp(manifest.crispUri) : null;
 
     return {
       totalVerts: parsed.totalVerts,
@@ -133,6 +149,8 @@ export async function loadScanMeshAssets(manifest) {
       chunks: loadedChunks,
       filledSurfaces,
       stage2,
+      crisp,
+      crispLayer: undefined, // (made by the room view, which has the renderer)
       dispose() {
         // (left the room before it settled, the app still alive: not a failed load)
         if (settled) {
@@ -140,6 +158,7 @@ export async function loadScanMeshAssets(manifest) {
           void storageRemove(unfinishedKey);
         }
         stage2?.dispose();
+        this.crispLayer?.dispose();
         for (const c of loadedChunks) {
           // (a photo cut down on the GPU lives in its render target)
           if (c.renderTarget) c.renderTarget.dispose();

@@ -15,6 +15,8 @@ import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_
 import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
+import { createPackedLayer } from './scanSplats';
+import { storageGet, storageSet } from '@/lib/storage';
 
 /** A small file of the room (a downloaded file; on the web, one the dev server serves) */
 async function readText(uri) {
@@ -539,6 +541,56 @@ function disposeScanFloor(cached) {
 /** The pieces that no longer stand where they were scanned (moved, stored or removed). */
 function leftPieceIds(scanObjects, placed) {
   return [...scanObjects.under.keys()].filter(id => !placed.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
+}
+
+// Crisp furniture turned off by hand (the ⋯ menu), for a phone it runs slowly on: kept on the phone
+const CRISP_OFF_KEY = 'scanspace.crisp-furniture-off';
+/** Time a frame may spend on sorting the crisp furniture (ms). */
+const CRISP_SORT_MS = 5;
+
+/** The crisp furniture's layer of a loaded room, made once; null without one or on a phone that cannot draw it. */
+function crispLayerOf(assets, renderer) {
+  if (!assets?.crisp || !renderer) return null;
+  if (assets.crispLayer === undefined) {
+    let layer = null;
+    try {
+      layer = createPackedLayer(assets.crisp);
+      if (!layer.works(renderer)) {
+        layer.dispose();
+        layer = null;
+      }
+    } catch {
+      layer = null;
+    }
+    assets.crispLayer = layer;
+  }
+  return assets.crispLayer;
+}
+
+/**
+ * Before each frame: the crisp pieces where their groups stand (also while one is dragged), and their solid models away
+ * once the crisp ones are ready. Only in Walk: nobody took photos from outside and above. True: draw again.
+ */
+const crispPlace = new THREE.Matrix4();
+function updateCrisp(layer, roomGroup, camera, on) {
+  const standing = new Set();
+  const shown = on && layer.ready;
+  for (const outer of roomGroup.children) {
+    const n = outer.userData?.crisp;
+    if (n === undefined) continue;
+    const [inner] = outer.children;
+    outer.updateMatrix();
+    inner.updateMatrix();
+    inner.visible = !shown;
+    standing.add(n);
+    layer.place(n, crispPlace.multiplyMatrices(outer.matrix, inner.matrix));
+  }
+  layer.ids.forEach((_, n) => {
+    if (!standing.has(n)) layer.place(n, null);
+  });
+  const change = layer.mesh.visible !== (shown && standing.size > 0);
+  layer.mesh.visible = shown && standing.size > 0;
+  return (on && standing.size > 0 && layer.update(camera, CRISP_SORT_MS)) || change;
 }
 
 /** Two per-chunk triangle cutouts (arrays of 0/1, or null) as one. */
@@ -1333,6 +1385,17 @@ export function RoomViewport3D({
   const wallCutawayEntriesRef = useRef([]);
   const pbrMapsRef = useRef({});
   const scanFloorRef = useRef(null);
+  const crispRef = useRef(null);
+  const [crispOff, setCrispOff] = useState(false);
+  const [hasCrisp, setHasCrisp] = useState(false);
+  const crispOffRef = useRef(false);
+  useEffect(() => {
+    void storageGet(CRISP_OFF_KEY).then(v => setCrispOff(v === '1')).catch(() => {});
+  }, []);
+  useEffect(() => {
+    crispOffRef.current = crispOff;
+    dirtyUntilRef.current = Date.now() + 1500;
+  }, [crispOff]);
   const scanMeshAssetsRef = useRef(null);
   /** Triangles of each furniture piece found in the loaded scan mesh, by scanSourceId. */
   const scanObjectsRef = useRef(null);
@@ -1502,6 +1565,7 @@ export function RoomViewport3D({
     let active = true;
     const prev = scanMeshAssetsRef.current;
     scanMeshAssetsRef.current = null;
+    crispRef.current = null;
     scanObjectsRef.current = null;
     if (prev) prev.dispose();
     const manifest = scanMesh;
@@ -1710,6 +1774,8 @@ export function RoomViewport3D({
     builtPiecesRef.current = new Map();
     wallCutawayEntriesRef.current = [];
     scanShaderMatsRef.current = [];
+    if (crispRef.current) crispRef.current.mesh.visible = false;
+    crispRef.current = null;
 
     const showingTexturedScan = Boolean(showScanMesh && hasTexturedScan && scanMeshAssetsRef.current);
     // The rough square preview only stands in when there is no photo room, or it could not be loaded (not while it loads)
@@ -2036,6 +2102,7 @@ export function RoomViewport3D({
     if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
       const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
       const chunks = scanMeshAssetsRef.current.chunks;
+      const crisp = scanObjects ? crispLayerOf(scanMeshAssetsRef.current, rendererRef.current) : null;
       let hidden = null;
       let scanKey = '';
       if (scanObjects) {
@@ -2054,6 +2121,13 @@ export function RoomViewport3D({
             if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
             for (const t of part.triangles) cut[part.chunk][t] = 1;
           }
+          // and the scraps of its scanned surface that would stick out of crisp furniture
+          if (crisp) {
+            for (const part of stage2GhostParts(chunks, { crisp: scanMeshAssetsRef.current.crisp.hide }, ['crisp']).flat()) {
+              if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
+              for (const t of part.triangles) cut[part.chunk][t] = 1;
+            }
+          }
           // and what lay on a mat that has gone, or its own edge, that joined no piece
           if (scanFloor?.found.colourChecked) {
             for (const part of bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height })))) {
@@ -2069,7 +2143,7 @@ export function RoomViewport3D({
           }
           return cut;
         };
-        scanKey = `${scanObjects.source}|${leftSpots.join(',')}`;
+        scanKey = `${scanObjects.source}|${leftSpots.join(',')}|${crisp ? 'crisp' : ''}`;
       }
       // the scanned floor goes; the new one shows in its place
       if (newScanFloor) scanKey = `${scanKey}|floor:${newScanFloor.polyKey}:${!!newScanFloor.found.colourChecked}:${newScanFloor.cut?.texture.uuid}`;
@@ -2113,8 +2187,15 @@ export function RoomViewport3D({
             keptPieces.delete(item.id);
           }
           builtPiecesRef.current.set(item.id, piece);
+          const n = crisp ? crisp.ids.indexOf(item.scanSourceId) : -1;
+          piece.group.userData.crisp = n >= 0 ? n : undefined;
+          if (n < 0) piece.group.children[0].visible = true;
           roomGroup.add(piece.group);
         });
+        if (crisp && sceneRef.current) {
+          if (crisp.mesh.parent !== sceneRef.current) sceneRef.current.add(crisp.mesh);
+          crispRef.current = crisp;
+        }
       }
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
@@ -2122,6 +2203,7 @@ export function RoomViewport3D({
     // what was kept and is not shown any more
     if (keptScan && keptScan !== builtScanRef.current) disposeObject3D(keptScan.group);
     for (const piece of keptPieces.values()) disposeObject3D(piece.group);
+    setHasCrisp(!!crispRef.current);
     dirtyUntilRef.current = Date.now() + 1500;
   }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 
@@ -2311,10 +2393,13 @@ export function RoomViewport3D({
         }
         // same view and nothing changed: nothing to draw (and once a second anyway, for what loads in the background)
         activeCamera.updateMatrixWorld();
+        if (crispRef.current && roomGroupRef.current && updateCrisp(crispRef.current, roomGroupRef.current, activeCamera, state.mode === 'first' && !crispOffRef.current)) dirtyUntilRef.current = Math.max(dirtyUntilRef.current, nowMs + 100);
         const view = activeCamera.matrixWorld.elements.join() + activeCamera.projectionMatrix.elements.join();
         if (view === state.lastView && nowMs > dirtyUntilRef.current && nowMs - (state.lastDrawMs || 0) < 1000) return;
         state.lastView = view;
         state.lastDrawMs = nowMs;
+        const crispShown = !!crispRef.current?.mesh.visible;
+        if (crispShown) crispRef.current.draw(renderer, scene, activeCamera, nowMs);
         renderer.render(scene, activeCamera);
         const st = statsRef.current;
         st.frames += 1;
@@ -2338,6 +2423,8 @@ export function RoomViewport3D({
           st.t0 = nowMs;
         }
         gl.endFrameEXP();
+        // (wait for the phone to be done with this frame: frames piling up would show every move late)
+        if (crispShown) gl.flushEXP?.();
       };
       renderLoop();
     } catch {
@@ -3112,7 +3199,10 @@ export function RoomViewport3D({
           <GlassSurface interactive tintColor={hudGlassTint} style={[styles.menu, {
         top: topOffset + 50
       }]}>
-            {[['Reset view', 'refresh', resetCamera, true], ['Zoom in', 'add', () => adjustZoom(1), mode !== 'first'], ['Zoom out', 'remove', () => adjustZoom(-1), mode !== 'first'], ['Put pieces back', 'arrow-undo', onResetPieces, Boolean(onResetPieces) && !before], ['Hide controls', 'eye-off-outline', () => setHudMinimal(true), true], [debugOn ? 'Hide speed readout' : 'Speed readout', 'speedometer-outline', () => {
+            {[['Reset view', 'refresh', resetCamera, true], ['Zoom in', 'add', () => adjustZoom(1), mode !== 'first'], ['Zoom out', 'remove', () => adjustZoom(-1), mode !== 'first'], ['Put pieces back', 'arrow-undo', onResetPieces, Boolean(onResetPieces) && !before], ['Hide controls', 'eye-off-outline', () => setHudMinimal(true), true], [crispOff ? 'Crisp furniture on' : 'Crisp furniture off', 'sparkles-outline', () => {
+            setCrispOff(!crispOff);
+            void storageSet(CRISP_OFF_KEY, crispOff ? '0' : '1');
+          }, hasCrisp && mode === 'first'], [debugOn ? 'Hide speed readout' : 'Speed readout', 'speedometer-outline', () => {
             setDebugOn(v => !v);
             setDebugStats(null);
           }, __DEV__]].filter(item => item[3]).map(([label, icon, run]) => <Pressable key={label} onPress={() => {

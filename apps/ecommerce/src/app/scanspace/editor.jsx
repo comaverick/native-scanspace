@@ -42,27 +42,8 @@ export default function RoomEditorScreen() {
   } = useShopTheme();
   const hudGlassTint = isDark ? 'rgba(18, 20, 26, 0.58)' : 'rgba(246, 246, 248, 0.76)';
   const room = useScanSpaceStore(s => s.room);
-  // A cloud result that finished while the app was closed is collected when the room opens (once per scan per run)
   const rawCaptureUri = room?.scanMesh?.rawCaptureUri;
   const cloudEnhanced = room?.scanMesh?.cloudEnhanced === true;
-  useEffect(() => {
-    const tried = `${rawCaptureUri}${cloudEnhanced ? '#newer' : ''}`;
-    if (!rawCaptureUri || cloudPickupTried.has(tried)) return;
-    cloudPickupTried.add(tried);
-    const current = useScanSpaceStore.getState().room;
-    if (cloudEnhanced) {
-      // Worked on again in the cloud since: newer hole patches and pieces
-      void fetchNewerStage2(current).then(newer => {
-        const now = useScanSpaceStore.getState().room?.scanMesh;
-        if (!newer || now?.rawCaptureUri !== rawCaptureUri) return;
-        useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, { ...now, ...newer });
-      });
-      return;
-    }
-    void pickUpFinishedCloudResult(current, enhanced => {
-      useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, enhanced);
-    });
-  }, [rawCaptureUri, cloudEnhanced]);
   const original = useScanSpaceStore(s => s.original);
   const history = useScanSpaceStore(s => s.history);
   const future = useScanSpaceStore(s => s.future);
@@ -94,6 +75,30 @@ export default function RoomEditorScreen() {
   const [branchModalOpen, setBranchModalOpen] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
+  // A cloud result that finished while the app was closed is collected when the room opens
+  useEffect(() => {
+    const tried = `${rawCaptureUri}${cloudEnhanced ? '#newer' : ''}`;
+    if (!rawCaptureUri || cloudPickupTried.has(tried)) return;
+    cloudPickupTried.add(tried);
+    const current = useScanSpaceStore.getState().room;
+    if (cloudEnhanced) {
+      // Worked on again in the cloud since: newer hole patches, pieces and crisp furniture
+      void fetchNewerStage2(current, step => {
+        if (useScanSpaceStore.getState().room?.scanMesh?.rawCaptureUri !== rawCaptureUri) return;
+        setNotice(step === 'found' ? 'Getting the newest version of this room. Stay here for a minute.' : 'The newest version did not arrive. Open the room again on Wi-Fi to retry.');
+      }).then(newer => {
+        cloudPickupTried.delete(tried); // (opening the room again looks again)
+        const now = useScanSpaceStore.getState().room?.scanMesh;
+        if (!newer || now?.rawCaptureUri !== rawCaptureUri) return;
+        useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, { ...now, ...newer });
+        setNotice('This room is now the newest version.');
+      });
+      return;
+    }
+    void pickUpFinishedCloudResult(current, enhanced => {
+      useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, enhanced);
+    });
+  }, [rawCaptureUri, cloudEnhanced]);
   const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
   const scanCatalog = useMemo(() => STORE_PRODUCTS.filter(p => p.scanSpace?.enabled), []);
   const activeRoom = room || sampleRoom();

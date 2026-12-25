@@ -123,6 +123,8 @@ function sanitizeScanMesh(raw) {
       ...(Number(raw.stage2Stamp) > 0 ? { stage2Stamp: Math.round(Number(raw.stage2Stamp)) } : {}),
       ...(Number(raw.piecesStamp) > 0 ? { piecesStamp: Math.round(Number(raw.piecesStamp)) } : {}),
       ...(sanitizePieceCut(raw.pieceCut) ? { pieceCut: sanitizePieceCut(raw.pieceCut) } : {}),
+      // the crisp furniture for Walk (crisp.bin), and when it was made
+      ...(sanitizeLocalUri(raw.crispUri) ? { crispUri: sanitizeLocalUri(raw.crispUri), crispStamp: Math.max(0, Math.round(Number(raw.crispStamp) || 0)) } : {}),
       ...(Array.isArray(raw.rebuiltPieces) ? {
         rebuiltPieces: raw.rebuiltPieces.slice(0, 200)
           .map(e => ({ id: sanitizeText(e?.id, 80), uri: sanitizeLocalUri(e?.uri) }))

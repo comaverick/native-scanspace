@@ -596,6 +596,8 @@ if modal is not None:
                       " && mkdir -p /opt/scanspace/cloud/splat-test && echo '{\"type\":\"module\"}' > /opt/scanspace/cloud/splat-test/package.json")
         .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanObjects.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/scanObjects.js")
         .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "scanMeshBinary.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/scanMeshBinary.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "pieceLayout.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/pieceLayout.js")
+        .add_local_file(str(REPO_ROOT / "apps" / "ecommerce" / "src" / "features" / "scanspace" / "core" / "wallPaint.js"), "/opt/scanspace/apps/ecommerce/src/features/scanspace/core/wallPaint.js")
         .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "dump_pieces.mjs"), "/opt/scanspace/cloud/splat-test/dump_pieces.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "simplify_pieces.py"), "/opt/scanspace/cloud/splat-test/simplify_pieces.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "seam_level.py"), "/opt/scanspace/cloud/holefill/seam_level.py")
@@ -605,6 +607,25 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
         .add_local_dir(str(REPO_ROOT / "cloud" / "recognize"), "/opt/scanspace/cloud/recognize", ignore=["__pycache__"])
     )
+
+    # What the photos show on the walls (UperNet ConvNeXt-small, MIT licence, in the image), CPU: see wall_parts.py
+    parts_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .pip_install("torch==2.5.1", "torchvision==0.20.1", index_url="https://download.pytorch.org/whl/cpu")
+        .pip_install("transformers==4.47.1", "pillow", "numpy")
+        .run_commands("python -c \"from transformers import AutoImageProcessor as A, UperNetForSemanticSegmentation as U; "
+                      "[m.from_pretrained('openmmlab/upernet-convnext-small') for m in (A, U)]\"")
+        .env({"HF_HUB_OFFLINE": "1"})
+        .add_local_file(str(REPO_ROOT / "cloud" / "recognize" / "wall_parts.py"), "/opt/scanspace/cloud/recognize/wall_parts.py")
+    )
+
+    # (the at most 60 photos of a room are shared over these, 6 each: ~30 s, beside the furniture recognition)
+    @app.function(image=parts_image, cpu=4.0, memory=4096, timeout=240, scaledown_window=20, max_containers=12)
+    def wall_parts(jpegs):
+        sys.path.insert(0, "/opt/scanspace/cloud/recognize")
+        import wall_parts as looker
+
+        return looker.parts(jpegs)
 
     # The AI fill (LaMa) of the walls, ceiling and the floors with little real floor to copy: patch_holes.py (second
     # stage) sends each surface as an image + mask and keeps the filled pixels only where it patched. ~25 s on an L4.
@@ -703,12 +724,17 @@ if modal is not None:
                 dino_fn = dino_boxes.object_id if recognize else ""   # (by id: a `modal run` test app has no name)
             except Exception:  # noqa: BLE001 - boxes found in this container
                 dino_fn = ""
+            try:
+                parts_fn = wall_parts.object_id
+            except Exception:  # noqa: BLE001 - the app then finds the wall's things by shape and colour alone
+                parts_fn = ""
             proc = subprocess.run([sys.executable, "/opt/scanspace/cloud/holefill/stage2.py", str(work), "/opt/scanspace/cloud"]
-                                  + (["--seam"] if seam else []) + (["--recognize"] if recognize else []), capture_output=True,
+                                  + (["--seam"] if seam else []) + (["--recognize"] if recognize else [])
+                                  + (["--openings"] if parts_fn else []), capture_output=True,
                                   text=True, timeout=880,
                                   env={**os.environ, "LAMA_APP": gpu_app or APP_NAME, "OUTLINE_APP": gpu_app or APP_NAME,
                                        "PATCH_CORES": str(STAGE2_CORES),
-                                       "DINO_THREADS": str(STAGE2_CORES), "DINO_FN": dino_fn, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
+                                       "DINO_THREADS": str(STAGE2_CORES), "DINO_FN": dino_fn, "PARTS_FN": parts_fn, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"})
             print(proc.stdout[-3000:], proc.stderr[-2000:], flush=True)
             report = json.loads((work / "stage2.json").read_text())
             scan = work / "scan"
@@ -737,6 +763,8 @@ if modal is not None:
             # madeAt + triangleCount: the app takes a newer result for a room it already has, if it is for the same mesh
             done = {"madeAt": int(time.time()), "triangleCount": manifest.get("triangleCount"),
                     "cut": report.get("cut"),
+                    # doors, windows, curtains and pictures in the walls: a painted wall leaves them as they are
+                    **({"openings": json.loads((work / "openings.json").read_text())} if report["steps"].get("openings", {}).get("ok") else {}),
                     "files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
                     "sec": {"download": round(t_dl, 1), "outlinesWait": round(t_wait, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
                             "total": round(time.time() - t0, 1)}}

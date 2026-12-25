@@ -328,6 +328,9 @@ const stage2StampOf = done => Math.max(0, Math.round(Number(done?.madeAt) || 0))
 /** When the crisp furniture was made (it can come later than the rest); 0 without any. */
 const crispStampOf = done => (done?.files?.includes?.('crisp.bin') ? Math.max(0, Math.round(Number(done.crispAt) || 0)) || stage2StampOf(done) : 0);
 
+/** The doors, windows and curtains in the walls: in the result's own list, so there is nothing to download. */
+const openingsOf = done => (Array.isArray(done?.openings) ? done.openings : []);
+
 /** Saves the crisp furniture (what Walk draws the pieces with) beside the mesh. */
 async function downloadCrisp(folder, scanDir, done) {
   const crispStamp = crispStampOf(done);
@@ -372,6 +375,7 @@ async function downloadStage2(folder, scanDir, done) {
     } else if (pieces.length || out.holePatchesUri) {
       out.regroupUri = ''; // (a newer result without one: the phone cuts the pieces itself)
     }
+    out.wallOpenings = openingsOf(done);
     if (crispStampOf(done)) Object.assign(out, await downloadCrisp(folder, scanDir, done));
     else out.crispUri = ''; // (made for other pieces than these)
     complete = true;
@@ -413,11 +417,14 @@ export async function fetchNewerStage2(room, onProgress) {
     const stamp = stage2StampOf(done);
     const scanDir = String(sm.meshUri).slice(0, String(sm.meshUri).lastIndexOf('/'));
     if (!stamp || stamp <= (sm.stage2Stamp || 0)) {
-      // the same result, its crisp furniture made since: only that is fetched
-      if (!stamp || stamp !== sm.stage2Stamp || crispStampOf(done) <= (sm.crispStamp || 0)) return null;
+      if (!stamp || stamp !== sm.stage2Stamp) return null;
+      // the same result, its doors and windows found since: they are in the list just read
+      const openings = openingsOf(done).length && !sm.wallOpenings?.length ? { cloudScanId: scanId, wallOpenings: openingsOf(done) } : null;
+      // ... or its crisp furniture made since: only that is fetched
+      if (crispStampOf(done) <= (sm.crispStamp || 0)) return openings;
       found = true;
       onProgress?.('found');
-      return { cloudScanId: scanId, ...await downloadCrisp(folder, scanDir, done) };
+      return { cloudScanId: scanId, ...openings, ...await downloadCrisp(folder, scanDir, done) };
     }
     found = true;
     onProgress?.('found');

@@ -49,6 +49,13 @@ function sanitizePieceCut(raw) {
   return pts.every(p => Math.abs(p.x) < 100 && Math.abs(p.z) < 100) ? { floorPolygon: pts, ceilingHeight } : null;
 }
 
+function sanitizeWallOpenings(list) {
+  const spot = p => (Array.isArray(p) && p.length === 2 && p.every(v => Number.isFinite(v) && Math.abs(v) < 100) ? [p[0], p[1]] : null);
+  return list.slice(0, 60)
+    .map(o => ({ kind: sanitizeText(o?.kind, 20), a: spot(o?.a), b: spot(o?.b), low: Number(o?.low), high: Number(o?.high) }))
+    .filter(o => o.a && o.b && o.low >= 0 && o.high > o.low && o.high < 20);
+}
+
 function sanitizeScanMesh(raw) {
   if (!raw || typeof raw !== 'object' || (raw.version !== 1 && raw.version !== 2)) return null;
   const meshUri = sanitizeLocalUri(raw.meshUri);
@@ -125,6 +132,8 @@ function sanitizeScanMesh(raw) {
       ...(sanitizePieceCut(raw.pieceCut) ? { pieceCut: sanitizePieceCut(raw.pieceCut) } : {}),
       // the crisp furniture for Walk (crisp.bin), and when it was made
       ...(sanitizeLocalUri(raw.crispUri) ? { crispUri: sanitizeLocalUri(raw.crispUri), crispStamp: Math.max(0, Math.round(Number(raw.crispStamp) || 0)) } : {}),
+      // the doors, windows and curtains the cloud knew in the photos: they stay as they are when a wall is painted
+      ...(Array.isArray(raw.wallOpenings) ? { wallOpenings: sanitizeWallOpenings(raw.wallOpenings) } : {}),
       ...(Array.isArray(raw.rebuiltPieces) ? {
         rebuiltPieces: raw.rebuiltPieces.slice(0, 200)
           .map(e => ({ id: sanitizeText(e?.id, 80), uri: sanitizeLocalUri(e?.uri) }))

@@ -754,8 +754,9 @@ const SLOW_FRAMES = 20;
  * be called right before each frame it is visible in. `place(n, matrix | null)` puts piece n (null: away); `update(camera,
  * ms)` before each frame sorts for up to `ms`, true when a new order is in (draw again); `ready` once there is a first
  * one. `works(renderer)`: whether this phone really draws them, before the solid models are taken away for them.
+ * `wallPaint`: { uniforms, glsl } of `bool wallBit(vec3 at, int id)`, true for bits of a painted wall: not drawn.
  */
-export function createPackedLayer(packed) {
+export function createPackedLayer(packed, wallPaint = null) {
   const { n, ids, box, words } = packed;
   const texture = new THREE.DataTexture(words, PACKED * 2, words.length / (PACKED * PACKED_WORDS), THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
   texture.internalFormat = 'RGBA32UI';
@@ -771,10 +772,11 @@ export function createPackedLayer(packed) {
       uPieces: { value: pieces },
       uScreen: { value: new THREE.Vector2(1, 1) },
       uMaxY: { value: 999 },
-      uFade: { value: ids.map(() => 1) }
+      uFade: { value: ids.map(() => 1) },
+      ...wallPaint?.uniforms
     },
     // (the splat's number as a float: whole up to 16 million, and every phone takes it)
-    vertexShader: vertexShader(ids.length, 'uniform vec3 uBoxMin;\nuniform vec3 uBoxSize;\nin float aSplat;', `int id = int(aSplat + 0.5);
+    vertexShader: vertexShader(ids.length, `uniform vec3 uBoxMin;\nuniform vec3 uBoxSize;\nin float aSplat;\n${wallPaint?.glsl || ''}`, `int id = int(aSplat + 0.5);
   ivec2 first = ivec2(id % ${PACKED} * 2, id / ${PACKED});
   uvec4 a = texelFetch(uSplats, first, 0);
   uint owner = (a.y >> 16) & 255u;
@@ -782,7 +784,7 @@ export function createPackedLayer(packed) {
   uvec4 b = texelFetch(uSplats, first + ivec2(1, 0), 0);
   vec3 at = uBoxMin + uBoxSize * vec3(uvec3(a.x & 65535u, a.x >> 16, a.y & 65535u)) / 65535.0;
   vec4 colour = bytes01(a.z), h0 = bytes11(b.z), h1 = bytes11(b.w), h2 = bytes11(a.y >> 24);
-  vec2 s0 = unpackHalf2x16(a.w), s1 = unpackHalf2x16(b.x), s2 = unpackHalf2x16(b.y);`),
+  vec2 s0 = unpackHalf2x16(a.w), s1 = unpackHalf2x16(b.x), s2 = unpackHalf2x16(b.y);${wallPaint ? '\n  if (wallBit(at, id)) return;' : ''}`),
     fragmentShader: FRAGMENT,
     transparent: true,
     depthWrite: false,

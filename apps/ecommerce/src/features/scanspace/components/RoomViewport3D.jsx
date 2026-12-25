@@ -12,12 +12,14 @@ import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, j
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
+import { ALL_WALLS, createWallPaintUniforms, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from './scanWallPaint';
 import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { joinParts, packStage2 } from '../core/stage2Atlas';
 import { applyRegroup, dragOutline, dragOutlineSteps, keepInRoom, keepWallBits, outermost, outlineOf, roomCheck } from '../core/pieceLayout';
 import { createCover, giveBall, hitsAlong, RigidGroup, showInView } from './roomParts';
 import { createPackedLayer } from './scanSplats';
+import { wallAt, wallFrames } from '../core/wallPaint';
 import { storageGet, storageSet } from '@/lib/storage';
 
 /** A small file of the room (a downloaded file; on the web, one the dev server serves) */
@@ -32,26 +34,17 @@ async function readText(uri) {
 
 const SCAN_VERTEX_SHADER = `
 precision highp float;
-attribute float aPaintMask;
-attribute float aWallIndex;
-attribute float aWallLuma;
 attribute vec3 aVertGain;
 attribute float aFade;
 varying float vFade;
 varying vec2 vUv;
-varying float vPaintMask;
-varying float vWallIndex;
-varying float vWallLuma;
-varying float vWorldY;
-varying float vNormalY;
+varying vec3 vAt;
+varying vec3 vNormal_;
 varying vec3 vVertGain;
 void main() {
   vUv = uv;
-  vPaintMask = aPaintMask;
-  vWallIndex = aWallIndex;
-  vWallLuma = aWallLuma;
-  vWorldY = position.y;
-  vNormalY = normal.y;
+  vAt = position;
+  vNormal_ = normal;
   vVertGain = aVertGain;
   vFade = aFade;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -61,45 +54,34 @@ void main() {
 const SCAN_FRAGMENT_SHADER = `
 precision highp float;
 uniform sampler2D uMap;
-uniform sampler2D uWallPalette;
 uniform float uShowPaint;
 uniform float uMaxY;
 uniform float uFeather;
 varying float vFade;
 varying vec2 vUv;
-varying float vPaintMask;
-varying float vWallIndex;
-varying float vWallLuma;
-varying float vWorldY;
-varying float vNormalY;
+varying vec3 vAt;
+varying vec3 vNormal_;
 varying vec3 vVertGain;
+${WALL_PAINT_GLSL}
 void main() {
-  if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) {
+  if (vAt.y > uMaxY || (uMaxY < 500.0 && vAt.y > uMaxY - 0.55 && vNormal_.y < -0.50)) {
     discard;
   }
   vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
   vec3 over = max(vec3(0.0), lit - 0.85);
   vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
   vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
-  vec3 outCol = tex;
-  if (uShowPaint > 0.5 && vWallIndex >= -0.2 && vPaintMask > 0.02) {
-    float slot = clamp((floor(vWallIndex + 0.5) + 0.5) / 16.0, 0.0, 1.0);
-    vec4 pal = texture2D(uWallPalette, vec2(slot, 0.25));
-    if (pal.a > 0.5) {
-      float wallSheen = texture2D(uWallPalette, vec2(slot, 0.75)).r;
-      float texLuma = dot(tex, vec3(0.299, 0.587, 0.114));
-      float lighting = clamp(texLuma / max(vWallLuma, 0.25), 0.34, 1.42);
-      float floorAO = mix(0.88, 1.0, smoothstep(0.0, 0.16, vWorldY));
-      float sheenLift = wallSheen * max(0.0, lighting - 0.80) * 0.45 + wallSheen * 0.05;
-      vec3 shadedPaint = clamp(pal.rgb * lighting * floorAO + vec3(sheenLift), 0.0, 1.0);
-      float blend = clamp(vPaintMask * pal.a, 0.0, 1.0);
-      outCol = mix(tex, shadedPaint, blend);
-    }
-  }
+  vec3 outCol = uShowPaint > 0.5 ? paintWall(tex, vAt, vNormal_, cameraPosition, -1.0) : tex;
   // With filled room surfaces behind, the scanned walls/floor/ceiling fade out where they stop
   gl_FragColor = vec4(outCol, uFeather > 0.5 ? smoothstep(0.0, 1.0, vFade) : 1.0);
 }
 `;
+
+/** Whether a wall has been given a new colour or finish. */
+function isPainted(wall, original) {
+  const { material } = wall;
+  return Boolean(material.productId) || Boolean(original && (material.color.toLowerCase() !== original.material.color.toLowerCase() || (material.paintFinish || 'Matte') !== (original.material.paintFinish || 'Matte')));
+}
 
 function paintFinishSheenByte(finish) {
   if (finish === 'Satin') return 68;
@@ -526,26 +508,52 @@ function* scanFloorSteps(cacheRef, renderer, assets, scanObjects, polygon) {
   return cached;
 }
 
+/** The light a new floor lies in and what it mirrors, in steps, once per scanned floor (`cached`, scanFloorSteps'). */
+function* floorLightSteps(cached, renderer, chunks, polygon, ceilingHeight) {
+  if (!renderer) return;
+  const { found } = cached;
+  if (cached.light === undefined) {
+    try {
+      cached.light = buildFloorLightMap(renderer, chunks, found.floor, polygon);
+    } catch {
+      cached.light = null;
+    }
+    yield;
+  }
+  if (cached.mirror === undefined) {
+    try {
+      cached.mirror = buildRoomMirror(renderer, chunks, roomOnly(chunks, [found.floor, cached.excluded]), polygon, found.typical, ceilingHeight);
+    } catch {
+      cached.mirror = null;
+    }
+    yield;
+  }
+}
+
+/** What the first new floor would wait for: its light, and the ways it and the scan over it are drawn made ready on the graphics side. */
+function* newFloorAhead({ scanFloorRef, builtScanRef, rendererRef, sceneRef, perspCamRef }, assets, room) {
+  const cached = scanFloorRef.current;
+  if (cached?.assets !== assets) return;
+  yield* floorLightSteps(cached, rendererRef.current, assets.chunks, room.floorPolygon, room.ceilingHeight);
+  const [scan] = builtScanRef.current?.materials || [];
+  if (cached.warm || !scan) return;
+  const picture = new THREE.Texture();
+  cached.warm = [createScanFloorMaterial(room.floorMaterial, { diff: picture, normal: picture, roughness: picture }, 'wood', cached.light, cached.exposure, cached)];
+  if (cached.cut) cached.warm.push(withoutOldFloor(scan, cached.cut), cutOldFloor(withoutOldFloor(scan), cached.cut, undefined, undefined, true));
+  const geometry = new THREE.PlaneGeometry();
+  for (const material of cached.warm) {
+    rendererRef.current.compile(new THREE.Mesh(geometry, material), perspCamRef.current, sceneRef.current);
+    yield;
+  }
+}
+
 /** The scanned floor as above and, for a new floor in the photo room, its light and the photos' brightness. */
 function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon, ceilingHeight, leftIds, laid) {
   if (!assets) return null;
   const cached = finish(scanFloorSteps(cacheRef, renderer, assets, scanObjects, polygon));
   if (!laid) return cached;
   const { found } = cached;
-  if (cached.light === undefined && renderer) {
-    try {
-      cached.light = buildFloorLightMap(renderer, assets.chunks, found.floor, polygon);
-    } catch {
-      cached.light = null;
-    }
-  }
-  if (cached.mirror === undefined && renderer) {
-    try {
-      cached.mirror = buildRoomMirror(renderer, assets.chunks, roomOnly(assets.chunks, [found.floor, cached.excluded]), polygon, found.typical, ceilingHeight);
-    } catch {
-      cached.mirror = null;
-    }
-  }
+  finish(floorLightSteps(cached, renderer, assets.chunks, polygon, ceilingHeight));
   // the shade round the furniture that still stands where it was scanned
   const shadeKey = `${leftIds.join(',')}|${!!found.colourChecked}`;
   if (cached.shadeKey !== shadeKey) {
@@ -559,6 +567,7 @@ function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon, ceilingH
 
 function disposeScanFloor(cached) {
   for (const made of [cached?.light, cached?.mirror, cached?.shade, cached?.cut]) made?.texture.dispose();
+  for (const material of cached?.warm || []) material.dispose();
 }
 
 /** The pieces that no longer stand where they were scanned (moved, stored or removed). */
@@ -588,6 +597,35 @@ function workAhead(ahead, name) {
     }
     if (ahead[key]) return;
   }
+}
+
+/**
+ * What this room's walls are painted from (see core/wallPaint.js), once per loaded room and outline: worked out ahead,
+ * or when the first wall is painted.
+ */
+function* wallPaintAhead(map, { wallPaintRef, rendererRef, builtScanRef, builtPatchesRef, dirtyUntilRef }, polygon, height, scanObjects, openings) {
+  map.frames = wallFrames(polygon);
+  setWallPaint(wallPaintRef.current, map.frames, height, null);
+  const { chunks, crisp } = map.assets;
+  map.paint = null;
+  try {
+    // (the walls as scanned: with the inner ones the room's outline does not have)
+    if (scanObjects) yield* wallsAhead(scanObjects, chunks);
+    const frames = wallFrames(scanObjects?.outline || polygon, polygon);
+    const scan = builtScanRef.current.group.children.map((mesh, i) => ({ geometry: mesh.geometry, texture: chunks[i].texture }));
+    const patches = (builtPatchesRef.current?.pages || []).map(({ mesh }) => ({ geometry: mesh.geometry, texture: mesh.material.uniforms.uMap.value }));
+    map.paint = yield* wallPaintSteps(rendererRef.current, scan, patches, frames, height, openings, crisp);
+    map.frames = frames;
+  } catch (err) {
+    console.warn('The walls stay unpainted', err);
+  }
+  setWallPaint(wallPaintRef.current, map.frames, height, map.paint);
+  dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 500);
+}
+
+function dropWallMap(map) {
+  map?.paint?.texture.dispose();
+  map?.paint?.smudges?.dispose();
 }
 
 /** The walls a dragged piece stops at: read off the whole scan, once. */
@@ -655,12 +693,12 @@ function disposePatches({ pages }) {
 }
 
 /** The crisp furniture's layer of a loaded room, made once; null without one or on a phone that cannot draw it. */
-function crispLayerOf(assets, renderer) {
+function crispLayerOf(assets, renderer, paint) {
   if (!assets?.crisp || !renderer) return null;
   if (assets.crispLayer === undefined) {
     let layer = null;
     try {
-      layer = createPackedLayer(assets.crisp);
+      layer = createPackedLayer(assets.crisp, paint && { uniforms: paint, glsl: WALL_BIT_GLSL });
       if (!layer.works(renderer)) {
         layer.dispose();
         layer = null;
@@ -827,7 +865,9 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, r
     if (!tris.length) continue;
     geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, tris), 1));
     geo.boundingSphere = source.boundingSphere;
-    const mesh = new THREE.Mesh(geo, withoutOldFloor(mat, floorBits ? scanFloor?.cut : null, scanFloor?.odds));
+    const material = withoutOldFloor(mat, floorBits ? scanFloor?.cut : null, scanFloor?.odds);
+    material.uniforms.uShowPaint = { value: 0 }; // (a shelf's back lies as flat on the wall as the wall)
+    const mesh = new THREE.Mesh(geo, material);
     mesh.userData = {
       selectId: item.id
     };
@@ -899,27 +939,18 @@ function stage2Material(texture, side, packed = false) {
 const PATCH_FRAGMENT_SHADER = `
 precision highp float;
 uniform sampler2D uMap;
-uniform sampler2D uWallPalette;
 uniform float uShowPaint;
 uniform float uMaxY;
 varying float vSlot;
 varying vec4 vRect;
 varying vec2 vUv;
-varying float vWorldY;
+varying vec3 vAt;
+${WALL_PAINT_GLSL}
 void main() {
-  if (vWorldY > uMaxY) discard;
+  if (vAt.y > uMaxY) discard;
   vec3 tex = texture2D(uMap, clamp(vUv, vRect.xy, vRect.zw)).rgb;
-  vec3 outCol = tex;
-  if (uShowPaint > 0.5 && vSlot > -0.5) {
-    vec4 pal = texture2D(uWallPalette, vec2((floor(vSlot + 0.5) + 0.5) / 16.0, 0.25));
-    if (pal.a > 0.5) {
-      // a painted wall: its patches take the paint, shaded by their own light like the scanned wall around
-      float lighting = clamp(dot(tex, vec3(0.299, 0.587, 0.114)) / 0.6, 0.34, 1.42);
-      float floorAO = mix(0.88, 1.0, smoothstep(0.0, 0.16, vWorldY));
-      outCol = mix(tex, clamp(pal.rgb * lighting * floorAO, 0.0, 1.0), pal.a);
-    }
-  }
-  gl_FragColor = vec4(outCol, 1.0);
+  // (a patch knows its wall: painted by the same map as the scan round it, so the two never differ)
+  gl_FragColor = vec4(uShowPaint > 0.5 && vSlot > -0.5 ? paintWall(tex, vAt, vec3(0.0), cameraPosition, floor(vSlot + 0.5)) : tex, 1.0);
 }
 `;
 
@@ -982,7 +1013,7 @@ function patchGeometryInRoom(p, polygon, key) {
  * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows. Made once per loaded
  * room; `showStage2Patches` puts up those the room as it is now needs.
  */
-function buildStage2Patches(stage2, paletteTex) {
+function buildStage2Patches(stage2, paint) {
   const group = new RigidGroup();
   group.userData.kept = true;
   // a mesh for each picture (many patches share one: see stage2Atlas)
@@ -996,11 +1027,11 @@ function buildStage2Patches(stage2, paletteTex) {
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uMap: { value: texture },
-        uWallPalette: { value: paletteTex },
+        ...paint,
         uShowPaint: { value: 1.0 },
         uMaxY: { value: 999.0 }
       },
-      vertexShader: 'attribute vec4 aRect; attribute float aSlot; varying float vSlot; varying vec4 vRect; varying vec2 vUv; varying float vWorldY; void main() { vUv = uv; vRect = aRect; vSlot = aSlot; vec4 w = modelMatrix * vec4(position, 1.0); vWorldY = w.y; gl_Position = projectionMatrix * viewMatrix * w; }',
+      vertexShader: 'attribute vec4 aRect; attribute float aSlot; varying float vSlot; varying vec4 vRect; varying vec2 vUv; varying vec3 vAt; void main() { vUv = uv; vRect = aRect; vSlot = aSlot; vec4 w = modelMatrix * vec4(position, 1.0); vAt = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
       fragmentShader: PATCH_FRAGMENT_SHADER,
       // from outside the room (dollhouse view) a patch is not drawn, like the scanned surface around it
       side: THREE.FrontSide
@@ -1012,7 +1043,7 @@ function buildStage2Patches(stage2, paletteTex) {
     group.add(mesh);
     return { patches, mesh, parts: [], shown: '' };
   });
-  return { stage2, palette: paletteTex, group, pages, key: null };
+  return { stage2, paint, group, pages, key: null };
 }
 
 function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPaint, maxY) {
@@ -1062,7 +1093,7 @@ function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPain
 }
 
 /** The scan's photo sections, each a mesh. Built once per loaded room; `cutScanGroup` and `viewScanGroup` change it. */
-function buildTexturedScanGroup(assets, paletteTex, oldFloor) {
+function buildTexturedScanGroup(assets, paint, oldFloor) {
   const group = new RigidGroup();
   group.userData.kept = true;
   const materials = [];
@@ -1074,9 +1105,6 @@ function buildTexturedScanGroup(assets, paletteTex, oldFloor) {
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
     geo.setAttribute('normal', new THREE.BufferAttribute(shape.normals, 3));
-    geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
-    geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
-    geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setAttribute('aFade', new THREE.BufferAttribute(new Float32Array(chunk.positions.length / 3).fill(1), 1));
     // (a copy: the triangles that show stand first in it, and only those are drawn)
@@ -1089,9 +1117,7 @@ function buildTexturedScanGroup(assets, paletteTex, oldFloor) {
         uMap: {
           value: chunk.texture
         },
-        uWallPalette: {
-          value: paletteTex
-        },
+        ...paint,
         uShowPaint: {
           value: 1.0
         },
@@ -1117,7 +1143,7 @@ function buildTexturedScanGroup(assets, paletteTex, oldFloor) {
     };
     group.add(mesh);
   }
-  return { assets, palette: paletteTex, oldFloor, feather, group, materials, geometries, cut: assets.chunks.map(() => null), cutKey: null, cuts: new Map() };
+  return { assets, paint, oldFloor, feather, group, materials, geometries, cut: assets.chunks.map(() => null), cutKey: null, cuts: new Map() };
 }
 
 /**
@@ -1508,7 +1534,11 @@ export function RoomViewport3D({
   fullScreen = false,
   topOffset = 10,
   bottomOffset = 10,
+  sideLeft = 12,
+  sideRight = 12,
   controlsHidden = false,
+  wideRow = null,
+  menuItems = null,
   onSelect,
   onModeChange,
   onToggleBefore,
@@ -1525,11 +1555,11 @@ export function RoomViewport3D({
     width: 340,
     height: 284
   });
-  // One layout for the on-screen controls: wide (phone on its side) puts Before/after up top so the joystick
-  // and height slider can sit low in the corners; narrow screens drop the mode icons so the top row fits.
-  const wideHud = size.width > size.height;
+  // Phone on its side (`wideRow`: the page's own buttons for it): one slim row at the top, the joystick and the height
+  // slider low in the corners, the rest in the ⋯ menu, so the room has the screen
+  const wideHud = Boolean(wideRow);
   const compactModes = size.width < 760;
-  const elevTrackLen = wideHud ? 92 : 116;
+  const elevTrackLen = wideHud ? 84 : 116;
   const [menuOpen, setMenuOpen] = useState(false);
   const [glError, setGlError] = useState(false);
   const [pbrVersion, setPbrVersion] = useState(0);
@@ -1574,6 +1604,8 @@ export function RoomViewport3D({
   const [elevHeight, setElevHeight] = useState(defaultEyeY);
   const [elevDragging, setElevDragging] = useState(false);
   const [hudMinimal, setHudMinimal] = useState(false);
+  // The hint goes once it was there long enough to read
+  const [hintRead, setHintRead] = useState('');
   // Pieces: touch a piece (or store furniture) in any view to slide it on the floor, a second finger twists it
   const [piecesMode, setPiecesMode] = useState(false);
   // Performance readout (fps, triangles drawn, GPU objects, JS heap where the engine tells it)
@@ -1654,7 +1686,9 @@ export function RoomViewport3D({
   const scanSplitCacheRef = useRef(null);
   const onScannedObjectsRef = useRef(onScannedObjects);
   const paletteDataRef = useRef(new Uint8Array(16 * 2 * 4));
-  const paletteTexRef = useRef(null);
+  const wallPaintRef = useRef(null); // (the uniforms every painted wall shares)
+  const wallMapRef = useRef(null); // (what the walls of the loaded room are painted from)
+  const wallPickedAtRef = useRef(0);
   const scanShaderMatsRef = useRef([]);
   // The built photo room and each scanned piece, kept between rebuilds of the room and made again only when they
   // change: rebuilding all ~300 photo sections on every tap and every moved piece stalled phones (and for a moment
@@ -1901,6 +1935,7 @@ export function RoomViewport3D({
               // furniture stands as solid models: bits of wall dropped from a piece stay, or the wall has holes
               keepWallBits(found, assets.chunks);
               applyRegroup(found, assets.chunks, regroup);
+              // (doors, curtains and windows, which stay as they are when a wall is painted)
             }
           }
           scanSplitCacheRef.current = {
@@ -1963,7 +1998,7 @@ export function RoomViewport3D({
       const off = i * 4;
       const sheenOff = (16 + i) * 4;
       if (wall) {
-        const applied = !before && (Boolean(wall.material.productId) || (origWall && (wall.material.color.toLowerCase() !== origWall.material.color.toLowerCase() || (wall.material.paintFinish || 'Matte') !== (origWall.material.paintFinish || 'Matte'))));
+        const applied = !before && isPainted(wall, origWall);
         const [r, g, b] = parseHexBytes(wall.material.color);
         data[off] = r;
         data[off + 1] = g;
@@ -1984,8 +2019,9 @@ export function RoomViewport3D({
         data[sheenOff + 3] = 255;
       }
     }
-    if (paletteTexRef.current) {
-      paletteTexRef.current.needsUpdate = true;
+    if (wallPaintRef.current) {
+      wallPaintRef.current.uWallPalette.value.needsUpdate = true;
+      wallPaintRef.current.uWallAny.value = room.walls.some((wall, i) => data[i * 4 + 3] > 0) ? 1 : 0;
     }
     const showPaintVal = before ? 0.0 : 1.0;
     const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
@@ -1998,6 +2034,16 @@ export function RoomViewport3D({
       }
     }
   }, [room.walls, room.ceilingHeight, originalRoom, before, floorCustomized, mode, scanMeshVersion, showScanMesh, contextReady]);
+
+  // The chosen wall lights up for a moment and keeps a line round it
+  useEffect(() => {
+    const paint = wallPaintRef.current;
+    if (!paint) return;
+    const pick = before ? -1 : selected === 'walls' ? ALL_WALLS : room.walls.findIndex(wall => wall.id === selected);
+    if (paint.uWallPick.value !== pick) wallPickedAtRef.current = Date.now();
+    paint.uWallPick.value = pick;
+    dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 1500);
+  }, [selected, before, room.walls, contextReady]);
 
   // Preload 1K PBR wood & stone flooring textures asynchronously
   useEffect(() => {
@@ -2052,7 +2098,7 @@ export function RoomViewport3D({
     const pieceMoved = !!scanObjects && leftPieceIds(scanObjects, room.placedProducts).length > 0;
     if (scanObjects && (aheadRef.current?.scanObjects !== scanObjects || aheadRef.current.polyKey !== outlineKey(room.floorPolygon))) {
       const assets = scanMeshAssetsRef.current;
-      aheadRef.current = { scanObjects, polyKey: outlineKey(room.floorPolygon), work: { walls: wallsAhead(scanObjects, assets.chunks), floor: scanFloorSteps(scanFloorRef, rendererRef.current, assets, scanObjects, room.floorPolygon), pieces: null } };
+      aheadRef.current = { scanObjects, polyKey: outlineKey(room.floorPolygon), work: { walls: wallsAhead(scanObjects, assets.chunks), floor: scanFloorSteps(scanFloorRef, rendererRef.current, assets, scanObjects, room.floorPolygon), paint: null, newFloor: null, pieces: null } };
     }
     if (showingTexturedScan && scanObjects && (floorCustomized || pieceMoved)) workAhead(aheadRef.current.work, 'floor');
     const scanFloor = showingTexturedScan && (floorCustomized || pieceMoved)
@@ -2188,10 +2234,10 @@ export function RoomViewport3D({
       if (filled?.length) addFilledSurfaces(roomGroup, filled, room, mode, floorCustomized);
       // The cloud's patches cover the holes and the spots moved pieces leave: no plain backing behind the room then
       const stage2 = scanMeshAssetsRef.current?.stage2;
-      const patched = !!stage2?.patches?.length && !!paletteTexRef.current;
+      const patched = !!stage2?.patches?.length && !!wallPaintRef.current;
       if (patched) {
         let patches = keptPatches;
-        if (patches?.stage2 !== stage2 || patches.palette !== paletteTexRef.current) patches = buildStage2Patches(stage2, paletteTexRef.current);
+        if (patches?.stage2 !== stage2 || patches.paint !== wallPaintRef.current) patches = buildStage2Patches(stage2, wallPaintRef.current);
         showStage2Patches(patches, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
         builtPatchesRef.current = patches;
         roomGroup.add(patches.group);
@@ -2322,7 +2368,7 @@ export function RoomViewport3D({
           nz: inNz,
           material: wallMat
         });
-        if (selected === wall.id) {
+        if (selected === wall.id || selected === 'walls') {
           const edges = new THREE.LineSegments(new THREE.EdgesGeometry(wallGeo), new THREE.LineBasicMaterial({
             color: '#e96b32'
           }));
@@ -2373,10 +2419,10 @@ export function RoomViewport3D({
     });
 
     // 4. Realistic photo-textured RGB-D scan mesh OR surfel fallback
-    if (showingTexturedScan && scanMeshAssetsRef.current && paletteTexRef.current) {
+    if (showingTexturedScan && scanMeshAssetsRef.current && wallPaintRef.current) {
       const scanMaxY = mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18);
       const chunks = scanMeshAssetsRef.current.chunks;
-      const crisp = scanObjects ? crispLayerOf(scanMeshAssetsRef.current, rendererRef.current) : null;
+      const crisp = scanObjects ? crispLayerOf(scanMeshAssetsRef.current, rendererRef.current, wallPaintRef.current) : null;
       let hidden = null;
       let scanKey = '';
       if (scanObjects) {
@@ -2413,7 +2459,7 @@ export function RoomViewport3D({
       const oldFloor = newScanFloor?.cut || null;
       const floorCut = newScanFloor ? newScanFloor.found.floor : null;
       let built = keptScan;
-      if (!built || built.assets !== assets || built.palette !== paletteTexRef.current || built.oldFloor !== oldFloor) built = buildTexturedScanGroup(assets, paletteTexRef.current, oldFloor);
+      if (!built || built.assets !== assets || built.paint !== wallPaintRef.current || built.oldFloor !== oldFloor) built = buildTexturedScanGroup(assets, wallPaintRef.current, oldFloor);
       viewScanGroup(built, !before, mode === 'first', scanMaxY);
       const pending = pendingCutRef.current;
       if (built.cutKey === scanKey || built !== pending?.built || scanKey !== pending.key) pendingCutRef.current = null;
@@ -2488,13 +2534,28 @@ export function RoomViewport3D({
       coverRef.current.setStill(stillParts(builtScanRef.current, builtPatchesRef.current));
     }
     if (aheadRef.current && scanObjects) aheadRef.current.work.pieces = piecesAhead({ builtPiecesRef, scanFloorRef, rendererRef, sceneRef, perspCamRef }, scanMeshAssetsRef.current, scanObjects, room.placedProducts);
+    if (aheadRef.current && scanObjects) aheadRef.current.work.newFloor = newFloorAhead({ scanFloorRef, builtScanRef, rendererRef, sceneRef, perspCamRef }, scanMeshAssetsRef.current, room);
+    // The walls' own light, for painting them: right away when one is painted, else ahead of it
+    if (builtScanRef.current) {
+      const assets = scanMeshAssetsRef.current;
+      const openings = room.scanMesh?.wallOpenings;
+      const key = `${outlineKey(room.floorPolygon)}|${room.ceilingHeight}|${openings?.length || 0}`;
+      if (wallMapRef.current?.assets !== assets || wallMapRef.current.key !== key) {
+        dropWallMap(wallMapRef.current);
+        wallMapRef.current = { assets, key, paint: undefined, steps: null };
+        wallMapRef.current.steps = wallPaintAhead(wallMapRef.current, { wallPaintRef, rendererRef, builtScanRef, builtPatchesRef, dirtyUntilRef }, room.floorPolygon, room.ceilingHeight, scanObjects, openings);
+      }
+      const { steps } = wallMapRef.current;
+      if (!aheadRef.current || !scanObjects || (!before && room.walls.some((wall, i) => isPainted(wall, originalRoom?.walls?.[i])))) finish(steps);
+      else aheadRef.current.work.paint = steps;
+    }
     // what was kept and is not shown any more
     if (keptPatches && keptPatches !== builtPatchesRef.current) disposePatches(keptPatches);
     if (keptScan && keptScan !== builtScanRef.current) disposeObject3D(keptScan.group);
     for (const piece of keptPieces.values()) disposeObject3D(piece.group);
     setHasCrisp(!!crispRef.current);
     dirtyUntilRef.current = Date.now() + 1500;
-  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
+  }, [room, originalRoom, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 
   // Clean up animation frame & GPU assets on unmount
   useEffect(() => {
@@ -2512,8 +2573,10 @@ export function RoomViewport3D({
       scanFloorRef.current = null;
       if (builtPatchesRef.current) disposePatches(builtPatchesRef.current);
       coverRef.current?.dispose();
-      paletteTexRef.current?.dispose();
-      paletteTexRef.current = null;
+      wallPaintRef.current?.uWallPalette.value.dispose();
+      wallPaintRef.current = null;
+      dropWallMap(wallMapRef.current);
+      wallMapRef.current = null;
       rendererRef.current?.dispose();
     };
   }, []);
@@ -2533,7 +2596,7 @@ export function RoomViewport3D({
       const dir = new THREE.DirectionalLight('#fffaf0', 1.65);
       dir.position.set(4, 9, 5);
       scene.add(dir);
-      if (!paletteTexRef.current) {
+      if (!wallPaintRef.current) {
         const palTex = new THREE.DataTexture(paletteDataRef.current, 16, 2, THREE.RGBAFormat);
         palTex.colorSpace = THREE.NoColorSpace;
         palTex.flipY = false;
@@ -2541,7 +2604,7 @@ export function RoomViewport3D({
         palTex.magFilter = THREE.NearestFilter;
         palTex.generateMipmaps = false;
         palTex.needsUpdate = true;
-        paletteTexRef.current = palTex;
+        wallPaintRef.current = createWallPaintUniforms(palTex);
       }
       const roomGroup = new THREE.Group();
       roomGroup.matrixAutoUpdate = false;
@@ -2710,6 +2773,7 @@ export function RoomViewport3D({
         }
         state.lastView = view;
         state.lastDrawMs = nowMs;
+        if (wallPaintRef.current) wallPaintRef.current.uWallGlow.value = Math.max(0, 1 - (nowMs - wallPickedAtRef.current) / 900);
         const crispShown = !!crispRef.current?.mesh.visible;
         for (const still of [builtScanRef.current, builtPatchesRef.current]) if (still) showInView(still.group, activeCamera);
         if (crispShown) {
@@ -2772,14 +2836,12 @@ export function RoomViewport3D({
     const hits = hitsAlong(raycaster.ray, group.children);
     for (const hit of hits) {
       if (hit.object.userData?.isBackingShell) continue;
-      if (hit.object.userData?.isScanKeyframe && hit.object.userData?.wallIndices) {
-        const wIdx = Math.round(hit.object.userData.wallIndices[hit.corner] ?? -1);
-        if (wIdx >= 0 && wIdx < room.walls.length) {
-          return room.walls[wIdx].id;
-        }
-        if (wIdx === -2) {
-          return 'floor';
-        }
+      if (hit.object.userData?.isScanKeyframe) {
+        // (by where it was hit: the scan's own marks miss much of the walls)
+        if (hit.point.y < 0.08) return 'floor';
+        const wall = hit.point.y < room.ceilingHeight - 0.06 ? wallAt(wallMapRef.current?.frames || wallFrames(room.floorPolygon), hit.point, wallMapRef.current?.paint) : -1;
+        if (wall >= 0 && room.walls[wall]) return room.walls[wall].id;
+        if (hit.object.userData.wallIndices[hit.corner] < -1.5) return 'floor';
         continue;
       }
       const id = hit.object.userData?.selectId;
@@ -3275,6 +3337,10 @@ export function RoomViewport3D({
   const elevNorm = Math.max(0, Math.min(1, (elevHeight - minEyeY) / elevSpan));
   const elevDefaultNorm = Math.max(0, Math.min(1, (defaultEyeY - minEyeY) / elevSpan));
   const hintText = piecesMode && !before ? 'Drag a piece' : mode === 'first' ? 'Drag to look around' : mode === 'top' ? 'Drag to pan' : 'Drag to orbit';
+  useEffect(() => {
+    const timer = setTimeout(() => setHintRead(hintText), 6000);
+    return () => clearTimeout(timer);
+  }, [hintText]);
   const elevThumbTop = (1 - elevNorm) * elevTrackLen;
   const elevEyeTickTop = (1 - elevDefaultNorm) * elevTrackLen;
   return <View style={[styles.container, fullScreen ? styles.containerFullScreen : {
@@ -3294,67 +3360,49 @@ export function RoomViewport3D({
       </View>
 
       {/* Top row: the view modes on the left; Move and a labelled menu (⋯) on the right */}
-      {!controlsHidden && <View pointerEvents="box-none" style={[styles.topOverlay, {
-      top: topOffset
+      {(!controlsHidden || wideHud) && <View pointerEvents="box-none" style={[styles.topOverlay, {
+      top: topOffset,
+      left: sideLeft,
+      right: sideRight
     }]}>
+        {wideHud && hudMinimal && wideRow.left}
         {!hudMinimal ? <View pointerEvents="box-none" style={styles.topLeft}>
+            {wideHud && wideRow.left}
             <GlassSurface tintColor={hudGlassTint} style={styles.modePill}>
               {[['orbit', 'Dollhouse', 'cube-outline'], ['top', 'Top down', 'map-outline'], ['first', 'Walk', 'walk-outline']].map(([id, label, icon]) => {
               const active = mode === id;
-              return <Pressable key={id} hitSlop={4} onPress={() => onModeChange(id)} accessibilityLabel={`${label} view`} style={[styles.modeBtn, compactModes && styles.modeBtnCompact, active && {
+              return <Pressable key={id} hitSlop={4} onPress={() => onModeChange(id)} accessibilityLabel={`${label} view`} style={[styles.modeBtn, compactModes && styles.modeBtnCompact, wideHud && styles.modeBtnIcon, active && {
                 backgroundColor: colors.accent
               }]}>
-                    {!compactModes && <Ionicons name={icon} size={14} color={active ? colors.onAccent : colors.ink} />}
-                    <Text style={[styles.modeBtnText, {
+                    {(!compactModes || wideHud) && <Ionicons name={icon} size={wideHud ? 17 : 14} color={active ? colors.onAccent : colors.ink} />}
+                    {!wideHud && <Text style={[styles.modeBtnText, {
                   color: active ? colors.onAccent : colors.ink
                 }]}>
                       {label}
-                    </Text>
+                    </Text>}
                   </Pressable>;
             })}
             </GlassSurface>
-            {wideHud && <GlassSurface interactive tintColor={hudGlassTint} style={styles.actionGroupPill}>
-            <Pressable hitSlop={4} onPress={onToggleBefore} accessibilityLabel={before ? 'Show the design' : 'Show the room before'} style={[styles.actionSegBtn, before && {
-          backgroundColor: colors.ink
-        }]}>
-              <Ionicons name="eye-outline" size={15} color={before ? colors.background : colors.ink} />
-              <Text style={[styles.beforeText, {
-            color: before ? colors.background : colors.ink
-          }]} numberOfLines={1}>
-                {before ? 'Original' : hasAnyScan ? 'Before/after' : 'Before & after'}
-              </Text>
-            </Pressable>
-            {hasAnyScan && <Pressable hitSlop={4} onPress={() => setScanOverride({
-          key: scanUriKey,
-          value: !showScanMesh
-        })} accessibilityLabel={showScanMesh ? 'Show the plain model' : 'Show the 3D scan'} style={[styles.actionSegBtn, showScanMesh && {
-          backgroundColor: colors.accent
-        }]}>
-                <Ionicons name="cube-outline" size={15} color={showScanMesh ? colors.onAccent : colors.ink} />
-                <Text style={[styles.beforeText, {
-            color: showScanMesh ? colors.onAccent : colors.ink
-          }]} numberOfLines={1}>
-                  3D Scan
-                </Text>
-              </Pressable>}
-          </GlassSurface>}
           </View> : <View />}
 
-        <View pointerEvents="box-none" style={styles.topRight}>
-          {!hudMinimal && !before && <GlassSurface interactive tintColor={hudGlassTint} style={[styles.moveChip, piecesMode && {
+        {wideHud && !hudMinimal && wideRow.middle}
+
+        <View pointerEvents="box-none" style={[styles.topRight, wideHud && { marginLeft: 0 }]}>
+          {wideHud && !hudMinimal && wideRow.right}
+          {!hudMinimal && !before && <GlassSurface interactive tintColor={hudGlassTint} style={[styles.moveChip, wideHud && styles.roundWide, piecesMode && {
           backgroundColor: colors.accent
         }]}>
               <Pressable hitSlop={4} onPress={() => setPiecesMode(v => !v)} accessibilityLabel={piecesMode ? 'Stop moving pieces' : 'Move pieces'} style={[styles.moveChipBtn, compactModes && {
               paddingHorizontal: 11
-            }]}>
-                <Ionicons name="move" size={15} color={piecesMode ? colors.onAccent : colors.ink} />
-                <Text style={[styles.modeBtnText, {
+            }, wideHud && styles.roundWide]}>
+                <Ionicons name="move" size={wideHud ? 17 : 15} color={piecesMode ? colors.onAccent : colors.ink} />
+                {!wideHud && <Text style={[styles.modeBtnText, {
               color: piecesMode ? colors.onAccent : colors.ink
-            }]}>Move</Text>
+            }]}>Move</Text>}
               </Pressable>
             </GlassSurface>}
-          <GlassSurface interactive tintColor={hudGlassTint} style={styles.roundBtn}>
-            <Pressable hitSlop={4} onPress={() => hudMinimal ? setHudMinimal(false) : setMenuOpen(v => !v)} accessibilityLabel={hudMinimal ? 'Show the controls' : 'More view options'} style={styles.roundBtnInner}>
+          <GlassSurface interactive tintColor={hudGlassTint} style={[styles.roundBtn, wideHud && styles.roundWide]}>
+            <Pressable hitSlop={4} onPress={() => hudMinimal ? setHudMinimal(false) : setMenuOpen(v => !v)} accessibilityLabel={hudMinimal ? 'Show the controls' : 'More view options'} style={[styles.roundBtnInner, wideHud && styles.roundWide]}>
               <Ionicons name={hudMinimal ? 'eye-outline' : 'ellipsis-horizontal'} size={19} color={colors.ink} />
             </Pressable>
           </GlassSurface>
@@ -3375,17 +3423,19 @@ export function RoomViewport3D({
         </View>}
 
       {/* Polycam-Style Walk Thumbstick + Vertical Eye-Height Scrubber */}
-      {mode === 'first' && !controlsHidden && <>
-          <View style={[styles.joyWrap, {
+      {mode === 'first' && (!controlsHidden || wideHud) && <>
+          <View style={[styles.joyWrap, wideHud && {
+        left: sideLeft
+      }, {
         bottom: hudMinimal || wideHud ? bottomOffset + 10 : bottomOffset + 56,
         opacity: hudMinimal ? 0.45 : 1
       }]}>
-            <View style={styles.joyHitBox} hitSlop={10} {...joyTouchHandlers}>
-              <GlassSurface tintColor={hudGlassTint} style={[styles.joyCircle, joyActive && {
+            <View style={[styles.joyHitBox, wideHud && styles.joyWide]} hitSlop={10} {...joyTouchHandlers}>
+              <GlassSurface tintColor={hudGlassTint} style={[styles.joyCircle, wideHud && styles.joyWide, joyActive && {
             borderColor: colors.accent,
             borderWidth: 1.5
           }]}>
-                <View pointerEvents="none" style={styles.joyInnerRing} />
+                {!wideHud && <View pointerEvents="none" style={styles.joyInnerRing} />}
                 <Ionicons name="chevron-up" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowUp]} />
                 <Ionicons name="chevron-down" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowDown]} />
                 <Ionicons name="chevron-back" size={11} color="rgba(255,255,255,0.55)" style={[styles.joyArrow, styles.joyArrowLeft]} />
@@ -3410,7 +3460,9 @@ export function RoomViewport3D({
             </View>
           </View>
 
-          <View style={[styles.elevRailWrap, {
+          {!controlsHidden && <View style={[styles.elevRailWrap, wideHud && {
+        right: sideRight
+      }, {
         bottom: hudMinimal || wideHud ? bottomOffset + 10 : bottomOffset + 56,
         opacity: hudMinimal ? 0.45 : 1
       }]}>
@@ -3444,16 +3496,16 @@ export function RoomViewport3D({
                 </View>
               </GlassSurface>
             </View>
-          </View>
+          </View>}
         </>}
 
       {/* Bottom row, above the tabs: Before/after (upright phone only) and a one-line hint */}
       {!controlsHidden && !hudMinimal && <View pointerEvents="box-none" style={[styles.bottomOverlay, {
       bottom: bottomOffset
     }, wideHud && {
-      // (on its side: just under the top row, so the selection bar and the tabs keep the bottom)
+      // (on its side: just under the top row, so the strip and the piece's bar keep the bottom)
       bottom: 'auto',
-      top: topOffset + 54,
+      top: topOffset + 46,
       justifyContent: 'center',
       left: 160,
       right: 160
@@ -3483,22 +3535,26 @@ export function RoomViewport3D({
                 </Text>
               </Pressable>}
           </GlassSurface>}
-          <GlassSurface tintColor={hudGlassTint} style={styles.hintPill}>
+          {hintRead !== hintText && <GlassSurface tintColor={hudGlassTint} style={styles.hintPill}>
             <Text style={[styles.hintText, {
           color: colors.muted
         }]} numberOfLines={1}>
               {hintText}
             </Text>
-          </GlassSurface>
+          </GlassSurface>}
         </View>}
 
       {/* The ⋯ menu: the less used view tools, each with its name */}
       {menuOpen && !controlsHidden && <>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} accessibilityLabel="Close the menu" />
           <GlassSurface interactive tintColor={hudGlassTint} style={[styles.menu, {
-        top: topOffset + 50
-      }]}>
-            {[['Reset view', 'refresh', resetCamera, true], ['Zoom in', 'add', () => adjustZoom(1), mode !== 'first'], ['Zoom out', 'remove', () => adjustZoom(-1), mode !== 'first'], ['Put pieces back', 'arrow-undo', onResetPieces, Boolean(onResetPieces) && !before], ['Hide controls', 'eye-off-outline', () => setHudMinimal(true), true], [crispOff ? 'Crisp furniture on' : 'Crisp furniture off', 'sparkles-outline', () => {
+        top: topOffset + (wideHud ? 44 : 50),
+        right: sideRight
+      }, wideHud && styles.menuWide]}>
+            {[...(wideHud ? [[before ? 'Show the design' : 'Room as it was', 'eye-outline', onToggleBefore, true], [showScanMesh ? 'Plain model' : '3D scan', 'cube-outline', () => setScanOverride({
+            key: scanUriKey,
+            value: !showScanMesh
+          }), hasAnyScan]] : []), ...(menuItems || []).map(item => [...item, true]), ['Reset view', 'refresh', resetCamera, true], ['Zoom in', 'add', () => adjustZoom(1), mode !== 'first'], ['Zoom out', 'remove', () => adjustZoom(-1), mode !== 'first'], ['Put pieces back', 'arrow-undo', onResetPieces, Boolean(onResetPieces) && !before], ['Hide controls', 'eye-off-outline', () => setHudMinimal(true), true], [crispOff ? 'Crisp furniture on' : 'Crisp furniture off', 'sparkles-outline', () => {
             setCrispOff(!crispOff);
             void storageSet(CRISP_OFF_KEY, crispOff ? '0' : '1');
           }, hasCrisp && mode === 'first'], [debugOn ? 'Hide speed readout' : 'Speed readout', 'speedometer-outline', () => {
@@ -3507,7 +3563,7 @@ export function RoomViewport3D({
           }, __DEV__]].filter(item => item[3]).map(([label, icon, run]) => <Pressable key={label} onPress={() => {
             setMenuOpen(false);
             run();
-          }} accessibilityLabel={label} style={styles.menuItem}>
+          }} accessibilityLabel={label} style={[styles.menuItem, wideHud && styles.menuItemWide]}>
                 <Ionicons name={icon} size={17} color={colors.ink} />
                 <Text style={[styles.menuText, {
               color: colors.ink
@@ -3576,6 +3632,32 @@ const styles = StyleSheet.create({
   modeBtnText: {
     fontSize: 13,
     fontWeight: '600'
+  },
+  modeBtnIcon: {
+    width: 38,
+    height: 34,
+    paddingHorizontal: 0,
+    justifyContent: 'center'
+  },
+  roundWide: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    paddingHorizontal: 0,
+    justifyContent: 'center'
+  },
+  joyWide: {
+    width: 104,
+    height: 104,
+    borderRadius: 52
+  },
+  menuWide: {
+    width: 400,
+    flexDirection: 'row',
+    flexWrap: 'wrap'
+  },
+  menuItemWide: {
+    width: '50%'
   },
   topLeft: {
     flexDirection: 'row',

@@ -30,6 +30,38 @@ export const paintColors = [{
   id: 'white',
   name: 'White',
   color: '#ffffff'
+}, {
+  id: 'greige',
+  name: 'Greige',
+  color: '#cfc6b8'
+}, {
+  id: 'light-grey',
+  name: 'Light grey',
+  color: '#c9cbcb'
+}, {
+  id: 'butter',
+  name: 'Butter',
+  color: '#f1e0a8'
+}, {
+  id: 'blush',
+  name: 'Blush',
+  color: '#e6c5bd'
+}, {
+  id: 'terracotta',
+  name: 'Terracotta',
+  color: '#b5694c'
+}, {
+  id: 'olive',
+  name: 'Olive',
+  color: '#878a63'
+}, {
+  id: 'teal',
+  name: 'Teal',
+  color: '#3f7072'
+}, {
+  id: 'navy',
+  name: 'Navy',
+  color: '#2f415c'
 }];
 
 export const paintFinishes = ['Matte', 'Eggshell', 'Satin'];
@@ -58,6 +90,30 @@ export const floorFinishes = [{
   kind: 'Vinyl',
   pattern: 'plank',
   color: '#d1bb95'
+}, {
+  id: 'grey-oak',
+  name: 'Grey oak',
+  kind: 'Vinyl',
+  pattern: 'plank',
+  color: '#a39c92'
+}, {
+  id: 'cherry',
+  name: 'Cherry',
+  kind: 'Wood',
+  pattern: 'plank',
+  color: '#9a5a3c'
+}, {
+  id: 'cream-tile',
+  name: 'Cream tile',
+  kind: 'Tile',
+  pattern: 'tile',
+  color: '#ddd0b8'
+}, {
+  id: 'slate-tile',
+  name: 'Slate tile',
+  kind: 'Tile',
+  pattern: 'tile',
+  color: '#6d7377'
 }];
 
 export function defaultFinishSelections() {

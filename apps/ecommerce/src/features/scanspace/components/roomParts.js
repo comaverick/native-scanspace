@@ -82,7 +82,7 @@ export function hitsAlong(ray, objects) {
       const t = (vx * qx + vy * qy + vz * qz) / facing;
       if (t < 0) continue;
       spot.set(ox + dx * t, oy + dy * t, oz + dz * t).applyMatrix4(mesh.matrixWorld);
-      hits.push({ object: mesh, distance: spot.distanceTo(ray.origin), corner: a / 3 });
+      hits.push({ object: mesh, distance: spot.distanceTo(ray.origin), point: spot.clone(), corner: a / 3 });
     }
   };
   for (const object of objects) object.traverse(test);

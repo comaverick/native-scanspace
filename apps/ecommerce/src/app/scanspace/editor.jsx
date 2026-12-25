@@ -9,10 +9,11 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii, Spacing } from '@/constants/theme';
 import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { PaintStrip, SurfaceTargets } from '@/features/scanspace/components/PaintStrip';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { fetchNewerStage2, pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
-import { paintColors, paintFinishes } from '@/features/scanspace/core/finishCatalog';
+import { paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
@@ -67,6 +68,8 @@ export default function RoomEditorScreen() {
   const reservations = useReservationsStore(s => s.records);
   const [tab, setTab] = useState('surfaces');
   const [sheetOpen, setSheetOpen] = useState(false);
+  // The colour strip under the room: opened by tapping a wall or the floor, or from the tabs
+  const [paintOpen, setPaintOpen] = useState(false);
   const [snap, setSnap] = useState(true);
   const [snapWall, setSnapWall] = useState(false);
   const [notice, setNotice] = useState('');
@@ -106,7 +109,12 @@ export default function RoomEditorScreen() {
   const areas = useMemo(() => surfaceAreas(activeRoom), [activeRoom]);
   const selectedWall = activeRoom.walls.find(w => w.id === selected);
   const selectedObject = activeRoom.placedProducts.find(o => o.id === selected);
-  const activeSurface = selected === 'floor' ? activeRoom.floorMaterial : selectedWall?.material;
+  // What is painted: the floor, all walls at once, or the wall that was tapped
+  const target = selected === 'floor' ? 'floor' : selected === 'walls' ? 'walls' : selectedWall ? 'wall' : '';
+  const activeSurface = target === 'floor' ? activeRoom.floorMaterial : target === 'walls' ? activeRoom.walls[0]?.material : selectedWall?.material;
+  const sameLook = (a, b) => Boolean(a && b) && a.color.toLowerCase() === b.color.toLowerCase() && a.kind === b.kind && (a.rotation || 0) === (b.rotation || 0) && (a.productId || '') === (b.productId || '');
+  const wallsAlike = target !== 'walls' || activeRoom.walls.every(w => sameLook(w.material, activeSurface));
+  const surfaceChanged = target === 'floor' ? !sameLook(activeSurface, original?.floorMaterial) : activeRoom.walls.some((w, i) => (target === 'walls' || w.id === selected) && !sameLook(w.material, original?.walls?.[i]?.material));
   const selectedBranch = getBranchById(branchId);
   const cartCount = cartDraft?.items?.reduce((sum, i) => sum + Number(i.quantity || 0), 0) || 0;
   useEffect(() => {
@@ -123,21 +131,22 @@ export default function RoomEditorScreen() {
       setError(err instanceof Error ? err.message : 'Change could not apply.');
     }
   }
-  function chooseMaterial(values) {
+  // Changes the look of what is chosen: `change(material, as it was scanned)`
+  function changeSurface(change) {
+    if (!target) return;
+    if (Platform.OS !== 'web') void Haptics.selectionAsync();
     safeEdit(r => {
-      if (selected === 'floor') {
-        r.floorMaterial = material({
-          ...r.floorMaterial,
-          ...values
-        });
-      } else {
-        const w = r.walls.find(wall => wall.id === selected);
-        if (w) w.material = material({
-          ...w.material,
-          ...values
-        });
-      }
+      if (target === 'floor') r.floorMaterial = change(r.floorMaterial, original?.floorMaterial);
+      else r.walls.forEach((w, i) => {
+        if (target === 'walls' || w.id === selected) w.material = change(w.material, original?.walls?.[i]?.material);
+      });
     });
+  }
+  function chooseMaterial(values) {
+    changeSurface(old => material({ ...old, ...values }));
+  }
+  function chooseTarget(id) {
+    select(id === 'wall' ? selectedWall?.id || null : id);
   }
   function applyProduct(product) {
     const m = product.scanSpace;
@@ -145,9 +154,6 @@ export default function RoomEditorScreen() {
     if (m.materialType === 'object') {
       addObject(product);
       return;
-    }
-    if (Platform.OS !== 'web') {
-      void Haptics.selectionAsync();
     }
     chooseMaterial({
       productId: product._id,
@@ -332,41 +338,98 @@ export default function RoomEditorScreen() {
     }
   }
   const modeBadgeLabel = activeRoom.scanMetadata.mode === 'lidar' ? 'iPhone LiDAR' : activeRoom.scanMetadata.mode === 'iphone-ar' ? 'iPhone AR Scan' : activeRoom.scanMetadata.mode === 'sample' ? 'Sample room' : 'Measured room';
-  const selectedWallIndex = selectedWall ? activeRoom.walls.findIndex(w => w.id === selectedWall.id) : -1;
-  const sheetTitle = tab === 'surfaces' ? selected === 'floor' ? 'Surfaces · Floor' : selectedWallIndex >= 0 ? `Surfaces · Wall ${selectedWallIndex + 1}` : 'Surfaces' : tab === 'objects' ? selectedObject ? `Objects · ${selectedObject.name}` : 'Objects' : tab === 'measure' ? 'Room' : 'Estimate';
+  const surfaceName = target === 'floor' ? 'Floor' : target === 'wall' ? 'This wall' : 'All walls';
+  const sheetTitle = tab === 'surfaces' ? surfaceName : tab === 'objects' ? selectedObject ? `Objects · ${selectedObject.name}` : 'Objects' : tab === 'measure' ? 'Room' : 'Estimate';
   const safeTop = Math.max(insets.top, 8);
   const safeBottom = Math.max(insets.bottom, 10);
-  // What is selected, shown as a small bar above the tabs instead of opening the design panel over the room
-  const selectionLabel = before ? '' : selectedObject ? selectedObject.name : selected === 'floor' ? 'Floor' : selectedWallIndex >= 0 ? `Wall ${selectedWallIndex + 1}` : '';
-  const showSelectionBar = Boolean(selectionLabel) && !sheetOpen;
+  // Phone on its side: the room fills the screen, the controls keep clear of the notch
+  const sideLeft = landscape ? Math.max(insets.left, 12) : 12;
+  const sideRight = landscape ? Math.max(insets.right, 12) : 12;
+  const showPaint = paintOpen && !before && !sheetOpen && !selectedObject;
+  // A chosen piece, shown as a small bar above the tabs instead of opening the design panel over the room
+  const showSelectionBar = Boolean(selectedObject) && !before && !sheetOpen;
+  // What the viewer's own controls keep free at the bottom (on its side the strip stands between them)
+  const bottomTaken = landscape ? safeBottom - 6 : showPaint ? safeBottom + 128 : safeBottom + 74 + (showSelectionBar ? 58 : 0);
+  const openTab = id => {
+    if (id === 'surfaces') {
+      if (paintOpen && !sheetOpen && !selectedObject) {
+        setPaintOpen(false);
+        select(null);
+        return;
+      }
+      if (before) toggleBefore();
+      if (!target) select('walls');
+      setSheetOpen(false);
+      setPaintOpen(true);
+    } else if (sheetOpen && tab === id) {
+      setSheetOpen(false);
+    } else {
+      setTab(id);
+      setSheetOpen(true);
+    }
+  };
+  const openSave = () => {
+    setSaveName(activeRoom.name);
+    setSaveModalOpen(true);
+  };
   const turnSelected = step => safeEdit(r => {
     changeObject(r, selectedObject.id, target => {
       target.rotation += step;
     });
   });
+  const backButton = <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingBackPill}>
+      <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={styles.fillCenterBtn}>
+        <Ionicons name="arrow-back" size={19} color={colors.ink} />
+      </Pressable>
+    </GlassSurface>;
+  const undoRedoButtons = <>
+      <Pressable hitSlop={6} disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
+      opacity: history.length ? 1 : 0.4
+    }]}>
+        <Ionicons name="arrow-undo" size={16} color={colors.ink} />
+      </Pressable>
+      <Pressable hitSlop={6} disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.headerActionBtn, {
+      opacity: future.length ? 1 : 0.4
+    }]}>
+        <Ionicons name="arrow-redo" size={16} color={colors.ink} />
+      </Pressable>
+    </>;
+  const undoRedo = <GlassSurface tintColor={hudGlassTint} style={styles.floatingActionsPill}>{undoRedoButtons}</GlassSurface>;
+  const tabs = <GlassSurface interactive tintColor={hudGlassTint} style={landscape ? styles.tabsInRow : styles.floatingNavBar}>
+      {[['surfaces', 'format-paint', landscape ? 'Paint' : 'Walls & floor'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
+      const active = id === 'surfaces' ? showPaint || (sheetOpen && tab === id) : sheetOpen && tab === id;
+      const tint = active ? colors.link : colors.ink;
+      return <Pressable key={id} onPress={() => openTab(id)} accessibilityLabel={id === 'surfaces' ? 'Walls and floor' : label} style={[landscape ? styles.tabInRow : styles.floatingTabBtn, active && {
+        backgroundColor: colors.accentSoft
+      }]}>
+            <MaterialCommunityIcons name={iconName} size={landscape ? 17 : 19} color={tint} />
+            {(!landscape || winW - sideLeft - sideRight > 690) && <Text numberOfLines={1} style={[styles.toolTabLabel, landscape && { fontSize: 12 }, {
+          color: tint
+        }]}>
+                {label}
+              </Text>}
+          </Pressable>;
+    })}
+    </GlassSurface>;
   return <View style={[styles.screen, {
     backgroundColor: colors.background
   }]}>
       {/* Full-Bleed Edge-to-Edge Interactive 3D Stage */}
-      <View style={[styles.stageWrap, landscape && {
-      marginLeft: insets.left,
-      marginRight: insets.right
-    }]}>
-        <RoomViewport3D fullScreen topOffset={safeTop + 52} bottomOffset={safeBottom + 74 + (showSelectionBar && !landscape ? 58 : 0)} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
-        // (only selects: the small bar shows it; the design panel opens from the bar or the tabs, never over a drag)
+      <View style={styles.stageWrap}>
+        <RoomViewport3D fullScreen topOffset={landscape ? safeTop : safeTop + 52} bottomOffset={bottomTaken} sideLeft={sideLeft} sideRight={sideRight} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        // (a wall or the floor opens the colours under the room; a piece shows its small bar; the design panel never
+        // opens by itself over a drag)
         select(id);
-        if (sheetOpen) setTab(activeRoom.placedProducts.some(o => o.id === id) ? 'objects' : 'surfaces');
-      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} />
+        const isPiece = activeRoom.placedProducts.some(o => o.id === id);
+        if (sheetOpen) setTab(isPiece ? 'objects' : 'surfaces');
+        if (id) setPaintOpen(!isPiece);
+      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} wideRow={landscape ? { left: backButton, middle: tabs, right: undoRedo } : null} menuItems={landscape ? [['Save room', 'bookmark-outline', openSave], ['Reservation cart', 'cart-outline', showCart]] : null} />
 
         {/* Floating iOS Glass Top Bar */}
-        <View style={[styles.floatingHeader, {
+        {!landscape && <View style={[styles.floatingHeader, {
         top: safeTop
       }]}>
-          <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingBackPill}>
-            <Pressable onPress={() => router.back()} accessibilityLabel="Back to spaces" style={styles.fillCenterBtn}>
-              <Ionicons name="arrow-back" size={19} color={colors.ink} />
-            </Pressable>
-          </GlassSurface>
+          {backButton}
 
           <GlassSurface tintColor={hudGlassTint} style={styles.floatingTitlePill}>
             <Text style={[styles.roomTitle, {
@@ -382,20 +445,8 @@ export default function RoomEditorScreen() {
           </GlassSurface>
 
           <GlassSurface tintColor={hudGlassTint} style={styles.floatingActionsPill}>
-            <Pressable hitSlop={6} disabled={!history.length} onPress={undo} accessibilityLabel="Undo" style={[styles.headerActionBtn, {
-            opacity: history.length ? 1 : 0.4
-          }]}>
-              <Ionicons name="arrow-undo" size={16} color={colors.ink} />
-            </Pressable>
-            <Pressable hitSlop={6} disabled={!future.length} onPress={redo} accessibilityLabel="Redo" style={[styles.headerActionBtn, {
-            opacity: future.length ? 1 : 0.4
-          }]}>
-              <Ionicons name="arrow-redo" size={16} color={colors.ink} />
-            </Pressable>
-            <Pressable onPress={() => {
-            setSaveName(activeRoom.name);
-            setSaveModalOpen(true);
-          }} accessibilityLabel="Save room" style={[styles.savePill, {
+            {undoRedoButtons}
+            <Pressable onPress={openSave} accessibilityLabel="Save room" style={[styles.savePill, {
             backgroundColor: colors.accent
           }]}>
               <Ionicons name="bookmark-outline" size={14} color={colors.onAccent} />
@@ -418,11 +469,14 @@ export default function RoomEditorScreen() {
                 </View>}
             </Pressable>
           </GlassSurface>
-        </View>
+        </View>}
 
         {/* Floating Feedback Toast when Designer Card is collapsed */}
-        {!sheetOpen && Boolean(notice || error) && <View style={[styles.floatingToast, {
-        top: safeTop + 98
+        {!sheetOpen && Boolean(notice || error) && <View pointerEvents="box-none" style={[styles.floatingToast, {
+        top: safeTop + (landscape ? 48 : 98)
+      }, landscape && {
+        left: Math.max(sideLeft, (winW - 440) / 2),
+        right: Math.max(sideRight, (winW - 440) / 2)
       }]}>
             <View style={[styles.banner, {
           backgroundColor: error ? colors.dangerSoft : colors.successSoft,
@@ -442,37 +496,37 @@ export default function RoomEditorScreen() {
             </View>
           </View>}
 
-        {/* What is selected: a small bar above the tabs (turn a piece, open its settings, let go of it) */}
+        {/* The chosen piece: a small bar above the tabs (turn it, open its settings, let go of it) */}
         {showSelectionBar && <View pointerEvents="box-none" style={[styles.selectionWrap, {
-        bottom: safeBottom + 70
+        bottom: landscape ? safeBottom : safeBottom + 70
       }, landscape && {
-        left: Math.max(14, (winW - insets.left - insets.right - 520) / 2),
-        right: Math.max(14, (winW - insets.left - insets.right - 520) / 2)
+        left: sideLeft + 112,
+        right: sideRight + 112
       }]}>
             <GlassSurface interactive tintColor={hudGlassTint} style={styles.selectionBar}>
               <Text style={[styles.selectionName, {
             color: colors.ink
           }]} numberOfLines={1}>
-                {selectionLabel}
+                {selectedObject.name}
               </Text>
-              {selectedObject && <>
+              <>
                   <Pressable hitSlop={4} onPress={() => turnSelected(-Math.PI / 12)} accessibilityLabel="Turn left" style={styles.selectionBtn}>
                     <Ionicons name="refresh-outline" size={18} color={colors.ink} />
                   </Pressable>
                   <Pressable hitSlop={4} onPress={() => turnSelected(Math.PI / 12)} accessibilityLabel="Turn right" style={styles.selectionBtn}>
                     <Ionicons name="reload-outline" size={18} color={colors.ink} />
                   </Pressable>
-                </>}
+                </>
               <Pressable hitSlop={4} onPress={() => {
-            setTab(selectedObject ? 'objects' : 'surfaces');
+            setTab('objects');
             setSheetOpen(true);
-          }} accessibilityLabel={selectedObject ? 'Piece settings' : 'Change finish'} style={[styles.selectionEdit, {
+          }} accessibilityLabel="Piece settings" style={[styles.selectionEdit, {
             backgroundColor: colors.accentSoft
           }]}>
                 <Text style={[styles.selectionEditText, {
               color: colors.link
             }]}>
-                  {selectedObject ? 'Edit' : 'Finish'}
+                  Edit
                 </Text>
               </Pressable>
               <Pressable hitSlop={4} onPress={() => select(null)} accessibilityLabel="Deselect" style={styles.selectionBtn}>
@@ -483,10 +537,10 @@ export default function RoomEditorScreen() {
 
         {/* Floating iOS Rounded Designer Card */}
         {sheetOpen && <View style={[styles.floatingSheetShadow, landscape ? {
-        top: safeTop + 50,
-        bottom: safeBottom + 72,
-        right: 12,
-        width: Math.min(360, (winW - insets.left - insets.right) * 0.42)
+        top: safeTop + 48,
+        bottom: safeBottom,
+        right: sideRight,
+        width: Math.min(340, (winW - sideLeft - sideRight) * 0.44)
       } : {
         bottom: safeBottom + 72,
         left: 12,
@@ -554,66 +608,9 @@ export default function RoomEditorScreen() {
 
         {/* SURFACES TAB */}
         {tab === 'surfaces' && <View style={styles.tabBody}>
-            <Text style={[styles.panelTitle, {
-          color: colors.ink
-        }]}>
-              A new look, one surface at a time.
-            </Text>
-            <Text style={[styles.panelHint, {
-          color: colors.muted
-        }]}>
-              Tap a wall or floor in 3D or select below, then apply a color or
-              store product.
-            </Text>
-
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.pillsRow}>
-              {activeRoom.walls.map((w, i) => {
-            const active = selected === w.id;
-            return <Pressable key={w.id} onPress={() => select(w.id)} style={[styles.selectPill, {
-              backgroundColor: active ? colors.ink : colors.surface
-            }]}>
-                    <View style={[styles.miniDot, {
-                backgroundColor: w.material.color
-              }]} />
-                    <Text style={[styles.selectPillText, {
-                color: active ? colors.background : colors.ink
-              }]}>
-                      Wall {i + 1}
-                    </Text>
-                  </Pressable>;
-          })}
-              <Pressable onPress={() => select('floor')} style={[styles.selectPill, {
-            backgroundColor: selected === 'floor' ? colors.ink : colors.surface
-          }]}>
-                <View style={[styles.miniDot, {
-              backgroundColor: activeRoom.floorMaterial.color
-            }]} />
-                <Text style={[styles.selectPillText, {
-              color: selected === 'floor' ? colors.background : colors.ink
-            }]}>
-                  Floor
-                </Text>
-              </Pressable>
-            </ScrollView>
+            <SurfaceTargets target={target} onTarget={id => (id === 'wall' && !selectedWall ? setSheetOpen(false) || select(null) : chooseTarget(id))} />
 
             {activeSurface && <>
-                <View style={styles.swatchRow}>
-                  {paintColors.map(choice => {
-              const active = activeSurface.color.toLowerCase() === choice.color.toLowerCase();
-              return <Pressable key={choice.id} accessibilityLabel={`Apply ${choice.name}`} onPress={() => chooseMaterial({
-                color: choice.color,
-                productId: '',
-                textureUrl: ''
-              })} style={[styles.swatchBtn, {
-                backgroundColor: choice.color,
-                borderColor: active ? colors.accent : colors.line,
-                borderWidth: active ? 2.5 : 1
-              }]}>
-                        {active && <Ionicons name="checkmark" size={16} color={choice.id === 'forest' || choice.id === 'slate' ? '#ffffff' : '#1d1d1f'} />}
-                      </Pressable>;
-            })}
-                </View>
-
                 {selected !== 'floor' && <View style={styles.floorRow}>
                     <Text style={[styles.inlineLabel, {
                 color: colors.muted
@@ -675,32 +672,15 @@ export default function RoomEditorScreen() {
                     </View>
                   </View>}
 
-                {selectedWall && <Pressable onPress={() => {
-            safeEdit(r => {
-              r.walls.forEach(w => {
-                w.material = clone(activeSurface);
-              });
-            });
-            setNotice('Finish applied to all walls.');
-          }} style={[styles.outlineBtn, {
-            borderColor: colors.line
-          }]}>
-                    <Text style={[styles.outlineBtnText, {
-              color: colors.ink
-            }]}>
-                      Apply finish to all walls
-                    </Text>
-                  </Pressable>}
-
                 <Text style={[styles.subTitle, {
             color: colors.ink
           }]}>
-                  Choose a store product
+                  {target === 'floor' ? 'Floors in the store' : 'Paints in the store'}
                 </Text>
                 <Text style={[styles.panelHint, {
             color: colors.muted
           }]}>
-                  Select a store product to include it in your material estimate.
+                  The one you pick is counted in your estimate.
                 </Text>
 
                 <View style={styles.catalogList}>
@@ -1301,39 +1281,39 @@ export default function RoomEditorScreen() {
             </View>
           </View>}
 
-        {/* Floating iOS Liquid Glass Pill Nav Bar */}
-        <View style={[styles.floatingNavWrap, {
+        {/* The tabs: under the room, or in the top row when the phone is on its side */}
+        {!landscape && !showPaint && <View style={[styles.floatingNavWrap, {
         bottom: safeBottom
-      }, landscape && {
-        left: Math.max(14, (winW - insets.left - insets.right - 520) / 2),
-        right: Math.max(14, (winW - insets.left - insets.right - 520) / 2)
       }]}>
-          <GlassSurface interactive tintColor={hudGlassTint} style={styles.floatingNavBar}>
-            {[['surfaces', 'format-paint', 'Surfaces'], ['objects', 'cube-outline', 'Objects'], ['measure', 'ruler', 'Room'], ['estimate', 'calculator-variant-outline', 'Estimate']].map(([id, iconName, label]) => {
-            const active = sheetOpen && tab === id;
-            const tint = active ? colors.link : colors.ink;
-            return <Pressable key={id} onPress={() => {
-              if (sheetOpen && tab === id) {
-                setSheetOpen(false);
-              } else {
-                // (the finishes need a wall or the floor: the first wall when nothing of that is chosen)
-                if (id === 'surfaces' && selected !== 'floor' && !selectedWall) select(activeRoom.walls[0]?.id || 'floor');
-                setTab(id);
-                setSheetOpen(true);
-              }
-            }} style={[styles.floatingTabBtn, active && {
-              backgroundColor: colors.accentSoft
-            }]}>
-                  <MaterialCommunityIcons name={iconName} size={19} color={tint} />
-                  <Text style={[styles.toolTabLabel, {
-                color: tint
-              }]}>
-                    {label}
-                  </Text>
-                </Pressable>;
-          })}
-          </GlassSurface>
-        </View>
+          {tabs}
+        </View>}
+
+        {/* The colours, under the room so it stays in sight while they are tried */}
+        {showPaint && <View pointerEvents="box-none" style={[styles.paintWrap, {
+        bottom: safeBottom
+      }, landscape ? {
+        left: sideLeft + (mode === 'first' ? 112 : 0),
+        right: sideRight + (mode === 'first' ? 56 : 0)
+      } : {
+        left: 10,
+        right: 10
+      }]}>
+            <PaintStrip target={target} material={wallsAlike ? activeSurface : null} changed={surfaceChanged} wide={landscape} tint={hudGlassTint} onTarget={chooseTarget} onChoose={choice => chooseMaterial({
+          color: choice.color,
+          kind: target === 'floor' ? choice.kind.toLowerCase() : 'paint',
+          productId: '',
+          textureUrl: ''
+        })} onOriginal={() => changeSurface((old, scanned) => scanned ? clone(scanned) : old)} onTurn={() => chooseMaterial({
+          rotation: ((activeRoom.floorMaterial.rotation || 0) + 45) % 180
+        })} onMore={() => {
+          if (!target) select('walls');
+          setTab('surfaces');
+          setSheetOpen(true);
+        }} onClose={() => {
+          setPaintOpen(false);
+          select(null);
+        }} />
+          </View>}
       </View>
 
       <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} onSelect={next => {
@@ -1604,6 +1584,27 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4
   },
+  paintWrap: {
+    position: 'absolute',
+    zIndex: 16
+  },
+  tabsInRow: {
+    height: 38,
+    borderRadius: 19,
+    paddingHorizontal: 2,
+    flexDirection: 'row',
+    alignItems: 'center'
+  },
+  tabInRow: {
+    height: 34,
+    minWidth: 38,
+    paddingHorizontal: 9,
+    borderRadius: 17,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5
+  },
   floatingTabBtn: {
     flex: 1,
     height: 48,
@@ -1666,28 +1667,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 7
   },
-  miniDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(0,0,0,0.2)'
-  },
   selectPillText: {
     fontSize: 12,
     fontWeight: '600'
-  },
-  swatchRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10
-  },
-  swatchBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: 'center',
-    justifyContent: 'center'
   },
   floorOptions: {
     gap: 8

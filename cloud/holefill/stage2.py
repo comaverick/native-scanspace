@@ -13,10 +13,13 @@ outline job made it, photo_labels.json) this lays the scan out the way the lapto
                      bits a model lost are drawn with it (regroup.json)
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
 
-usage: stage2.py <work dir> <tools dir> [--seam] [--recognize] [--no-pieces] [--no-holes]
+  wall_openings.mjs, wall_parts.py  where the doors, windows, curtains and pictures are in the walls, for the app's wall
+                     paint: openings.json                                                               [--openings]
+usage: stage2.py <work dir> <tools dir> [--seam] [--recognize] [--openings] [--no-pieces] [--no-holes]
   tools dir holds holefill/*.py, splat-test/*.{py,mjs} ; ../apps/ecommerce/src/features/scanspace/core/*.js beside it (repo layout)
 """
 import json, os, shutil, struct, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 
@@ -66,8 +69,8 @@ def step(name, fn):
     print(name, report['steps'][name], flush=True)
 
 
-def run(cmd):
-    p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=900)
+def run(cmd, timeout=900):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout)[-500:])
     return p.stdout
@@ -112,6 +115,13 @@ if '--seam' in flags:
 labels = work / 'photo_labels.json'
 step('pieces', lambda: run(['node', tools / 'splat-test' / 'dump_pieces.mjs', scan, work / 'pieces.json']
                            + ([labels] if labels.exists() else [])))
+# what the photos show on the walls, looked at beside the rest
+looking = None
+if '--openings' in flags and report['steps']['layout']['ok']:
+    def look():
+        print(run(['node', tools / 'recognize' / 'wall_openings.mjs', 'photos', scan, work / 'wall_photos.json'], 90)[-300:])
+        print(run([py, tools / 'recognize' / 'wall_parts.py', scan, work / 'wall_photos.json', work / 'wall_labels.json'], 300)[-300:])
+    looking = ThreadPoolExecutor(1).submit(look)
 # the simplified pieces and the hole patches need nothing from each other: both at once, on their own cores
 recognized = False
 if '--recognize' in flags and report['steps'].get('pieces', {}).get('ok'):
@@ -156,6 +166,12 @@ if recognized and report['steps'].get('simplify_pieces', {}).get('ok'):
     step('fit_check', fit_check)
 if all(report['steps'].get(k, {}).get('ok') for k in ('simplify_pieces', 'patch_holes')):
     step('piece_parts', lambda: run([py, tools / 'holefill' / 'piece_parts.py', scan, work / 'pieces.json', scan / 'holefill' / 'patches.json']))
+if looking:
+    def openings():
+        looking.result()
+        print(run(['node', tools / 'recognize' / 'wall_openings.mjs', 'find', scan, work / 'wall_labels.json', work / 'openings.json',
+                   labels, work / 'regroup.json'], 120)[-300:])
+    step('openings', openings)
 report['sec'] = round(time.time() - t_all, 1)
 (work / 'stage2.json').write_text(json.dumps(report, indent=1))
 print(json.dumps(report))

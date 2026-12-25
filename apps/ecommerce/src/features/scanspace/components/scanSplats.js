@@ -391,14 +391,14 @@ void main() {
   vec3 sheen = 0.4886025 * ${SHEEN.toFixed(1)} * (-dir.y * h0.xyz + dir.z * vec3(h0.w, h1.xy) - dir.x * vec3(h1.zw, h2.x));
   vColor = vec4(clamp(rgba.rgb + sheen, 0.0, 1.0), rgba.a);
 }`;
-const VERTEX = vertexShader(64, 'uniform usampler2D uOwners;\nin uint aSplat;', `int id = int(aSplat);
+const layerVertex = wallPaint => vertexShader(64, `uniform usampler2D uOwners;\nin uint aSplat;\n${wallPaint?.glsl || ''}`, `int id = int(aSplat);
   uint owner = texelFetch(uOwners, ivec2(id % ${WIDTH}, id / ${WIDTH}), 0).r;
   if (owner == 0u) return;
   int first = id * 3;
   uvec4 a = texelFetch(uSplats, ivec2(first % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
   uvec4 b = texelFetch(uSplats, ivec2((first + 1) % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
   uvec4 c = texelFetch(uSplats, ivec2((first + 2) % ${WIDTH * 3}, first / ${WIDTH * 3}), 0);
-  vec3 at = uintBitsToFloat(a.xyz);
+  vec3 at = uintBitsToFloat(a.xyz);${wallPaint ? '\n  if (wallBit(at, id)) return;' : ''}
   vec4 colour = bytes01(a.w), h0 = bytes11(b.w), h1 = bytes11(c.x), h2 = bytes11(c.y);
   vec2 s0 = unpackHalf2x16(b.x), s1 = unpackHalf2x16(b.y), s2 = unpackHalf2x16(b.z);`);
 const FRAGMENT = `
@@ -439,8 +439,9 @@ onmessage = ({ data }) => {
 /**
  * Draws `splats` with their `owners`. `mesh` goes in the scene; `place(n, matrix | null)` puts piece n (null: away);
  * `update(camera, renderer)` before each frame sorts them from far to near in the background. `onSorted` asks for a frame.
+ * `wallPaint`: see createPackedLayer.
  */
-export function createSplatLayer(splats, owners, onSorted) {
+export function createSplatLayer(splats, owners, onSorted, wallPaint = null) {
   // only the splats that belong to a piece are kept (most of the room's are its walls and floor, drawn from the scan)
   const keep = [];
   for (let i = 0; i < splats.n; i++) if (owners[i]) keep.push(i);
@@ -471,9 +472,10 @@ export function createSplatLayer(splats, owners, onSorted) {
       uPieces: { value: pieces },
       uScreen: { value: new THREE.Vector2(1, 1) },
       uMaxY: { value: 999 },
-      uFade: { value: new Array(64).fill(1) }
+      uFade: { value: new Array(64).fill(1) },
+      ...wallPaint?.uniforms
     },
-    vertexShader: VERTEX,
+    vertexShader: layerVertex(wallPaint),
     fragmentShader: FRAGMENT,
     transparent: true,
     depthWrite: false,

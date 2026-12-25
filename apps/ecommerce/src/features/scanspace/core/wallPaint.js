@@ -897,6 +897,95 @@ export function* wallPaintMap(pixels, depths, layout, openings = null) {
   return { width, height, data, old, bright: Math.max(0.84, Math.min(1, 0.5 + 0.5 * white / 255)) };
 }
 
+/** How far (m) from a corner the scan may still show the other wall, and how near it that wall must be. */
+const CORNER_REACH = 0.3;
+const CORNER_NEAR = 0.1;
+/** As unlike the other wall as this (see `unlike`) it is not its colour. */
+const LIKE_OTHER = 1.4;
+/** Where (m from the corner) the two walls' colours are looked up. */
+const CORNER_LOOKS = [0.15, 0.25, 0.4, 0.55, 0.7];
+/** A rounded corner runs from the floor to the ceiling: over at least this share of the height, or it is something else. */
+const CORNER_TALL = 0.4;
+
+/**
+ * The scan rounds a corner off: a strip of one wall then lies, and faces, as if it were the other's, and stayed in the old
+ * colour when only its own wall was painted. Where the walls differ in colour, the photos tell: seen from the corner, what
+ * has the other wall's colour is the other wall's. Changes `map` (its surface is put far off there, so it is left to
+ * the other wall). `pixels`, `depths`: as wallPaintMap's.
+ */
+export function* cornersByColour(map, frames, { width, tiles }, pixels, depths) {
+  const { data, old } = map;
+  const shrink = width / old.width;
+  const placeAt = (tile, x, y) => (data[((tile.y + y) * width + tile.x + x) * 4 + 2] / 255 * 2 - 1) * WALL_REACH;
+  // [share of red, share of blue, brightness] round a spot of a wall, and how unlike two of them are
+  const lookedUp = (tile, x, y) => {
+    const o = (Math.min(old.height - 1, Math.floor((tile.y + y) / shrink)) * old.width + Math.min(old.width - 1, Math.floor((tile.x + x) / shrink))) * 4;
+    return old.data[o + 3] ? [old.data[o] / 255, old.data[o + 1] / 255, (old.data[o + 2] / 255 - 1) * 4] : null;
+  };
+  const unlike = (seen, looks) => Math.min(...looks.map(c => (c ? (Math.abs(seen[0] - c[0]) + Math.abs(seen[1] - c[1])) / LIKE_HUE + Math.abs(seen[2] - c[2]) / LIKE_TONE / 2 : Infinity)));
+  const taken = [];
+  for (let i = 0; i < tiles.length; i++) {
+    for (const end of [0, 1]) {
+      const other = (i + (end ? 1 : tiles.length - 1)) % tiles.length;
+      const [f, g] = [frames[i], frames[other]];
+      const [tile, next] = [tiles[i], tiles[other]];
+      const reach = Math.min(Math.round(CORNER_REACH / WALL_PIXEL), tile.w >> 1);
+      const fromCorner = (t, atEnd, m) => {
+        const x = Math.min(t.w - 1, Math.round(m / WALL_PIXEL));
+        return atEnd ? t.w - 1 - x : x;
+      };
+      const strips = new Uint8Array(tile.h);
+      const most = new Uint8Array(tile.h); // (as far as the other wall is near)
+      for (let y = 0; y < tile.h; y++) {
+        if (y % 12 === 11) yield;
+        const own = CORNER_LOOKS.slice(1).map(m => lookedUp(tile, fromCorner(tile, end, m), y));
+        const its = CORNER_LOOKS.map(m => lookedUp(next, fromCorner(next, !end, m), y));
+        let [sum, best] = [0, 1];
+        for (let n = 0; n < reach; n++) {
+          const x = end ? tile.w - 1 - n : n;
+          const o = ((tile.y + y) * width + tile.x + x) * 4;
+          if (data[o + 3] > 127) break;
+          if (!pixels[o + 3] || depths[o + 2] < 128) continue;
+          const place = placeAt(tile, x, y);
+          const along = (x + 0.5) * WALL_PIXEL;
+          const [px, pz] = [f.x + f.ux * along + f.nx * place - g.x, f.z + f.uz * along + f.nz * place - g.z];
+          const there = Math.max(0, Math.min(next.w - 1, Math.floor((px * g.ux + pz * g.uz) / WALL_PIXEL)));
+          if (Math.abs(px * g.nx + pz * g.nz - placeAt(next, there, y)) > CORNER_NEAR) break;
+          most[y] = n + 1;
+          const [r, gr, b] = [pixels[o], pixels[o + 1], pixels[o + 2]];
+          const all = r + gr + b + 1;
+          const seen = [r / all, b / all, Math.log(Math.max(DARKEST, (0.299 * r + 0.587 * gr + 0.114 * b) / 255))];
+          const [mine, theirs] = [unlike(seen, own), unlike(seen, its)];
+          // (what looks like neither wall, a pipe in the corner, speaks against it: the strip starts at the corner itself)
+          sum += theirs < LIKE_OTHER && theirs < mine * 0.6 && mine > 1.2 ? 1 : -1;
+          if (sum > best) {
+            best = sum;
+            strips[y] = n + 1;
+          }
+        }
+      }
+      taken.push({ tile, end, strips, most });
+    }
+  }
+  for (const { tile, end, strips, most } of taken) {
+    // (as wide as the rows round it say: no teeth)
+    const wide = Array.from(strips, (_, y) => Array.from({ length: 9 }, (_, k) => strips[Math.max(0, Math.min(tile.h - 1, y + k - 4))]).sort((a, b) => a - b)[4]);
+    if (wide.filter(Boolean).length < tile.h * CORNER_TALL) continue;
+    let below = 0;
+    for (let y = 0; y < tile.h; y++) {
+      // (rows that could not tell, between rows that could)
+      let above = y;
+      while (above < tile.h && !wide[above]) above++;
+      const strip = wide[y] || Math.min(below, wide[above] || 0, most[y]);
+      if (wide[y]) below = wide[y];
+      for (let n = -WALL_GAP; strip && n < strip; n++) {
+        const x = tile.x + (end ? tile.w - 1 - n : n);
+        if (x >= 0 && x < width) data[((tile.y + y) * width + x) * 4 + 2] = 0;
+      }
+    }
+  }
+}
+
 /**
  * Which of the room's walls a spot on the scan belongs to (its slot), or -1: the nearest one within `reach` m. `map`:
  * { layout, data } of wallPaintMap, once there is one: the walls are where it says, not on the outline.

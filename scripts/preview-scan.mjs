@@ -77,6 +77,22 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     .elev-fill { position: absolute; left: 0; bottom: 0; width: 4px; border-radius: 2px; background: #e8772e; pointer-events: none; }
     .elev-tick { position: absolute; left: -4px; width: 12px; height: 1.5px; background: rgba(255,255,255,0.55); pointer-events: none; }
     .elev-thumb { position: absolute; left: -7px; width: 18px; height: 18px; border-radius: 9px; background: #fff; border: 2px solid #e8772e; pointer-events: none; }
+    /* Walls and floor: a strip under the room, as in the app */
+    .paint { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 19; display: none; flex-direction: column; gap: 8px; width: max-content; max-width: calc(100vw - 28px); padding: 10px 12px; border-radius: 22px; background: rgba(24, 26, 32, 0.9); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(12px); }
+    body.painting .paint { display: flex; }
+    body.painting .room-title, body.hud-minimal .paint { display: none; }
+    body.mode-first .paint { max-width: calc(100vw - 290px); }
+    .paint-row { display: flex; align-items: center; gap: 6px; }
+    .paint-targets { display: flex; padding: 3px; border-radius: 999px; background: rgba(255,255,255,0.08); }
+    .paint-note { flex: 1; font-size: 13px; color: #cbd5e1; padding: 0 8px; }
+    .paint-list { display: flex; flex-wrap: wrap; }
+    .paint-list button { width: 60px; padding: 4px 0 5px; border-radius: 12px; font-size: 11px; font-weight: 500; color: #cbd5e1; }
+    .paint-list i { display: block; width: 34px; height: 34px; margin: 0 auto 5px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.25); outline: 2.5px solid transparent; outline-offset: 2px; }
+    .paint-list i.wood { border-radius: 9px; background-image: repeating-linear-gradient(0deg, transparent 0 7px, rgba(0,0,0,0.28) 7px 8px); }
+    .paint-list i.tile { border-radius: 9px; background-image: linear-gradient(rgba(0,0,0,0.3), rgba(0,0,0,0.3)), linear-gradient(rgba(0,0,0,0.3), rgba(0,0,0,0.3)); background-size: 1px 100%, 100% 1px; background-position: center; background-repeat: no-repeat; }
+    .paint-list i.was { border-style: dashed; border-color: #94a3b8; }
+    .paint-list button.active { background: transparent; color: #fff; }
+    .paint-list button.active i { outline-color: #e8772e; }
     body.hud-minimal .mode-pill,
     body.hud-minimal .hud-extra { display: none; }
     body.hud-minimal .joy-wrap,
@@ -92,7 +108,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
   </script>
 </head>
 <body>
-  ${room ? `<div style="position:fixed;bottom:22px;left:50%;transform:translateX(-50%);white-space:nowrap;z-index:20;font:700 28px/1 system-ui,sans-serif;color:#fff;text-shadow:0 2px 8px #000;pointer-events:none">${room.label}<span id="solid-tag" style="font:600 14px system-ui,sans-serif;margin-left:10px"></span></div>` : ''}
+  ${room ? `<div class="room-title" style="position:fixed;bottom:22px;left:50%;transform:translateX(-50%);white-space:nowrap;z-index:20;font:700 28px/1 system-ui,sans-serif;color:#fff;text-shadow:0 2px 8px #000;pointer-events:none">${room.label}<span id="solid-tag" style="font:600 14px system-ui,sans-serif;margin-left:10px"></span></div>` : ''}
   <div class="hud">
     ${rooms.length ? `<div class="pill">${rooms.map(r => `<button data-room="${r.key}"${r.key === room?.key ? ' class="active"' : ''}>${r.label}</button>`).join('')}</div>` : ''}
     <div class="pill mode-pill">
@@ -100,12 +116,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       <button id="btn-top">Top down</button>
       <button id="btn-first">Walk</button>
     </div>
-    <div class="pill hud-extra" title="A new floor, drawn with the app's own floor code">
-      <button data-floor="" class="active">Scanned floor</button>
-      <button data-floor="oak">Oak</button>
-      <button data-floor="walnut">Walnut</button>
-      <button data-floor="light-vinyl">Light oak</button>
-      <button data-floor="stone">Stone tile</button>
+    <div class="pill hud-extra">
+      <button id="btn-paint" title="New wall colours and floors. Or click a wall in the room">Walls &amp; floor</button>
     </div>
     <div class="pill">
       <button id="btn-wire" class="hud-extra">Wireframe</button>
@@ -121,6 +133,20 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       <button id="btn-putaway" title="Put the picked piece away in storage (P)">Put away</button>
       <span id="storage-list"></span>
     </div>
+  </div>
+  <div class="paint" id="paint">
+    <div class="paint-row">
+      <div class="paint-targets">
+        <button data-target="wall">One wall</button>
+        <button data-target="walls">All walls</button>
+        <button data-target="floor">Floor</button>
+      </div>
+      <span class="paint-note" id="paint-note"></span>
+      <button id="btn-turn" title="Lay the floor another way">Turn floor</button>
+      <button id="btn-was" title="See the room as it was scanned, without losing your choices">Before</button>
+      <button id="btn-paint-close" title="Close">Close</button>
+    </div>
+    <div class="paint-list" id="paint-list"></div>
   </div>
   <div class="walk-controls" id="walk-controls">
     <div class="joy-wrap" id="joy-wrap">
@@ -154,7 +180,10 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, photosPerPiece, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
+    import { ALL_WALLS, createWallPaintUniforms, PAINT_WALLS, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
+    import { wallAt, wallFrames } from '/core/wallPaint.js';
+    import { floorFinishes, paintColors } from '/core/finishCatalog.js';
+    import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
       precision highp float;
@@ -165,13 +194,13 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       attribute float aFade;
       varying float vFade;
       varying vec2 vUv;
-      varying float vWorldY;
-      varying float vNormalY;
+      varying vec3 vAt;
+      varying vec3 vNormal_;
       varying vec3 vVertGain;
       void main() {
         vUv = uv;
-        vWorldY = position.y;
-        vNormalY = normal.y;
+        vAt = position;
+        vNormal_ = normal;
         vVertGain = aVertGain;
         vFade = aFade;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -183,22 +212,54 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       uniform sampler2D uMap;
       uniform float uMaxY;
       varying vec2 vUv;
-      varying float vWorldY;
-      varying float vNormalY;
+      varying vec3 vAt;
+      varying vec3 vNormal_;
       varying vec3 vVertGain;
       varying float vFade;
       uniform float uFeather;
+      uniform float uShowPaint;
+      \${WALL_PAINT_GLSL}
       void main() {
         // Where the scan stops, it thins out into the filled surface behind it instead of a hard torn edge
-        if (vWorldY > uMaxY || (uMaxY < 500.0 && vWorldY > uMaxY - 0.55 && vNormalY < -0.50)) discard;
+        if (vAt.y > uMaxY || (uMaxY < 500.0 && vAt.y > uMaxY - 0.55 && vNormal_.y < -0.50)) discard;
         vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
         vec3 over = max(vec3(0.0), lit - 0.85);
         vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
         vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
+        if (uShowPaint > 0.5) tex = paintWall(tex, vAt, vNormal_, cameraPosition, -1.0);
         // Where the scan stops, it fades into the filled surface behind it instead of a hard torn edge
         gl_FragColor = vec4(tex, uFeather > 0.5 ? smoothstep(0.0, 1.0, vFade) : 1.0);
       }
     \`;
+
+    // New paint, by the app's own code (components/scanWallPaint.js): every painted surface shares these settings
+    const palette = new THREE.DataTexture(new Uint8Array(PAINT_WALLS * 2 * 4), PAINT_WALLS, 2, THREE.RGBAFormat);
+    const wallPaint = createWallPaintUniforms(palette);
+    const showsPaint = { value: 0 };   // (off while there is nothing to draw: no cost)
+    const patchTop = { value: 999 };
+    // The cloud's patches: a patch knows its wall, and is painted by the same map as the scan round it
+    function patchMaterial(tex) {
+      return new THREE.ShaderMaterial({
+        uniforms: { ...wallPaint, uMap: { value: tex }, uShowPaint: showsPaint, uMaxY: patchTop },
+        vertexShader: 'attribute float aSlot; varying float vSlot; varying vec2 vUv; varying vec3 vAt; void main() { vUv = uv; vSlot = aSlot; vAt = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: \`
+          precision highp float;
+          uniform sampler2D uMap;
+          uniform float uShowPaint;
+          uniform float uMaxY;
+          varying float vSlot;
+          varying vec2 vUv;
+          varying vec3 vAt;
+          \${WALL_PAINT_GLSL}
+          void main() {
+            if (vAt.y > uMaxY) discard;
+            vec3 tex = texture2D(uMap, vUv).rgb;
+            gl_FragColor = vec4(uShowPaint > 0.5 && vSlot > -0.5 ? paintWall(tex, vAt, vec3(0.0), cameraPosition, floor(vSlot + 0.5)) : tex, 1.0);
+          }
+        \`,
+        side: THREE.FrontSide
+      });
+    }
 
     function makeColorCubeTexture() {
       const canvas = document.createElement('canvas');
@@ -873,7 +934,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       document.body.classList.toggle('mode-first', mode === 'first');
       const maxY = mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18);
       // the fill patches are cut at the same height as the scan, and the ceiling's fill shows only inside (as in the app)
-      patchClip.constant = maxY;
+      patchClip.constant = patchTop.value = maxY;
       try { updateHolePatches(); } catch { /* patches not loaded yet */ }
       for (const m of materials) {
         m.uniforms.uMaxY.value = maxY;
@@ -933,7 +994,9 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     function scanMaterial(tex, feather) {
       const mat = new THREE.ShaderMaterial({
         uniforms: {
+          ...wallPaint,
           uMap: { value: tex },
+          uShowPaint: showsPaint,
           uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) },
           uFeather: { value: feather ? 1.0 : 0.0 }
         },
@@ -1138,7 +1201,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       dirty(500);
     }
     // .glb scenes -> for each, one mesh per group name and big picture
-    async function packModels(scenes) {
+    // (paint: the room's patches, drawn by patchMaterial; the pictures then keep the photos' own values)
+    async function packModels(scenes, paint) {
       const items = [], plain = scenes.map(() => []);
       scenes.forEach(({ scene: s, groupOf, side }, si) => {
         s.updateMatrixWorld(true);
@@ -1150,7 +1214,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           items.push({ si, group: groupOf(top.name || m.name), width: map.image.width, height: map.image.height, open: async () => map.image, uvs: g.attributes.uv.array, tris: g.index.array, pos: g.attributes.position.array });
         });
       });
-      const texs = await packPhotos(items, THREE.SRGBColorSpace, SCAN_COPIES);
+      const texs = await packPhotos(items, paint ? THREE.NoColorSpace : THREE.SRGBColorSpace, SCAN_COPIES);
       const mats = new Map();
       return scenes.map(({ side }, si) => {
         const out = new THREE.Group(), sets = new Map();
@@ -1174,7 +1238,12 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           g.setAttribute('uv', new THREE.Float32BufferAttribute(q.uv, 2));
           g.setIndex(q.idx);
           const mk = q.page + '|' + side;
-          if (!mats.has(mk)) mats.set(mk, new THREE.MeshBasicMaterial({ map: texs[q.page], side }));
+          if (!mats.has(mk)) mats.set(mk, paint ? patchMaterial(texs[q.page]) : new THREE.MeshBasicMaterial({ map: texs[q.page], side }));
+          if (paint) {
+            const n = q.pos.length / 3, wall = /__wall(\\d+)$/.exec(q.name);
+            g.setAttribute('aSlot', new THREE.BufferAttribute(new Float32Array(n).fill(wall ? Number(wall[1]) : -1), 1));
+            g.setAttribute('aRect', new THREE.BufferAttribute(new Float32Array(n * 4).map((_, i) => (i % 4 > 1 ? 1 : 0)), 4));
+          }
           const m = new THREE.Mesh(g, mats.get(mk));
           m.name = q.name;
           m.userData.packed = true;
@@ -1201,11 +1270,11 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         });
       }
       const scenes = ids.map(id => ({ scene: piecesState.rebuilt[id].scene, groupOf: () => 'model', side: THREE.DoubleSide }));
-      if (raw) scenes.push({ scene: raw, groupOf: n => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? 'hole__' + a : kind + '__' + a + '__' + b; }, side: THREE.FrontSide });
       const done = await packModels(scenes);
+      const holes = raw && (await packModels([{ scene: raw, groupOf: n => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? 'hole__' + a : kind + '__' + a + '__' + b; }, side: THREE.FrontSide }], true))[0];
       ids.forEach((id, i) => { piecesState.rebuilt[id].scene = done[i]; });
       await packScan();
-      if (raw) showHoles(done[done.length - 1]);
+      if (raw) showHoles(holes);
       piecesState.rawHoles = null;
       if (piecesState.items.some(isAway)) applyPieces();   // (what lay on a piece that has gone is told by its colour)
       // (what the first drag needs is worked out now, not under the pointer)
@@ -1214,6 +1283,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       if (solidTag && SOLID_IN_PLACE) solidTag.textContent = 'solid furniture';
       window.scanSolidReady = true;
       dirty(1000);
+      readWalls();
     }
     let dirtyUntil = 0;
     function dirty(ms) { dirtyUntil = Math.max(dirtyUntil, performance.now() + ms); }
@@ -1323,13 +1393,11 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     const piecesState = { edit: !SOLID_IN_PLACE, rebuilt: {}, backs: SWAP_ON_MOVE, on: SOLID_IN_PLACE, chunks: [], polygon: [], found: null, items: [], group: null, picked: null, drag: null };
     // A new floor (the floor buttons), as the app draws it: apps/ecommerce/src/features/scanspace/core/scanFloor.js finds the scanned
     // floor, apps/ecommerce/src/features/scanspace/components/scanFloorMaterial.js draws the new one in the photos' light
-    const FLOORS = {
-      oak: { kind: 'wood', color: '#b99d7a', tileSize: 0.22 },
-      walnut: { kind: 'wood', color: '#765641', tileSize: 0.22 },
-      'light-vinyl': { kind: 'vinyl', color: '#d1bb95', tileSize: 0.2 },
-      stone: { kind: 'tile', color: '#c5c7c2', tileSize: 0.6 }
-    };
-    const floorState = { choice: null, found: null, light: undefined, exposure: 1, mesh: null, maps: {}, shown: 0 };
+    const FLOORS = Object.fromEntries(floorFinishes.map(f => {
+      const kind = f.kind.toLowerCase();
+      return [f.id, { kind, color: f.color, tileSize: { wood: 0.22, vinyl: 0.2, tile: 0.6 }[kind] }];
+    }));
+    const floorState = { choice: null, turn: 0, found: null, light: undefined, exposure: 1, mesh: null, maps: {}, shown: 0 };
     const PIECE_COLORS = ['#e6194b', '#3cb44b', '#ffe119', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#fabebe', '#008080', '#e6beff'];
     function pickTriangles(indices, list) {
       const out = new Uint16Array(list.length * 3);
@@ -1465,6 +1533,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
             geo.setIndex(new THREE.BufferAttribute(Uint32Array.from(l), 1));
             const mat = packed.pages[n].mesh.material, cut = cutsFloor(item) && floorCut();
             const own = withoutOldFloor(mat, cut || null, cut ? floorOdds(item) : null);
+            own.uniforms.uShowPaint = { value: 0 };   // (a shelf's back lies as flat on the wall as the wall)
             parts.push([geo, own]);
             materials.push(own);
           });
@@ -1557,7 +1626,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         holesGroup.traverse(m => {
           if (!m.isMesh) return;
           m.userData.isBackingShell = true;
-          m.material.clippingPlanes = [patchClip];
+          if (!m.material.isShaderMaterial) m.material.clippingPlanes = [patchClip];
           // kept to the room's outline (?trimfill=0 to compare)
           const [kind, a, b] = m.name.split('__');
           const surface = kind === 'piece' ? b : a;
@@ -1609,7 +1678,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       if (splatState.layer || splatState.loading || !WITH_SPLATS || !piecesState.found) return;
       splatState.loading = true;
       const r = await fetch('/scan/splats/room.splats').catch(() => null);
-      if (!r || !r.ok) return;
+      if (!r || !r.ok) { splatState.none = true; return; }
       const splats = readSplats(await r.arrayBuffer());
       splatState.found = true;
       applyPieces();   // (finds the scraps the splats replace)
@@ -1629,7 +1698,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       for (let i = 0; i < owners.length; i++) if (owners[i] && !splatState.drawn.has(ids[owners[i] - 1])) owners[i] = 0;
       splatState.owners = owners; splatState.ownersMs = Math.round(performance.now() - t0);
       splatState.sides = [];
-      splatState.layer = createSplatLayer(splats, owners, () => dirty(100));
+      splatState.splats = splats;   // (until the walls are read: see readWalls)
+      splatState.layer = createSplatLayer(splats, owners, () => dirty(100), { uniforms: wallPaint, glsl: WALL_BIT_GLSL });
       window.scanSplats = splatState;
       applyPieces();
       dirty(2000);
@@ -2015,19 +2085,153 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       const shape = new THREE.Shape();
       poly.forEach((p, i) => (i ? shape.lineTo(p.x, -p.z) : shape.moveTo(p.x, -p.z)));
       shape.closePath();
-      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), createScanFloorMaterial({ ...choice, rotation: 0 }, maps, key, floorState.light || null, floorState.exposure, { lay: floorState.lay, shade: floorShade(), mirror: floorState.mirror }));
+      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), createScanFloorMaterial({ ...choice, rotation: floorState.turn }, maps, key, floorState.light || null, floorState.exposure, { lay: floorState.lay, shade: floorShade(), mirror: floorState.mirror }));
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = found.typical - 0.002;
       floorState.mesh = mesh;
       scene.add(mesh);
       dirty(1000);
     }
-    document.querySelectorAll('[data-floor]').forEach(b => b.addEventListener('click', () => {
-      floorState.choice = b.dataset.floor || null;
-      document.querySelectorAll('[data-floor]').forEach(o => o.classList.toggle('active', o === b));
+    function setFloor(id) {
+      if (floorState.choice === id) return;
+      floorState.choice = id;
       applyPieces();
       showFloor();
-    }));
+    }
+
+    // Walls and floor, as in the app: click a wall (or take all of them, or the floor), then a colour.
+    // colours: each wall's new paint, by its number; before: the room as it was is shown for now
+    const surfaces = { open: false, target: '', slot: -1, colours: [], floor: null, before: false, frames: null, map: null, failed: false, pickedAt: 0 };
+    window.scanSurfaces = surfaces;
+    // What the walls are painted from (core/wallPaint.js), worked out once, a little at a time, when the room stands
+    async function readWalls() {
+      const wait = ms => new Promise(res => setTimeout(res, ms));
+      if (!FAST || !(piecesState.polygon?.length > 2)) return;
+      surfaces.frames = wallFrames(piecesState.polygon);
+      setWallPaint(wallPaint, surfaces.frames, ceilingHeight, null);
+      while (!packed.pages || packed.busy || !piecesState.found || (WITH_SPLATS && !splatState.layer && !splatState.none)) await wait(100);
+      try {
+        const t0 = performance.now();
+        const frames = wallFrames(dragOutline(), piecesState.polygon);
+        const openings = await fetch('/scan/rebuilt/openings.json').then(r => (r.ok ? r.json() : null)).catch(() => null);
+        const scan = packed.pages.map(({ mesh, tex }) => ({ geometry: mesh.geometry, texture: tex }));
+        const patches = (holesGroup?.children || []).filter(m => m.geometry.attributes.aSlot?.array[0] >= 0).map(m => ({ geometry: m.geometry, texture: m.material.uniforms.uMap.value }));
+        const { splats, owners, ids } = splatState;
+        const crisp = splats && readPackedSplats(packSplats(splats, owners, ids, []));
+        const steps = wallPaintSteps(renderer, scan, patches, frames, ceilingHeight, openings, crisp);
+        let step, until = performance.now() + 8;
+        while (!(step = steps.next()).done) if (performance.now() > until) { await wait(0); until = performance.now() + (document.hidden ? 400 : 8); }
+        const map = step.value;
+        if (map.smudges) {
+          // the packed copy leaves out the specks nobody sees, the layer keeps them: its own numbers
+          const from = map.smudges.image.data, to = new Uint8Array(Math.ceil(owners.reduce((n, o) => n + (o ? 1 : 0), 0) / 1024 + 1) * 1024);
+          for (let i = 0, kept = 0, seen = 0; i < splats.n; i++) if (owners[i]) { if (splats.colours[i * 4 + 3] > 2) to[kept] = from[seen++]; kept++; }
+          map.smudges.dispose();
+          map.smudges = new THREE.DataTexture(to, 1024, to.length / 1024, THREE.RedFormat);
+          map.smudges.needsUpdate = true;
+        }
+        splatState.splats = null;
+        setWallPaint(wallPaint, frames, ceilingHeight, map);
+        Object.assign(surfaces, { frames, map, ms: Math.round(performance.now() - t0) });
+      } catch (err) {
+        console.warn('The walls stay unpainted', err);
+        surfaces.failed = true;
+      }
+      showPaint();
+      showStrip();
+    }
+    function showPaint() {
+      const n = Math.min(PAINT_WALLS, piecesState.polygon.length), data = palette.image.data;
+      let any = 0;
+      for (let i = 0; i < PAINT_WALLS; i++) {
+        const hex = i < n && !surfaces.before && surfaces.map && surfaces.colours[i];
+        for (let k = 0; k < 3; k++) data[i * 4 + k] = hex ? parseInt(hex.slice(1 + k * 2, 3 + k * 2), 16) : 0;
+        data[i * 4 + 3] = hex ? 255 : 0;
+        if (hex) any = 1;
+      }
+      palette.needsUpdate = true;
+      wallPaint.uWallAny.value = any;
+      const pick = !surfaces.open || surfaces.before ? -1 : surfaces.target === 'walls' ? ALL_WALLS : surfaces.target === 'wall' ? surfaces.slot : -1;
+      if (pick !== wallPaint.uWallPick.value) surfaces.pickedAt = performance.now();
+      wallPaint.uWallPick.value = pick;
+      showsPaint.value = surfaces.frames && (any || pick >= 0) ? 1 : 0;
+      dirty(1200);
+    }
+    const wallsMeant = () => (surfaces.target === 'walls' ? piecesState.polygon.map((_, i) => i) : surfaces.target === 'wall' ? [surfaces.slot] : []);
+    function showStrip() {
+      const { target } = surfaces, floor = target === 'floor';
+      document.body.classList.toggle('painting', surfaces.open);
+      document.getElementById('btn-paint').classList.toggle('active', surfaces.open);
+      document.querySelectorAll('[data-target]').forEach(b => b.classList.toggle('active', b.dataset.target === (target || 'wall')));
+      document.querySelector('[data-target="wall"]').textContent = target === 'wall' ? 'This wall' : 'One wall';
+      document.getElementById('btn-turn').style.display = floor && surfaces.floor ? '' : 'none';
+      document.getElementById('btn-was').classList.toggle('active', surfaces.before);
+      document.getElementById('paint-note').textContent = !target ? 'Click a wall in the room to choose it'
+        : floor || surfaces.map ? '' : !FAST || surfaces.failed ? 'The walls of this room could not be read, so they cannot be painted' : 'Getting the walls ready…';
+      const now = floor ? surfaces.floor : wallsMeant().map(i => surfaces.colours[i] || null).reduce((a, b) => (a === b ? a : undefined), surfaces.colours[wallsMeant()[0]] || null);
+      const list = document.getElementById('paint-list');
+      list.replaceChildren(...(target ? [{ id: null, name: 'As it was' }, ...(floor ? floorFinishes : paintColors)] : []).map(c => {
+        const b = document.createElement('button'), dot = document.createElement('i'), value = c.id && (floor ? c.id : c.color);
+        dot.className = !c.id ? 'was' : !floor ? '' : c.pattern === 'tile' ? 'tile' : 'wood';
+        if (c.id) dot.style.backgroundColor = c.color;
+        b.append(dot, c.name);
+        b.classList.toggle('active', value === now);
+        b.onclick = () => choose(value);
+        return b;
+      }));
+    }
+    function choose(value) {
+      const back = surfaces.before;
+      surfaces.before = false;
+      if (surfaces.target === 'floor') surfaces.floor = value;
+      else for (const i of wallsMeant()) surfaces.colours[i] = value;
+      if (back || surfaces.target === 'floor') setFloor(surfaces.floor);
+      showPaint();
+      showStrip();
+    }
+    function takeSurface(target, slot = surfaces.slot) {
+      Object.assign(surfaces, { open: true, target, slot });
+      showPaint();
+      showStrip();
+    }
+    document.getElementById('btn-paint').addEventListener('click', () => {
+      if (surfaces.open) { surfaces.open = false; showPaint(); showStrip(); }
+      else takeSurface(surfaces.target);
+    });
+    document.getElementById('btn-paint-close').addEventListener('click', () => { surfaces.open = false; showPaint(); showStrip(); });
+    // (one wall: the one chosen before, or the next one clicked)
+    document.querySelectorAll('[data-target]').forEach(b => b.addEventListener('click', () => takeSurface(b.dataset.target === 'wall' && surfaces.slot < 0 ? '' : b.dataset.target)));
+    document.getElementById('btn-turn').addEventListener('click', () => { floorState.turn = (floorState.turn + 45) % 180; showFloor(); });
+    document.getElementById('btn-was').addEventListener('click', () => {
+      surfaces.before = !surfaces.before;
+      setFloor(surfaces.before ? null : surfaces.floor);
+      showPaint();
+      showStrip();
+    });
+    // The wall or floor under the pointer: { target, slot }, or null (furniture, the ceiling, nothing)
+    function surfaceAt(e) {
+      pointerRay(e);
+      const top = patchClip.constant, seen = h => h.point.y <= top && h.object.material.visible !== false;
+      const thing = piecesState.on && piecesState.group ? pieceRay.intersectObjects(piecesState.group.children, true).find(h => h.object.userData.piece && seen(h)) : null;
+      const room = [...(packed.pages || []).map(p => p.mesh), ...(holesGroup?.children || []).filter(m => m.visible), ...(floorState.mesh ? [floorState.mesh] : [])];
+      for (const h of pieceRay.intersectObjects(room, false)) {
+        if (!seen(h)) continue;
+        if (thing && thing.distance < h.distance - 0.02) return null;
+        if (h.object === floorState.mesh || h.point.y < 0.08) return { target: 'floor' };
+        const slot = h.point.y < ceilingHeight - 0.06 && surfaces.frames ? wallAt(surfaces.frames, h.point, surfaces.map) : -1;
+        if (slot >= 0) return { target: 'wall', slot };
+      }
+      return null;
+    }
+    // A click, not a drag (which looks round)
+    let press = null;
+    renderer.domElement.addEventListener('pointerdown', e => { press = e.button === 0 && e.isPrimary ? { x: e.clientX, y: e.clientY, at: performance.now() } : null; });
+    renderer.domElement.addEventListener('pointerup', e => {
+      const still = press && Math.hypot(e.clientX - press.x, e.clientY - press.y) < 5 && performance.now() - press.at < 500;
+      press = null;
+      const hit = still && surfaceAt(e);
+      if (hit) takeSurface(hit.target, hit.slot);
+    });
     document.getElementById('btn-pieces').addEventListener('click', e => {
       if (SOLID_IN_PLACE) piecesState.edit = !piecesState.edit;
       else piecesState.on = !piecesState.on;
@@ -2541,6 +2745,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       } else {
         controls.update();
       }
+      // (a wall lights up for a moment as it is chosen)
+      wallPaint.uWallGlow.value = Math.max(0, 1 - (nowMs - surfaces.pickedAt) / 900);
       if (!ifNeeded || needsDraw()) {
         if (splatState.layer) {
           camera.updateMatrixWorld();
@@ -2607,7 +2813,7 @@ async function roomFile(room, rel) {
 }
 
 async function roomVersion(room) {
-  const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json'];
+  const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json', 'rebuilt/openings.json'];
   const paths = [...await Promise.all(files.map(async f => path.join(room.dir, await roomFile(room, f)))), process.argv[1], path.resolve(APP_DIR, 'src/features/scanspace/core/scanObjects.js')];
   const times = await Promise.all(paths.map(f => fs.stat(f).then(s => Math.round(s.mtimeMs), () => 0)));
   return times.join('-');
@@ -2654,16 +2860,12 @@ async function main() {
           baseDir = room.dir;
           relPath = await roomFile(room, relPath.slice(room.key.length + 1));
         }
-      } else if (pathname === '/core/scanObjects.js' || pathname === '/core/scanFloor.js' || pathname === '/core/scanFloor') {
-        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'core');
-        relPath = pathname === '/core/scanObjects.js' ? 'scanObjects.js' : 'scanFloor.js';
-      } else if (pathname === '/core/scanFloorMaterial.js') {
-        // (the app's own floor drawing; it asks for '../core/scanFloor', served above)
-        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'components');
-        relPath = 'scanFloorMaterial.js';
-      } else if (pathname === '/core/scanSplats.js') {
-        baseDir = path.resolve(APP_DIR, 'src', 'features', 'scanspace', 'components');
-        relPath = 'scanSplats.js';
+      } else if (/^\/core\/\w+(\.js)?$/.test(pathname)) {
+        // The app's own code, in its core or components folder (it asks for its own files with and without '.js')
+        const file = pathname.slice('/core/'.length).replace(/\.js$/, '') + '.js';
+        const own = path.resolve(APP_DIR, 'src', 'features', 'scanspace');
+        baseDir = path.join(own, await fs.access(path.join(own, 'core', file)).then(() => 'core', () => 'components'));
+        relPath = file;
       } else if (pathname.startsWith('/flooring/')) {
         baseDir = path.resolve(APP_DIR, 'assets', 'scanspace', 'flooring');
         relPath = pathname.slice('/flooring/'.length);

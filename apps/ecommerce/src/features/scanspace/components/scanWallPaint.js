@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LIGHT_BYTE, openingsOn, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { cornersByColour, LIGHT_BYTE, openingsOn, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -323,6 +323,7 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     for (const material of materials) material.dispose();
   }
   const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings));
+  yield* cornersByColour(map, frames, layout, pixels, places);
   const texture = new THREE.DataTexture(map.data, map.width, map.height, THREE.RGBAFormat);
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;

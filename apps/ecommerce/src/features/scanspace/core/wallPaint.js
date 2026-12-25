@@ -3,7 +3,8 @@
  * the scan and the cloud's patches show there and how far in front of the room's outline it stands. From that picture:
  * - its light: what is left of its brightness once every step in colour is taken out (old paint, stains, a door's edge
  *   are steps; a lamp's glow and a dim corner change slowly), so a wall that was half black and half grey comes out in
- *   one new colour under the room's own light;
+ *   one new colour under the room's own light. How light it is as a whole, beside the other walls, the ceiling tells
+ *   (roomLight.js): a hallway's walls stay dim, those round a lamp bright;
  * - which of it is wall: not what hangs on it or stands before it.
  * The scan and the patches are both painted from it, so they always match. Same rules for every room.
  */
@@ -96,7 +97,7 @@ const THING_IN = 0.1;
 const JUMP = 0.018;
 /** Change of brightness (log, a light block) that is a change of colour, not of light. */
 const EDGE = 0.05;
-const DARKEST = 0.035;
+export const DARKEST = 0.035;
 
 /** The value `share` of the way through the counted `values` (`count` of them). */
 function shareOf(values, count, share) {
@@ -222,6 +223,13 @@ function* soften(cells, w, h, r) {
     from = to;
   }
   return from;
+}
+
+/** A row of values read between two of them. */
+function alongAt(values, at) {
+  const x = Math.max(0, Math.min(values.length - 1, at));
+  const i = Math.min(values.length - 2, Math.floor(x));
+  return values[i] + (values[i + 1] - values[i]) * (x - i);
 }
 
 /** A cell grid read between its cells' middles. */
@@ -385,7 +393,7 @@ const LIKE_HUE = 0.022;
 const LIKE_TONE = 0.3;
 const LIKE_OFF = 0.15;
 /** Cell (pixels) the wall's own colours are kept in. */
-const COLOUR_BLOCK = 4;
+export const COLOUR_BLOCK = 4;
 
 /** Farther off than this (m) nothing is a bulge of the wall. */
 const BULGE = 0.3;
@@ -541,11 +549,20 @@ function* thingsOnWall(depth, surface, w, h, colourOf) {
   return { cells, colours };
 }
 
+/** No old paint threw back more of its light than this: a wall that looks brighter stands in more light than the ceiling
+ * beside it says. (Told by the brighter part of the wall round each spot, this far (cells) to both sides.) */
+const WHITEST = 0.86;
+const BRIGHT_ROUND = 14;
+
+/** How firmly a wall's light is held to the room's beside it (roomLight): over more than about a metre, that one tells. */
+const HOLD = 0.004;
+
 /**
  * The light on the wall (log, 0 = its usual light), in LIGHT_BLOCK cells: its brightness put together again from the
- * slow changes only. Solved from coarse to fine.
+ * slow changes only. Solved from coarse to fine. `beside(m)`: the room's light along the wall, where it is known: then 0
+ * is the room's usual light.
  */
-function* wallLight(pixels, at, stride, isThing, w, h) {
+function* wallLight(pixels, at, stride, isThing, w, h, beside) {
   const b = LIGHT_BLOCK;
   const bw = Math.ceil(w / b);
   const bh = Math.ceil(h / b);
@@ -645,7 +662,20 @@ function* wallLight(pixels, at, stride, isThing, w, h) {
     level = next;
   }
   yield;
+  const target = new Float32Array(bw);
+  if (beside) {
+    const some = new Float32Array(bh * (BRIGHT_ROUND * 2 + 1));
+    for (let x = 0; x < bw; x++) {
+      let count = 0;
+      for (let i = Math.max(0, x - BRIGHT_ROUND); i <= Math.min(bw - 1, x + BRIGHT_ROUND); i += 2) for (let y = 0; y < bh; y += 2) if (!Number.isNaN(tone[y * bw + i])) some[count++] = tone[y * bw + i];
+      const least = count > bh ? shareOf(some, count, 0.75) - Math.log(WHITEST) : -Infinity;
+      target[x] = Math.max(least, beside((x + 0.5) * b * WALL_PIXEL));
+      if (x % 8 === 7) yield;
+    }
+  }
+  const heldTo = (lw, x) => target[Math.min(bw - 1, Math.floor((x + 0.5) / lw * bw))];
   let light = new Float32Array(level.w * level.h);
+  for (let k = 0; k < light.length; k++) light[k] = heldTo(level.w, k % level.w);
   let was = level;
   for (let l = levels.length - 1; l >= 0; l--) {
     const { w: lw, h: lh, across, up, trust, trustUp } = levels[l];
@@ -656,12 +686,14 @@ function* wallLight(pixels, at, stride, isThing, w, h) {
       was = levels[l];
     }
     const passes = l === levels.length - 1 ? 60 : l ? 16 : 6;
+    const hold = beside ? HOLD * 4 ** l : 0.0004;
+    const held = Float32Array.from({ length: lw }, (_, x) => heldTo(lw, x) * hold);
     for (let pass = 0; pass < passes; pass++) {
       for (let y = 0; y < lh; y++) {
         for (let x = 0; x < lw; x++) {
           const k = y * lw + x;
-          let sum = 0;
-          let weight = 0.0004; // (held to the usual light, faintly)
+          let sum = held[x];
+          let weight = hold; // (held to the usual light, faintly)
           if (x > 0) { const t = trust[k - 1]; sum += t * (light[k - 1] + across[k - 1]); weight += t; }
           if (x < lw - 1) { const t = trust[k]; sum += t * (light[k + 1] - across[k]); weight += t; }
           if (y > 0) { const t = trustUp[k - lw]; sum += t * (light[k - lw] + up[k - lw]); weight += t; }
@@ -750,23 +782,26 @@ const CORNER_WIDE = 0.16;
 /** How much of the light's rise and fall the paint shows (old gloss paint threw some back too), and its darkest. */
 const LIGHT_SHARE = 0.8;
 const LEAST_LIGHT = 0.45;
+/** The same where the room's light is known. */
+const ROOM_LEAST = 0.2;
 /** The map's light is stored as a byte: this many for the wall's usual light. */
 export const LIGHT_BYTE = 200;
 
 /** Brighter than usual, more and more held back (a lamp's glow does not turn a colour into white). */
-const eased = light => (light < 0.94 ? Math.max(LEAST_LIGHT, light) : 0.94 + 0.2 * (1 - Math.exp(-(light - 0.94) / 0.2)));
+const eased = (light, least) => (light < 0.94 ? Math.max(least, light) : 0.94 + 0.26 * (1 - Math.exp(-(light - 0.94) / 0.26)));
 
 /**
  * The map the walls are painted from, in steps. `pixels`: RGBA of the picture of all walls (wallLayout; rows from the
  * floor up): its colour, alpha 0 where nothing is. `depths`: RGBA of the same: how far in front of the outline it is
  * (-WALL_REACH..WALL_REACH, as red * 256 + green), blue 255 where it is the scan (0: a patch).
- * `openings`: doors, curtains and windows (openingsOn): left as they are.
+ * `openings`: doors, curtains and windows (openingsOn): left as they are. `lit`: the room's light along each wall
+ * (roomLight), if known.
  * Returns { width, height, data, old, bright }: a pixel's red is its light (LIGHT_BYTE: usual), green how much of it is
  * wall, blue where the wall's surface is (-WALL_REACH..WALL_REACH), alpha how much of it is a door or curtain; `old` is
- * the walls' old colours, a quarter the size (shares of red and blue, brightness); `bright` how bright white paint looks
- * in these photos.
+ * the walls' old colours, a quarter the size (shares of red and blue, brightness as 1 + log / 4), and in as many rows
+ * after them the tint of the light there (128: none); `bright` how bright white paint looks in these photos.
  */
-export function* wallPaintMap(pixels, depths, layout, openings = null) {
+export function* wallPaintMap(pixels, depths, layout, openings = null, lit = null) {
   const { width, height, tiles } = layout;
   const data = new Uint8Array(width * height * 4);
   const walls = [];
@@ -823,7 +858,8 @@ export function* wallPaintMap(pixels, depths, layout, openings = null) {
     };
     const { cells: thing, colours } = yield* thingsOnWall(depth, surface, w, h, colourOf);
     yield;
-    const light = yield* wallLight(pixels, at, width, k => thing[k] || open[k], w, h);
+    const beside = lit?.[i] ? m => alongAt(lit[i].tone, m / lit[i].step) : null;
+    const light = yield* wallLight(pixels, at, width, k => thing[k] || open[k], w, h, beside);
     // its usual light: the brighter part of it
     const some = light.cells.slice();
     const like = likeWall(colours, colourOf, w);
@@ -836,7 +872,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null) {
       }
       if (y % 48 === 47) yield;
     }
-    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colours, light, usual: shareOf(some, some.length, 0.75) });
+    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colours, light, usual: beside ? 0 : shareOf(some, some.length, 0.75), share: beside ? 1 : LIGHT_SHARE, least: beside ? ROOM_LEAST : LEAST_LIGHT });
     yield;
   }
   for (let i = 0; i < tiles.length; i++) {
@@ -857,10 +893,10 @@ export function* wallPaintMap(pixels, depths, layout, openings = null) {
         let light = 1;
         let surface = 0;
         if (wall.light) {
-          light = Math.exp(LIGHT_SHARE * (between(wall.light.cells, wall.light.w, wall.light.h, (px + 0.5) / LIGHT_BLOCK - 0.5, (py + 0.5) / LIGHT_BLOCK - 0.5) - wall.usual));
+          light = Math.exp(wall.share * (between(wall.light.cells, wall.light.w, wall.light.h, (px + 0.5) / LIGHT_BLOCK - 0.5, (py + 0.5) / LIGHT_BLOCK - 0.5) - wall.usual));
           surface = wall.place[py * w + px];
         }
-        light = eased(light);
+        light = eased(light, wall.least ?? LEAST_LIGHT);
         light *= shadeX[px] * shadeY[py];
         data[o] = Math.round(Math.min(255, light * LIGHT_BYTE));
         data[o + 1] = Math.round(255 * (things ? 1 - things[py * w + px] : 1));
@@ -872,13 +908,20 @@ export function* wallPaintMap(pixels, depths, layout, openings = null) {
   }
   // the walls' old colours, small: furniture's specks in them are bits of the wall behind it
   const old = { width: Math.ceil(width / COLOUR_BLOCK), height: Math.ceil(height / COLOUR_BLOCK) };
-  old.data = new Uint8Array(old.width * old.height * 4);
+  old.data = new Uint8Array(old.width * old.height * 2 * 4).fill(128, old.width * old.height * 4);
   for (let y = 0; y < old.height; y++) {
     const gy = y * COLOUR_BLOCK + COLOUR_BLOCK / 2;
     if (y % 24 === 23) yield;
     const i = tiles.findIndex(t => gy < t.y + t.h + WALL_GAP);
-    if (i < 0 || !walls[i].colours) continue;
+    if (i < 0) continue;
     const { x: left, y: low, w, h } = tiles[i];
+    for (let x = 0; lit?.[i] && x < old.width; x++) {
+      const warm = alongAt(lit[i].warm, ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / lit[i].step);
+      const o = ((y + old.height) * old.width + x) * 4;
+      old.data[o] = Math.round(128 * Math.exp(warm));
+      old.data[o + 2] = Math.round(128 * Math.exp(-warm));
+    }
+    if (!walls[i].colours) continue;
     const { cells: [red, blue, tone], w: bw } = walls[i].colours;
     const py = Math.max(0, Math.min(h - 1, Math.floor(gy - low)));
     for (let x = 0; x < old.width; x++) {

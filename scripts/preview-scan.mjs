@@ -254,7 +254,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           void main() {
             if (vAt.y > uMaxY) discard;
             vec3 tex = texture2D(uMap, vUv).rgb;
-            gl_FragColor = vec4(uShowPaint > 0.5 && vSlot > -0.5 ? paintWall(tex, vAt, vec3(0.0), cameraPosition, floor(vSlot + 0.5)) : tex, 1.0);
+            gl_FragColor = vec4(uShowPaint > 0.5 ? paintPatch(tex, vAt, cameraPosition, vSlot) : tex, 1.0);
           }
         \`,
         side: THREE.FrontSide

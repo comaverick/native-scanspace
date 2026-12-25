@@ -626,6 +626,7 @@ function* wallPaintAhead(map, { wallPaintRef, rendererRef, builtScanRef, builtPa
 function dropWallMap(map) {
   map?.paint?.texture.dispose();
   map?.paint?.smudges?.dispose();
+  map?.paint?.old.dispose();
 }
 
 /** The walls a dragged piece stops at: read off the whole scan, once. */
@@ -949,8 +950,7 @@ ${WALL_PAINT_GLSL}
 void main() {
   if (vAt.y > uMaxY) discard;
   vec3 tex = texture2D(uMap, clamp(vUv, vRect.xy, vRect.zw)).rgb;
-  // (a patch knows its wall: painted by the same map as the scan round it, so the two never differ)
-  gl_FragColor = vec4(uShowPaint > 0.5 && vSlot > -0.5 ? paintWall(tex, vAt, vec3(0.0), cameraPosition, floor(vSlot + 0.5)) : tex, 1.0);
+  gl_FragColor = vec4(uShowPaint > 0.5 ? paintPatch(tex, vAt, cameraPosition, vSlot) : tex, 1.0);
 }
 `;
 

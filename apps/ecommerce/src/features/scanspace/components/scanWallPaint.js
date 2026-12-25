@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { cornersByColour, LIGHT_BYTE, openingsOn, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { roomLight } from '../core/roomLight';
+import { COLOUR_BLOCK, cornersByColour, DARKEST, LIGHT_BYTE, openingsOn, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -20,6 +21,8 @@ export function createWallPaintUniforms(palette) {
     uWallPalette: { value: palette },
     uWallMap: { value: blank },
     uWallSmudges: { value: blank },
+    uWallOld: { value: blank },
+    uWallOldScale: { value: new THREE.Vector2(0, 0) },
     uWallAny: { value: 0 },
     uWallAt: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector4()) },
     uWallBox: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector4()) },
@@ -45,6 +48,8 @@ export function setWallPaint(uniforms, frames, height, paint) {
     uniforms.uWallMap.value = paint.texture;
     if (paint.smudges) uniforms.uWallSmudges.value = paint.smudges;
     uniforms.uWallBright.value = paint.bright;
+    uniforms.uWallOld.value = paint.old;
+    uniforms.uWallOldScale.value.copy(paint.oldScale);
   }
 }
 
@@ -94,6 +99,8 @@ uniform sampler2D uWallMap;
 uniform vec4 uWallAt[${PAINT_WALLS}];
 uniform vec4 uWallBox[${PAINT_WALLS}];
 uniform vec4 uWallScale;
+uniform sampler2D uWallOld;
+uniform vec2 uWallOldScale;
 uniform float uWallBright;
 uniform float uWallPick;
 uniform float uWallGlow;
@@ -116,6 +123,7 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
   vec2 inward = vec2(0.0);
   float ahead = 0.0;
   float reach_ = 0.0;
+  vec2 corner = vec2(0.0);
   for (int i = 0; i < ${PAINT_WALLS}; i++) {
     if (float(i) >= uWallScale.w) break;
     float own = abs(uWallBox[i].y) - 1.0;
@@ -149,6 +157,7 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
       inward = n;
       ahead = along;
       reach_ = uWallBox[i].x;
+      corner = uWallBox[i].zw;
     }
   }
   if (wall < -0.5) return seen;
@@ -164,9 +173,18 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
       // a roller's fine grain, gone before it would shimmer, and the faint unevenness of a hand-painted wall
       float pixel = max(length(dFdx(at)), length(dFdy(at)));
       float grain = (paintNoise(place * 240.0) - 0.5) * 0.03 * (1.0 - smoothstep(0.0004, 0.0011, pixel)) + (paintNoise(place * 2.3 + wall * 7.0) - 0.5) * 0.02;
+      // the wall's own small unevenness, as the photo shows it: what is a little lighter or darker than the wall round
+      // it, in the same colour (marks and old paint are neither, and are covered)
+      vec2 spot_ = (corner + place * uWallScale.xy) * uWallOldScale;
+      vec4 old = texture2D(uWallOld, spot_);
+      float all_ = seen.r + seen.g + seen.b + 0.004;
+      float off_ = log(max(${DARKEST.toFixed(3)}, dot(seen, vec3(0.299, 0.587, 0.114)))) - (old.b - 1.0) * 4.0;
+      float same_ = 1.0 - smoothstep(0.02, 0.06, abs(seen.r / all_ - old.r) + abs(seen.b / all_ - old.g));
+      grain += off_ * exp(-off_ * off_ / 0.0144) * 0.2 * same_ * step(0.5, old.a);
+      vec3 tint = texture2D(uWallOld, spot_ + vec2(0.0, 0.5)).rgb * ${(255 / 128).toFixed(5)};
       vec3 view = normalize(eye - at);
       float glance = pow(1.0 - clamp(dot(view.xz, inward), 0.0, 1.0), 4.0);
-      vec3 paint = pal.rgb * light * uWallBright * (1.0 + grain) + sheen * light * light * (0.05 + 0.45 * glance);
+      vec3 paint = pal.rgb * light * tint * uWallBright * (1.0 + grain) + sheen * light * light * (0.05 + 0.45 * glance);
       col = mix(seen, clamp(paint, 0.0, 1.0), share);
     }
   }
@@ -178,6 +196,14 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
     col = mix(col, vec3(0.914, 0.42, 0.196), max(line * (uWallPick > ${ALL_WALLS - 1}.5 ? 0.0 : 0.8), uWallGlow * 0.3));
   }
   return col;
+}
+// A cloud patch: one that knows its wall (slot) is painted by the same map as the scan round it, so the two never
+// differ; one that does not (small bits behind what stood there) like the scan, by where it lies and which way it looks
+vec3 paintPatch(vec3 seen, vec3 at, vec3 eye, float slot) {
+  if (slot > -0.5) return paintWall(seen, at, vec3(0.0), eye, floor(slot + 0.5));
+  vec3 face = cross(dFdx(at), dFdy(at));
+  face *= sign(dot(face, eye - at)) / max(length(face), 1e-12);
+  return paintWall(seen, at, face, eye, -1.0);
 }
 `;
 
@@ -246,21 +272,111 @@ void main() {
 }
 `;
 
+// The ceiling (seen from below) or the floor, laid flat: across the picture along x, up it along z
+const ABOVE_VERTEX = `
+precision highp float;
+uniform vec4 uBox;
+attribute vec3 aVertGain;
+varying vec2 vUv;
+varying vec3 vGain;
+varying vec2 vHow;
+void main() {
+  vUv = uv;
+  vGain = aVertGain;
+  vHow = vec2(position.y, normal.y);
+  gl_Position = vec4((position.xz - uBox.xy) / uBox.zw * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+const ABOVE_FRAGMENT = `
+precision highp float;
+uniform sampler2D uMap;
+uniform vec3 uLevel;
+varying vec2 vUv;
+varying vec3 vGain;
+varying vec2 vHow;
+void main() {
+  if (vHow.x < uLevel.x || vHow.x > uLevel.y || vHow.y * uLevel.z < 0.6) discard;
+  gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), 1.0);
+}
+`;
+/** The ceiling and floor are looked at in cells this wide (m), and this far below and above their height. */
+const ABOVE_CELL = 0.04;
+const CEILING_NEAR = [-0.3, 0.4];
+const FLOOR_NEAR = [-0.15, 0.1];
+
+/** Draws `scene` into a part of `target` and reads it back (RGBA, rows bottom first). */
+function drawn(renderer, scene, camera, target, { x, y, w, h }) {
+  const before = renderer.getRenderTarget();
+  const clear = renderer.getClearColor(new THREE.Color());
+  const clearAlpha = renderer.getClearAlpha();
+  const autoClear = renderer.autoClear;
+  try {
+    target.viewport.set(x, y, w, h);
+    target.scissor.set(x, y, w, h);
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.autoClear = false;
+    renderer.clear(true, true, false);
+    renderer.render(scene, camera);
+    const part = new Uint8Array(w * h * 4);
+    renderer.readRenderTargetPixels(target, x, y, w, h, part);
+    return part;
+  } finally {
+    renderer.autoClear = autoClear;
+    renderer.setRenderTarget(before);
+    renderer.setClearColor(clear, clearAlpha);
+  }
+}
+
+const flatTarget = (w, h) => {
+  const target = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true, stencilBuffer: false });
+  target.scissorTest = true;
+  return target;
+};
+
+/** The light along each wall, told by the scan's ceiling and floor (core/roomLight.js), in steps. */
+function* lightOfRoom(renderer, scan, frames, height) {
+  const [xs, zs] = [frames.map(f => f.x), frames.map(f => f.z)];
+  const [minX, minZ] = [Math.min(...xs), Math.min(...zs)];
+  const w = Math.max(4, Math.min(512, Math.ceil((Math.max(...xs) - minX) / ABOVE_CELL)));
+  const h = Math.max(4, Math.min(512, Math.ceil((Math.max(...zs) - minZ) / ABOVE_CELL)));
+  const scene = new THREE.Scene();
+  const box = { value: new THREE.Vector4(minX, minZ, w * ABOVE_CELL, h * ABOVE_CELL) };
+  const level = { value: new THREE.Vector3() };
+  const materials = [];
+  for (const { geometry, texture } of scan) {
+    if (!texture || !geometry.index?.count) continue;
+    const material = new THREE.ShaderMaterial({ uniforms: { uMap: { value: texture }, uBox: box, uLevel: level }, vertexShader: ABOVE_VERTEX, fragmentShader: ABOVE_FRAGMENT, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
+    materials.push(material);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+  }
+  const target = flatTarget(w, h);
+  const pictures = [];
+  try {
+    for (const [near, at, way] of [[CEILING_NEAR, height, -1], [FLOOR_NEAR, 0, 1]]) {
+      level.value.set(at + near[0], at + near[1], way);
+      pictures.push({ data: drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w, h }), w, h, minX, minZ, cell: ABOVE_CELL });
+      yield;
+    }
+  } finally {
+    target.dispose();
+    for (const material of materials) material.dispose();
+  }
+  return yield* roomLight(pictures[0], pictures[1], frames);
+}
+
 /**
  * The walls' map for one room, in steps. `scan`: [{ geometry, texture }] of the room's photo sections as they show (no
  * furniture), `patches`: the same of the cloud's patches; `openings`: see openingsOn; `crisp`: the crisp furniture's file as
- * read, if any. Returns { texture, smudges, layout, data, bright }.
+ * read, if any. Returns { texture, smudges, old, oldScale, layout, data, bright }.
  */
 export function* wallPaintSteps(renderer, scan, patches, allFrames, height, openings, crisp) {
   const frames = allFrames.slice(0, PAINT_WALLS);
   const layout = wallLayout(frames, height);
-  const target = new THREE.WebGLRenderTarget(layout.width, layout.height, {
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
-    depthBuffer: true,
-    stencilBuffer: false
-  });
-  target.scissorTest = true;
+  const lit = yield* lightOfRoom(renderer, scan, frames, height);
+  const target = flatTarget(layout.width, layout.height);
   const scene = new THREE.Scene();
   const wall = { value: new THREE.Vector4() };
   const frame = { value: new THREE.Vector3() };
@@ -285,7 +401,6 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
   for (const part of patches) add(part, true);
   const [pixels, places] = [0, 1].map(() => new Uint8Array(layout.width * layout.height * 4));
   const camera = new THREE.Camera();
-  const clear = new THREE.Color();
   try {
     for (let turn = 0; turn < frames.length * 2; turn++) {
       const i = turn >> 1;
@@ -296,44 +411,32 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
       wall.value.set(f.x, f.z, f.ux, f.uz);
       frame.value.set(f.length, sideOf(f), height);
       slot.value = f.slot;
-      const before = renderer.getRenderTarget();
-      renderer.getClearColor(clear);
-      const clearAlpha = renderer.getClearAlpha();
-      const autoClear = renderer.autoClear;
-      try {
-        target.viewport.set(tile.x, tile.y, tile.w, tile.h);
-        target.scissor.set(tile.x, tile.y, tile.w, tile.h);
-        renderer.setRenderTarget(target);
-        renderer.setClearColor(0x000000, 0);
-        renderer.autoClear = false;
-        renderer.clear(true, true, false);
-        renderer.render(scene, camera);
-        const part = new Uint8Array(tile.w * tile.h * 4);
-        renderer.readRenderTargetPixels(target, tile.x, tile.y, tile.w, tile.h, part);
-        for (let y = 0; y < tile.h; y++) to.set(part.subarray(y * tile.w * 4, (y + 1) * tile.w * 4), ((tile.y + y) * layout.width + tile.x) * 4);
-      } finally {
-        renderer.autoClear = autoClear;
-        renderer.setRenderTarget(before);
-        renderer.setClearColor(clear, clearAlpha);
-      }
+      const part = drawn(renderer, scene, camera, target, tile);
+      for (let y = 0; y < tile.h; y++) to.set(part.subarray(y * tile.w * 4, (y + 1) * tile.w * 4), ((tile.y + y) * layout.width + tile.x) * 4);
       yield;
     }
   } finally {
     target.dispose();
     for (const material of materials) material.dispose();
   }
-  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings));
+  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), lit);
   yield* cornersByColour(map, frames, layout, pixels, places);
-  const texture = new THREE.DataTexture(map.data, map.width, map.height, THREE.RGBAFormat);
-  texture.minFilter = THREE.LinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
-  texture.needsUpdate = true;
+  const smooth = (data, w, h) => {
+    const made = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+    made.minFilter = THREE.LinearFilter;
+    made.magFilter = THREE.LinearFilter;
+    made.generateMipmaps = false;
+    made.needsUpdate = true;
+    return made;
+  };
+  const texture = smooth(map.data, map.width, map.height);
+  const old = smooth(map.old.data, map.old.width, map.old.height * 2);
+  const oldScale = new THREE.Vector2(map.width / (map.old.width * COLOUR_BLOCK), map.height / (map.old.height * COLOUR_BLOCK * 2));
   let smudges = null;
   if (crisp) {
     const data = yield* wallSmudges(crisp, frames, layout, map);
     smudges = new THREE.DataTexture(data, SPECK_ROW, data.length / SPECK_ROW, THREE.RedFormat);
     smudges.needsUpdate = true;
   }
-  return { texture, smudges, layout, data: map.data, bright: map.bright };
+  return { texture, smudges, old, oldScale, layout, data: map.data, bright: map.bright };
 }

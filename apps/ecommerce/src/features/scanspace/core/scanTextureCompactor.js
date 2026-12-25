@@ -42,7 +42,7 @@ function floorPow2(x) {
   return 2 ** Math.floor(Math.log2(Math.max(16, x)));
 }
 
-function nextFrame() {
+export function nextFrame() {
   // In a browser the photos are drawn into the copies right away (nothing waits for a frame), and a tab in the
   // background gets about one frame a second: a short pause that is not tied to frames, or a room takes minutes
   if (typeof document !== 'undefined' && typeof MessageChannel !== 'undefined') {

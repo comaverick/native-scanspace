@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { outlineDistance } from '../core/scanFloor';
+import { chunkShape, finish, outlineDistance } from '../core/scanFloor';
 
 /**
  * The new floor in a scanned room. The scan is drawn in its photos' own values (no lights), so the new floor is too:
@@ -69,6 +69,9 @@ function median(values) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
+/** Per renderer, the vertex shaders `drawScan` keeps a material of. */
+const shaders = new WeakMap();
+
 /** The given triangles of the scan in their photos' colour, drawn into a w x h picture and read back (RGBA, rows
  * bottom first), or null. */
 function drawScan(renderer, chunks, masks, w, h, camera, vertexShader = FLOOR_LIGHT_VERTEX, uniforms = {}) {
@@ -85,13 +88,20 @@ function drawScan(renderer, chunks, masks, w, h, camera, vertexShader = FLOOR_LI
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setIndex(new THREE.BufferAttribute(chunk.positions.length / 3 > 65535 ? Uint32Array.from(picked) : Uint16Array.from(picked), 1));
+    // (three sorts by it, and would work it out for each picture again)
+    const ball = chunk.ball || chunkShape(chunk);
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(ball.x, ball.y, ball.z), ball.r);
     const mat = new THREE.ShaderMaterial({
       uniforms: { ...uniforms, uMap: { value: chunk.texture } },
       vertexShader,
       fragmentShader: FLOOR_LIGHT_FRAGMENT,
       side: THREE.DoubleSide
     });
-    made.push(geo, mat);
+    // (the first of a kind stays: with none left the shader is thrown away, and made again for the next picture)
+    if (!shaders.has(renderer)) shaders.set(renderer, new Set());
+    made.push(geo);
+    if (shaders.get(renderer).has(vertexShader)) made.push(mat);
+    else shaders.get(renderer).add(vertexShader);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false;
     scene.add(mesh);
@@ -417,7 +427,10 @@ function thingsOnFloor(picture, usual) {
  * `texture`); the same chunks when they carry their textures. Changes `found` in place, once; false when the pictures
  * could not be made (try again later).
  */
-export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
+export const keepFloorLikePieceFloor = (...args) => finish(keepFloorLikePieceFloorSteps(...args));
+
+/** The same in steps, a picture each: it draws the scan's floor a few times and reads it back. */
+export function* keepFloorLikePieceFloorSteps(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
   if (found.colourChecked) return true;
   const rises = found.pieceFloor.map((m, ci) => {
     const more = found.rise?.[ci];
@@ -427,7 +440,9 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
   });
   const low = found.floor.map((m, ci) => m.map((v, t) => v || rises[ci][t]));
   const lowPicture = topDownPicture(renderer, ...draw(low), polygon);
+  yield;
   let floorPicture = lowPicture && topDownPicture(renderer, ...draw(found.floor), polygon);
+  yield;
   let colours = floorPicture && floorColourBlocks(floorPicture);
   if (!colours) return false;
   const { w, h, minX, minZ, sizeX, sizeZ } = floorPicture;
@@ -450,10 +465,12 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
   });
   found.things = things;
   found.stats.lying = lying;
+  yield;
   if (lying) {
     // the floor's own colours, without the things
     floorPicture = topDownPicture(renderer, ...draw(found.floor), polygon) || floorPicture;
     colours = floorColourBlocks(floorPicture) || colours;
+    yield;
   }
   const risePicture = rises.some(m => m.some(v => v)) && topDownPicture(renderer, ...draw(rises), polygon);
   if (!risePicture) {
@@ -461,6 +478,7 @@ export function keepFloorLikePieceFloor(renderer, chunks, found, polygon, draw =
     found.colourChecked = true;
     return true;
   }
+  yield;
   const { blocks, bw, bh, bs, usual } = colours;
   const shares = rgb => {
     const total = rgb[0] + rgb[1] + rgb[2] + 3;
@@ -948,33 +966,41 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
   const top = baseY + 0.03;
   const e = floor ? floor.toScan.elements : null;
   const corner = [0, 0, 0];
+  const at = P.array;
+  // (no floor lies higher than this, so what does is not on it: most of the piece)
+  const high = floor ? (floor.topAt.highest ?? Infinity) + 0.02 : 0;
   for (let t = 0; t < n; t++) {
     const a = I ? I[t * 3] : t * 3;
     const b = I ? I[t * 3 + 1] : t * 3 + 1;
     const c = I ? I[t * 3 + 2] : t * 3 + 2;
-    const ay = P.getY(a);
-    const by = P.getY(b);
-    const cy = P.getY(c);
-    const ux = P.getX(b) - P.getX(a);
+    const ay = at[a * 3 + 1];
+    const by = at[b * 3 + 1];
+    const cy = at[c * 3 + 1];
+    const under = ay < top && by < top && cy < top;
+    if (!under && (!e || e[1] * at[a * 3] + e[5] * ay + e[9] * at[a * 3 + 2] + e[13] >= high)) {
+      keep.push(a, b, c);
+      continue;
+    }
+    const ux = at[b * 3] - at[a * 3];
     const uy = by - ay;
-    const uz = P.getZ(b) - P.getZ(a);
-    const vx = P.getX(c) - P.getX(a);
+    const uz = at[b * 3 + 2] - at[a * 3 + 2];
+    const vx = at[c * 3] - at[a * 3];
     const vy = cy - ay;
-    const vz = P.getZ(c) - P.getZ(a);
+    const vz = at[c * 3 + 2] - at[a * 3 + 2];
     const nx = uy * vz - uz * vy;
     const ny = uz * vx - ux * vz;
     const nz = ux * vy - uy * vx;
     const len = Math.hypot(nx, ny, nz);
     // the closed bottom faces down (drawn from both sides, it shows from above where it reaches past the piece)
-    if (len > 1e-12 && ny / len < -0.6 && Math.max(ay, by, cy) < top) continue;
+    if (len > 1e-12 && ny / len < -0.6 && under) continue;
     if (e) {
       let onFloor = true;
       let risen = false;
       let raised = floor.low && len > 1e-12 && ny / len > LEVEL_TOP_NORMAL_Y;
       for (const v of [a, b, c]) {
-        const x = P.getX(v);
-        const y = P.getY(v);
-        const z = P.getZ(v);
+        const x = at[v * 3];
+        const y = at[v * 3 + 1];
+        const z = at[v * 3 + 2];
         corner[0] = e[0] * x + e[4] * y + e[8] * z + e[12];
         corner[1] = e[1] * x + e[5] * y + e[9] * z + e[13];
         corner[2] = e[2] * x + e[6] * y + e[10] * z + e[14];
@@ -995,6 +1021,7 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
   if (keep.length < n * 3) {
     out = new THREE.BufferGeometry();
     for (const name of Object.keys(geometry.attributes)) out.setAttribute(name, geometry.attributes[name]);
+    out.boundingSphere = geometry.boundingSphere;
     out.setIndex(P.count > 65535 ? new THREE.BufferAttribute(Uint32Array.from(keep), 1) : new THREE.BufferAttribute(Uint16Array.from(keep), 1));
   }
   byBase.set(key, out);
@@ -1005,16 +1032,16 @@ export function withoutFloorBase(geometry, baseY, floor = null) {
 const WALL_FOOT_TOP = 0.16;
 
 /** Marks in `data`'s green the cells where the room's own scan goes on upwards: a strip of wall not in the outline. */
-function markWallFeet(data, bw, bh, cellAt, chunks, found) {
-  chunks.forEach((chunk, ci) => {
+function* markWallFeet(data, bw, bh, cellAt, chunks, found) {
+  const mark = (chunk, ci) => {
     const P = chunk.positions;
     const I = chunk.indices;
     for (let t = 0; t < I.length / 3; t++) {
       if (found.floor[ci][t] || found.excluded?.[ci]?.[t]) continue;
-      const [a, b, c] = [0, 1, 2].map(k => I[t * 3 + k] * 3);
+      const a = I[t * 3] * 3, b = I[t * 3 + 1] * 3, c = I[t * 3 + 2] * 3;
       const top = Math.max(P[a + 1], P[b + 1], P[c + 1]);
       const foot = Math.min(P[a + 1], P[b + 1], P[c + 1]);
-      if (top - found.height(P[a], P[a + 2]) < WALL_FOOT_TOP || foot > 0.6) continue;
+      if (foot > 0.6 || top - found.height(P[a], P[a + 2]) < WALL_FOOT_TOP) continue;
       const steps = Math.min(40, Math.max(1, Math.ceil(Math.max(Math.hypot(P[b] - P[a], P[b + 2] - P[a + 2]), Math.hypot(P[c] - P[a], P[c + 2] - P[a + 2])) / 0.02)));
       for (let i = 0; i <= steps; i++) {
         for (let j = 0; j <= steps - i; j++) {
@@ -1023,7 +1050,11 @@ function markWallFeet(data, bw, bh, cellAt, chunks, found) {
         }
       }
     }
-  });
+  };
+  for (let ci = 0; ci < chunks.length; ci++) {
+    mark(chunks[ci], ci);
+    if (ci % 24 === 23) yield;
+  }
 }
 
 /**
@@ -1031,8 +1062,12 @@ function markWallFeet(data, bw, bh, cellAt, chunks, found) {
  * { texture (red: a thing lies there; green: a wall's foot; alpha: its height), level (the new floor's height), box, scale, usual (its usual colour) } or null where it cannot be told. `draw` as in
  * `keepFloorLikePieceFloor`.
  */
-export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
+export const buildFloorCut = (...args) => finish(buildFloorCutSteps(...args));
+
+/** The same in steps. */
+export function* buildFloorCutSteps(renderer, chunks, found, polygon, draw = mask => [chunks, mask]) {
   const picture = topDownPicture(renderer, ...draw(found.floor), polygon);
+  yield;
   const colours = picture && floorColourBlocks(picture);
   if (!colours) return null;
   const { usual } = colours;
@@ -1051,7 +1086,7 @@ export function buildFloorCut(renderer, chunks, found, polygon, draw = mask => [
       data[i * 4 + 3] = Math.max(0, Math.min(255, Math.round((found.height(x, z) + 0.1) / 0.2 * 255)));
     }
   }
-  markWallFeet(data, bw, bh, (x, z) => [Math.floor((x - minX) / sizeX * w / bs), Math.floor((1 - (z - minZ) / sizeZ) * h / bs)], chunks, found);
+  yield* markWallFeet(data, bw, bh, (x, z) => [Math.floor((x - minX) / sizeX * w / bs), Math.floor((1 - (z - minZ) / sizeZ) * h / bs)], chunks, found);
   const texture = new THREE.DataTexture(data, bw, bh, THREE.RGBAFormat);
   texture.minFilter = texture.magFilter = THREE.LinearFilter;
   texture.needsUpdate = true;
@@ -1334,7 +1369,10 @@ const OWN_HIGH = 1.2;
  * Which colours are the old floor's and not the piece's own (`mask`: its triangles per chunk), for `cutOldFloor`: its
  * own are those it has higher up than the floor can be. With where it stands. Kept per piece `id` on `cut`.
  */
-export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m => [chunks, m]) {
+export const pieceFloorOdds = (...of) => finish(pieceFloorOddsSteps(...of));
+
+/** The same in steps. */
+export function* pieceFloorOddsSteps(renderer, chunks, cut, id, height, mask, draw = m => [chunks, m]) {
   if (cut.own.has(id)) return cut.own.get(id);
   const pictures = draw(mask);
   if (!pictures) return cut.any; // (not ready to be drawn: asked again later)
@@ -1343,7 +1381,7 @@ export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m
   const low = Math.min(OWN_LOW, height / 2);
   const W = 128;
   const areas = [];
-  const cells = drawn.map((chunk, ci) => {
+  const cellsOf = (chunk, ci) => {
     const P = chunk.positions;
     const positions = [];
     const uvs = [];
@@ -1367,8 +1405,15 @@ export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m
       }
       indices.push(at, at + 1, at + 2, at, at + 2, at + 3);
     }
-    return { positions: Float32Array.from(positions), uvs: Float32Array.from(uvs), vertGains: Float32Array.from(vertGains), indices, texture: chunk.texture };
-  });
+    return { positions: Float32Array.from(positions), uvs: Float32Array.from(uvs), vertGains: Float32Array.from(vertGains), indices, texture: chunk.texture, ball: { x: W / 2, y: 0, z: 0, r: 1e4 } };
+  };
+  const cells = [];
+  for (let ci = 0; ci < drawn.length; ci++) {
+    const had = areas.length;
+    cells.push(cellsOf(drawn[ci], ci));
+    if (areas.length - had > 1000) yield;
+  }
+  yield;
   let own = null;
   let pale = 0;
   if (areas.length) {
@@ -1379,6 +1424,7 @@ export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m
     camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld();
     const pixels = drawScan(renderer, cells, cells.map(c => new Uint8Array(c.indices.length / 3).fill(1)), W, H, camera);
+    yield;
     if (pixels) {
       const usual = cut.usual.toArray().map(v => v * 255);
       const size = TONE_BINS * TONE_BINS;
@@ -1398,6 +1444,7 @@ export function pieceFloorOdds(renderer, chunks, cut, id, height, mask, draw = m
       pale /= all;
     }
   }
+  yield;
   const made = { odds: oldFloorOdds(cut, own), ...pieceStands(chunks, mask, low, height), tall: height >= STAND_TALL && pale < STAND_PALE, low: height < STAND_TALL, shelf: height >= SHELF_TALL };
   cut.own.set(id, made);
   return made;

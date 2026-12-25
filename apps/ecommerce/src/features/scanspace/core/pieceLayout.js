@@ -5,7 +5,7 @@
  *  - dragOutline / roomCheck / keepInRoom: a dragged piece stops at the walls (no snap to a wall on letting go)
  * Pure functions on the parsed scan chunks ({ positions, indices }) and the cut ({ objects, triangles, under, loose }).
  */
-import { carried, joinedPieces } from './scanObjects.js';
+import { carried, finish, joinedPieces } from './scanObjects.js';
 
 /** [chunk, a, b, c] triangles (vertex numbers, as the cloud lists them) -> [{ chunk, triangles }] in the chunks as cut. */
 function trianglesOf(chunks) {
@@ -120,7 +120,10 @@ export function applyRegroup(found, chunks, regroup) {
  * The room's outline for dragging: the scan's own outline, with each wall where its scanned surface is (they lean in by
  * up to some 15 cm), and without a corner that lies behind a scanned inner wall (the outline has only the outer walls).
  */
-export function dragOutline(base, chunks, found) {
+export const dragOutline = (base, chunks, found) => finish(dragOutlineSteps(base, chunks, found));
+
+/** The same in steps of a few ms: it reads the whole scan, once per loaded room. */
+export function* dragOutlineSteps(base, chunks, found) {
   const n = base.length;
   if (n < 3) return base;
   const area = base.reduce((s, a, i) => s + a.x * base[(i + 1) % n].z - base[(i + 1) % n].x * a.z, 0);
@@ -136,7 +139,7 @@ export function dragOutline(base, chunks, found) {
   const own = chunks.map(c => new Uint8Array(c.indices.length / 3));
   for (const m of [found?.triangles, found?.loose, found?.extra]) if (m) for (const parts of m.values()) for (const q of parts) for (const i of q.triangles) own[q.chunk][i] = 1;
   const S = []; // samples of the room's own surface (x, y, z), about every 4 cm
-  chunks.forEach((ch, ci) => {
+  const sample = (ch, ci) => {
     const P = ch.positions;
     const I = ch.indices;
     for (let i = 0; i < I.length / 3; i++) {
@@ -163,7 +166,11 @@ export function dragOutline(base, chunks, found) {
         }
       }
     }
-  });
+  };
+  for (let ci = 0; ci < chunks.length; ci++) {
+    sample(chunks[ci], ci);
+    if (ci % 6 === 5) yield;
+  }
   for (const e of edges) {
     // where three quarters of the wall's surface is behind
     e.at.sort((a, b) => a[0] - b[0]);
@@ -188,22 +195,29 @@ export function dragOutline(base, chunks, found) {
     for (; v; v >>= 1) k += v & 1;
     return k;
   };
-  corner.forEach((c, i) => {
+  for (let i = 0; i < n; i++) {
+    const c = corner[i];
     const e = edges[i];
     const f = edges[(i + n - 1) % n];
     const W = Math.floor(e.L / CELL);
     const H = Math.floor(f.L / CELL);
     // The biggest rectangle in this corner with nothing scanned in it, if scanned walls stand along both its inner sides
-    const cutCorner = () => {
+    const cutCorner = function* () {
       const hit = new Uint8Array(W * H);
       const tall = new Uint8Array(W * H);
-      for (let s = 0; s < S.length; s += 3) {
-        const dx = S[s] - c.x, dz = S[s + 2] - c.z;
-        const a = Math.floor((dx * e.ux + dz * e.uz) / CELL);
-        const b = Math.floor(-(dx * f.ux + dz * f.uz) / CELL);
-        if (a < 0 || b < 0 || a >= W || b >= H) continue;
-        hit[b * W + a] = 1;
-        if (S[s + 1] > 0.1 && S[s + 1] < 1.9) tall[b * W + a] |= 1 << Math.floor((S[s + 1] - 0.1) / 0.3);
+      const mark = (from, to) => {
+        for (let s = from; s < to; s += 3) {
+          const dx = S[s] - c.x, dz = S[s + 2] - c.z;
+          const a = Math.floor((dx * e.ux + dz * e.uz) / CELL);
+          const b = Math.floor(-(dx * f.ux + dz * f.uz) / CELL);
+          if (a < 0 || b < 0 || a >= W || b >= H) continue;
+          hit[b * W + a] = 1;
+          if (S[s + 1] > 0.1 && S[s + 1] < 1.9) tall[b * W + a] |= 1 << Math.floor((S[s + 1] - 0.1) / 0.3);
+        }
+      };
+      for (let s = 0; s < S.length; s += 45000) {
+        mark(s, Math.min(S.length, s + 45000));
+        yield;
       }
       const sum = new Int32Array((W + 1) * (H + 1));
       for (let b = 0; b < H; b++) for (let a = 0; a < W; a++) sum[(b + 1) * (W + 1) + a + 1] = hit[b * W + a] + sum[b * (W + 1) + a + 1] + sum[(b + 1) * (W + 1) + a] - sum[b * (W + 1) + a];
@@ -232,14 +246,14 @@ export function dragOutline(base, chunks, found) {
       const B = side(best[0], best[1], (s, d) => (d < H ? tall[d * W + s] : 0));
       return A.part >= 0.5 && B.part >= 0.5 ? [A.at, B.at] : null;
     };
-    const cut = Math.abs(e.ux * f.ux + e.uz * f.uz) < 0.2 && W > 0 && H > 0 && cutCorner();
+    const cut = Math.abs(e.ux * f.ux + e.uz * f.uz) < 0.2 && W > 0 && H > 0 && (yield* cutCorner());
     if (!cut) {
       poly.push(c);
-      return;
+      continue;
     }
     const at = (a, b) => ({ x: c.x + e.ux * a - f.ux * b, z: c.z + e.uz * a - f.uz * b });
     poly.push(at(0, cut[1]), at(cut[0], cut[1]), at(cut[0], 0));
-  });
+  }
   return poly;
 }
 
@@ -257,6 +271,32 @@ export function pastWall(x, z, poly) {
   return isIn || !best || best.d < 1e-6 ? null : best;
 }
 
+/** The points [x, z] without those well inside, which no outline touches: in the eight-cornered shape between the points furthest out each way. */
+export function outermost(points) {
+  if (points.length < 200) return points;
+  const ways = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const far = ways.map(() => -Infinity), corner = ways.map(() => points[0]);
+  for (const p of points) {
+    const x = p[0], z = p[1];
+    if (x > far[0]) { far[0] = x; corner[0] = p; }
+    if (x + z > far[1]) { far[1] = x + z; corner[1] = p; }
+    if (z > far[2]) { far[2] = z; corner[2] = p; }
+    if (z - x > far[3]) { far[3] = z - x; corner[3] = p; }
+    if (-x > far[4]) { far[4] = -x; corner[4] = p; }
+    if (-x - z > far[5]) { far[5] = -x - z; corner[5] = p; }
+    if (-z > far[6]) { far[6] = -z; corner[6] = p; }
+    if (x - z > far[7]) { far[7] = x - z; corner[7] = p; }
+  }
+  const sides = corner.map((a, i) => {
+    const b = corner[(i + 1) % 8];
+    return [a[0], a[1], b[0] - a[0], b[1] - a[1]];
+  }).filter(([, , x, z]) => x || z);
+  return points.filter(([x, z]) => {
+    for (const [ax, az, ux, uz] of sides) if (ux * (z - az) - uz * (x - ax) < 1e-9) return true;
+    return false;
+  });
+}
+
 /** [x, z] points of a piece (its own frame) -> its outline on the floor, a point every 3 cm (convex). */
 export function outlineOf(points, item) {
   let P = points.slice();
@@ -264,6 +304,7 @@ export function outlineOf(points, item) {
     const r = item.scanOrigin.rotation, c = Math.cos(r), s = Math.sin(r), w = item.dimensions.width / 2, h = item.dimensions.depth / 2;
     P = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([a, b]) => [a * c + b * s, b * c - a * s]);
   }
+  P = outermost(P);
   P.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   const half = L => {
     const h = [];

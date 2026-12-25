@@ -7,6 +7,10 @@
  * height nearby, from a grid of the flat, upward-facing surface near y = 0.
  */
 
+import { finish } from './scanObjects.js';
+
+export { finish };
+
 /** Grid cell for the floor's height (m). */
 const HEIGHT_CELL = 0.3;
 /** Flat upward surface this close to y = 0 is taken as floor for the height grid (m). */
@@ -82,6 +86,59 @@ function bounds(poly) {
     maxZ = Math.max(maxZ, p.z);
   }
   return { minX, minZ, maxX, maxZ };
+}
+
+/** The ball round all corners of a mesh (x, y, z each), as BufferGeometry.computeBoundingSphere finds it. */
+export function ballOf(P) {
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let v = 0; v < P.length; v += 3) {
+    const x = P[v], y = P[v + 1], z = P[v + 2];
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+    if (z < z0) z0 = z;
+    if (z > z1) z1 = z;
+  }
+  const x = (x0 + x1) * 0.5, y = (y0 + y1) * 0.5, z = (z0 + z1) * 0.5;
+  let far = 0;
+  for (let v = 0; v < P.length; v += 3) {
+    const dx = P[v] - x, dy = P[v + 1] - y, dz = P[v + 2] - z, d = dx * dx + dy * dy + dz * dz;
+    if (d > far) far = d;
+  }
+  return { x, y, z, r: Math.sqrt(far) };
+}
+
+const chunkShapes = new WeakMap();
+/**
+ * What three.js would work out of a chunk's surface each time it is drawn anew, once: its bounding ball { x, y, z, r }
+ * and each corner's `normals` (as BufferGeometry.computeVertexNormals makes them), from all of its triangles.
+ */
+export function chunkShape(chunk) {
+  const { positions: P, indices: I } = chunk;
+  let shape = chunkShapes.get(P);
+  if (shape?.of === I) return shape;
+  const normals = new Float32Array(P.length);
+  for (let t = 0; t < I.length; t += 3) {
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    const ux = P[c] - P[b], uy = P[c + 1] - P[b + 1], uz = P[c + 2] - P[b + 2];
+    const vx = P[a] - P[b], vy = P[a + 1] - P[b + 1], vz = P[a + 2] - P[b + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    for (const o of [a, b, c]) {
+      normals[o] += nx;
+      normals[o + 1] += ny;
+      normals[o + 2] += nz;
+    }
+  }
+  for (let v = 0; v < normals.length; v += 3) {
+    const k = 1 / (Math.sqrt(normals[v] ** 2 + normals[v + 1] ** 2 + normals[v + 2] ** 2) || 1);
+    normals[v] *= k;
+    normals[v + 1] *= k;
+    normals[v + 2] *= k;
+  }
+  shape = { of: I, ...ballOf(P), normals };
+  chunkShapes.set(P, shape);
+  return shape;
 }
 
 /** Per triangle of a chunk: centre, unit normal's y, area, and the lowest and highest corner (y). */
@@ -212,6 +269,8 @@ function floorHeightGrid(chunks, infos, poly, excluded) {
       smooth[gz * nx + gx] = sum / count;
     }
   }
+  let top = -Infinity;
+  for (const v of smooth) if (v > top) top = v;
   const height = (x, z) => {
     const fx = Math.max(0, Math.min(nx - 1.001, (x - minX) / HEIGHT_CELL - 0.5));
     const fz = Math.max(0, Math.min(nz - 1.001, (z - minZ) / HEIGHT_CELL - 0.5));
@@ -221,11 +280,11 @@ function floorHeightGrid(chunks, infos, poly, excluded) {
     const z1 = Math.min(nz - 1, z0 + 1);
     const tx = fx - x0;
     const tz = fz - z0;
-    const top = smooth[z0 * nx + x0] * (1 - tx) + smooth[z0 * nx + x1] * tx;
-    const bottom = smooth[z1 * nx + x0] * (1 - tx) + smooth[z1 * nx + x1] * tx;
-    return top * (1 - tz) + bottom * tz;
+    const first = smooth[z0 * nx + x0] * (1 - tx) + smooth[z0 * nx + x1] * tx;
+    const second = smooth[z1 * nx + x0] * (1 - tx) + smooth[z1 * nx + x1] * tx;
+    return first * (1 - tz) + second * tz;
   };
-  return { height, typical };
+  return { height, typical, top };
 }
 
 /**
@@ -236,22 +295,32 @@ function floorHeightGrid(chunks, infos, poly, excluded) {
  * PIECE_LOW_M); `rise[ci][t]` for floor the scan bent up that is not in a piece, until its colour is checked;
  * `height(x, z)` is the floor's height there and `typical` its usual height.
  */
-export function findScanFloor(chunks, polygon, excluded = []) {
-  const infos = chunks.map(triangleInfo);
+export const findScanFloor = (chunks, polygon, excluded = []) => finish(findScanFloorSteps(chunks, polygon, excluded));
+
+/** The same in steps of a few ms: it reads the whole scan. */
+export function* findScanFloorSteps(chunks, polygon, excluded = []) {
+  const infos = [];
+  for (const chunk of chunks) {
+    infos.push(triangleInfo(chunk));
+    if (infos.length % 12 === 0) yield;
+  }
   const skip = chunks.map((_, ci) => excluded[ci] || null);
-  const { height, typical } = floorHeightGrid(chunks, infos, polygon, skip);
+  const { height, typical, top } = floorHeightGrid(chunks, infos, polygon, skip);
+  yield;
   const floor = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
   const pieceFloor = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
   // Low, non-piece triangles that are not floor yet: maybe a bump of noise on open floor
   const bumps = [];
   const stats = { floor: 0, seam: 0, bumps: 0, rise: 0, pieceFloor: 0, triangles: 0 };
-  chunks.forEach((chunk, ci) => {
+  const sortOut = (chunk, ci) => {
     const info = infos[ci];
     const P = chunk.positions;
     const I = chunk.indices;
     const ex = skip[ci];
     stats.triangles += info.ny.length;
     for (let t = 0; t < info.ny.length; t++) {
+      // (well over the floor wherever it is: most of the room)
+      if (P[I[t * 3] * 3 + 1] > top + BUMP_TOP + 0.001) continue;
       const cx = info.cx[t];
       const cz = info.cz[t];
       const ground = height(cx, cz);
@@ -283,7 +352,11 @@ export function findScanFloor(chunks, polygon, excluded = []) {
         bumps.push(ci, t);
       }
     }
-  });
+  };
+  for (let ci = 0; ci < chunks.length; ci++) {
+    sortOut(chunks[ci], ci);
+    if (ci % 24 === 23) yield;
+  }
   // A bump surrounded by floor is floor (noise in the scan); one by a piece or a wall is left alone
   if (bumps.length) {
     const cells = new Map();
@@ -328,8 +401,10 @@ export function findScanFloor(chunks, polygon, excluded = []) {
       stats.bumps++;
     }
   }
+  yield;
   const rise = chunks.map(chunk => new Uint8Array(chunk.indices.length / 3));
-  growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, polygon, stats);
+  growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, top, polygon, stats);
+  yield;
   return { floor, pieceFloor, rise, excluded: skip, height, typical, stats };
 }
 
@@ -346,8 +421,8 @@ const PIECE_RISE_NORMAL_Y = 0.75;
  * lying flat are, and only their colour tells them from floor (`keepFloorLikePieceFloor`, which makes the floor-like
  * `rise` floor).
  */
-function growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, polygon, stats) {
-  const key = (P, v) => `${Math.round(P[v] * 500)},${Math.round(P[v + 1] * 500)},${Math.round(P[v + 2] * 500)}`;
+function growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, highest, polygon, stats) {
+  const key = (P, v) => ((Math.round(P[v] * 500) + 65536) * 131072 + Math.round(P[v + 1] * 500) + 65536) * 131072 + Math.round(P[v + 2] * 500) + 65536;
   const reached = new Set();
   const candidates = [];
   chunks.forEach((chunk, ci) => {
@@ -356,7 +431,7 @@ function growPieceFloor(chunks, infos, skip, floor, pieceFloor, rise, height, po
     const I = chunk.indices;
     for (let t = 0; t < info.ny.length; t++) {
       const seed = floor[ci][t] || pieceFloor[ci][t];
-      if (!seed && !(info.ny[t] > PIECE_RISE_NORMAL_Y)) continue;
+      if (!seed && (!(info.ny[t] > PIECE_RISE_NORMAL_Y) || P[I[t * 3] * 3 + 1] > highest + PIECE_RISE_TOP + 0.001)) continue;
       if (!seed) {
         const ground = height(info.cx[t], info.cz[t]);
         const top = Math.max(P[I[t * 3] * 3 + 1], P[I[t * 3 + 1] * 3 + 1], P[I[t * 3 + 2] * 3 + 1]) - ground;
@@ -485,6 +560,8 @@ const TOP_CELL = 0.05;
 export function scanFloorTop(chunks, found) {
   if (found.topAt) return found.topAt;
   const cells = new Map();
+  const cell = (gx, gz) => gx * 65536 + gz;
+  let highest = -Infinity;
   chunks.forEach((chunk, ci) => {
     const P = chunk.positions;
     const I = chunk.indices;
@@ -494,29 +571,31 @@ export function scanFloorTop(chunks, found) {
       if (!floor[t] && !rise[t]) continue;
       for (let k = 0; k < 3; k++) {
         const v = I[t * 3 + k] * 3;
-        const key = `${Math.floor(P[v] / TOP_CELL)},${Math.floor(P[v + 2] / TOP_CELL)}`;
+        const key = cell(Math.floor(P[v] / TOP_CELL), Math.floor(P[v + 2] / TOP_CELL));
         const y = P[v + 1];
         const had = cells.get(key);
         if (had === undefined || y > had) cells.set(key, y);
+        if (y > highest) highest = y;
       }
     }
   });
   found.topAt = (x, z) => {
     const gx = Math.floor(x / TOP_CELL);
     const gz = Math.floor(z / TOP_CELL);
-    const own = cells.get(`${gx},${gz}`);
+    const own = cells.get(cell(gx, gz));
     if (own !== undefined) return own;
     // a cell with no floor seen in it: its sides' (the floor's patches are not always cut at cell lines)
     let sum = 0;
     let count = 0;
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      const y = cells.get(`${gx + dx},${gz + dz}`);
+      const y = cells.get(cell(gx + dx, gz + dz));
       if (y === undefined) continue;
       sum += y;
       count++;
     }
     return count ? sum / count : NaN;
   };
+  found.topAt.highest = highest;
   return found.topAt;
 }
 

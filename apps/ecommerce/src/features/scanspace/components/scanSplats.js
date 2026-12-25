@@ -748,8 +748,6 @@ const DOTS = 800000;
 const FEWEST = 200000;
 const SLOW_MS = 45;
 const SLOW_FRAMES = 20;
-/** The three.js layer of what hides things behind it. */
-const HIDES = 9;
 
 /**
  * Draws the phone's file. `mesh` goes in the scene: it shows the picture `draw(renderer, scene, camera, now)` makes, to
@@ -806,7 +804,6 @@ export function createPackedLayer(packed) {
   const alone = new THREE.Scene();
   alone.add(specks);
   const picture = new THREE.WebGLRenderTarget(1, 1);
-  const depth = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide, fog: false, toneMapped: false });
   // the picture over the whole screen: one triangle
   const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
@@ -830,35 +827,18 @@ export function createPackedLayer(packed) {
   let dots = DOTS;
   let slow = 0;
   let last = 0;
-  /** The specks into the picture (w x h), behind what `scene` has in front of them. */
-  const paint = (renderer, w, h, camera, scene) => {
+  /** The specks into the picture (w x h), behind what `cover` (a scene that draws only depth) has in front of them. */
+  const paint = (renderer, w, h, camera, cover) => {
     if (picture.width !== w || picture.height !== h) picture.setSize(w, h);
     material.uniforms.uScreen.value.set(w, h);
-    const before = { target: renderer.getRenderTarget(), alpha: renderer.getClearAlpha(), auto: renderer.autoClear, sees: camera.layers.mask };
+    const before = { target: renderer.getRenderTarget(), alpha: renderer.getClearAlpha(), auto: renderer.autoClear };
     renderer.getClearColor(clear);
     try {
       renderer.setRenderTarget(picture);
       renderer.setClearColor(0x000000, 0);
       renderer.autoClear = false;
       renderer.clear();
-      if (scene) {
-        scene.traverse(o => {
-          if (!o.material) return;
-          if ((Array.isArray(o.material) ? o.material[0] : o.material).depthWrite) o.layers.enable(HIDES);
-          else o.layers.disable(HIDES);
-        });
-        const { background } = scene;
-        scene.background = null;
-        scene.overrideMaterial = depth;
-        camera.layers.set(HIDES);
-        try {
-          renderer.render(scene, camera);
-        } finally {
-          scene.background = background;
-          scene.overrideMaterial = null;
-          camera.layers.mask = before.sees;
-        }
-      }
+      if (cover) renderer.render(cover, camera);
       renderer.render(alone, camera);
     } finally {
       renderer.autoClear = before.auto;
@@ -887,7 +867,7 @@ export function createPackedLayer(packed) {
       moved = true;
     },
     get dots() { return dots; },
-    draw(renderer, scene, camera, now) {
+    draw(renderer, cover, camera, now) {
       const took = now - last;
       last = now;
       // (a longer gap: nothing moved in between)
@@ -898,7 +878,7 @@ export function createPackedLayer(packed) {
       }
       renderer.getDrawingBufferSize(screen);
       const share = Math.min(1, Math.sqrt(dots / (screen.x * screen.y)));
-      paint(renderer, Math.max(1, Math.round(screen.x * share)), Math.max(1, Math.round(screen.y * share)), camera, scene);
+      paint(renderer, Math.max(1, Math.round(screen.x * share)), Math.max(1, Math.round(screen.y * share)), camera, cover);
     },
     update(camera, ms) {
       if (!sort.busy) {
@@ -936,7 +916,7 @@ export function createPackedLayer(packed) {
     },
     dispose() {
       mesh.removeFromParent();
-      for (const it of [mesh.geometry, mesh.material, geometry, material, depth, texture, picture]) it.dispose();
+      for (const it of [mesh.geometry, mesh.material, geometry, material, texture, picture]) it.dispose();
     }
   };
 }

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { PixelRatio, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GLView } from 'expo-gl';
 import { File } from 'expo-file-system';
 import { Ionicons } from '@expo/vector-icons';
@@ -11,10 +11,12 @@ import { distance, footprint, inside, placementValid, roomCenter, scannedPlaceme
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
-import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
-import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
+import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
+import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
-import { applyRegroup, dragOutline, keepInRoom, keepWallBits, outlineOf, roomCheck } from '../core/pieceLayout';
+import { joinParts, packStage2 } from '../core/stage2Atlas';
+import { applyRegroup, dragOutline, dragOutlineSteps, keepInRoom, keepWallBits, outermost, outlineOf, roomCheck } from '../core/pieceLayout';
+import { createCover, giveBall, hitsAlong, RigidGroup, showInView } from './roomParts';
 import { createPackedLayer } from './scanSplats';
 import { storageGet, storageSet } from '@/lib/storage';
 
@@ -139,6 +141,8 @@ function createExpoRenderer(gl) {
     antialias: true,
     alpha: false
   });
+  // (asking for each shader's messages holds the phone up until it is made)
+  renderer.debug.checkShaderErrors = __DEV__;
   renderer.setSize(width, height, false);
   renderer.setPixelRatio(1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -476,46 +480,65 @@ function buildScanCutout(chunks, partLists) {
   return hidden;
 }
 
+/** Marks the triangles of `parts` in a cutout. */
+function cutParts(chunks, cut, parts) {
+  for (const part of parts || []) {
+    if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
+    for (const t of part.triangles) cut[part.chunk][t] = 1;
+  }
+}
+
+const outlineKey = polygon => polygon.map(p => `${p.x},${p.z}`).join(';');
+
 /**
- * The scanned floor (which triangles), its light and the photos' brightness, for a new floor in the photo room: worked
- * out once per loaded scan, piece cut and room outline, kept in `cacheRef`. Without a new floor (`laid` false) only what
- * takes the old floor off the furniture.
+ * Finds the scanned floor (which triangles) and what takes it off the furniture, in steps, once per loaded scan, piece
+ * cut and room outline: kept in `cacheRef`. All of the scan is read for it, and drawn a few times.
  */
-function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon, ceilingHeight, leftIds, laid) {
-  if (!assets) return null;
+function* scanFloorSteps(cacheRef, renderer, assets, scanObjects, polygon) {
+  const { chunks } = assets;
   const source = scanObjects?.source || '';
-  const polyKey = polygon.map(p => `${p.x},${p.z}`).join(';');
+  const polyKey = outlineKey(polygon);
   let cached = cacheRef.current;
   if (!cached || cached.assets !== assets || cached.source !== source || cached.polyKey !== polyKey) {
-    const excluded = scanObjects ? trianglesOf(assets.chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...(scanObjects.extra ? scanObjects.extra.values() : [])]) : [];
-    disposeScanFloor(cached);
-    cached = { assets, source, polyKey, excluded, found: findScanFloor(assets.chunks, polygon, excluded), light: undefined, mirror: undefined, cut: undefined, exposure: scanExposure(assets.chunks), lay: floorLay(polygon) };
+    const excluded = scanObjects ? trianglesOf(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...(scanObjects.extra ? scanObjects.extra.values() : [])]) : [];
+    const found = yield* findScanFloorSteps(chunks, polygon, excluded);
+    disposeScanFloor(cacheRef.current);
+    cached = { assets, source, polyKey, excluded, found, light: undefined, mirror: undefined, cut: undefined, exposure: scanExposure(chunks), lay: floorLay(polygon) };
     cacheRef.current = cached;
+    yield;
   }
   // a mat, a blanket or clothes lying flat stay; only floor-coloured bits go (first: the floor's light is without them)
   if (!cached.found.colourChecked && renderer) {
     try {
-      keepFloorLikePieceFloor(renderer, assets.chunks, cached.found, polygon);
+      yield* keepFloorLikePieceFloorSteps(renderer, chunks, cached.found, polygon);
     } catch {
       cached.found.colourChecked = true;
     }
+    yield;
   }
-  if (laid && cached.light === undefined && renderer) {
-    try {
-      cached.light = buildFloorLightMap(renderer, assets.chunks, cached.found.floor, polygon);
-    } catch {
-      cached.light = null;
-    }
-  }
-  const { found } = cached;
   if (cached.cut === undefined && renderer) {
     try {
-      cached.cut = buildFloorCut(renderer, assets.chunks, found, polygon);
+      cached.cut = yield* buildFloorCutSteps(renderer, chunks, cached.found, polygon);
     } catch {
       cached.cut = null;
     }
   }
+  return cached;
+}
+
+/** The scanned floor as above and, for a new floor in the photo room, its light and the photos' brightness. */
+function scanFloorFor(cacheRef, renderer, assets, scanObjects, polygon, ceilingHeight, leftIds, laid) {
+  if (!assets) return null;
+  const cached = finish(scanFloorSteps(cacheRef, renderer, assets, scanObjects, polygon));
   if (!laid) return cached;
+  const { found } = cached;
+  if (cached.light === undefined && renderer) {
+    try {
+      cached.light = buildFloorLightMap(renderer, assets.chunks, found.floor, polygon);
+    } catch {
+      cached.light = null;
+    }
+  }
   if (cached.mirror === undefined && renderer) {
     try {
       cached.mirror = buildRoomMirror(renderer, assets.chunks, roomOnly(assets.chunks, [found.floor, cached.excluded]), polygon, found.typical, ceilingHeight);
@@ -543,10 +566,93 @@ function leftPieceIds(scanObjects, placed) {
   return [...scanObjects.under.keys()].filter(id => !placed.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
 }
 
+/** Time a frame in which nothing moves may spend on work done ahead (ms). */
+const AHEAD_MS = 10;
+/**
+ * Work done ahead (`ahead`: generators by name, in their order), so that touching or letting go of a piece does not wait
+ * for it: goes on for about AHEAD_MS, or with `name` that one to its end.
+ */
+function workAhead(ahead, name) {
+  const until = Date.now() + AHEAD_MS;
+  for (const [key, steps] of Object.entries(ahead || {})) {
+    if (!steps || (name && key !== name)) continue;
+    try {
+      while (name || Date.now() < until) {
+        if (steps.next().done) {
+          ahead[key] = null;
+          break;
+        }
+      }
+    } catch {
+      ahead[key] = null; // (it is worked out when it is asked for)
+    }
+    if (ahead[key]) return;
+  }
+}
+
+/** The walls a dragged piece stops at: read off the whole scan, once. */
+function* wallsAhead(scanObjects, chunks) {
+  if (!scanObjects.outline && scanObjects.polygon?.length) {
+    const outline = yield* dragOutlineSteps(scanObjects.polygon, chunks, scanObjects);
+    scanObjects.outline ||= outline;
+  }
+}
+
+/** What each piece needs to be touched, and once it stands away from its spot. */
+function* piecesAhead({ builtPiecesRef, scanFloorRef, rendererRef, sceneRef, perspCamRef }, assets, scanObjects, placed) {
+  const { chunks } = assets;
+  const floor = scanFloorRef.current?.assets === assets ? scanFloorRef.current : null;
+  // (what was moved is likely to be moved again: first)
+  for (const item of [...placed].sort((a, b) => isMovedFromScan(b) - isMovedFromScan(a))) {
+    const group = item.kind === 'scanned' ? builtPiecesRef.current.get(item.id)?.group : null;
+    if (!group) continue;
+    yield* outlineOfPieceSteps(group, item);
+    yield;
+    const rebuilt = scanObjects.solid ? assets.stage2?.pieces?.get(item.scanSourceId) : null;
+    if (!floor?.cut || item.dimensions.height < PIECE_LOW_M) continue;
+    if (rebuilt?.length) {
+      const { geometries, floorCut } = modelOffFloor(item, rebuilt, { chunks, found: floor.found });
+      yield;
+      if (!floor.cut.warm && rebuilt[0].texture) {
+        // (and the way such a piece is drawn is made ready on the graphics side: it stays so while a material uses it)
+        const warm = cutOldFloor(stage2Material(rebuilt[0].texture, THREE.DoubleSide, rebuilt[0].packed), floor.cut, floorCut.toScan);
+        floor.cut.warm = warm;
+        floor.cut.texture.addEventListener('dispose', () => warm.dispose());
+        rendererRef.current.compile(new THREE.Mesh(geometries[0], warm), perspCamRef.current, sceneRef.current);
+        yield;
+      }
+    }
+    yield* pieceFloorOddsSteps(rendererRef.current, chunks, floor.cut, item.scanSourceId, item.dimensions.height, trianglesOf(chunks, [scanObjects.triangles.get(item.scanSourceId)]));
+    yield;
+  }
+}
+
+/** A new cut of the photo room (`pending`: { built, key, steps, floorCut }), a step for each frame. True once it is in. */
+function workOnCut(pending) {
+  const { done, value } = pending.steps.next();
+  if (!done) return false;
+  cutScanGroup(pending.built, pending.key, value, pending.floorCut);
+  return true;
+}
+
 // Crisp furniture turned off by hand (the ⋯ menu), for a phone it runs slowly on: kept on the phone
 const CRISP_OFF_KEY = 'scanspace.crisp-furniture-off';
 /** Time a frame may spend on sorting the crisp furniture (ms). */
 const CRISP_SORT_MS = 5;
+
+/** The photo room and its patches as they are now, for the cover the crisp furniture hides behind. */
+function stillParts(scan, patches) {
+  const part = geometry => ({ positions: geometry.attributes.position.array, indices: geometry.index.array, count: Math.min(geometry.index.count, geometry.drawRange.count), version: geometry.index.version });
+  return [...(scan ? scan.geometries : []), ...(patches ? patches.pages.map(({ mesh }) => mesh.geometry) : [])].map(part);
+}
+
+function disposePatches({ pages }) {
+  // (their pictures belong to the loaded room)
+  for (const { mesh } of pages) {
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+  }
+}
 
 /** The crisp furniture's layer of a loaded room, made once; null without one or on a phone that cannot draw it. */
 function crispLayerOf(assets, renderer) {
@@ -633,10 +739,56 @@ function buildContactShadow(item) {
   return plane;
 }
 
-function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, isSelected, polygon, rebuilt = null, extra = null, floorBits = null, scanFloor = null) {
-  const outer = new THREE.Group();
+/** The cloud's model of a piece as it stands on a new floor or away from its spot: without the old floor it was made with
+ * (its flat base, and floor the scan raised into the piece's foot). { geometries, floorCut } */
+function modelOffFloor(item, rebuilt, scanFloor) {
+  let baseY = Infinity;
+  for (const part of rebuilt) {
+    if (!part.geometry.boundingBox) part.geometry.computeBoundingBox();
+    baseY = Math.min(baseY, part.geometry.boundingBox.min.y);
+    giveBall(part.geometry);
+  }
+  const frame = modelFrame(item);
+  frame.updateMatrix();
+  const floorCut = { toScan: frame.matrix.clone(), topAt: scanFloorTop(scanFloor.chunks, scanFloor.found), ground: scanFloor.found.height, low: item.dimensions.height < STAND_TALL };
+  return { geometries: rebuilt.map(part => (Number.isFinite(baseY) ? withoutFloorBase(part.geometry, baseY, floorCut) : part.geometry)), floorCut };
+}
+
+/** Where a piece's model stood in the scan: it is in the piece's own frame at true size. */
+function modelFrame(item) {
+  const frame = new THREE.Group();
+  frame.rotation.y = item.scanOrigin.rotation;
+  frame.position.set(item.scanOrigin.x, 0, item.scanOrigin.z);
+  return frame;
+}
+
+function placeScannedObject(outer, item) {
   outer.position.set(item.position.x, item.position.y, item.position.z);
   outer.rotation.set(0, item.rotation - item.scanOrigin.rotation, 0);
+}
+
+/** The orange box round the piece that is picked. */
+function markPicked(outer, item, isSelected) {
+  const { picked } = outer.userData;
+  if (!!picked === isSelected) return;
+  if (picked) {
+    outer.remove(picked);
+    disposeObject3D(picked);
+    outer.userData.picked = null;
+    return;
+  }
+  const { width, height, depth } = item.dimensions;
+  const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)), new THREE.LineBasicMaterial({
+    color: '#ff8a1f'
+  }));
+  box.position.y = height / 2;
+  box.rotation.y = item.scanOrigin.rotation;
+  outer.add(box);
+  outer.userData.picked = box;
+}
+
+function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, rebuilt = null, extra = null, floorBits = null, scanFloor = null) {
+  const outer = new RigidGroup();
   outer.userData = {
     selectId: item.id,
     isObject: true
@@ -649,32 +801,18 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
   // parts the model lost (thin bars, a top board) are drawn with it
   const useRebuilt = !!rebuilt?.length;
   if (useRebuilt) {
-    // already in the piece's own frame at true size, placed at its scanned spot
-    const frame = new THREE.Group();
-    frame.rotation.y = item.scanOrigin.rotation;
-    frame.position.set(item.scanOrigin.x, 0, item.scanOrigin.z);
-    // over a new floor, without the old floor the model was made with (its flat base, and floor the scan raised
-    // into the piece's foot)
-    let baseY = Infinity;
-    let floorCut = null;
-    if (floorBits && scanFloor) {
-      for (const part of rebuilt) {
-        if (!part.geometry.boundingBox) part.geometry.computeBoundingBox();
-        baseY = Math.min(baseY, part.geometry.boundingBox.min.y);
-      }
-      frame.updateMatrix();
-      floorCut = { toScan: frame.matrix.clone(), topAt: scanFloorTop(scanFloor.chunks, scanFloor.found), ground: scanFloor.found.height, low: item.dimensions.height < STAND_TALL };
-    }
-    for (const part of rebuilt) {
-      const geometry = Number.isFinite(baseY) ? withoutFloorBase(part.geometry, baseY, floorCut) : part.geometry;
-      const material = stage2Material(part.texture, THREE.DoubleSide);
-      if (floorCut && scanFloor.cut) cutOldFloor(material, scanFloor.cut, floorCut.toScan, scanFloor.odds);
-      const mesh = new THREE.Mesh(geometry, material);
+    const frame = modelFrame(item);
+    const off = floorBits && scanFloor ? modelOffFloor(item, rebuilt, scanFloor) : null;
+    rebuilt.forEach((part, i) => {
+      const material = stage2Material(part.texture, THREE.DoubleSide, part.packed);
+      if (off && scanFloor.cut) cutOldFloor(material, scanFloor.cut, off.floorCut.toScan, scanFloor.odds);
+      const mesh = new THREE.Mesh(off ? off.geometries[i] : giveBall(part.geometry), material);
       mesh.userData = { selectId: item.id, sharedGeometry: true };
       frame.add(mesh);
-    }
+    });
     inner.add(frame);
   }
+  outer.userData.scanned = [];
   for (const part of useRebuilt ? extra || [] : parts) {
     const source = chunkGeometries[part.chunk];
     const mat = chunkMaterials[part.chunk];
@@ -688,36 +826,69 @@ function buildScannedObjectGroup(item, parts, chunkGeometries, chunkMaterials, i
     const tris = cut ? Array.from(part.triangles).filter(t => !cut[t]) : part.triangles;
     if (!tris.length) continue;
     geo.setIndex(new THREE.BufferAttribute(pickTriangles(source.userData.allIndices, tris), 1));
+    geo.boundingSphere = source.boundingSphere;
     const mesh = new THREE.Mesh(geo, withoutOldFloor(mat, floorBits ? scanFloor?.cut : null, scanFloor?.odds));
     mesh.userData = {
       selectId: item.id
     };
     inner.add(mesh);
+    outer.userData.scanned.push(mesh);
   }
   // (no made-up back once moved: the piece looks as it did in its place)
   if (isMovedFromScan(item)) outer.add(buildContactShadow(item));
-  if (isSelected) {
-    const { width, height, depth } = item.dimensions;
-    const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(width, height, depth)), new THREE.LineBasicMaterial({
-      color: '#ff8a1f'
-    }));
-    box.position.y = height / 2;
-    box.rotation.y = item.scanOrigin.rotation;
-    outer.add(box);
-  }
   return outer;
+}
+
+/** A piece's outline on the floor, in its own frame, from what is drawn of it: kept with its group. */
+const outlineOfPiece = (outer, item) => finish(outlineOfPieceSteps(outer, item));
+
+function* outlineOfPieceSteps(outer, item) {
+  if (outer?.userData.outline) return outer.userData.outline;
+  let P = [];
+  if (outer) {
+    outer.updateMatrixWorld(true);
+    const back = outer.matrixWorld.clone().invert();
+    const drawn = [];
+    outer.traverse(m => {
+      if (m.isMesh && !m.userData?.isShadow && m.geometry?.attributes?.position) drawn.push([m.geometry, back.clone().multiply(m.matrixWorld).elements]);
+    });
+    let most = 3000;
+    for (const [geometry, e] of drawn) {
+      const at = geometry.attributes.position.array;
+      const idx = geometry.index ? geometry.index.array : null;
+      const n = idx ? idx.length : at.length / 3;
+      const step = Math.max(1, Math.floor(n / 6000));
+      const had = new Uint8Array(at.length / 3); // (a corner is in some six triangles)
+      for (let i = 0; i < n; i += step) {
+        const v = idx ? idx[i] : i;
+        const k = v * 3;
+        if (k >= at.length || had[v]) continue;
+        had[v] = 1;
+        P.push([e[0] * at[k] + e[4] * at[k + 1] + e[8] * at[k + 2] + e[12], e[2] * at[k] + e[6] * at[k + 1] + e[10] * at[k + 2] + e[14]]);
+      }
+      if (P.length > most) {
+        P = outermost(P);
+        most = P.length + 3000;
+        yield;
+      }
+    }
+  }
+  const outline = outlineOf(P, item);
+  if (outer) outer.userData.outline = outline;
+  return outline;
 }
 
 // The cloud's second-stage meshes, drawn like the scan: the photo's own values, unlit. Vertex colours in .glb files
 // are linear, so they go back to display values. Geometry and textures belong to the loaded assets (shared).
-function stage2Material(texture, side) {
+// `packed`: its picture lies on a big one, among others (see stage2Atlas)
+function stage2Material(texture, side, packed = false) {
   const mat = new THREE.ShaderMaterial({
     uniforms: { uMap: { value: texture } },
     vertexShader: texture
-      ? 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }'
+      ? `varying vec2 vUv; ${packed ? 'attribute vec4 aRect; varying vec4 vRect;' : ''} void main() { vUv = uv; ${packed ? 'vRect = aRect;' : ''} gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`
       : 'attribute vec4 color; varying vec3 vCol; void main() { vCol = color.rgb; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
     fragmentShader: texture
-      ? 'precision highp float; uniform sampler2D uMap; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(uMap, vUv).rgb, 1.0); }'
+      ? `precision highp float; uniform sampler2D uMap; varying vec2 vUv; ${packed ? 'varying vec4 vRect;' : ''} void main() { gl_FragColor = vec4(texture2D(uMap, ${packed ? 'clamp(vUv, vRect.xy, vRect.zw)' : 'vUv'}).rgb, 1.0); }`
       : 'precision highp float; varying vec3 vCol; void main() { vec3 c = clamp(vCol, 0.0, 1.0); gl_FragColor = vec4(mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)), 1.0); }',
     side
   });
@@ -730,16 +901,17 @@ precision highp float;
 uniform sampler2D uMap;
 uniform sampler2D uWallPalette;
 uniform float uShowPaint;
-uniform float uWallSlot;
 uniform float uMaxY;
+varying float vSlot;
+varying vec4 vRect;
 varying vec2 vUv;
 varying float vWorldY;
 void main() {
   if (vWorldY > uMaxY) discard;
-  vec3 tex = texture2D(uMap, vUv).rgb;
+  vec3 tex = texture2D(uMap, clamp(vUv, vRect.xy, vRect.zw)).rgb;
   vec3 outCol = tex;
-  if (uShowPaint > 0.5 && uWallSlot >= 0.0) {
-    vec4 pal = texture2D(uWallPalette, vec2((uWallSlot + 0.5) / 16.0, 0.25));
+  if (uShowPaint > 0.5 && vSlot > -0.5) {
+    vec4 pal = texture2D(uWallPalette, vec2((floor(vSlot + 0.5) + 0.5) / 16.0, 0.25));
     if (pal.a > 0.5) {
       // a painted wall: its patches take the paint, shaded by their own light like the scanned wall around
       float lighting = clamp(dot(tex, vec3(0.299, 0.587, 0.114)) / 0.6, 0.34, 1.42);
@@ -752,44 +924,42 @@ void main() {
 `;
 
 /**
- * The cloud's patches: every hole in the scanned floor, walls and ceiling, and the spot each moved piece leaves
- * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows.
+ * The second stage's ghost triangles of each piece (wall and floor that go with a moved piece's spot: its shadow, wall
+ * coloured from photos with the piece in front) as cutout parts, and as 'crisp' the scraps that would stick out of crisp
+ * furniture. They come as [chunk, a, b, c] (vertex numbers), matched here against the chunks as loaded (their torn
+ * fringe trimmed, so triangle numbers differ from the file's). Once per loaded room.
  */
-/**
- * The second stage's ghost triangles of the given pieces (wall and floor that go with a moved piece's spot: its shadow,
- * wall coloured from photos with the piece in front), as cutout parts. They come as [chunk, a, b, c] (vertex numbers),
- * matched here against the chunks as loaded (their torn fringe trimmed, so triangle numbers differ from the file's).
- */
-function stage2GhostParts(chunks, ghosts, ids) {
-  if (!ghosts || !ids.length) return [];
+function ghostParts(assets) {
+  if (assets.ghostParts) return assets.ghostParts;
+  const { chunks } = assets;
   const lookups = new Map();
+  const number = (a, b, d) => (a * 65536 + b) * 65536 + d;
   const lookup = c => {
     if (!lookups.has(c)) {
       const m = new Map();
       const I = chunks[c].indices;
-      for (let t = 0; t < I.length / 3; t++) m.set(`${I[t * 3]},${I[t * 3 + 1]},${I[t * 3 + 2]}`, t);
+      for (let t = 0; t < I.length / 3; t++) m.set(number(I[t * 3], I[t * 3 + 1], I[t * 3 + 2]), t);
       lookups.set(c, m);
     }
     return lookups.get(c);
   };
-  const out = [];
-  for (const id of ids) {
+  assets.ghostParts = new Map();
+  for (const [id, list] of [...Object.entries(assets.stage2?.ghosts || {}), ['crisp', assets.crisp?.hide || []]]) {
     const by = new Map();
-    for (const [c, a, b, d] of ghosts[id] || []) {
+    for (const [c, a, b, d] of list) {
       if (!chunks[c]) continue;
-      const t = lookup(c).get(`${a},${b},${d}`);
+      const t = lookup(c).get(number(a, b, d));
       if (t === undefined) continue;
       if (!by.has(c)) by.set(c, []);
       by.get(c).push(t);
     }
-    if (by.size) out.push([...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) })));
+    if (by.size) assets.ghostParts.set(id, [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) })));
   }
-  return out;
+  return assets.ghostParts;
 }
 
 /** A fill patch kept to the room's outline (worked out once per outline; shares the patch's own buffers). */
-function patchGeometryInRoom(p, polygon) {
-  const key = (polygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
+function patchGeometryInRoom(p, polygon, key) {
   if (p.inRoom?.key === key) return p.inRoom.geometry;
   const geo = p.geometry;
   const kept = geo.index ? patchInRoom(geo.attributes.position.array, geo.index.array, polygon, p.surface) : null;
@@ -807,86 +977,112 @@ function patchGeometryInRoom(p, polygon) {
   return out;
 }
 
-function addStage2Patches(group, stage2, room, leftIds, mode, floorCustomized, showPaint, paletteTex, maxY) {
-  // pieces moved off their spot, put away in storage or deleted: their spots show the fill
-  const moved = new Set(leftIds);
+/**
+ * The cloud's patches: every hole in the scanned floor, walls and ceiling, and the spot each moved piece leaves
+ * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows. Made once per loaded
+ * room; `showStage2Patches` puts up those the room as it is now needs.
+ */
+function buildStage2Patches(stage2, paletteTex) {
+  const group = new RigidGroup();
+  group.userData.kept = true;
+  // a mesh for each picture (many patches share one: see stage2Atlas)
+  const byPicture = new Map();
   for (const p of stage2.patches) {
-    // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
-    if (p.kind === 'piece' ? !(moved.has(p.pieceId) || p.surface.startsWith('wall')) : p.kind !== 'hole') continue;
-    if (p.surface === 'floor' && floorCustomized) continue;
-    if (p.surface === 'ceiling' && mode !== 'first') continue;
-    const wallSlot = p.surface.startsWith('wall') ? Number(p.surface.slice(4)) : -1;
+    if (p.kind !== 'piece' && p.kind !== 'hole') continue;
+    if (!byPicture.has(p.texture)) byPicture.set(p.texture, []);
+    byPicture.get(p.texture).push(p);
+  }
+  const pages = [...byPicture].map(([texture, patches]) => {
     const mat = new THREE.ShaderMaterial({
       uniforms: {
-        uMap: { value: p.texture },
+        uMap: { value: texture },
         uWallPalette: { value: paletteTex },
-        uShowPaint: { value: showPaint ? 1.0 : 0.0 },
-        uWallSlot: { value: Number.isFinite(wallSlot) ? wallSlot : -1 },
-        uMaxY: { value: maxY }
+        uShowPaint: { value: 1.0 },
+        uMaxY: { value: 999.0 }
       },
-      vertexShader: 'varying vec2 vUv; varying float vWorldY; void main() { vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vWorldY = w.y; gl_Position = projectionMatrix * viewMatrix * w; }',
+      vertexShader: 'attribute vec4 aRect; attribute float aSlot; varying float vSlot; varying vec4 vRect; varying vec2 vUv; varying float vWorldY; void main() { vUv = uv; vRect = aRect; vSlot = aSlot; vec4 w = modelMatrix * vec4(position, 1.0); vWorldY = w.y; gl_Position = projectionMatrix * viewMatrix * w; }',
       fragmentShader: PATCH_FRAGMENT_SHADER,
       // from outside the room (dollhouse view) a patch is not drawn, like the scanned surface around it
       side: THREE.FrontSide
     });
     mat.userData = { sharedMap: true };
-    const mesh = new THREE.Mesh(patchGeometryInRoom(p, room.floorPolygon), mat);
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
     mesh.renderOrder = -5;
+    mesh.frustumCulled = false; // (see showInView)
+    group.add(mesh);
+    return { patches, mesh, parts: [], shown: '' };
+  });
+  return { stage2, palette: paletteTex, group, pages, key: null };
+}
+
+function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPaint, maxY) {
+  // pieces moved off their spot, put away in storage or deleted: their spots show the fill
+  const moved = new Set(leftIds);
+  const key = (room.floorPolygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
+  for (const page of built.pages) {
+    const { mesh } = page;
+    if (built.key !== key) {
+      let corners = 0;
+      page.parts = page.patches.map(p => {
+        const slot = p.surface.startsWith('wall') ? Number(p.surface.slice(4)) : -1;
+        const part = { p, packed: p.packed, geometry: patchGeometryInRoom(p, room.floorPolygon, key), slot: Number.isFinite(slot) ? slot : -1, from: corners };
+        corners += part.geometry.attributes.position.count;
+        return part;
+      });
+      mesh.geometry.dispose();
+      mesh.geometry = giveBall(joinParts(page.parts, [['aSlot', part => part.slot]]));
+      page.shown = '';
+    }
+    mesh.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
+    mesh.material.uniforms.uMaxY.value = maxY;
+    // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
+    const isShown = ({ p }) => !((p.kind === 'piece' && !moved.has(p.pieceId) && !p.surface.startsWith('wall')) || (p.surface === 'floor' && floorCustomized) || (p.surface === 'ceiling' && mode !== 'first'));
+    const parts = page.parts.filter(isShown);
+    const shown = parts.map(part => part.from).join();
+    if (page.shown !== shown || !shown) {
+      const { index } = mesh.geometry;
+      let at = 0;
+      for (const { geometry, from } of parts) for (const corner of geometry.index.array) index.array[at++] = corner + from;
+      index.needsUpdate = true;
+      mesh.geometry.setDrawRange(0, at);
+      page.shown = shown;
+    }
     mesh.userData = {
       isBackingShell: true,
       sharedGeometry: true,
-      ...(p.surface === 'floor' ? { selectId: 'floor' } : wallSlot >= 0 && room.walls[wallSlot] ? { selectId: room.walls[wallSlot].id } : {})
+      none: !parts.length,
+      // (what a touch on it picks)
+      selectIdAt: corner => {
+        const { p, slot } = page.parts.filter(part => part.from <= corner).pop();
+        return p.surface === 'floor' ? 'floor' : room.walls[slot]?.id;
+      }
     };
-    group.add(mesh);
   }
+  built.key = key;
 }
 
-/**
- * `hidden`: per chunk, triangles not drawn (pieces drawn on their own, spots they left). `floorCut`: the scanned floor
- * under a new floor, also not drawn, but still counted as there for the soft edges (what stood on the old floor keeps
- * its look instead of fading where it met it).
- */
-function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = false, maxY = 999.0, hidden = null, floorCut = null, oldFloor = null) {
-  const group = new THREE.Group();
+/** The scan's photo sections, each a mesh. Built once per loaded room; `cutScanGroup` and `viewScanGroup` change it. */
+function buildTexturedScanGroup(assets, paletteTex, oldFloor) {
+  const group = new RigidGroup();
+  group.userData.kept = true;
   const materials = [];
   const geometries = [];
   const feather = !!assets.filledSurfaces?.length;
-  const shownIndices = assets.chunks.map((chunk, ci) => {
-    const cut = hidden?.[ci];
-    if (!cut) return chunk.indices;
-    const kept = [];
-    cut.forEach((isHidden, t) => {
-      if (!isHidden) kept.push(t);
-    });
-    return pickTriangles(chunk.indices, kept);
-  });
-  const fades = feather
-    ? scanEdgeFade(assets.chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shownIndices[ci], wallIndices: chunk.wallIndices })))
-    : null;
-  const drawnIndices = floorCut
-    ? assets.chunks.map((chunk, ci) => {
-      const cut = mergeCutouts([hidden?.[ci] || null], [floorCut[ci] || null])[0];
-      if (!cut) return shownIndices[ci];
-      const kept = [];
-      cut.forEach((isHidden, t) => {
-        if (!isHidden) kept.push(t);
-      });
-      return pickTriangles(chunk.indices, kept);
-    })
-    : shownIndices;
-  for (const [ci, chunk] of assets.chunks.entries()) {
+  for (const chunk of assets.chunks) {
     const geo = new THREE.BufferGeometry();
+    const shape = chunkShape(chunk);
     geo.setAttribute('position', new THREE.BufferAttribute(chunk.positions, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(chunk.uvs, 2));
+    geo.setAttribute('normal', new THREE.BufferAttribute(shape.normals, 3));
     geo.setAttribute('aPaintMask', new THREE.BufferAttribute(chunk.paintMasks, 1));
     geo.setAttribute('aWallIndex', new THREE.BufferAttribute(chunk.wallIndices, 1));
     geo.setAttribute('aWallLuma', new THREE.BufferAttribute(chunk.wallLumas, 1));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
-    geo.setAttribute('aFade', new THREE.BufferAttribute(fades ? fades[ci] : new Float32Array(chunk.positions.length / 3).fill(1), 1));
-    geo.setIndex(new THREE.BufferAttribute(chunk.indices, 1));
-    geo.computeVertexNormals();
+    geo.setAttribute('aFade', new THREE.BufferAttribute(new Float32Array(chunk.positions.length / 3).fill(1), 1));
+    // (a copy: the triangles that show stand first in it, and only those are drawn)
+    geo.setIndex(new THREE.BufferAttribute(chunk.indices.slice(), 1));
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(shape.x, shape.y, shape.z), shape.r);
     geo.userData.allIndices = chunk.indices;
-    if (drawnIndices[ci] !== chunk.indices) geo.setIndex(new THREE.BufferAttribute(drawnIndices[ci], 1));
     geometries.push(geo);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
@@ -897,10 +1093,10 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = fal
           value: paletteTex
         },
         uShowPaint: {
-          value: showPaint ? 1.0 : 0.0
+          value: 1.0
         },
         uMaxY: {
-          value: maxY
+          value: 999.0
         },
         uFeather: {
           value: feather ? 1.0 : 0.0
@@ -908,24 +1104,67 @@ function buildTexturedScanGroup(assets, paletteTex, showPaint, doubleSided = fal
       },
       vertexShader: SCAN_VERTEX_SHADER,
       fragmentShader: SCAN_FRAGMENT_SHADER,
-      transparent: feather,
-      side: doubleSided ? THREE.DoubleSide : THREE.FrontSide
+      transparent: feather
     });
     if (oldFloor) cutOldFloor(mat, oldFloor, undefined, undefined, true);
     materials.push(mat);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.renderOrder = 0;
+    mesh.frustumCulled = false; // (see showInView)
     mesh.userData = {
       isScanKeyframe: true,
       wallIndices: chunk.wallIndices
     };
     group.add(mesh);
   }
-  return {
-    group,
-    materials,
-    geometries
+  return { assets, palette: paletteTex, oldFloor, feather, group, materials, geometries, cut: assets.chunks.map(() => null), cutKey: null, cuts: new Map() };
+}
+
+/**
+ * `hidden`: per chunk, triangles not drawn (pieces drawn on their own, spots they left). `floorCut`: the scanned floor
+ * under a new floor, also not drawn, but still counted as there for the soft edges (what stood on the old floor keeps
+ * its look instead of fading where it met it).
+ */
+function cutScanGroup(built, key, hidden, floorCut) {
+  built.cutKey = key;
+  const { chunks } = built.assets;
+  const shown = (chunk, cut) => {
+    if (!cut) return chunk.indices;
+    const kept = [];
+    for (let t = 0; t < cut.length; t++) if (!cut[t]) kept.push(t);
+    return pickTriangles(chunk.indices, kept);
   };
+  if (built.feather) {
+    scanEdgeFade(chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shown(chunk, hidden?.[ci]), wallIndices: chunk.wallIndices }))).forEach((fade, ci) => {
+      built.geometries[ci].attributes.aFade.array.set(fade);
+      built.geometries[ci].attributes.aFade.needsUpdate = true;
+    });
+  }
+  chunks.forEach((chunk, ci) => {
+    const cut = mergeCutouts([hidden?.[ci] || null], [floorCut?.[ci] || null])[0];
+    const had = built.cut[ci];
+    if (cut === had) return;
+    built.cut[ci] = cut;
+    if (cut && had) {
+      let t = 0;
+      while (t < cut.length && !cut[t] === !had[t]) t++;
+      if (t === cut.length) return;
+    }
+    const geo = built.geometries[ci];
+    const indices = shown(chunk, cut);
+    geo.index.array.set(indices);
+    geo.index.needsUpdate = true;
+    geo.setDrawRange(0, indices.length);
+    built.group.children[ci].userData.none = !indices.length;
+  });
+}
+
+function viewScanGroup({ materials }, showPaint, doubleSided, maxY) {
+  for (const mat of materials) {
+    mat.side = doubleSided ? THREE.DoubleSide : THREE.FrontSide;
+    mat.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
+    mat.uniforms.uMaxY.value = maxY;
+  }
 }
 
 /** Filled room surfaces (from the cloud) as flat textured walls, floor and ceiling just behind the scan. */
@@ -1051,7 +1290,19 @@ function createSubtleFloorBackingTexture() {
   return tex;
 }
 
+const fittedOutlines = new WeakMap();
+/** (kept per loaded scan: asked for with every change of the room, and it reads the whole scan) */
 function computeFittedBackingPolygon(floorPolygon, chunks, ceilingHeight) {
+  if (!Array.isArray(chunks) || !Array.isArray(floorPolygon)) return floorPolygon;
+  const key = `${outlineKey(floorPolygon)}|${ceilingHeight}`;
+  const had = fittedOutlines.get(chunks);
+  if (had?.key === key) return had.same ? floorPolygon : had.fitted;
+  const fitted = fitBackingPolygon(floorPolygon, chunks, ceilingHeight);
+  fittedOutlines.set(chunks, { key, fitted, same: fitted === floorPolygon });
+  return fitted;
+}
+
+function fitBackingPolygon(floorPolygon, chunks, ceilingHeight) {
   if (!Array.isArray(chunks) || !chunks.length || !Array.isArray(floorPolygon) || floorPolygon.length < 3) {
     return floorPolygon;
   }
@@ -1410,6 +1661,14 @@ export function RoomViewport3D({
   // held two rooms in memory)
   const builtScanRef = useRef(null);
   const builtPiecesRef = useRef(new Map());
+  const builtPatchesRef = useRef(null);
+  const coverRef = useRef(null);
+  const pendingCutRef = useRef(null);
+  const aheadRef = useRef(null);
+  const touchedRef = useRef(false);
+  // The size of what is drawn on, in pixels. (iOS and Android only tell the drawing surface its size when it is made: after
+  // turning the phone the room was still drawn at the upright size, over half of the screen)
+  const surfaceRef = useRef(null);
   const roomRef = useRef(room);
   const walkPolyRef = useRef(room.floorPolygon);
   const lastRoomKeyRef = useRef('');
@@ -1590,6 +1849,8 @@ export function RoomViewport3D({
             renderer = rendererRef.current;
           }
           if (renderer && active) await compactScanTextures(renderer, assets.chunks, () => !active);
+          // (not of the crisp pieces, whose solid models are hardly seen: their pictures are loaded once they are)
+          if (renderer && active) await packStage2(renderer, assets.stage2, id => !assets.crisp?.ids.includes(id), () => !active);
         } catch {
           // drawn from the whole photos, as before
         }
@@ -1772,6 +2033,8 @@ export function RoomViewport3D({
     builtScanRef.current = null;
     const keptPieces = builtPiecesRef.current;
     builtPiecesRef.current = new Map();
+    const keptPatches = builtPatchesRef.current;
+    builtPatchesRef.current = null;
     wallCutawayEntriesRef.current = [];
     scanShaderMatsRef.current = [];
     if (crispRef.current) crispRef.current.mesh.visible = false;
@@ -1787,6 +2050,11 @@ export function RoomViewport3D({
     // A new floor in the photo room: the scanned floor found triangle by triangle (all of it, and none of the pieces)
     // (found too once a piece has moved or was put away: it leaves the floor round its feet behind)
     const pieceMoved = !!scanObjects && leftPieceIds(scanObjects, room.placedProducts).length > 0;
+    if (scanObjects && (aheadRef.current?.scanObjects !== scanObjects || aheadRef.current.polyKey !== outlineKey(room.floorPolygon))) {
+      const assets = scanMeshAssetsRef.current;
+      aheadRef.current = { scanObjects, polyKey: outlineKey(room.floorPolygon), work: { walls: wallsAhead(scanObjects, assets.chunks), floor: scanFloorSteps(scanFloorRef, rendererRef.current, assets, scanObjects, room.floorPolygon), pieces: null } };
+    }
+    if (showingTexturedScan && scanObjects && (floorCustomized || pieceMoved)) workAhead(aheadRef.current.work, 'floor');
     const scanFloor = showingTexturedScan && (floorCustomized || pieceMoved)
       ? scanFloorFor(scanFloorRef, rendererRef.current, scanMeshAssetsRef.current, scanObjects, room.floorPolygon, room.ceilingHeight, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], floorCustomized)
       : null;
@@ -1921,7 +2189,13 @@ export function RoomViewport3D({
       // The cloud's patches cover the holes and the spots moved pieces leave: no plain backing behind the room then
       const stage2 = scanMeshAssetsRef.current?.stage2;
       const patched = !!stage2?.patches?.length && !!paletteTexRef.current;
-      if (patched) addStage2Patches(roomGroup, stage2, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, paletteTexRef.current, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
+      if (patched) {
+        let patches = keptPatches;
+        if (patches?.stage2 !== stage2 || patches.palette !== paletteTexRef.current) patches = buildStage2Patches(stage2, paletteTexRef.current);
+        showStage2Patches(patches, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
+        builtPatchesRef.current = patches;
+        roomGroup.add(patches.group);
+      }
 
       if (!floorCustomized && !filled?.length && !patched) {
         const backFloorColor = new THREE.Color(room.floorMaterial.color || '#cbc0ae');
@@ -2108,39 +2382,27 @@ export function RoomViewport3D({
       if (scanObjects) {
         // The scanned floor under a piece goes too once nothing stands there any more, so the plain floor shows
         const leftSpots = leftPieceIds(scanObjects, room.placedProducts);
-        // (worked out only when the photo room is built again)
-        hidden = () => {
+        // (worked out only when the photo room is cut anew, in steps)
+        hidden = function* () {
           // (as scanned: a deleted piece is in no list of the room's any more)
           const moved = scanObjects.objects.filter(item => leftSpots.includes(item.scanSourceId) && item.scanOrigin && item.dimensions);
           const isLow = id => scanFloor?.found.colourChecked && moved.some(item => item.scanSourceId === id && item.dimensions.height < LYING_PIECE_M);
-          const ghosts = scanMeshAssetsRef.current.stage2?.ghosts;
-          const lowGhosts = stage2GhostParts(chunks, ghosts, leftSpots.filter(isLow)).map(parts => ghostsWithoutThings(chunks, scanFloor.found, parts));
-          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...stage2GhostParts(chunks, ghosts, leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
+          const ghosts = ghostParts(scanMeshAssetsRef.current);
+          const ghostsOf = ids => ids.map(id => ghosts.get(id)).filter(Boolean);
+          const lowGhosts = ghostsOf(leftSpots.filter(isLow)).map(parts => ghostsWithoutThings(chunks, scanFloor.found, parts));
+          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...ghostsOf(leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
+          yield;
           // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
-          for (const part of strayBits(chunks, cut, moved.filter(item => !isLow(item.scanSourceId)))) {
-            if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
-            for (const t of part.triangles) cut[part.chunk][t] = 1;
-          }
+          cutParts(chunks, cut, strayBits(chunks, cut, moved.filter(item => !isLow(item.scanSourceId))));
+          yield;
           // and the scraps of its scanned surface that would stick out of crisp furniture
-          if (crisp) {
-            for (const part of stage2GhostParts(chunks, { crisp: scanMeshAssetsRef.current.crisp.hide }, ['crisp']).flat()) {
-              if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
-              for (const t of part.triangles) cut[part.chunk][t] = 1;
-            }
-          }
+          if (crisp) cutParts(chunks, cut, ghosts.get('crisp'));
           // and what lay on a mat that has gone, or its own edge, that joined no piece
-          if (scanFloor?.found.colourChecked) {
-            for (const part of bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height })))) {
-              if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
-              for (const t of part.triangles) cut[part.chunk][t] = 1;
-            }
-          }
+          if (scanFloor?.found.colourChecked) cutParts(chunks, cut, bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height }))));
+          yield;
           // and the wall where it swells out into the furniture against it (the piece's wall fill shows behind)
           const pieces = room.placedProducts.filter(item => item.kind === 'scanned' && item.scanOrigin && item.dimensions);
-          for (const part of wallBulges(chunks, scanObjects.polygon || room.floorPolygon, cut, pieces)) {
-            if (!cut[part.chunk]) cut[part.chunk] = new Uint8Array(chunks[part.chunk].indices.length / 3);
-            for (const t of part.triangles) cut[part.chunk][t] = 1;
-          }
+          cutParts(chunks, cut, wallBulges(chunks, scanObjects.polygon || room.floorPolygon, cut, pieces));
           return cut;
         };
         scanKey = `${scanObjects.source}|${leftSpots.join(',')}|${crisp ? 'crisp' : ''}`;
@@ -2148,11 +2410,26 @@ export function RoomViewport3D({
       // the scanned floor goes; the new one shows in its place
       if (newScanFloor) scanKey = `${scanKey}|floor:${newScanFloor.polyKey}:${!!newScanFloor.found.colourChecked}:${newScanFloor.cut?.texture.uuid}`;
       const assets = scanMeshAssetsRef.current;
-      const key = `${scanKey}|${!before}|${floorCustomized}|${mode === 'first'}|${scanMaxY}`;
+      const oldFloor = newScanFloor?.cut || null;
+      const floorCut = newScanFloor ? newScanFloor.found.floor : null;
       let built = keptScan;
-      if (!built || built.assets !== assets || built.palette !== paletteTexRef.current || built.key !== key) {
-        built = { assets, palette: paletteTexRef.current, key, ...buildTexturedScanGroup(assets, paletteTexRef.current, !before, mode === 'first', scanMaxY, hidden ? hidden() : null, newScanFloor ? newScanFloor.found.floor : null, newScanFloor?.cut || null) };
-        built.group.userData.kept = true;
+      if (!built || built.assets !== assets || built.palette !== paletteTexRef.current || built.oldFloor !== oldFloor) built = buildTexturedScanGroup(assets, paletteTexRef.current, oldFloor);
+      viewScanGroup(built, !before, mode === 'first', scanMaxY);
+      const pending = pendingCutRef.current;
+      if (built.cutKey === scanKey || built !== pending?.built || scanKey !== pending.key) pendingCutRef.current = null;
+      if (built.cutKey !== scanKey && !pendingCutRef.current) {
+        const { cuts } = built;
+        const steps = (function* () {
+          const cut = cuts.get(scanKey) || (hidden ? yield* hidden() : null);
+          // (the last few are kept: Before/after goes to and fro between two)
+          cuts.delete(scanKey);
+          cuts.set(scanKey, cut);
+          if (cuts.size > 4) cuts.delete(cuts.keys().next().value);
+          return cut;
+        })();
+        // a piece was let go: it stands there at once, and what it left behind goes over the next frames
+        if (built.cutKey !== null && !cuts.has(scanKey) && !floorCut) pendingCutRef.current = { built, key: scanKey, steps, floorCut };
+        else cutScanGroup(built, scanKey, finish(steps), floorCut);
       }
       builtScanRef.current = built;
       const { group, materials, geometries } = built;
@@ -2167,7 +2444,8 @@ export function RoomViewport3D({
           const rebuilt = scanObjects.solid ? scanMeshAssetsRef.current.stage2?.pieces?.get(item.scanSourceId) || null : null;
           const pieceFloor = scanFloor && (newScanFloor || isMovedFromScan(item)) && item.dimensions.height >= PIECE_LOW_M ? scanFloor : null;
           const floorBits = pieceFloor?.found.pieceFloor || null;
-          const pieceKey = JSON.stringify([item.position, item.rotation, item.dimensions, item.scanOrigin, item.scanSourceId, selected === item.id, !!rebuilt, !!floorBits, !!pieceFloor?.found.colourChecked, pieceFloor?.cut?.texture.uuid]);
+          // (where it stands and whether it is picked change nothing in it)
+          const pieceKey = JSON.stringify([isMovedFromScan(item), item.dimensions, item.scanOrigin, item.scanSourceId, !!rebuilt, !!floorBits, !!pieceFloor?.found.colourChecked, pieceFloor?.cut?.texture.uuid]);
           let piece = keptPieces.get(item.id);
           if (piece && (piece.scan !== built || piece.key !== pieceKey)) piece = null;
           if (!piece) {
@@ -2179,7 +2457,7 @@ export function RoomViewport3D({
               extra = offWallSpikes(chunks, extra, scanObjects.walls);
               if (newScanFloor || isMovedFromScan(item)) extra = offFloorScraps(chunks, extra);
             }
-            const group = buildScannedObjectGroup(item, parts, geometries, materials, selected === item.id, room.floorPolygon, rebuilt, extra, floorBits, floorBits ? { chunks, found: pieceFloor.found, cut: pieceFloor.cut, odds: pieceFloor.cut ? pieceFloorOdds(rendererRef.current, chunks, pieceFloor.cut, item.scanSourceId, item.dimensions.height, trianglesOf(chunks, [parts])) : null } : null);
+            const group = buildScannedObjectGroup(item, parts, geometries, materials, rebuilt, extra, floorBits, floorBits ? { chunks, found: pieceFloor.found, cut: pieceFloor.cut, odds: pieceFloor.cut ? pieceFloorOdds(rendererRef.current, chunks, pieceFloor.cut, item.scanSourceId, item.dimensions.height, trianglesOf(chunks, [parts])) : null } : null);
             group.renderOrder = 1;
             group.userData.kept = true;
             piece = { scan: built, key: pieceKey, group };
@@ -2187,6 +2465,9 @@ export function RoomViewport3D({
             keptPieces.delete(item.id);
           }
           builtPiecesRef.current.set(item.id, piece);
+          placeScannedObject(piece.group, item);
+          markPicked(piece.group, item, selected === item.id);
+          for (const mesh of piece.group.userData.scanned) mesh.material.side = mode === 'first' ? THREE.DoubleSide : THREE.FrontSide;
           const n = crisp ? crisp.ids.indexOf(item.scanSourceId) : -1;
           piece.group.userData.crisp = n >= 0 ? n : undefined;
           if (n < 0) piece.group.children[0].visible = true;
@@ -2200,7 +2481,15 @@ export function RoomViewport3D({
     } else if (ghostForSurfels) {
       roomGroup.add(buildCapturedScanMeshGroup(room.capturedMesh));
     }
+    // the crisp furniture (only in Walk) stands behind all of this
+    if (crispRef.current && mode === 'first') {
+      coverRef.current ||= createCover();
+      coverRef.current.setMoving(roomGroup.children.filter(it => it !== builtScanRef.current?.group && it !== builtPatchesRef.current?.group).flatMap(it => (it.userData?.crisp === undefined ? [it] : it.children.slice(1))));
+      coverRef.current.setStill(stillParts(builtScanRef.current, builtPatchesRef.current));
+    }
+    if (aheadRef.current && scanObjects) aheadRef.current.work.pieces = piecesAhead({ builtPiecesRef, scanFloorRef, rendererRef, sceneRef, perspCamRef }, scanMeshAssetsRef.current, scanObjects, room.placedProducts);
     // what was kept and is not shown any more
+    if (keptPatches && keptPatches !== builtPatchesRef.current) disposePatches(keptPatches);
     if (keptScan && keptScan !== builtScanRef.current) disposeObject3D(keptScan.group);
     for (const piece of keptPieces.values()) disposeObject3D(piece.group);
     setHasCrisp(!!crispRef.current);
@@ -2221,6 +2510,8 @@ export function RoomViewport3D({
       scanMeshAssetsRef.current = null;
       disposeScanFloor(scanFloorRef.current);
       scanFloorRef.current = null;
+      if (builtPatchesRef.current) disposePatches(builtPatchesRef.current);
+      coverRef.current?.dispose();
       paletteTexRef.current?.dispose();
       paletteTexRef.current = null;
       rendererRef.current?.dispose();
@@ -2233,6 +2524,7 @@ export function RoomViewport3D({
       rendererRef.current = renderer;
       const scene = new THREE.Scene();
       scene.background = new THREE.Color(cameraStateRef.current.isDark ? '#1a2022' : '#edf0ef');
+      scene.matrixAutoUpdate = false; // (it stands still, and so need the groups in it: see RigidGroup)
       sceneRef.current = scene;
       const hemi = new THREE.HemisphereLight('#fff8eb', '#8e9c99', 1.85);
       scene.add(hemi);
@@ -2252,6 +2544,7 @@ export function RoomViewport3D({
         paletteTexRef.current = palTex;
       }
       const roomGroup = new THREE.Group();
+      roomGroup.matrixAutoUpdate = false;
       scene.add(roomGroup);
       roomGroupRef.current = roomGroup;
       let lastW = gl.drawingBufferWidth || 1;
@@ -2302,10 +2595,12 @@ export function RoomViewport3D({
         }
         const viewX = state.centerX + (state.panX || 0);
         const viewZ = state.centerZ + (state.panZ || 0);
-        const w = gl.drawingBufferWidth || 1;
-        const h = Math.max(1, gl.drawingBufferHeight || 1);
+        const w = surfaceRef.current?.w || gl.drawingBufferWidth || 1;
+        const h = surfaceRef.current?.h || Math.max(1, gl.drawingBufferHeight || 1);
         if (w !== lastW || h !== lastH) {
           renderer.setSize(w, h, false);
+          // (the phone makes the new drawing surface about now)
+          dirtyUntilRef.current = Math.max(dirtyUntilRef.current, nowMs + 1500);
           lastW = w;
           lastH = h;
         }
@@ -2394,12 +2689,35 @@ export function RoomViewport3D({
         // same view and nothing changed: nothing to draw (and once a second anyway, for what loads in the background)
         activeCamera.updateMatrixWorld();
         if (crispRef.current && roomGroupRef.current && updateCrisp(crispRef.current, roomGroupRef.current, activeCamera, state.mode === 'first' && !crispOffRef.current)) dirtyUntilRef.current = Math.max(dirtyUntilRef.current, nowMs + 100);
+        if (pendingCutRef.current) {
+          const pending = pendingCutRef.current;
+          let done = true;
+          try {
+            done = workOnCut(pending);
+          } catch {
+            // (the room stays cut as it was)
+          }
+          if (done) {
+            pendingCutRef.current = null;
+            if (coverRef.current && crispRef.current && state.mode === 'first') coverRef.current.setStill(stillParts(pending.built, builtPatchesRef.current));
+            dirtyUntilRef.current = Math.max(dirtyUntilRef.current, nowMs + 300);
+          }
+        }
         const view = activeCamera.matrixWorld.elements.join() + activeCamera.projectionMatrix.elements.join();
-        if (view === state.lastView && nowMs > dirtyUntilRef.current && nowMs - (state.lastDrawMs || 0) < 1000) return;
+        if (view === state.lastView && nowMs > dirtyUntilRef.current && nowMs - (state.lastDrawMs || 0) < 1000) {
+          if (!touchedRef.current && nowMs - (state.lastDrawMs || 0) > 200) workAhead(aheadRef.current?.work);
+          return;
+        }
         state.lastView = view;
         state.lastDrawMs = nowMs;
         const crispShown = !!crispRef.current?.mesh.visible;
-        if (crispShown) crispRef.current.draw(renderer, scene, activeCamera, nowMs);
+        for (const still of [builtScanRef.current, builtPatchesRef.current]) if (still) showInView(still.group, activeCamera);
+        if (crispShown) {
+          scene.updateMatrixWorld();
+          crispRef.current.draw(renderer, coverRef.current?.scene, activeCamera, nowMs);
+        }
+        // (a turned phone draws on a new surface, which three.js does not know of)
+        if (Platform.OS !== 'web') gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         renderer.render(scene, activeCamera);
         const st = statsRef.current;
         st.frames += 1;
@@ -2451,11 +2769,11 @@ export function RoomViewport3D({
     const ndc = new THREE.Vector2(locX / size.width * 2 - 1, -(locY / size.height) * 2 + 1);
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, cam);
-    const hits = raycaster.intersectObjects(group.children, true);
+    const hits = hitsAlong(raycaster.ray, group.children);
     for (const hit of hits) {
       if (hit.object.userData?.isBackingShell) continue;
-      if (hit.object.userData?.isScanKeyframe && hit.face && hit.object.userData?.wallIndices) {
-        const wIdx = Math.round(hit.object.userData.wallIndices[hit.face.a] ?? -1);
+      if (hit.object.userData?.isScanKeyframe && hit.object.userData?.wallIndices) {
+        const wIdx = Math.round(hit.object.userData.wallIndices[hit.corner] ?? -1);
         if (wIdx >= 0 && wIdx < room.walls.length) {
           return room.walls[wIdx].id;
         }
@@ -2469,7 +2787,7 @@ export function RoomViewport3D({
     }
     for (const hit of hits) {
       if (!hit.object.userData?.isBackingShell) continue;
-      const id = hit.object.userData?.selectId;
+      const id = hit.object.userData.selectIdAt ? hit.object.userData.selectIdAt(hit.corner) : hit.object.userData.selectId;
       if (id) return id;
     }
     return null;
@@ -2481,7 +2799,7 @@ export function RoomViewport3D({
     if (!cam || !group || size.width <= 0 || size.height <= 0) return null;
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(new THREE.Vector2(locX / size.width * 2 - 1, -(locY / size.height) * 2 + 1), cam);
-    const hits = raycaster.intersectObjects(group.children.filter(c => c.userData?.isObject), true);
+    const hits = hitsAlong(raycaster.ray, group.children.filter(c => c.userData?.isObject));
     for (const hit of hits) {
       let o = hit.object;
       while (o && !o.userData?.isObject) o = o.parent;
@@ -2491,6 +2809,7 @@ export function RoomViewport3D({
   }
   function beginCanvasDrag(pageX, pageY, locationX, locationY) {
     markDirty();
+    touchedRef.current = true;
     const g = gestureRef.current;
     g.startX = pageX;
     g.startY = pageY;
@@ -2559,32 +2878,9 @@ export function RoomViewport3D({
     const chunks = scanMeshAssetsRef.current?.chunks;
     if (!so || !chunks || !so.polygon?.length) return null;
     try {
+      if (!so.outline && aheadRef.current?.scanObjects === so) workAhead(aheadRef.current.work, 'walls');
       if (!so.outline) so.outline = dragOutline(so.polygon, chunks, so);
-      const meshOf = id => roomGroupRef.current?.children.find(child => child.userData?.selectId === id);
-      const v = new THREE.Vector3();
-      const outline = o => {
-        const outer = meshOf(o.id);
-        const P = [];
-        if (outer) {
-          outer.updateMatrixWorld(true);
-          const back = outer.matrixWorld.clone().invert();
-          outer.traverse(m => {
-            if (!m.isMesh || m.userData?.isShadow || !m.geometry?.attributes?.position) return;
-            const pos = m.geometry.attributes.position;
-            const M = back.clone().multiply(m.matrixWorld);
-            const idx = m.geometry.index ? m.geometry.index.array : null;
-            const n = idx ? idx.length : pos.count;
-            const step = Math.max(1, Math.floor(n / 6000));
-            for (let i = 0; i < n; i += step) {
-              const k = idx ? idx[i] : i;
-              if (k >= pos.count) continue;
-              v.fromBufferAttribute(pos, k).applyMatrix4(M);
-              P.push([v.x, v.z]);
-            }
-          });
-        }
-        return outlineOf(P, o);
-      };
+      const outline = o => outlineOfPiece(roomGroupRef.current?.children.find(child => child.userData?.selectId === o.id), o);
       // (copies: the room's own pieces change only when the piece is let go)
       const items = room.placedProducts.map(o => ({ ...o, position: { ...o.position } }));
       const item = items.find(o => o.id === hitObj.id);
@@ -2681,6 +2977,7 @@ export function RoomViewport3D({
   }
   function endCanvasDrag(locationX, locationY) {
     markDirty();
+    touchedRef.current = false;
     const g = gestureRef.current;
     if (g.dragObjectId && (g.latestPos || g.latestRot !== null)) {
       const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
@@ -2928,7 +3225,9 @@ export function RoomViewport3D({
       width,
       height
     } = event.nativeEvent.layout;
-    if (width > 0 && height > 0) setSize({
+    if (!(width > 0 && height > 0)) return;
+    if (Platform.OS !== 'web') surfaceRef.current = { w: Math.round(width * PixelRatio.get()), h: Math.round(height * PixelRatio.get()) };
+    setSize({
       width,
       height
     });

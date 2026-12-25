@@ -180,7 +180,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
-    import { ALL_WALLS, createWallPaintUniforms, PAINT_WALLS, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
+    import { ALL_WALLS, createWallPaintUniforms, createWallSheet, PAINT_WALLS, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
     import { wallAt, wallFrames } from '/core/wallPaint.js';
     import { floorFinishes, paintColors } from '/core/finishCatalog.js';
     import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
@@ -373,6 +373,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
 
     let meshGroup = new THREE.Group();
     scene.add(meshGroup);
+    scene.add(createWallSheet(wallPaint, { uShowPaint: showsPaint, uMaxY: patchTop }));
     let backingGroup = new THREE.Group();
     let backingCeilMesh = null;
     let backingWallMeshes = [];

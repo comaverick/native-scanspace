@@ -361,7 +361,7 @@ export function* grow(cells, w, h, r, on = 1) {
 }
 
 /** Areas of `cells` that are `value`, smaller than `least` pixels, turned to the other value. */
-function* dropSpecks(cells, w, h, value, least) {
+export function* dropSpecks(cells, w, h, value, least) {
   const had = new Uint8Array(w * h);
   const list = new Int32Array(w * h);
   let since = 0;
@@ -556,6 +556,11 @@ const BRIGHT_ROUND = 14;
 
 /** How firmly a wall's light is held to the room's beside it (roomLight): over more than about a metre, that one tells. */
 const HOLD = 0.004;
+/** Light on a wall changes slowly: over this many cells to both sides, twice (about a metre). What the photos show that
+ * is smaller is one photo beside another, a stain, or the shadow of something that may be moved. So much of it (log) at
+ * most is told by the photos. */
+const CALM = 12;
+const MOST_OWN = 0.22;
 
 /**
  * The light on the wall (log, 0 = its usual light), in LIGHT_BLOCK cells: its brightness put together again from the
@@ -704,8 +709,228 @@ function* wallLight(pixels, at, stride, isThing, w, h, beside) {
       if (lw * lh > 4000) yield;
     }
   }
-  return { cells: yield* soften(light, bw, bh, 2), w: bw, h: bh };
+  return { cells: yield* calmed(light, tone, bw, bh, beside ? target : null), w: bw, h: bh };
 }
+
+/** `light` as it falls on a wall: slow changes only, told by what was seen of it (`tone`), round the room's own light. */
+function* calmed(light, tone, w, h, target) {
+  const base = new Float32Array(w * h);
+  if (target) {
+    const line = yield* soften(target, w, 1, CALM);
+    for (let k = 0; k < w * h; k++) base[k] = line[k % w];
+  }
+  yield;
+  const own = light.map((v, k) => (v - base[k]) * (Number.isNaN(tone[k]) ? 0.03 : 1));
+  const count = tone.map(v => (Number.isNaN(v) ? 0.03 : 1));
+  yield;
+  const sum = yield* soften(own, w, h, CALM);
+  const seen = yield* soften(count, w, h, CALM);
+  yield;
+  if (!target) return sum.map((v, k) => v / seen[k]);
+  return base.map((v, k) => v + MOST_OWN * Math.tanh(sum[k] / seen[k] / MOST_OWN));
+}
+
+/** Where two walls meet, their light does too: cells of each brought to their mean over about this many (0.7 m). */
+const CORNER_MEET = 18;
+/** An opening's edge this near (pixels) a corner that stands inside the outline is the corner's. */
+const AT_CORNER = 6;
+/** So much of the difference stays: one wall of a corner is a little lighter than the other. */
+const CORNER_STEP = 0.05;
+
+function meetAtCorners(walls) {
+  walls.forEach((wall, i) => {
+    const next = walls[(i + 1) % walls.length];
+    if (!wall.light || !next.light || next === wall) return;
+    const [a, b] = [wall.light, next.light];
+    // (where the corner is on each, in cells)
+    const atA = Math.max(0, a.w - 1 - Math.round(wall.ends[1] / LIGHT_BLOCK));
+    const atB = Math.min(b.w - 1, Math.round(next.ends[0] / LIGHT_BLOCK));
+    for (let y = 0; y < Math.min(a.h, b.h); y++) {
+      const gap = (b.cells[y * b.w + atB] - next.usual - a.cells[y * a.w + atA] + wall.usual) * (1 - CORNER_STEP) / 2;
+      for (let x = 0; x < a.w; x++) a.cells[y * a.w + x] += gap * Math.exp(-Math.abs(x - atA) / CORNER_MEET);
+      for (let x = 0; x < b.w; x++) b.cells[y * b.w + x] -= gap * Math.exp(-Math.abs(x - atB) / CORNER_MEET);
+    }
+  });
+}
+
+/** How far (pixels) from an outline's end a wall ends: where the next wall's own surface stands (before a window's bay it
+ * stands well inside the outline). `ends`: [at its start, at its end]. */
+function endsOf(walls, tiles) {
+  const inside = (i, atEnd) => {
+    const { place } = walls[i];
+    if (!place) return 0;
+    const { w, h } = tiles[i];
+    const some = new Float32Array(16 * h);
+    let count = 0;
+    for (let n = 5; n < Math.min(21, w); n++) for (let y = h >> 2; y < h - 10; y += 3) some[count++] = place[y * w + (atEnd ? w - 1 - n : n)];
+    const far = shareOf(some, count, 0.5) / WALL_PIXEL;
+    return far > 4 ? Math.round(far) : 0;
+  };
+  walls.forEach((wall, i) => {
+    const [before, after] = [(i + walls.length - 1) % walls.length, (i + 1) % walls.length];
+    const most = tiles[i].w >> 2;
+    wall.ends = [Math.min(most, inside(before, true)), Math.min(most, inside(after, false))];
+  });
+}
+
+/** What lies farther (m) than this from a wall's plane says nothing of it, the first time round and later. */
+const OFF_PLANE = [0.25, 0.1, 0.06];
+const MOST_LEAN = 0.15;
+
+/** The plane a wall's scan lies about, for no wall stands quite straight: how far (m) from its outline at its start, at the
+ * floor, and how much more a metre along it and a metre up. */
+function planeOf({ place, open, thing }, w, h) {
+  if (!place) return [0, 0, 0];
+  const some = new Float32Array((place.length / 7 | 0) + 1);
+  let count = 0;
+  for (let k = 0; k < place.length; k += 7) if (!open[k] && !thing[k]) some[count++] = place[k];
+  let plane = [count ? shareOf(some, count, 0.5) : 0, 0, 0];
+  for (const off of OFF_PLANE) {
+    // (least squares, about the middle of what is near the last plane)
+    let [n, x, y, z, xx, xy, yy, xz, yz] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (let k = 0; k < place.length; k += 7) {
+      if (open[k] || thing[k]) continue;
+      const [a, b, c] = [k % w * WALL_PIXEL, (k / w | 0) * WALL_PIXEL, place[k]];
+      if (!(Math.abs(c - plane[0] - plane[1] * a - plane[2] * b) < off)) continue;
+      n++; x += a; y += b; z += c; xx += a * a; xy += a * b; yy += b * b; xz += a * c; yz += b * c;
+    }
+    if (n < 200) break;
+    [xx, xy, yy, xz, yz] = [xx - x * x / n, xy - x * y / n, yy - y * y / n, xz - x * z / n, yz - y * z / n];
+    const all = xx * yy - xy * xy;
+    if (!(all > 1e-6 * n * n)) break;
+    const lean = [(xz * yy - yz * xy) / all, (yz * xx - xz * xy) / all].map(v => Math.max(-MOST_LEAN, Math.min(MOST_LEAN, v)));
+    plane = [(z - lean[0] * x - lean[1] * y) / n, ...lean];
+  }
+  return plane;
+}
+
+/** What lies this near (m) to the wall's surface beside a thing, and looks like it, is the wall, this far in (pixels). */
+const ON_WALL = 0.045;
+const RIM = 9;
+/** A door, a picture or a TV is seen in a box a little too large: what also looks like the wall there, or its shade (this much
+ * darker, log), is the wall. Its sides are straight: at most this share of the box, or this many pixels, goes. */
+const IN_SHADE = 1.2;
+const SIDE_SHARE = 0.2;
+const SIDE_MOST = 14;
+
+/** (Told by its colour, when at most this share of the box's middle looks like the wall.) */
+const BOX_LIKE = 0.1;
+/** And so far in (pixels) from that line, bits in the wall's very colour, no darker than this (log). */
+const PALE_RIM = 4;
+const PALE = 0.45;
+
+/** Takes the wall that shows round things, doors and pictures (`boxes`: left, right, foot, top) out of `thing` and `open`. */
+function* wallRoundThings(open, thing, boxes, behind, depth, { cells, w: sw, h: sh, block }, { cells: [red, blue, tone], w: cw }, colourOf, w, h) {
+  const off = k => {
+    const x = k % w;
+    return Math.abs(behind[k] - between(cells, sw, sh, (x + 0.5) / block - 0.5, ((k - x) / w + 0.5) / block - 0.5));
+  };
+  const seen = [0, 0, 0];
+  const looksWall = (k, hues = 2, shade = IN_SHADE) => {
+    if (!(off(k) < THING_OFF)) return false;
+    const x = k % w;
+    const c = Math.floor((k - x) / w / COLOUR_BLOCK) * cw + Math.floor(x / COLOUR_BLOCK);
+    colourOf(k, seen);
+    const lighter = seen[2] - tone[c];
+    return Math.abs(seen[0] - red[c]) + Math.abs(seen[1] - blue[c]) < LIKE_HUE * hues && lighter < 0.4 && lighter > -shade;
+  };
+  // (what has the wall's own colour, a white door in a white wall, stays as it was found)
+  const clear = boxes.filter(([x0, x1, y0, y1]) => {
+    let [like, all] = [0, 0];
+    for (let y = y0 + (y1 - y0 >> 2); y < y1 - (y1 - y0 >> 2); y += 3) {
+      for (let x = x0 + (x1 - x0 >> 2); x < x1 - (x1 - x0 >> 2); x += 3) {
+        all++;
+        if (looksWall(y * w + x)) like++;
+      }
+    }
+    return all > 0 && like <= all * BOX_LIKE;
+  });
+  for (const [x0, x1, y0, y1] of boxes) {
+    // (a TV, not a poster)
+    const some = [];
+    for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) if (open[y * w + x] === 2 && !Number.isNaN(behind[y * w + x])) some.push(off(y * w + x));
+    if (some.length < 20 || some.sort((a, b) => a - b)[some.length >> 1] < ON_WALL) continue;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (open[y * w + x] === 2) open[y * w + x] = STANDS_OFF;
+    yield;
+  }
+  for (const [x0, x1, y0, y1] of clear) {
+    // each side's line: how far in the wall goes near its two ends
+    const sides = [[x0, 1, y0, y1, false], [x1 - 1, -1, y0, y1, false], [y0, 1, x0, x1, true], [y1 - 1, -1, x0, x1, true]].map(([edge, way, from, to, flat]) => {
+      const most = Math.min(SIDE_MOST, Math.floor((flat ? y1 - y0 : x1 - x0) * SIDE_SHARE));
+      const third = Math.max(2, Math.floor((to - from) / 3));
+      const goes = [from, to - third].map(start => {
+        const some = [];
+        for (let j = start; j < start + third; j++) {
+          let n = 0;
+          for (let miss = 0; n < most && miss < 2; n++) {
+            const k = flat ? (edge + way * n) * w + j : j * w + edge + way * n;
+            miss = looksWall(k) ? 0 : miss + 1;
+          }
+          some.push(n < most ? Math.max(0, n - 2) : most);
+        }
+        return some.sort((a, b) => a - b)[some.length >> 1];
+      });
+      // (at line j: the middles of the thirds, and straight on past them)
+      return j => goes[0] + (goes[1] - goes[0]) * (j - from - third / 2) / Math.max(1, to - from - third);
+    });
+    yield;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const k = y * w + x;
+        if (!open[k] || open[k] === 3 || (x - x0 >= sides[0](y) && x1 - 1 - x >= sides[1](y) && y - y0 >= sides[2](x) && y1 - 1 - y >= sides[3](x))) continue;
+        open[k] = 0;
+        thing[k] = 0;
+        if (off(k) < THING_OFF) depth[k] = behind[k];
+      }
+    }
+    yield;
+  }
+  // round things: from the wall inwards, a pixel at a time (right on the wall, a tinge from what hangs there is none of it)
+  let edge = [];
+  for (let k = 0; k < w * h; k++) {
+    if (k % 8000 === 7999) yield;
+    if (!open[k] && !thing[k]) continue;
+    const x = k % w;
+    for (const m of [x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k - w, k + w]) if (m >= 0 && m < w * h && !open[m] && !thing[m]) edge.push(m);
+  }
+  for (let ring = 0; ring < RIM && edge.length; ring++) {
+    const next = [];
+    for (const k of edge) {
+      const x = k % w;
+      for (const m of [x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k - w, k + w]) {
+        if (m < 0 || m >= w * h || !(off(m) < ON_WALL)) continue;
+        if (open[m] ? (open[m] !== 2 && open[m] !== STANDS_OFF) || ring >= PALE_RIM || !clear.length || !looksWall(m, 2, PALE) : !thing[m] || !looksWall(m, 4, IN_SHADE / 2)) continue;
+        if (open[m]) depth[m] = behind[m];
+        open[m] = 0;
+        thing[m] = 0;
+        next.push(m);
+      }
+    }
+    edge = next;
+    yield;
+  }
+  yield* dropSpecks(thing, w, h, 1, Math.round(LEAST_THING / (WALL_PIXEL * WALL_PIXEL) / 3));
+}
+
+/** Shade (share of the light) that a curtain, a TV or what hangs there throws on the wall round it, a little downwards
+ * (pixels), and how wide it is (pixels). */
+const HANG_SHADE = 0.3;
+const HANG_DOWN = 2;
+const HANG_WIDE = 3;
+
+/** What `open` holds: nothing, a door or window, a picture, a curtain, a picture that stands off the wall (a TV: from the
+ * side the wall is seen behind it); and what the map keeps of it. */
+const STANDS_OFF = 4;
+export const OPEN_BYTE = [0, 255, 255, 255, 160];
+
+/** The ceiling's height is told this far (m) above and below the room's. */
+export const TOP_RANGE = 0.3;
+
+/** Whether the corner each of `frames` starts at stands out into the room. */
+export const outerCorners = frames => frames.map((f, i) => {
+  const before = frames[(i + frames.length - 1) % frames.length];
+  return f.ux * before.nx + f.uz * before.nz < -0.1;
+});
 
 /** How far (pixels) an opening's edge may be from where the cloud saw it; the strip under a curtain's rail, and how
  * much wider the curtain may be there. */
@@ -776,32 +1001,32 @@ function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
   return edges;
 }
 
-/** Shade in the corners and along the ceiling and floor (as a share of the light), and how wide it is (m). */
-const CORNER_SHADE = 0.13;
-const CORNER_WIDE = 0.16;
-/** How much of the light's rise and fall the paint shows (old gloss paint threw some back too), and its darkest. */
-const LIGHT_SHARE = 0.8;
-const LEAST_LIGHT = 0.45;
-/** The same where the room's light is known. */
-const ROOM_LEAST = 0.2;
+/** Shade in the corners and along the ceiling and floor: [share of the light, how wide (m)], the crease and round it. */
+const CORNER_SHADES = [[0.08, 0.035], [0.09, 0.25]];
 /** The map's light is stored as a byte: this many for the wall's usual light. */
 export const LIGHT_BYTE = 200;
 
-/** Brighter than usual, more and more held back (a lamp's glow does not turn a colour into white). */
-const eased = (light, least) => (light < 0.94 ? Math.max(least, light) : 0.94 + 0.26 * (1 - Math.exp(-(light - 0.94) / 0.26)));
+/** Light (log) as an eye takes it in: a dim wall is seen as the same paint in less light, not as a darker paint, and a
+ * lamp's glow does not turn a colour into white. At most this far below and above the usual (it nears them slowly). */
+const DIMMEST = 0.7;
+const BRIGHTEST = 0.12;
+const eased = light => Math.exp(light < 0 ? -DIMMEST * (1 - Math.exp(light / DIMMEST)) : BRIGHTEST * (1 - Math.exp(-light / BRIGHTEST)));
 
 /**
  * The map the walls are painted from, in steps. `pixels`: RGBA of the picture of all walls (wallLayout; rows from the
  * floor up): its colour, alpha 0 where nothing is. `depths`: RGBA of the same: how far in front of the outline it is
  * (-WALL_REACH..WALL_REACH, as red * 256 + green), blue 255 where it is the scan (0: a patch).
  * `openings`: doors, curtains and windows (openingsOn): left as they are. `lit`: the room's light along each wall
- * (roomLight), if known.
- * Returns { width, height, data, old, bright }: a pixel's red is its light (LIGHT_BYTE: usual), green how much of it is
- * wall, blue where the wall's surface is (-WALL_REACH..WALL_REACH), alpha how much of it is a door or curtain; `old` is
+ * (roomLight), if known. `outer`: whether the corner each wall starts at stands out into the room (outerCorners).
+ * Returns { width, height, data, old, ends, flat, bright }: a pixel's red is its light (LIGHT_BYTE: usual), green how much of it is
+ * wall, blue where the wall's surface is (-WALL_REACH..WALL_REACH), alpha what of it is a door, window, picture or curtain (OPEN_BYTE); `old` is
  * the walls' old colours, a quarter the size (shares of red and blue, brightness as 1 + log / 4), and in as many rows
- * after them the tint of the light there (128: none); `bright` how bright white paint looks in these photos.
+ * after them, in the lower half of a wall's, the tint of the light there (red and blue, 128: none) and in green how much
+ * higher than the room's height the ceiling is (128: none, TOP_RANGE either way), in the upper the ceiling's colour beside
+ * it (alpha 0: not seen); `ends`
+ * how far (m) from each wall's outline's ends its corners are; `flat` the plane it lies about (planeOf); `bright` how bright white paint looks in these photos.
  */
-export function* wallPaintMap(pixels, depths, layout, openings = null, lit = null) {
+export function* wallPaintMap(pixels, depths, layout, openings = null, lit = null, outer = null) {
   const { width, height, tiles } = layout;
   const data = new Uint8Array(width * height * 4);
   const walls = [];
@@ -827,14 +1052,17 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
     }
     // doors, curtains and windows are no part of the wall's surface or light
     const open = new Uint8Array(w * h);
+    const behind = depth.slice();
+    const boxes = [];
     for (const opening of openings || []) {
       if (opening.wall !== i) continue;
       const [x0, x1, y0, y1] = openingEdges(pixels, at, width, w, h, opening);
+      if (opening.kind === 'picture' || opening.kind === 'door') boxes.push([x0, x1, y0, y1]);
       yield;
       for (let y = y0; y < y1; y++) {
         for (let x = x0; x < x1; x++) {
           if (open[y * w + x]) continue;
-          open[y * w + x] = 1;
+          open[y * w + x] = opening.kind === 'picture' ? 2 : opening.kind === 'curtain' ? 3 : 1;
           depth[y * w + x] = NaN;
           seen--;
         }
@@ -858,7 +1086,9 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
     };
     const { cells: thing, colours } = yield* thingsOnWall(depth, surface, w, h, colourOf);
     yield;
-    const beside = lit?.[i] ? m => alongAt(lit[i].tone, m / lit[i].step) : null;
+    yield* wallRoundThings(open, thing, boxes, behind, depth, surface, colours, colourOf, w, h);
+    yield;
+    const beside = lit?.[i]?.tone ? m => alongAt(lit[i].tone, m / lit[i].step) : null;
     const light = yield* wallLight(pixels, at, width, k => thing[k] || open[k], w, h, beside);
     // its usual light: the brighter part of it
     const some = light.cells.slice();
@@ -872,16 +1102,28 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
       }
       if (y % 48 === 47) yield;
     }
-    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colours, light, usual: beside ? 0 : shareOf(some, some.length, 0.75), share: beside ? 1 : LIGHT_SHARE, least: beside ? ROOM_LEAST : LEAST_LIGHT });
+    walls.push({ open, place: yield* soften(depth, w, h, 1), thing, colours, light, usual: beside ? 0 : shareOf(some, some.length, 0.75) });
     yield;
   }
+  endsOf(walls, tiles);
+  meetAtCorners(walls);
+  // (a window in a bay's side starts behind the corner, not on it)
+  walls.forEach(({ open, ends }, i) => {
+    const { w, h } = tiles[i];
+    for (const at of [ends[0], ends[1] && w - 1 - ends[1]]) {
+      if (at) for (let y = 0; y < h; y++) open.fill(0, y * w + Math.max(0, at - AT_CORNER), y * w + Math.min(w, at + AT_CORNER + 1));
+    }
+  });
+  // (a corner that stands out into the room gathers no shade)
+  const outward = tiles.map((_, i) => outer?.[i] ?? false);
   for (let i = 0; i < tiles.length; i++) {
     const { x: left, y: low, w, h } = tiles[i];
     const wall = walls[i];
     const things = wall.thing ? yield* soften(Float32Array.from(wall.thing), w, h, 1) : null;
+    const hangs = wall.thing ? yield* soften(Float32Array.from(wall.thing, (v, k) => (v || wall.open[k] > 1 ? 1 : 0)), w, h, HANG_WIDE) : null;
     yield;
-    const near = d => 1 - CORNER_SHADE * Math.exp(-d * WALL_PIXEL / CORNER_WIDE);
-    const shadeX = Float32Array.from({ length: w }, (_, x) => near(Math.min(x, w - 1 - x)));
+    const near = d => CORNER_SHADES.reduce((left, [share, wide]) => left * (1 - share * Math.exp(-d * WALL_PIXEL / wide)), 1);
+    const shadeX = Float32Array.from({ length: w }, (_, x) => (outward[i] ? 1 : near(Math.max(0, x - wall.ends[0]))) * (outward[(i + 1) % tiles.length] ? 1 : near(Math.max(0, w - 1 - x - wall.ends[1]))));
     const shadeY = Float32Array.from({ length: h }, (_, y) => near(h - 1 - y) * near(y));
     for (let y = -WALL_GAP; y < h + WALL_GAP; y++) {
       if (y % 16 === 15) yield;
@@ -893,15 +1135,15 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
         let light = 1;
         let surface = 0;
         if (wall.light) {
-          light = Math.exp(wall.share * (between(wall.light.cells, wall.light.w, wall.light.h, (px + 0.5) / LIGHT_BLOCK - 0.5, (py + 0.5) / LIGHT_BLOCK - 0.5) - wall.usual));
+          light = eased(between(wall.light.cells, wall.light.w, wall.light.h, (px + 0.5) / LIGHT_BLOCK - 0.5, (py + 0.5) / LIGHT_BLOCK - 0.5) - wall.usual);
           surface = wall.place[py * w + px];
         }
-        light = eased(light, wall.least ?? LEAST_LIGHT);
         light *= shadeX[px] * shadeY[py];
+        if (hangs) light *= 1 - HANG_SHADE * hangs[Math.min(h - 1, py + HANG_DOWN) * w + px];
         data[o] = Math.round(Math.min(255, light * LIGHT_BYTE));
         data[o + 1] = Math.round(255 * (things ? 1 - things[py * w + px] : 1));
         data[o + 2] = Math.round((surface / WALL_REACH + 1) / 2 * 255);
-        data[o + 3] = 255 * wall.open[py * w + px];
+        data[o + 3] = OPEN_BYTE[wall.open[py * w + px]];
       }
     }
     yield;
@@ -916,10 +1158,18 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
     if (i < 0) continue;
     const { x: left, y: low, w, h } = tiles[i];
     for (let x = 0; lit?.[i] && x < old.width; x++) {
-      const warm = alongAt(lit[i].warm, ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / lit[i].step);
+      const step = ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / lit[i].step;
+      const warm = lit[i].warm ? alongAt(lit[i].warm, step) : 0;
       const o = ((y + old.height) * old.width + x) * 4;
       old.data[o] = Math.round(128 * Math.exp(warm));
+      old.data[o + 1] = Math.round(128 + Math.max(-1, Math.min(1, alongAt(lit[i].top, step) / TOP_RANGE)) * 127);
       old.data[o + 2] = Math.round(128 * Math.exp(-warm));
+      if (gy - low < h / 2) continue;
+      const at = Math.max(0, Math.min(lit[i].top.length - 1, Math.round(step))) * 3;
+      const sky = lit[i].sky?.subarray(at, at + 3);
+      const known = sky && sky[0] + sky[1] + sky[2] > 0;
+      for (let c = 0; c < 3; c++) old.data[o + c] = known ? sky[c] : 0;
+      old.data[o + 3] = known ? 255 : 0;
     }
     if (!walls[i].colours) continue;
     const { cells: [red, blue, tone], w: bw } = walls[i].colours;
@@ -937,7 +1187,9 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, lit = nul
   // white in these photos: near their brightest
   let white = 255;
   for (let left = all * 0.05; white > 0 && left > 0; white--) left -= lumas[white];
-  return { width, height, data, old, bright: Math.max(0.84, Math.min(1, 0.5 + 0.5 * white / 255)) };
+  const ends = walls.map(wall => wall.ends.map(n => n * WALL_PIXEL));
+  const flat = walls.map((wall, i) => planeOf(wall, tiles[i].w, tiles[i].h));
+  return { width, height, data, old, ends, flat, bright: Math.max(0.84, Math.min(1, 0.5 + 0.5 * white / 255)) };
 }
 
 /** How far (m) from a corner the scan may still show the other wall, and how near it that wall must be. */

@@ -7,8 +7,8 @@
 /** Steps (m) along a wall the light is told in, and how far (m) from the wall it is looked up. */
 const LIGHT_STEP = 0.1;
 const LOOK_IN = 0.25;
-/** The light is a running mean over this many steps to both sides. */
-const SMOOTH = 2;
+/** The light is a running mean over this many steps to both sides, twice: about a metre, light on a wall has no spots. */
+const SMOOTH = 5;
 /** A ceiling or floor tells the light when at least this share of the room's was seen. */
 const LEAST_SEEN = 0.15;
 /** What differs from its usual colour by this (shares of red, green and blue) is something else: a lamp's frame, a mat. */
@@ -19,10 +19,13 @@ const MOST_GLOW = 0.3;
 const WALLS_SHARE = { ceiling: 1.2, floor: 1 };
 /** How much of the light's warmth (more red, less blue: a lamp; less red, more blue: a window) new paint shows, and its
  * most (log). Not its green: that is thrown up by an old wall's colour, and goes with it. */
-const WARM_SHARE = 0.6;
-const MOST_WARM = 0.04;
+const WARM_SHARE = 0.4;
+const MOST_WARM = 0.02;
+/** The ceiling's height beside a wall is told by this strip of it (m from the wall), over this many steps to both sides. */
+const TOP_STRIP = [0.1, 0.18, 0.26, 0.34];
+const TOP_ROUND = 5;
 
-const middle = (values, share) => values.sort()[Math.min(values.length - 1, Math.floor(values.length * share))];
+const middle = (values, share) => values.sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * share))];
 
 /** One picture from above ({ data: RGBA, w, h, minX, minZ, cell }) as light: blurred logs with how much was seen, or null. */
 function* readLight(picture, area) {
@@ -67,7 +70,10 @@ function* readLight(picture, area) {
 
 /**
  * The light along each of `frames` (wallFrames), from pictures of the `ceiling` and the `floor` from above (or null), in
- * steps: [{ step (m), tone, warm }] (logs, 0: the room's usual), null for a wall neither tells of.
+ * steps: [{ step (m), tone, warm, top }]: `tone` and `warm` are logs (0: the room's usual) or null where neither tells of
+ * them; `top` how much (m) higher than the room's height the ceiling is there, `sky` its colour (red, green, blue of
+ * each step, or null). A picture's alpha tells how high it lies:
+ * from `low` (128) to `high` (255).
  */
 export function* roomLight(ceiling, floor, frames) {
   let area = 0;
@@ -80,7 +86,9 @@ export function* roomLight(ceiling, floor, frames) {
     const light = picture && (yield* readLight(picture, Math.abs(area)));
     if (light) from.push({ ...light, share: WALLS_SHARE[kind] });
   }
-  return frames.map(f => {
+  const { lines: tops, skies } = ceilingLine(ceiling, frames);
+  yield;
+  const walls = frames.map((f, wall) => {
     const n = Math.max(2, Math.ceil(f.length / LIGHT_STEP) + 1);
     const values = [0, 1].map(() => new Float32Array(n).fill(NaN));
     for (let i = 0; i < n; i++) {
@@ -98,7 +106,7 @@ export function* roomLight(ceiling, floor, frames) {
         break;
       }
     }
-    if (values[0].every(Number.isNaN)) return null;
+    if (values[0].every(Number.isNaN)) return { step: LIGHT_STEP, tone: null, warm: null, top: tops[wall], sky: skies[wall] };
     // where neither was seen: from the nearest spots along the wall that were
     for (const line of values) {
       const known = [...line.keys()].filter(i => !Number.isNaN(line[i]));
@@ -116,6 +124,55 @@ export function* roomLight(ceiling, floor, frames) {
       return sum / (SMOOTH * 2 + 1);
     });
     const [tone, warm] = values.map(line => smooth(smooth(line)));
-    return { step: LIGHT_STEP, tone, warm };
+    return { step: LIGHT_STEP, tone, warm, top: tops[wall], sky: skies[wall] };
   });
+  // the light is as warm on both sides of a corner
+  walls.forEach((wall, i) => {
+    const next = walls[(i + 1) % walls.length];
+    if (wall.warm && next.warm) meet(wall.warm, next.warm, 6);
+  });
+  return walls;
+}
+
+/** The end of one row of values and the start of the next brought to their mean, less and less over `reach` values. */
+function meet(before, after, reach) {
+  const last = before.length - 1;
+  const gap = (after[0] - before[last]) / 2;
+  for (let k = 0; k < before.length; k++) before[last - k] += gap * Math.exp(-k / reach);
+  for (let k = 0; k < after.length; k++) after[k] -= gap * Math.exp(-k / reach);
+}
+
+/** How much higher (m) than the room's height the ceiling is along each wall, and its colour there, in steps. */
+function ceilingLine(picture, frames) {
+  const lines = frames.map(f => new Float32Array(Math.max(2, Math.ceil(f.length / LIGHT_STEP) + 1)).fill(NaN));
+  if (!picture || picture.high === undefined) return { lines: lines.map(line => line.fill(0)), skies: lines.map(() => null) };
+  const skies = lines.map(line => new Float32Array(line.length * 3));
+  const { data, w, h, minX, minZ, cell, low, high } = picture;
+  const every = [];
+  frames.forEach((f, wall) => {
+    const spots = Array.from(lines[wall], (_, i) => TOP_STRIP.flatMap(inward => {
+      const along = Math.max(0.1, Math.min(f.length - 0.1, i * LIGHT_STEP));
+      const x = Math.floor((f.x + f.ux * along + f.nx * inward - minX) / cell);
+      const z = Math.floor((f.z + f.uz * along + f.nz * inward - minZ) / cell);
+      const o = (z * w + x) * 4;
+      return x < 0 || z < 0 || x >= w || z >= h || data[o + 3] < 128 ? [] : [o];
+    }));
+    lines[wall].forEach((_, i) => {
+      const near = spots.slice(Math.max(0, i - TOP_ROUND), i + TOP_ROUND + 1).flat();
+      if (near.length < 12) return;
+      lines[wall][i] = low + (middle(near.map(o => data[o + 3]), 0.5) - 128) / 127 * (high - low);
+      for (let c = 0; c < 3; c++) skies[wall][i * 3 + c] = middle(near.map(o => data[o + c]), 0.5);
+      every.push(lines[wall][i]);
+    });
+  });
+  const usual = every.length ? middle(every, 0.5) : 0;
+  const smooth = lines.map(line => {
+    const known = line.map(v => (Number.isNaN(v) || Math.abs(v - usual) > 0.12 ? usual : v));
+    return known.map((_, i) => {
+      let sum = 0;
+      for (let k = -3; k <= 3; k++) sum += known[Math.max(0, Math.min(known.length - 1, i + k))];
+      return sum / 7;
+    });
+  });
+  return { lines: smooth, skies };
 }

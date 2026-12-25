@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { roomLight } from '../core/roomLight';
-import { COLOUR_BLOCK, cornersByColour, DARKEST, LIGHT_BYTE, openingsOn, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { COLOUR_BLOCK, cornersByColour, LIGHT_BYTE, openingsOn, outerCorners, TOP_RANGE, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -26,6 +26,9 @@ export function createWallPaintUniforms(palette) {
     uWallAny: { value: 0 },
     uWallAt: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector4()) },
     uWallBox: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector4()) },
+    uWallEnds: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector2()) },
+    uWallFlat: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector3()) },
+    uWallTrim: { value: Array.from({ length: PAINT_WALLS }, () => new THREE.Vector2()) },
     uWallScale: { value: new THREE.Vector4(1, 1, 2.5, 0) },
     uWallBright: { value: 0.94 },
     uWallPick: { value: -1 },
@@ -36,11 +39,15 @@ export function createWallPaintUniforms(palette) {
 /** Puts a room's walls (wallFrames) and map (wallPaintSteps' result, or null: no paint yet) into the shared uniforms. */
 export function setWallPaint(uniforms, frames, height, paint) {
   const shown = frames.slice(0, PAINT_WALLS);
+  const outward = outerCorners(frames);
   shown.forEach((f, i) => {
     uniforms.uWallAt.value[i].set(f.x, f.z, f.ux, f.uz);
     const tile = paint?.layout.tiles[i];
     // (length; which of the room's walls it is + 1, below 0 when the room is to its right; its place in the map)
     uniforms.uWallBox.value[i].set(f.length, sideOf(f) * (f.slot + 1), tile ? tile.x / paint.layout.width : 0, tile ? tile.y / paint.layout.height : 0);
+    uniforms.uWallEnds.value[i].set(...(paint?.ends[i] ?? [0, 0]));
+    uniforms.uWallFlat.value[i].set(...(paint?.flat[i] ?? [0, 0, 0]));
+    uniforms.uWallTrim.value[i].set(outward[i] ? SHEET_TRIM : 0, outward[(i + 1) % frames.length] ? SHEET_TRIM : 0);
   });
   const tile = paint?.layout.tiles[0];
   uniforms.uWallScale.value.set(paint ? 1 / WALL_PIXEL / paint.layout.width : 0, paint ? tile.h / height / paint.layout.height : 0, height, shown.length);
@@ -92,12 +99,31 @@ bool wallBit(vec3 at, int id) {
 }
 `;
 
-/** For a fragment shader: `paintWall(colour, at, normal, eye, slot)`; slot -1: whichever wall it lies on, if any. */
+/** A cloud patch this far (m) off the wall it names is painted as the wall it lies on. What looks like the old wall is
+ * painted up to this much (m) above the ceiling's line. */
+const PATCH_OFF = 0.2;
+const TOP_BIT = 0.04;
+/** The light of a bit that stands off the flat wall is the wall's this far (m) aside at most. */
+const MOST_ASIDE = 0.4;
+
+/** The sheet of paint behind a wall: in so many pieces along it and up it, this far (m) behind it, and ending this far (m)
+ * short of a corner that stands out into the room (past which it would show). */
+const SHEET_TRIM = 0.2;
+/** Where the scan goes farther (m) than this off the wall's plane, there is no sheet. */
+const SHEET_OFF = 0.2;
+const SHEET_ACROSS = 32;
+const SHEET_UP = 16;
+const SHEET_BEHIND = 0.05;
+
+/** For a fragment shader: `paintWall(colour, at, normal, eye, slot)`; slot -1: whichever wall it lies on, if any (-2: the
+ * same for a patch, which is no thing on the wall). */
 export const WALL_PAINT_GLSL = `
 uniform sampler2D uWallPalette;
 uniform sampler2D uWallMap;
 uniform vec4 uWallAt[${PAINT_WALLS}];
 uniform vec4 uWallBox[${PAINT_WALLS}];
+uniform vec2 uWallEnds[${PAINT_WALLS}];
+uniform vec3 uWallFlat[${PAINT_WALLS}];
 uniform vec4 uWallScale;
 uniform sampler2D uWallOld;
 uniform vec2 uWallOldScale;
@@ -113,9 +139,19 @@ float paintNoise(vec2 p) {
   f = f * f * (3.0 - 2.0 * f);
   return mix(mix(paintHash(i), paintHash(i + vec2(1.0, 0.0)), f.x), mix(paintHash(i + vec2(0.0, 1.0)), paintHash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
+// how unlike two colours are: 1 when they differ clearly; and an old wall's colour as it is kept (wallPaintMap's old)
+float paintUnlike(vec3 a, vec3 b) {
+  vec3 p = a / (a.r + a.g + a.b + 0.004);
+  vec3 q = b / (b.r + b.g + b.b + 0.004);
+  return (abs(p.r - q.r) + abs(p.b - q.b)) / 0.05 + abs(log((dot(a, vec3(0.299, 0.587, 0.114)) + 0.02) / (dot(b, vec3(0.299, 0.587, 0.114)) + 0.02))) / 1.2;
+}
+vec3 paintOld(vec3 kept) {
+  vec3 share = vec3(kept.r, 1.0 - kept.r - kept.g, kept.g);
+  return share * exp((kept.b - 1.0) * 4.0) / max(0.05, dot(share, vec3(0.299, 0.587, 0.114)));
+}
 vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
   float wall = -1.0;
-  float limit = slot < -0.5 ? 0.16 : 100.0;
+  float limit = slot < -0.5 ? 0.18 : 100.0;
   float nearest = limit;
   float best = 100.0;
   vec2 place = vec2(0.0);
@@ -124,30 +160,30 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
   float ahead = 0.0;
   float reach_ = 0.0;
   vec2 corner = vec2(0.0);
+  vec2 ends = vec2(0.0);
+  vec3 flat_wall = vec3(0.0);
+  float stands = 0.0;
+  vec2 way = vec2(0.0);
   for (int i = 0; i < ${PAINT_WALLS}; i++) {
     if (float(i) >= uWallScale.w) break;
     float own = abs(uWallBox[i].y) - 1.0;
-    if (slot > -0.5 && abs(own - slot) > 0.5) continue;
     vec2 off = at.xz - uWallAt[i].xy;
     float along = dot(off, uWallAt[i].zw);
-    if (slot < -0.5 && (along < -0.2 || along > uWallBox[i].x + 0.2)) continue;
+    if (along < -0.2 || along > uWallBox[i].x + 0.2) continue;
     vec2 n = vec2(-uWallAt[i].w, uWallAt[i].z) * sign(uWallBox[i].y);
     float front = dot(off, n);
-    if (slot < -0.5 && abs(front) > ${(WALL_REACH + 0.1).toFixed(2)}) continue;
+    if (abs(front) > ${(WALL_REACH + 0.1).toFixed(2)}) continue;
     vec2 spot = vec2(clamp(along, 0.0, uWallBox[i].x), clamp(at.y, 0.0, uWallScale.z));
     vec4 here = texture2D(uWallMap, uWallBox[i].zw + spot * uWallScale.xy);
     float gap = abs(front - (here.b * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)});
-    // (a patch says which of the room's walls it is on: the part of it that is nearest)
-    if (slot > -0.5) gap += abs(along - spot.x);
-    // it looks into the room, and more so than up or down (a clean line along the ceiling and floor); right on the
-    // wall, away from those lines, the scan's rough bits look anywhere
-    float edge = min(at.y, uWallScale.z - at.y);
+    // (a patch says which of the room's walls it is on: that one, unless it lies well off it)
+    if (slot > -0.5) gap += abs(along - spot.x) + (abs(own - slot) > 0.5 ? ${PATCH_OFF.toFixed(2)} : 0.0);
+    // it looks into the room, and more so than up or down (a clean line along the floor); right on the wall, away from
+    // that line, the scan's rough bits look anywhere, as the sides of a bulge do
     float turned_ = dot(normal.xz, n) - abs(normal.y);
-    // (and the sides of a bulge look along the wall: known by standing well away from its ends)
-    float ends_ = min(along, uWallBox[i].x - along);
-    if (slot < -0.5 && turned_ < 0.0 && (edge < 0.1 || gap > (ends_ > 0.2 ? 0.13 : 0.06))) continue;
+    if (slot < -0.5 && turned_ < 0.0 && (at.y < 0.1 || gap > 0.15)) continue;
     // (in a corner it is on the wall whose way it looks, not on the one it happens to be nearer to)
-    float score = slot < -0.5 ? gap - 0.12 * clamp(turned_, 0.0, 1.0) : gap;
+    float score = slot < -0.5 ? gap - 0.12 * clamp(turned_, -0.5, 1.0) : gap;
     if (gap < limit && score < best) {
       best = score;
       nearest = gap;
@@ -158,30 +194,56 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
       ahead = along;
       reach_ = uWallBox[i].x;
       corner = uWallBox[i].zw;
+      ends = uWallEnds[i];
+      flat_wall = uWallFlat[i];
+      stands = front;
+      way = uWallAt[i].zw;
     }
   }
   if (wall < -0.5) return seen;
+  // the light's tint there, and the ceiling's height: the paint ends in one clean line below it, midway in the scan's
+  // rounded edge (what looks down is rather the ceiling's)
+  vec2 at_ = (corner + vec2(place.x, 0.25 * uWallScale.z) * uWallScale.xy) * uWallOldScale;
+  vec2 up_ = vec2(0.0, 0.5 * uWallScale.z * uWallScale.y * uWallOldScale.y);
+  vec3 there = texture2D(uWallOld, at_ + vec2(0.0, 0.5)).rgb;
+  float below = uWallScale.z + (there.g * ${(255 / 127).toFixed(5)} - ${(128 / 127).toFixed(5)}) * ${TOP_RANGE.toFixed(2)} - at.y;
+  float pixel = max(length(dFdx(at)), length(dFdy(at)));
+  float under = 1.0;
+  if (slot < -0.5) {
+    // (and what has the old wall's colour there, not the ceiling's, is the wall's a little farther up)
+    vec4 sky = texture2D(uWallOld, at_ + up_ + vec2(0.0, 0.5));
+    float bit_ = sky.a > 0.5 ? clamp(paintUnlike(seen, sky.rgb) - paintUnlike(seen, paintOld(texture2D(uWallOld, at_ + up_ * 1.3).rgb)), 0.0, 1.0) : 0.0;
+    under = smoothstep(-0.5, 0.5, (below - 0.005 - 0.6 * nearest - 0.02 * clamp(-normal.y, 0.0, 1.0) + ${TOP_BIT.toFixed(2)} * bit_) / max(pixel, 0.002));
+  }
   vec3 col = seen;
   vec4 pal = texture2D(uWallPalette, vec2((wall + 0.5) / ${PAINT_WALLS}.0, 0.25));
   if (pal.a > 0.5) {
-    // a patch lies behind everything on the wall: only doors and curtains stay as they are in it
-    float share = slot < -0.5 ? smoothstep(0.4, 0.6, map.g) * (1.0 - smoothstep(0.1, 0.15, nearest)) : 1.0;
-    share *= 1.0 - smoothstep(0.4, 0.6, map.a);
+    // a patch lies behind everything on the wall: only doors and curtains stay as they are in it. So does what lies flat
+    // on the wall's own surface where something stands off it: the wall, seen from the side
+    float flat_ = slot > -0.5 ? 1.0 : (1.0 - smoothstep(0.015, 0.03, nearest)) * smoothstep(0.9, 0.97, dot(normal.xz, inward));
+    float share = slot > -0.5 ? 1.0 : slot < -1.5 ? 1.0 - smoothstep(0.05, 0.08, nearest) : max(smoothstep(0.4, 0.6, map.g), flat_) * (1.0 - smoothstep(0.15, 0.18, nearest));
+    share *= (1.0 - smoothstep(0.4, 0.6, map.a) * (1.0 - flat_ * (1.0 - smoothstep(0.7, 0.85, map.a)))) * under;
     if (share > 0.0) {
-      float light = map.r * ${(255 / LIGHT_BYTE).toFixed(4)};
+      // its light is the flat wall's where the eye sees it: the scan's sheets, one a little before the other, blend. (Past
+      // a corner, in its rounded crease, it is that so far from the corner, whichever of its walls this counts to)
+      vec3 look = at - eye;
+      float toward = dot(look.xz, inward) - flat_wall.y * dot(look.xz, way) - flat_wall.z * look.y;
+      vec3 aside = look * (flat_wall.x + flat_wall.y * ahead + flat_wall.z * at.y - stands) / (abs(toward) > 0.05 ? toward : 0.05);
+      aside *= min(1.0, ${MOST_ASIDE.toFixed(2)} / max(length(aside), 0.001));
+      vec2 lit_ = vec2(ahead + dot(aside.xz, way), max(at.y + aside.y, 0.0));
+      vec2 past = vec2(ends.x - lit_.x, lit_.x - reach_ + ends.y);
+      if (past.x > 0.0) lit_.x = ends.x + min(clamp(ahead - ends.x, min(nearest, 0.2), 0.2), past.x);
+      else if (past.y > 0.0) lit_.x = reach_ - ends.y - min(clamp(reach_ - ends.y - ahead, min(nearest, 0.2), 0.2), past.y);
+      float over_ = lit_.y - below - at.y;
+      if (over_ > 0.0) lit_.y = below + at.y - min(clamp(below, min(nearest, 0.2), 0.2), over_);
+      lit_ = clamp(lit_, vec2(0.0), vec2(reach_, uWallScale.z));
+      float light = texture2D(uWallMap, corner + lit_ * uWallScale.xy).r * ${(255 / LIGHT_BYTE).toFixed(4)};
       float sheen = texture2D(uWallPalette, vec2((wall + 0.5) / ${PAINT_WALLS}.0, 0.75)).r;
-      // a roller's fine grain, gone before it would shimmer, and the faint unevenness of a hand-painted wall
-      float pixel = max(length(dFdx(at)), length(dFdy(at)));
-      float grain = (paintNoise(place * 240.0) - 0.5) * 0.03 * (1.0 - smoothstep(0.0004, 0.0011, pixel)) + (paintNoise(place * 2.3 + wall * 7.0) - 0.5) * 0.02;
-      // the wall's own small unevenness, as the photo shows it: what is a little lighter or darker than the wall round
-      // it, in the same colour (marks and old paint are neither, and are covered)
-      vec2 spot_ = (corner + place * uWallScale.xy) * uWallOldScale;
-      vec4 old = texture2D(uWallOld, spot_);
-      float all_ = seen.r + seen.g + seen.b + 0.004;
-      float off_ = log(max(${DARKEST.toFixed(3)}, dot(seen, vec3(0.299, 0.587, 0.114)))) - (old.b - 1.0) * 4.0;
-      float same_ = 1.0 - smoothstep(0.02, 0.06, abs(seen.r / all_ - old.r) + abs(seen.b / all_ - old.g));
-      grain += off_ * exp(-off_ * off_ / 0.0144) * 0.2 * same_ * step(0.5, old.a);
-      vec3 tint = texture2D(uWallOld, spot_ + vec2(0.0, 0.5)).rgb * ${(255 / 128).toFixed(5)};
+      vec3 tone = texture2D(uWallOld, (corner + vec2(lit_.x, 0.25 * uWallScale.z) * uWallScale.xy) * uWallOldScale + vec2(0.0, 0.5)).rgb;
+      // a roller's fine grain, gone before it would shimmer, and the faint unevenness of a hand-painted wall (the old
+      // wall's marks are covered)
+      float grain = (paintNoise(lit_ * 420.0) - 0.5) * 0.014 * (1.0 - smoothstep(0.0003, 0.0008, pixel)) + (paintNoise(lit_ * 2.3 + wall * 7.0) - 0.5) * 0.012;
+      vec3 tint = vec3(tone.r * ${(255 / 128).toFixed(5)}, 1.0, tone.b * ${(255 / 128).toFixed(5)});
       vec3 view = normalize(eye - at);
       float glance = pow(1.0 - clamp(dot(view.xz, inward), 0.0, 1.0), 4.0);
       vec3 paint = pal.rgb * light * tint * uWallBright * (1.0 + grain) + sheen * light * light * (0.05 + 0.45 * glance);
@@ -190,8 +252,7 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
   }
   if (abs(uWallPick - wall) < 0.5 || uWallPick > ${ALL_WALLS - 1}.5) {
     // the chosen wall: a glow that goes as it was tapped, and one wall alone a thin line round it
-    float ends = min(ahead, reach_ - ahead);
-    float rim = min(ends, min(at.y, uWallScale.z - at.y));
+    float rim = min(min(ahead, reach_ - ahead), min(at.y, uWallScale.z - at.y));
     float line = step(0.0, rim) * (1.0 - smoothstep(0.010, 0.016, rim));
     col = mix(col, vec3(0.914, 0.42, 0.196), max(line * (uWallPick > ${ALL_WALLS - 1}.5 ? 0.0 : 0.8), uWallGlow * 0.3));
   }
@@ -203,9 +264,108 @@ vec3 paintPatch(vec3 seen, vec3 at, vec3 eye, float slot) {
   if (slot > -0.5) return paintWall(seen, at, vec3(0.0), eye, floor(slot + 0.5));
   vec3 face = cross(dFdx(at), dFdy(at));
   face *= sign(dot(face, eye - at)) / max(length(face), 1e-12);
-  return paintWall(seen, at, face, eye, -1.0);
+  return paintWall(seen, at, face, eye, -2.0);
 }
 `;
+
+// The sheet behind the walls: each corner of it is so far along a wall and up it, a little behind the farthest the scan
+// shows round there; the walls without paint fold away to nothing
+const SHEET_VERTEX = `
+precision highp float;
+attribute vec3 aSheet;
+uniform float uMaxY;
+uniform sampler2D uWallPalette;
+uniform sampler2D uWallMap;
+uniform vec4 uWallAt[${PAINT_WALLS}];
+uniform vec4 uWallBox[${PAINT_WALLS}];
+uniform vec2 uWallTrim[${PAINT_WALLS}];
+uniform vec3 uWallFlat[${PAINT_WALLS}];
+uniform vec4 uWallScale;
+uniform float uWallAny;
+varying vec3 vAt;
+varying vec2 vMap;
+varying vec2 vInward;
+varying float vSlot;
+varying float vPlane;
+void main() {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  vAt = vec3(0.0);
+  vMap = vec2(0.0);
+  vInward = vec2(0.0);
+  vSlot = 0.0;
+  vPlane = 0.0;
+  // (only for who stands in the room: from above, where the walls are cut off at uMaxY, its rough edge would show)
+  if (uMaxY < 500.0 || uWallAny < 0.5 || uWallScale.x == 0.0 || aSheet.x > uWallScale.w - 0.5) return;
+  int i = int(aSheet.x + 0.5);
+  vSlot = abs(uWallBox[i].y) - 1.0;
+  if (textureLod(uWallPalette, vec2((vSlot + 0.5) / ${PAINT_WALLS}.0, 0.25), 0.0).a < 0.5) return;
+  vec2 size = vec2(uWallBox[i].x, uWallScale.z);
+  float back_ = 1.0;
+  for (int x = -1; x < 2; x++) for (int y = -1; y < 2; y++) {
+    vec2 near_ = clamp(aSheet.yz + vec2(x, y) / vec2(${SHEET_ACROSS}.0, ${SHEET_UP}.0), 0.0, 1.0) * size;
+    back_ = min(back_, textureLod(uWallMap, uWallBox[i].zw + near_ * uWallScale.xy, 0.0).b);
+  }
+  vInward = vec2(-uWallAt[i].w, uWallAt[i].z) * sign(uWallBox[i].y);
+  vec2 place = vec2(clamp(aSheet.y * size.x, min(uWallTrim[i].x, 0.5 * size.x), max(size.x - uWallTrim[i].y, 0.5 * size.x)), aSheet.z * size.y);
+  vMap = uWallBox[i].zw + place * uWallScale.xy;
+  vPlane = uWallFlat[i].x + uWallFlat[i].y * place.x + uWallFlat[i].z * place.y;
+  float stands = max((back_ * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)}, vPlane - ${SHEET_OFF.toFixed(2)}) - ${SHEET_BEHIND.toFixed(2)};
+  vec2 at = uWallAt[i].xy + uWallAt[i].zw * place.x + vInward * stands;
+  vAt = vec3(at.x, place.y, at.y);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(vAt, 1.0);
+}
+`;
+
+const SHEET_FRAGMENT = `
+precision highp float;
+uniform float uShowPaint;
+varying vec3 vAt;
+varying vec2 vMap;
+varying vec2 vInward;
+varying float vSlot;
+varying float vPlane;
+${WALL_PAINT_GLSL}
+void main() {
+  // (not where a door or window is, nor where something stands: it may stand in a recess; nor from outside the room)
+  vec4 here = texture2D(uWallMap, vMap);
+  if (uShowPaint < 0.5 || dot(cameraPosition.xz - vAt.xz, vInward) < 0.0 || here.a > 0.7 || here.g < 0.9 || abs((here.b * 2.0 - 1.0) * ${WALL_REACH.toFixed(2)} - vPlane) > ${SHEET_OFF.toFixed(2)}) discard;
+  gl_FragColor = vec4(paintWall(vec3(0.0), vAt, vec3(0.0), cameraPosition, floor(vSlot + 0.5)), 1.0);
+}
+`;
+
+/**
+ * New paint behind the painted walls of a room: small gaps that the scan and the cloud's patches leave between them show
+ * it, not the dark behind the room. One mesh for any room, placed by the shared uniforms; `own`: { uShowPaint, uMaxY }.
+ */
+export function createWallSheet(uniforms, own) {
+  const corners = (SHEET_ACROSS + 1) * (SHEET_UP + 1);
+  const at = new Float32Array(PAINT_WALLS * corners * 3);
+  const index = new Uint16Array(PAINT_WALLS * SHEET_ACROSS * SHEET_UP * 6);
+  let [a, t] = [0, 0];
+  for (let wall = 0; wall < PAINT_WALLS; wall++) {
+    for (let y = 0; y <= SHEET_UP; y++) {
+      for (let x = 0; x <= SHEET_ACROSS; x++) {
+        const k = a / 3;
+        at.set([wall, x / SHEET_ACROSS, y / SHEET_UP], a);
+        a += 3;
+        if (x === SHEET_ACROSS || y === SHEET_UP) continue;
+        index.set([k, k + 1, k + SHEET_ACROSS + 1, k + 1, k + SHEET_ACROSS + 2, k + SHEET_ACROSS + 1], t);
+        t += 6;
+      }
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('aSheet', new THREE.BufferAttribute(at, 3));
+  geometry.setIndex(new THREE.BufferAttribute(index, 1));
+  geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1000);
+  const material = new THREE.ShaderMaterial({ uniforms: { ...uniforms, ...own }, vertexShader: SHEET_VERTEX, fragmentShader: SHEET_FRAGMENT, side: THREE.DoubleSide });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 1; // (after the room: next to all of it lies behind what is drawn already)
+  mesh.raycast = () => {};
+  mesh.userData = { isBackingShell: true };
+  return mesh;
+}
 
 // A wall seen straight on: across the picture along it, up it, and nearer the farther it stands into the room
 const FLAT_VERTEX = `
@@ -272,7 +432,7 @@ void main() {
 }
 `;
 
-// The ceiling (seen from below) or the floor, laid flat: across the picture along x, up it along z
+// The ceiling (seen from below) or the floor, laid flat: across the picture along x, up it along z; its height in alpha
 const ABOVE_VERTEX = `
 precision highp float;
 uniform vec4 uBox;
@@ -296,7 +456,7 @@ varying vec3 vGain;
 varying vec2 vHow;
 void main() {
   if (vHow.x < uLevel.x || vHow.x > uLevel.y || vHow.y * uLevel.z < 0.6) discard;
-  gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), 1.0);
+  gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), (128.0 + 127.0 * (vHow.x - uLevel.x) / (uLevel.y - uLevel.x)) / 255.0);
 }
 `;
 /** The ceiling and floor are looked at in cells this wide (m), and this far below and above their height. */
@@ -357,7 +517,7 @@ function* lightOfRoom(renderer, scan, frames, height) {
   try {
     for (const [near, at, way] of [[CEILING_NEAR, height, -1], [FLOOR_NEAR, 0, 1]]) {
       level.value.set(at + near[0], at + near[1], way);
-      pictures.push({ data: drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w, h }), w, h, minX, minZ, cell: ABOVE_CELL });
+      pictures.push({ data: drawn(renderer, scene, new THREE.Camera(), target, { x: 0, y: 0, w, h }), w, h, minX, minZ, cell: ABOVE_CELL, low: near[0], high: near[1] });
       yield;
     }
   } finally {
@@ -370,7 +530,7 @@ function* lightOfRoom(renderer, scan, frames, height) {
 /**
  * The walls' map for one room, in steps. `scan`: [{ geometry, texture }] of the room's photo sections as they show (no
  * furniture), `patches`: the same of the cloud's patches; `openings`: see openingsOn; `crisp`: the crisp furniture's file as
- * read, if any. Returns { texture, smudges, old, oldScale, layout, data, bright }.
+ * read, if any. Returns { texture, smudges, old, oldScale, layout, data, ends, flat, bright }.
  */
 export function* wallPaintSteps(renderer, scan, patches, allFrames, height, openings, crisp) {
   const frames = allFrames.slice(0, PAINT_WALLS);
@@ -419,7 +579,7 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     target.dispose();
     for (const material of materials) material.dispose();
   }
-  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), lit);
+  const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), lit, outerCorners(frames));
   yield* cornersByColour(map, frames, layout, pixels, places);
   const smooth = (data, w, h) => {
     const made = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
@@ -438,5 +598,5 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     smudges = new THREE.DataTexture(data, SPECK_ROW, data.length / SPECK_ROW, THREE.RedFormat);
     smudges.needsUpdate = true;
   }
-  return { texture, smudges, old, oldScale, layout, data: map.data, bright: map.bright };
+  return { texture, smudges, old, oldScale, layout, data: map.data, ends: map.ends, flat: map.flat, bright: map.bright };
 }

@@ -1,9 +1,10 @@
-import { grow, WALL_PIXEL, WALL_REACH } from './wallPaint.js';
+import { dropSpecks, grow, WALL_PIXEL, WALL_REACH } from './wallPaint.js';
 
 /**
  * Smudges of the old wall among the crisp furniture's specks. Before the wall as it was nobody sees them; before new
  * paint they would be a pale fringe round the piece. A speck close to a wall and in its old colour is one when it lies
- * outside the piece's own outline, seen straight at the wall: a pale screen in its dark frame is the piece's.
+ * outside the piece's own outline, seen straight at the wall: a pale screen in its dark frame is the piece's. So are
+ * specks of any colour that float beside the piece, no part of it.
  */
 
 /** Specks a row of the packed file (see readPackedSplats). */
@@ -22,6 +23,10 @@ const VERY = 0.45;
 const BAND = 5;
 /** Fainter specks (opacity, of 255) say nothing about the outline. */
 const FAINT = 70;
+/** A part of a piece smaller than this (pixels: 0.016 m2) that touches nothing else of it is loose specks. */
+const LEAST_PART = 40;
+/** A wide speck in the wall's colour, wider (pixels, one sigma) than this, is one when it reaches out of the outline. */
+const WIDE = 2;
 
 const slope = (from, to, v) => {
   const t = Math.max(0, Math.min(1, (v - from) / (to - from)));
@@ -81,12 +86,14 @@ export function* wallSmudges({ n, ids, box, words }, frames, layout, map) {
     const very = hue < 0.03 + 0.02 * own && Math.abs(lighter) < 0.4;
     const key = bytes[i * 32 + 6] * 64 + wall;
     let group = groups.get(key);
-    if (!group) groups.set(key, group = { wall, shape: [], pale: [] });
+    if (!group) groups.set(key, group = { wall, shape: [], pale: [], rest: [] });
     if (!unlike) group.pale.push(i, py * tile.w + px, very ? 1 : 0);
-    else if (alpha >= FAINT) group.shape.push(py * tile.w + px);
+    else {
+      if (alpha >= FAINT) group.shape.push(py * tile.w + px);
+      group.rest.push(i, py * tile.w + px);
+    }
   }
-  for (const { wall, shape, pale } of groups.values()) {
-    if (!pale.length) continue;
+  for (const { wall, shape, pale, rest } of groups.values()) {
     const { w, h } = layout.tiles[wall];
     const all = new Uint16Array(w * h);
     const very = new Uint16Array(w * h);
@@ -94,7 +101,10 @@ export function* wallSmudges({ n, ids, box, words }, frames, layout, map) {
       all[pale[k + 1]]++;
       very[pale[k + 1]] += pale[k + 2];
     }
-    const inside = yield* outlineOf(shape, all, w, h);
+    const { inside, parts } = yield* outlineOf(shape, all, w, h);
+    for (let k = 0; k < rest.length; k += 2) if (!parts[rest[k + 1]]) smudge[rest[k]] = 255;
+    yield;
+    if (!pale.length) continue;
     const cells = new Uint8Array(w * h);
     const seen = new Uint8Array(w * h);
     let since = 0;
@@ -117,16 +127,40 @@ export function* wallSmudges({ n, ids, box, words }, frames, layout, map) {
     // (specks leave single pixels empty: closed first, or no patch would look wide)
     const whole = yield* grow(yield* grow(cells, w, h, 1), w, h, 1, 0);
     const wide = yield* grow(yield* grow(whole, w, h, BAND, 0), w, h, 2 * BAND);
-    for (let k = 0; k < pale.length; k += 3) if (cells[pale[k + 1]] && !wide[pale[k + 1]]) smudge[pale[k]] = 255;
+    for (let k = 0; k < pale.length; k += 3) {
+      const [i, at] = [pale[k], pale[k + 1]];
+      if (cells[at] && !wide[at]) smudge[i] = 255;
+      else if (inside[at]) {
+        const s = Math.round(spread(places, i, frames[wall]) / WALL_PIXEL * 1.5);
+        if (s < WIDE * 1.5) continue;
+        const x = at % w;
+        const y = (at - x) / w;
+        let out = 0;
+        for (const [dx, dy] of [[-s, 0], [s, 0], [0, -s], [0, s]]) if (x + dx < 0 || x + dx >= w || y + dy < 0 || y + dy >= h || !inside[(y + dy) * w + x + dx]) out++;
+        if (out > 1) smudge[i] = 255;
+      } else if (!parts[at] && !wide[at]) smudge[i] = 255;
+    }
     yield;
   }
   return smudge;
 }
 
+/** A half-precision number from its 16 bits. */
+const half = v => {
+  const e = (v >> 10) & 31;
+  return (v & 32768 ? -1 : 1) * (e ? 2 ** (e - 15) * (1 + (v & 1023) / 1024) : (v & 1023) / 1024 * 2 ** -14);
+};
+
+/** How wide (m, one sigma) speck i is along a wall, or up it if that is less: its covariance is xx xy | xz yy | yz zz. */
+function spread(places, i, { ux, uz }) {
+  const [xx, , xz, yy, , zz] = [6, 7, 8, 9, 10, 11].map(k => half(places[i * 16 + k]));
+  return Math.sqrt(Math.max(0, Math.min(ux * ux * xx + 2 * ux * uz * xz + uz * uz * zz, yy)));
+}
+
 /**
- * 1 for each pixel that is the piece's: what cannot be reached from outside over pixels that are empty or where most
+ * `inside`: 1 for each pixel that is the piece's: what cannot be reached from outside over pixels that are empty or where most
  * specks are `pale` (their number a pixel). A frame of `shape` (pixels of specks unlike it), a pixel wide, is enough to
- * keep what is in it.
+ * keep what is in it. `parts`: 1 for each pixel of its parts and right beside them, without the smallest.
  */
 function* outlineOf(shape, pale, w, h) {
   const count = new Uint16Array(w * h);
@@ -144,6 +178,7 @@ function* outlineOf(shape, pale, w, h) {
     if (y % 40 === 39) yield;
   }
   cells = yield* grow(yield* grow(cells, w, h, CLOSE), w, h, CLOSE, 0);
+  yield* dropSpecks(cells, w, h, 1, LEAST_PART);
   const list = [];
   const inside = new Uint8Array(w * h).fill(1);
   const reach = k => {
@@ -169,5 +204,6 @@ function* outlineOf(shape, pale, w, h) {
     if (k < w * (h - 1)) reach(k + w);
     if (++since % 6000 === 0) yield;
   }
-  return yield* grow(inside, w, h, RIM, 0);
+  const parts = yield* grow(inside, w, h, RIM + 1);
+  return { inside: yield* grow(inside, w, h, RIM, 0), parts };
 }

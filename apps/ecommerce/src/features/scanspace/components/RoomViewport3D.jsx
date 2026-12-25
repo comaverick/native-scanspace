@@ -12,7 +12,7 @@ import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, j
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
-import { ALL_WALLS, createWallPaintUniforms, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from './scanWallPaint';
+import { ALL_WALLS, createWallPaintUniforms, createWallSheet, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from './scanWallPaint';
 import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { joinParts, packStage2 } from '../core/stage2Atlas';
@@ -685,9 +685,9 @@ function stillParts(scan, patches) {
   return [...(scan ? scan.geometries : []), ...(patches ? patches.pages.map(({ mesh }) => mesh.geometry) : [])].map(part);
 }
 
-function disposePatches({ pages }) {
+function disposePatches({ pages, sheet }) {
   // (their pictures belong to the loaded room)
-  for (const { mesh } of pages) {
+  for (const mesh of [sheet, ...pages.map(page => page.mesh)]) {
     mesh.geometry.dispose();
     mesh.material.dispose();
   }
@@ -1043,13 +1043,17 @@ function buildStage2Patches(stage2, paint) {
     group.add(mesh);
     return { patches, mesh, parts: [], shown: '' };
   });
-  return { stage2, paint, group, pages, key: null };
+  const sheet = createWallSheet(paint, { uShowPaint: { value: 1.0 }, uMaxY: { value: 999.0 } });
+  group.add(sheet);
+  return { stage2, paint, group, pages, sheet, key: null };
 }
 
 function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPaint, maxY) {
   // pieces moved off their spot, put away in storage or deleted: their spots show the fill
   const moved = new Set(leftIds);
   const key = (room.floorPolygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
+  built.sheet.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
+  built.sheet.material.uniforms.uMaxY.value = maxY;
   for (const page of built.pages) {
     const { mesh } = page;
     if (built.key !== key) {

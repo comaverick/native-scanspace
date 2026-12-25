@@ -9,7 +9,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import RoomEditorScreen from './scanspace/editor';
 
 /**
- * The phone's room screen alone, for the laptop browser (web dev server with SCAN_WEB_ROOMS, see metro.config.js):
+ * The phone's room screen alone, for the laptop browser (web dev server, see metro.config.js):
  * /viewer?room=latest opens straight into that room, with a small switch between the laptop rooms. It is the app's own
  * editor screen, so a change made to it shows here too.
  */
@@ -54,7 +54,7 @@ export default function RoomViewerScreen() {
   if (!shown || shown !== key) {
     return <View style={[styles.wait, { backgroundColor: colors.background }]}>
         <Text style={{ color: error ? colors.danger : colors.muted }}>
-          {error || (rooms.length ? 'Opening the room…' : 'No laptop rooms: start the web server with SCAN_WEB_ROOMS set.')}
+          {error || (rooms.length ? 'Opening the room…' : 'No rooms on this computer: see metro.config.js.')}
         </Text>
       </View>;
   }

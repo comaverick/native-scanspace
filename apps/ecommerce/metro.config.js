@@ -1,7 +1,8 @@
-// Expo's own Metro setup, plus (only when SCAN_WEB_ROOMS is set, only in `expo start`) the laptop's scanned rooms for
-// the app's web build: SCAN_WEB_ROOMS="latest:Latest room=<folder>;other:Other room=<folder>" (folders under the repo's .scan-debug,
-// as made for the laptop viewer) serves /laptop-rooms/index.json and each room's files at /laptop-rooms/<key>/...
-// The app opens them at /scanspace/laptop-rooms. Nothing of this goes into a phone build.
+// Expo's own Metro setup, plus (only in `expo start`) the laptop's scanned rooms for the app's web build: the list in
+// .scan-debug/web-rooms.txt, "latest:Latest room=<folder>;other:Other room=<folder>" (folders under the repo's
+// .scan-debug, as made for the laptop viewer), or in SCAN_WEB_ROOMS instead. It serves /laptop-rooms/index.json and
+// each room's files at /laptop-rooms/<key>/... The ScanSpace tab lists them. With the file, only this computer gets
+// them (they show somebody's home). Nothing of this goes into a phone build.
 const fs = require('fs');
 const path = require('path');
 const { getDefaultConfig } = require('expo/metro-config');
@@ -16,7 +17,11 @@ const TYPES = {
   '.bin': 'application/octet-stream',
   '.glb': 'model/gltf-binary'
 };
-const rooms = (process.env.SCAN_WEB_ROOMS || '').split(';').filter(Boolean).map(entry => {
+const LIST = path.join(ROOT, 'web-rooms.txt');
+const asked = process.env.SCAN_WEB_ROOMS;
+const list = asked || (fs.existsSync(LIST) ? fs.readFileSync(LIST, 'utf8').trim() : '');
+const here = req => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+const rooms = list.split(';').filter(Boolean).map(entry => {
   const [label, dir] = entry.split('=');
   const [key, name] = label.includes(':') ? label.split(':') : [label.toLowerCase().replace(/\W+/g, '-'), label];
   return { key, name, dir: path.resolve(ROOT, dir) };
@@ -28,7 +33,7 @@ if (rooms.length) {
     const next = before ? before(middleware, server) : middleware;
     return (req, res, pass) => {
       const url = decodeURIComponent((req.url || '').split('?')[0]);
-      if (!url.startsWith('/laptop-rooms/')) return next(req, res, pass);
+      if (!url.startsWith('/laptop-rooms/') || (!asked && !here(req))) return next(req, res, pass);
       const rel = url.slice('/laptop-rooms/'.length);
       if (rel === 'index.json') {
         res.writeHead(200, { 'Content-Type': TYPES['.json'], 'Cache-Control': 'no-store' });

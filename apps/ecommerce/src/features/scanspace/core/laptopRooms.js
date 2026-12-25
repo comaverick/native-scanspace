@@ -2,7 +2,7 @@ import { Platform } from 'react-native';
 import { material, normalizeRoom } from './domain';
 
 /**
- * The laptop's scanned rooms in the app's web build (`expo start --web` with SCAN_WEB_ROOMS set, see metro.config.js):
+ * The laptop's scanned rooms in the app's web build (`expo start --web`, see metro.config.js):
  * the same files the laptop viewer shows, opened as a cloud room the phone has downloaded. Web only; [] elsewhere or
  * when the dev server has none.
  */

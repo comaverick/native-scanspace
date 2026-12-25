@@ -122,6 +122,9 @@ const MARK_DARK = '0.6';
 const MARK_LIGHT = '0.05';
 /** What is this far from the old wall's hue (shares of red and blue together), where something flat is on it, is no wall. */
 const OTHER_HUE = ['0.025', '0.05'];
+/** What stands so far (m) off a wall and differs so much in hue from it, though the scan has it as one with it: a broom. */
+const LEANS_OFF = [0.015, 0.03];
+const LEANS_HUE = [0.045, 0.08];
 const TINT_EDGE = (COLOUR_BLOCK * WALL_PIXEL / 2 + 0.01).toFixed(3);
 
 /** For a fragment shader: `paintWall(colour, at, normal, eye, slot)`; slot -1: whichever wall it lies on, if any (-2: the
@@ -285,6 +288,9 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
       light *= exp(mark * clean);
       vec3 hue_ = abs(seen / (seen.r + seen.g + seen.b + 0.01) - was / (was.r + was.g + was.b + 0.01));
       share *= 1.0 - smoothstep(${OTHER_HUE[0]}, ${OTHER_HUE[1]}, hue_.r + hue_.b) * smoothstep(${(FLAT_BYTE / 510).toFixed(3)}, ${(FLAT_BYTE / 255).toFixed(3)}, map.a);
+      // (nor is a broom that leans on it, which the scan has as one with it: it stands off the wall and has another hue. In the
+      // dark hues say little)
+      if (slot > -1.5 && slot < -0.5) share *= 1.0 - smoothstep(${LEANS_HUE[0].toFixed(3)}, ${LEANS_HUE[1].toFixed(3)}, hue_.r + hue_.b) * smoothstep(${LEANS_OFF[0].toFixed(3)}, ${LEANS_OFF[1].toFixed(3)}, nearest) * smoothstep(0.55, 0.85, dot(seen, vec3(1.0)));
       vec3 tint = vec3(tone.r * ${(255 / 128).toFixed(5)}, 1.0, tone.b * ${(255 / 128).toFixed(5)});
       vec3 view = normalize(eye - at);
       float glance = pow(1.0 - clamp(dot(view.xz, inward), 0.0, 1.0), 4.0);

@@ -382,6 +382,27 @@ export function* grow(cells, w, h, r, on = 1) {
   return from;
 }
 
+/** How many pixels the largest area of `cells` has. */
+function largest(cells, w, h) {
+  const had = new Uint8Array(w * h);
+  let most = 0;
+  for (let start = 0; start < w * h; start++) {
+    if (had[start] || !cells[start]) continue;
+    const list = [start];
+    had[start] = 1;
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i] % w;
+      for (const k of [x > 0 ? list[i] - 1 : -1, x < w - 1 ? list[i] + 1 : -1, list[i] - w, list[i] + w]) {
+        if (k < 0 || k >= w * h || had[k] || !cells[k]) continue;
+        had[k] = 1;
+        list.push(k);
+      }
+    }
+    most = Math.max(most, list.length);
+  }
+  return most;
+}
+
 /** Areas of `cells` that are `value`, smaller than `least` pixels, turned to the other value. */
 export function* dropSpecks(cells, w, h, value, least) {
   const had = new Uint8Array(w * h);
@@ -791,7 +812,230 @@ const SIDE_MOST = 14;
 const BOX_LIKE = 0.1;
 /** And so far in (pixels) from that line, bits in the wall's very colour, no darker than this (log). */
 const PALE_RIM = 4;
+const PAST_LINE = 7;
 const PALE = 0.45;
+
+/** A small thing's or an air conditioner's box may be so far off (pixels); an air conditioner's hose goes at most so far on
+ * from it; and what is so far off the wall's hue, so much lighter or, in a small thing, darker (log) is it, not the wall. */
+const BOX_OFF = 3;
+const HOSE = 45;
+const THING_HUE = 0.045;
+const THING_LIGHT = 0.3;
+const THING_DARK = 0.45;
+const THING_OWN = 0.1;
+/** Up to so large (pixels, its short and its long side) it is a switch or socket, and its whole box when less than this share of
+ * that stands out. */
+const PLATE = [7, 12];
+const PLATE_FOUND = 0.25;
+/** A curtain's rod goes on past it at most so far, so thick, with gaps so wide (pixels) where the photos lost it. */
+const ROD = 45;
+const ROD_THICK = 5;
+const ROD_GAP = 6;
+const ROD_BAND = [9, 7];
+const ROD_WALL = Math.log(0.25);
+/** (What stands out less than this share of what the rod did so far is not it.) */
+const ROD_PLAIN = 0.4;
+/** ... and in a curtain's box the wall shows beside it at most so far in (pixels): what is at most this far off the hue and the
+ * light (log) of the wall just next to it, when no more than this share of the curtain is. */
+const CURTAIN_SIDE = 24;
+const BESIDE_HUE = 0.028;
+const BESIDE_LIGHT = 0.35;
+const CURTAIN_LIKE = 0.3;
+/** (Its edge moves at most so far, in pixels, from one row to the next.) */
+const RAGGED = 0.7;
+
+/**
+ * Finds small things on the wall (switches, carvings) and air conditioners with their hoses by their own outline in and round
+ * their boxes, the ends of the curtains' rods, and the wall that shows in a curtain's box beside it. Changes `open`, `thing`
+ * and `depth` (see wallPaintMap). `here`: the openings, `edges`: their boxes in pixels.
+ */
+function* outlineThings(here, edges, open, thing, behind, depth, { cells, w: sw, h: sh, block }, { cells: [red, blue, tone], w: cw, h: ch }, colourOf, w, h) {
+  const seen = [0, 0, 0];
+  // how far off the wall (m), off its hue, and lighter than it (log) a pixel is; null: not seen
+  const unlike = k => {
+    if (Number.isNaN(behind[k])) return null;
+    const x = k % w;
+    const y = (k - x) / w;
+    colourOf(k, seen);
+    const [cx, cy] = [(x + 0.5) / COLOUR_BLOCK - 0.5, (y + 0.5) / COLOUR_BLOCK - 0.5];
+    return [
+      behind[k] - between(cells, sw, sh, (x + 0.5) / block - 0.5, (y + 0.5) / block - 0.5),
+      Math.abs(seen[0] - between(red, cw, ch, cx, cy)) + Math.abs(seen[1] - between(blue, cw, ch, cx, cy)),
+      seen[2] - between(tone, cw, ch, cx, cy)
+    ];
+  };
+  const wallAgain = k => {
+    open[k] = 0;
+    thing[k] = 0;
+    if (!Number.isNaN(behind[k])) depth[k] = behind[k];
+  };
+  for (const [n, { kind }] of here.entries()) {
+    const [x0, x1, y0, y1] = edges[n];
+    if (kind === 'thing' || kind === 'air') {
+      const air = kind === 'air';
+      const mask = new Uint8Array(w * h);
+      const list = [];
+      const isIt = (k, inBox) => {
+        const at = unlike(k);
+        if (!at) return false;
+        const [off, hue, light] = at;
+        if (!inBox) return hue > THING_HUE && light > -THING_DARK;
+        return hue > THING_HUE || off > THING_OFF / 2 || ((air || shadeToo) && light > THING_LIGHT) || (shadeToo && light < -THING_DARK);
+      };
+      // (a black switch is only darker; where the thing has a colour of its own, what is darker or lighter is a shadow's edge)
+      let shadeToo = false;
+      if (!air) {
+        let own = 0;
+        for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (isIt(y * w + x, true)) own++;
+        shadeToo = own < THING_OWN * (x1 - x0) * (y1 - y0);
+      }
+      // (a switch's box is right: round it on a stained wall much is darker than the rest)
+      const plate = !air && Math.min(x1 - x0, y1 - y0) <= PLATE[0] && Math.max(x1 - x0, y1 - y0) <= PLATE[1];
+      const round = plate ? 0 : BOX_OFF;
+      const [bx0, bx1, by0, by1] = [Math.max(0, x0 - round), Math.min(w, x1 + round), Math.max(0, y0 - round), Math.min(h, y1 + round)];
+      for (let y = by0; y < by1; y++) for (let x = bx0; x < bx1; x++) if (isIt(y * w + x, true)) { mask[y * w + x] = 1; list.push(y * w + x); }
+      yield;
+      if (air) {
+        const own = list.length;
+        for (let i = 0; i < list.length; i++) {
+          const x = list[i] % w;
+          const y = (list[i] - x) / w;
+          for (let q = Math.max(0, y - 1); q <= Math.min(h - 1, y + 1); q++) {
+            for (let p = Math.max(0, x - 1); p <= Math.min(w - 1, x + 1); p++) {
+              const k = q * w + p;
+              if (mask[k] || p < x0 - HOSE || p >= x1 + HOSE || q < y0 - HOSE || q >= y1 + BOX_OFF || (open[k] && open[k] !== AIR) || !isIt(k, false)) continue;
+              mask[k] = 1;
+              list.push(k);
+            }
+          }
+        }
+        // (a hose is narrow: what grows as large as the thing itself is the wall in another light)
+        if (list.length > 1.5 * own) for (const k of list.splice(own)) mask[k] = 0;
+        yield;
+      }
+      const whole = yield* grow(yield* grow(mask, w, h, 1), w, h, 1, 0);
+      // (what lies in the box beside the thing itself is a shadow's or a stain's)
+      yield* dropSpecks(whole, w, h, 1, Math.max(FLAT_LEAST, 0.3 * largest(whole, w, h)));
+      // (a plate in the wall's own colour has no outline to find: its box, then)
+      let found = 0;
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (whole[y * w + x]) found++;
+      if (plate && found < PLATE_FOUND * (x1 - x0) * (y1 - y0)) {
+        whole.fill(0);
+        for (let y = y0; y < y1; y++) whole.fill(1, y * w + x0, y * w + x1);
+      }
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (open[y * w + x] === (air ? AIR : SMALL)) wallAgain(y * w + x);
+      for (let k = 0; k < w * h; k++) {
+        if (!whole[k] || open[k]) continue;
+        open[k] = 2;
+        thing[k] = 0;
+        depth[k] = NaN;
+      }
+      yield;
+    }
+    if (kind === 'curtain') {
+      for (const way of [1, -1]) {
+        // each row beside the wall just next to it there
+        const beside = [];
+        for (let y = y0; y < y1; y += 4) {
+          const some = [];
+          for (let q = Math.max(y0, y - 6); q < Math.min(y1, y + 7); q += 2) {
+            for (let c = 3; c < 12; c++) {
+              const x = way > 0 ? x0 - c : x1 - 1 + c;
+              if (x < 0 || x >= w || open[q * w + x] || !(Math.abs(unlike(q * w + x)?.[0]) < THING_OFF)) continue;
+              some.push(seen.slice());
+            }
+          }
+          beside.push(some.length < 12 ? null : [0, 1, 2].map(c => some.map(v => v[c]).sort((a, b) => a - b)[some.length >> 1]));
+        }
+        const same = (y, n) => {
+          const x = way > 0 ? x0 + n : x1 - 1 - n;
+          const wall = beside[y - y0 >> 2];
+          if (!wall || x < 0 || x >= w || Number.isNaN(behind[y * w + x])) return false;
+          colourOf(y * w + x, seen);
+          return Math.abs(seen[0] - wall[0]) + Math.abs(seen[1] - wall[1]) < BESIDE_HUE && Math.abs(seen[2] - wall[2]) < BESIDE_LIGHT;
+        };
+        // (a curtain in the wall's colour is left as it was found)
+        let [like, all] = [0, 0];
+        for (let y = y0; y < y1; y += 3) for (let k = x1 - x0 >> 2; k < x1 - x0 >> 1; k += 3) if (beside[y - y0 >> 2]) { all++; if (same(y, k)) like++; }
+        yield;
+        if (all < 20 || like > CURTAIN_LIKE * all) continue;
+        const goes = [];
+        for (let y = y0; y < y1; y++) {
+          let n = 0;
+          for (let miss = 0; n < CURTAIN_SIDE && miss < 2; n++) miss = same(y, n) ? 0 : miss + 1;
+          goes.push(n < CURTAIN_SIDE ? Math.max(0, n - 2) : 0);
+        }
+        // (its edge is a calm line: where it jumps about, both are too dark to tell apart, and it stays as it was found.
+        // Else the middle of the rows round each)
+        let jumps = 0;
+        for (let i = 1; i < goes.length; i++) jumps += Math.abs(goes[i] - goes[i - 1]);
+        if (jumps > RAGGED * goes.length) continue;
+        for (let y = y0; y < y1; y++) {
+          const round = goes.slice(Math.max(0, y - y0 - 5), y - y0 + 6).sort((a, b) => a - b);
+          for (let n = 0; n < round[round.length >> 1]; n++) {
+            const k = y * w + (way > 0 ? x0 + n : x1 - 1 - n);
+            if (open[k] === 3) wallAgain(k);
+          }
+        }
+        yield;
+      }
+      for (const way of [-1, 1]) {
+        const bits = [];
+        let at = -1;
+        let far = 0;
+        const plain = [];
+        for (let n = 1, gap = 0; n <= ROD && gap <= ROD_GAP; n++) {
+          const x = way < 0 ? x0 - n : x1 - 1 + n;
+          if (x < 0 || x >= w) break;
+          // the run of pixels most unlike the wall, near to where the rod was (its shadow is less so, and specks past its end)
+          let best = null;
+          for (let y = Math.max(0, y1 - ROD_BAND[0]), start = -1, sums = []; y <= Math.min(h, y1 + ROD_BAND[1]); y++) {
+            const it = y < Math.min(h, y1 + ROD_BAND[1]) ? unlike(y * w + x) : null;
+            // (on a dark wall neither says much)
+            const on = it && seen[2] - it[2] > ROD_WALL && (it[1] > THING_HUE || it[2] < -THING_DARK);
+            if (on && start < 0) [start, sums] = [y, []];
+            if (on) sums.push(it[1] / THING_HUE - it[2] / THING_DARK);
+            if (on || start < 0) continue;
+            const sum = Math.max(...sums);
+            // (without the paler or darker bits over and under it)
+            const [low, tall] = [start + sums.findIndex(v => v > ROD_PLAIN * sum), y - start];
+            let high = y;
+            while (sums[high - 1 - start] <= ROD_PLAIN * sum) high--;
+            const middle = (low + high - 1) / 2;
+            if (tall <= ROD_THICK && (at < 0 || Math.abs(middle - at) <= 3 + gap / 2) && (!best || sum > best[3])) best = [middle, low, high, sum];
+            start = -1;
+          }
+          if (!best || best[3] < ROD_PLAIN * (plain[plain.length >> 1] || 0)) {
+            gap++;
+            continue;
+          }
+          gap = 0;
+          at = best[0];
+          plain.push(best[3]);
+          plain.sort((a, b) => a - b);
+          far = n;
+          bits.push([x, best[1], best[2]]);
+        }
+        if (bits.length < 4 || bits.length < 0.5 * far) continue;
+        // (and across the gaps, from one bit to the next)
+        bits.forEach(([x, from, to], n) => {
+          const [next, low, high] = bits[n + 1] || [x + way, from, to];
+          for (let i = 0; i < Math.abs(next - x); i++) {
+            const share = i / Math.abs(next - x);
+            for (let y = Math.round(from + (low - from) * share); y < Math.round(to + (high - to) * share); y++) {
+              const k = y * w + x + way * i;
+              if (open[k]) continue;
+              open[k] = 2;
+              thing[k] = 0;
+              depth[k] = NaN;
+            }
+          }
+        });
+        yield;
+      }
+    }
+  }
+}
 
 /** Takes the wall that shows round things, doors and pictures (`boxes`: left, right, foot, top) out of `thing` and `open`. */
 function* wallRoundThings(open, thing, boxes, behind, depth, { cells, w: sw, h: sh, block }, { cells: [red, blue, tone], w: cw }, colourOf, w, h) {
@@ -848,6 +1092,23 @@ function* wallRoundThings(open, thing, boxes, behind, depth, { cells, w: sw, h: 
       return j => goes[0] + (goes[1] - goes[0]) * (j - from - third / 2) / Math.max(1, to - from - third);
     });
     yield;
+    // (a little past the straight line too, where some rows of the wall go on: bits of it beside a door)
+    for (const side of [0, 1]) {
+      const [edge, way] = side ? [x1 - 1, -1] : [x0, 1];
+      for (let y = y0; y < y1; y++) {
+        const start = Math.max(0, Math.round(sides[side](y)) - 1);
+        for (let n = start; n < start + PAST_LINE; n++) {
+          const k = y * w + edge + way * n;
+          if (edge + way * n < x0 || edge + way * n >= x1 || !(off(k) < THING_OFF) || !looksWall(k, 1.5)) break;
+          if (open[k] === 1 || open[k] === 2) {
+            open[k] = 0;
+            thing[k] = 0;
+            depth[k] = behind[k];
+          }
+        }
+      }
+    }
+    yield;
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const k = y * w + x;
@@ -900,6 +1161,9 @@ const PIPE = 5;
 const PIPE_SIDE = 4;
 /** A window or shelves in the wall: what stands in there is no other wall's either. */
 const RECESS = 6;
+/** The boxes of a small thing and of an air conditioner, until their outline is found in them (outlineThings). */
+const SMALL = 7;
+const AIR = 8;
 /** (a pipe's is low: from it to the wall's 0 the map passes no mark that would leave the wall beside it unpainted) */
 export const OPEN_BYTE = [0, 255, 255, 255, 160, 40, 245];
 /** From so far (m) behind the wall's surface to so far. */
@@ -1032,7 +1296,7 @@ function joinOpenings(openings, edges) {
 function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
   const box = [[from, w], [to, w], [low, h], [high, h]].map(([v, most]) => Math.max(0, Math.min(most, Math.round(v / WALL_PIXEL))));
   // (its sides are looked for along it: pipeSides)
-  if (kind === 'pipe') return box;
+  if (kind === 'pipe' || kind === 'thing' || kind === 'air') return box;
   const step = (x, y, dx, dy) => {
     const a = at + ((y - dy) * stride + x - dx) * 4;
     const b = at + ((y + dy) * stride + x + dx) * 4;
@@ -1085,7 +1349,10 @@ function openingEdges(pixels, at, stride, w, h, { kind, from, to, low, high }) {
       if (x < 0 || x >= w) break;
       const here = look(x, x + 1, foot, y1 - 3);
       const above = look(Math.max(0, x - 3), Math.min(w, x + 4), y1 + 4, y1 + 14);
-      if (here && above && apart(here, own) < 0.5 * apart(here, above)) {
+      // (at least half way from the wall's colour to its own, or past that in a dark fold)
+      const goes = here && above && above.reduce((sum, v, c) => sum + (here[c] - v) * (own[c] - v), 0) / Math.max(1, apart(own, above) ** 2);
+      const aside = goes > 0.5 && Math.sqrt(Math.max(0, apart(here, above) ** 2 - (goes * apart(own, above)) ** 2));
+      if (goes > 0.5 && aside < 0.5 * goes * apart(own, above)) {
         miss = 0;
         edges[way < 0 ? 0 : 1] = way < 0 ? x : x + 1;
       } else miss++;
@@ -1114,6 +1381,68 @@ export const LIGHT_BYTE = 200;
  * it (alpha 0: not seen); `ends`
  * how far (m) from each wall's outline's ends its corners are; `flat` the plane it lies about (planeOf); `bright` how bright white paint looks in these photos.
  */
+/** The moulding under a ceiling is no wall: at most so high (pixels) in the picture, this much lighter (log) than the wall under it
+ * and this far off its hue; along at least this share of the wall, looked up over so many pixels to both sides. */
+const TRIM = 9;
+const TRIM_LIGHT = 0.22;
+const TRIM_HUE = 0.022;
+const TRIM_MOST = 0.55;
+const TRIM_ROUND = 50;
+const TRIM_JUMPS = 0.08;
+const TRIM_FAR = 0.05;
+
+/** The ceiling's line along a wall (ceilingLine), lowered to under the moulding, where there is one. */
+function underTrim(line, pixels, at, stride, w, h) {
+  if (!line) return line;
+  const look = (x, y) => {
+    const o = at + (y * stride + x) * 4;
+    const all = pixels[o] + pixels[o + 1] + pixels[o + 2] + 1;
+    return pixels[o + 3] ? [pixels[o] / all, pixels[o + 2] / all, Math.log(Math.max(DARKEST, all / 765))] : null;
+  };
+  const middle = list => list.sort((a, b) => a - b)[list.length >> 1];
+  const foot = new Float32Array(w).fill(NaN);
+  const pale = [[], [], []];
+  const offs = [];
+  let known = 0;
+  for (let x = 0; x < w; x++) {
+    const under = [];
+    for (let y = h - TRIM - 8; y < h - TRIM; y++) for (const p of [x - 1, x, x + 1]) if (p >= 0 && p < w) { const seen = look(p, y); if (seen) under.push(seen); }
+    if (under.length < 8) continue;
+    known++;
+    const wall = [0, 1, 2].map(c => middle(under.map(v => v[c])));
+    let low = h;
+    for (let y = h - 1, miss = 0; y >= h - TRIM && miss < 2; y--) {
+      // (the ceiling's edge may show over it)
+      const seen = look(x, y);
+      const other = seen && Math.abs(seen[0] - wall[0]) + Math.abs(seen[1] - wall[1]) > TRIM_HUE;
+      if (other && seen[2] - wall[2] > TRIM_LIGHT) {
+        low = y;
+        offs.push(Math.abs(seen[0] - wall[0]) + Math.abs(seen[1] - wall[1]));
+        for (let c = 0; c < 3; c++) pale[c].push(pixels[at + (y * stride + x) * 4 + c]);
+      }
+      miss = other ? 0 : miss + 1;
+    }
+    if (low < h && low > h - TRIM) foot[x] = low;
+    else if (low < h) known--;
+  }
+  const all = Array.from(foot).filter(v => !Number.isNaN(v));
+  if (all.length < TRIM_MOST * known || all.length < 20) return line;
+  const usual = middle(all);
+  // (a moulding's lower edge is a line: old paint coming off up there has none)
+  let jumps = 0;
+  for (let x = 1; x < w; x++) if (Math.abs(foot[x] - foot[x - 1]) > 1) jumps++;
+  if (jumps > TRIM_JUMPS * all.length) return line;
+  const feet = Array.from(line.top, (_, i) => {
+    const x = Math.round(i * line.step / WALL_PIXEL);
+    const near = Array.from(foot.subarray(Math.max(0, x - TRIM_ROUND), Math.max(0, x + TRIM_ROUND))).filter(v => !Number.isNaN(v));
+    return near.length > TRIM_ROUND / 2 ? near.reduce((sum, v) => sum + v, 0) / near.length : usual;
+  });
+  // (over the line only what has not the moulding's colour is a bit of wall, where the two are far apart)
+  const own = middle(offs) > TRIM_FAR ? pale.map(middle) : [0, 0, 0];
+  const sky = Uint8Array.from({ length: line.top.length * 3 }, (_, i) => own[i % 3]);
+  return { ...line, sky, top: Float32Array.from(line.top, (v, i) => Math.min(v, (feet[i] - h) * WALL_PIXEL)) };
+}
+
 /** Cabinets that fill a wall up to its corner stand out before it there: the next wall ends at their front, in one straight
  * line, and what the scan shows of it beside them is left. */
 function endAtCabinets(walls, tiles, outward) {
@@ -1148,6 +1477,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
   const { width, height, tiles } = layout;
   const data = new Uint8Array(width * height * 4);
   const walls = [];
+  ceiling = ceiling?.map((line, i) => underTrim(line, pixels, (tiles[i].y * width + tiles[i].x) * 4, width, tiles[i].w, tiles[i].h));
   const lumas = new Uint32Array(256);
   let all = 0;
   for (let i = 0; i < tiles.length; i++) {
@@ -1189,7 +1519,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
         for (let x = from; x < to; x++) {
           if (!open[y * w + x]) seen--;
           else if (opening.kind !== 'pipe') continue;
-          open[y * w + x] = { picture: 2, curtain: 3, pipe: PIPE, window: RECESS, niche: RECESS }[opening.kind] || 1;
+          open[y * w + x] = { picture: 2, curtain: 3, pipe: PIPE, window: RECESS, niche: RECESS, thing: SMALL, air: AIR }[opening.kind] || 1;
           depth[y * w + x] = NaN;
         }
       }
@@ -1212,6 +1542,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
     };
     const { cells: thing, colours } = yield* thingsOnWall(depth, surface, w, h, colourOf);
     yield;
+    yield* outlineThings(here, edges, open, thing, behind, depth, surface, colours, colourOf, w, h);
     yield* wallRoundThings(open, thing, boxes, behind, depth, surface, colours, colourOf, w, h);
     yield;
     const plain = yield* plainColours(colours);

@@ -1,7 +1,8 @@
 """What is on each wall that a painter would leave as it is, also what looks like wall to a photo's labels: a flat door in
 the wall's own colour, built-in cabinets, shelves in the wall, pipes. Each wall is drawn straight on from the scan and shown
 with its photos to a vision model (Qwen3.5-9B, Apache-2.0 licence, on a GPU); pipes are found by their shape and only
-confirmed by it, and each door and cabinet is asked about once more in the photos themselves. For wall_openings.mjs, which
+confirmed by it, and each door and cabinet is asked about once more in the photos themselves. Switches and sockets, too small in
+that picture, are looked for in the photos and put on the wall from there. For wall_openings.mjs, which
 makes the list of it.
 usage: wall_look.py <scan dir> <flat.json of wall_openings.mjs> <wall_look.json>     LOOK_FN: a Modal function (its id) that runs answer()"""
 import json, os, re, sys, time
@@ -35,6 +36,20 @@ ROUND_WORDS = (
     '- wall: plain wall, also with stains, shadows, patches of light or of other paint, or with a few things hung on it\n'
     'Answer only with JSON: {"what": "..."}')
 ROUND_CHOICE = ('door', 'cabinet', 'furniture', 'wall')
+SMALL_WORDS = (
+    'This is a photo of part of a room\'s wall that is going to be repainted. Find every light switch, touch switch, power socket or other small '
+    'plate fixed to the wall itself, also a dark one on a dark wall. Leave out door knobs and locks, chargers, power strips that lie on furniture, and marks or stains. '
+    'Answer only with a JSON list, [] if there is none: [{"label": "...", "bbox_2d": [x1, y1, x2, y2]}]. Labels: switch, socket.')
+PLATE_WORDS = (
+    'A photo of a spot in a room. What is inside the red box?\n'
+    '- switch: a light switch or touch switch on the wall\n- socket: a power socket or another plate on the wall\n'
+    '- knob: a door knob, handle or lock\n- device: something that lies or stands on furniture or hangs on a cable\n- wall: plain wall, a mark, a stain, a shadow\n- other\n'
+    'Answer only with JSON: {"what": "..."}')
+PLATE_CHOICE = ('switch', 'socket', 'knob', 'device', 'wall', 'other')
+SURE_PLATE = .65    # (8 rooms: switches .68 and more, sockets .97; marks and stains to .6)
+PLATE = (.04, .4)    # a switch or socket is so large (m)
+PLATE_LONG = .07    # ... its longer side: smaller ones were bolts
+PLATE_HIGH = 2.1     # and lies no higher; the photos are looked through up to there
 SURE_PIPE, SURE_DOOR = .8, .35      # how sure the model must be (8 rooms: pipes .93 and more, other strips to .57; doors and
                                     # cabinets .43 and more, plain wall and furniture to .26)
 FLUSH = .25          # a door or built-in cabinet lies no farther (m) than this off its wall
@@ -264,6 +279,60 @@ def outlined(walls, i, box, n):
     return jpeg(im, 900)
 
 
+def views(walls, i, most=10):
+    """The photos wall `i` is made of up to PLATE_HIGH, each cut to its part of it: [(photo, (left, top, right, bottom))]."""
+    _, photo, uv = walls.walls[i]
+    photo = photo[:int(PLATE_HIGH / walls.cell)]
+    out, left = [], .95 * (photo >= 0).sum()
+    for n in walls.shown_by(photo, most):
+        on = np.array([f == walls.files[n] for f in walls.files] + [False])[photo] & (photo >= 0)
+        if left <= 0 or on.sum() * walls.cell ** 2 < .05: break
+        left -= on.sum()
+        h, w = walls.photo(n).shape[:2]
+        p = uv[:photo.shape[0]][on] * (w, h)
+        lo, hi = np.percentile(p, 1, 0), np.percentile(p, 99, 0)
+        edge = 40 + .05 * (hi - lo)
+        out.append((n, (*np.maximum(0, lo - edge).astype(int), *np.minimum((w, h), hi + edge).astype(int))))
+    return out
+
+
+def on_wall(walls, i, n, box):
+    """Where on wall `i` a box (left, top, right, bottom) in photo `n` is: (from, to, low, high) in m; None when it is not on it."""
+    front, photo, uv = walls.walls[i]
+    h, w = walls.photo(n).shape[:2]
+    y, x = np.nonzero(np.array([f == walls.files[n] for f in walls.files] + [False])[photo] & (photo >= 0))
+    if len(x) < 200: return None
+    p = uv[y, x] * (w, h)
+    mid, half = np.array([box[0] + box[2], box[1] + box[3]]) / 2, max(box[2] - box[0], box[3] - box[1]) / 2
+    off = np.abs(p - mid).max(1)
+    near = np.argsort(off)[:400]
+    if off[near[40]] > half + 6: return None
+    # (so near the wall lies in the photo as if flat: a turn, a stretch and a shift)
+    fit = np.linalg.lstsq(np.c_[p[near], np.ones(len(near))], np.c_[x[near], y[near]] + .5, rcond=None)[0]
+    at = np.array([[a, b, 1] for a in (box[0], box[2]) for b in (box[1], box[3])]) @ fit
+    lo, hi = np.maximum(0, at.min(0)), np.minimum(front.shape[::-1], at.max(0))
+    if (hi - lo).min() * walls.cell < PLATE[0] or (hi - lo).max() * walls.cell > PLATE[1]: return None
+    part = front[int(lo[1]):int(np.ceil(hi[1])), int(lo[0]):int(np.ceil(hi[0]))]
+    if np.isnan(part).all() or abs(np.nanmedian(part) - np.nanmedian(front)) > FLUSH: return None
+    return [float(v) * walls.cell for v in (lo[0], hi[0], lo[1], hi[1])]
+
+
+def boxed(photo, box):
+    """A photo cut out round a small box, with a red line round that."""
+    from PIL import Image, ImageDraw
+
+    im = Image.fromarray(photo)
+    side = max(140, 2.2 * max(box[2] - box[0], box[3] - box[1]))
+    x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    cut = [int(v) for v in (max(0, x - side), max(0, y - side), min(im.width, x + side), min(im.height, y + side))]
+    im = im.crop(cut)
+    s = max(1, 640 / max(im.size))
+    im = im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
+    line = [(box[0] - cut[0]) * s - 8, (box[1] - cut[1]) * s - 8, (box[2] - cut[0]) * s + 8, (box[3] - cut[1]) * s + 8]
+    ImageDraw.Draw(im).rectangle(line, outline=(255, 0, 0), width=4)
+    return jpeg(im, 640)
+
+
 def joined(things):
     """The groups of cabinets (with the doors beside or under them) that are one: [[thing]]; a door by itself is a group."""
     near = lambda a, b: a['from'] < b['to'] + JOINED and b['from'] < a['to'] + JOINED and a['low'] < b['high'] + JOINED and b['low'] < a['high'] + JOINED
@@ -287,11 +356,18 @@ def look(scan, flat, ask, share=3):
     c = walls.cell
     said = []
 
-    def ask_all(asked):
-        """The answers, asked in `share` groups at once."""
-        groups = [g for g in (list(range(k, len(asked), share)) for k in range(share)) if g]
+    def ask_all(asked, must=True):
+        """The answers, asked in `share` groups at once; None for a group that failed (all of them, where they `must` be had: an error)."""
+        groups, failed = [g for g in (list(range(k, len(asked), share)) for k in range(share)) if g], []
+
+        def group(g):
+            try: return ask([asked[k] for k in g])
+            except Exception as exc:  # noqa: BLE001 - the other walls' answers are still good
+                failed.append(exc); print('no answer:', str(exc)[-200:], flush=True)
+                return [None] * len(g)
         with ThreadPoolExecutor(max(1, len(groups))) as pool:
-            got = dict(kv for g, r in zip(groups, pool.map(lambda g: ask([asked[k] for k in g]), groups)) for kv in zip(g, r))
+            got = dict(kv for g, r in zip(groups, pool.map(group, groups)) for kv in zip(g, r))
+        if must and failed and len(failed) == len(groups): raise failed[0]
         return [got[k] for k in range(len(asked))]
 
     asked, about = [], []
@@ -307,12 +383,23 @@ def look(scan, flat, ask, share=3):
             part = photo[:, int(a / c):int(b / c) + 1]
             near = [p for p in (close_up(walls, i, a, b, n) for n in walls.shown_by(part, 2)) if p]
             if near: asked.append((near, STRIP_WORDS, STRIP_CHOICE)); about.append((i, (a, b)))
+        for n, cut in views(walls, i):
+            asked.append(([jpeg(walls.photo(n)[cut[1]:cut[3], cut[0]:cut[2]], 1100)], SMALL_WORDS, 300)); about.append((i, (n, cut)))
     out = [[] for _ in walls.walls]
-    again, which = [], []
+    again, which, plates = [], [], []
     for (i, strip), answer_ in zip(about, ask_all(asked)):
         front, photo, _ = walls.walls[i]
         h, w = front.shape
-        said.append({'wall': i, 'strip': strip, 'answer': answer_})
+        if answer_ is None: continue
+        said.append({'wall': i, 'photo' if strip and isinstance(strip[1], tuple) else 'strip': strip and [np.array(v).tolist() for v in strip], 'answer': answer_})
+        if strip and isinstance(strip[1], tuple):
+            n, cut = strip
+            for _, x1, y1, x2, y2 in boxes(answer_):
+                x, y = sorted((x1, x2)), sorted((y1, y2))
+                box = [cut[0] + v / 1000 * (cut[2] - cut[0]) if k % 2 == 0 else cut[1] + v / 1000 * (cut[3] - cut[1]) for k, v in enumerate((x[0], y[0], x[1], y[1]))]
+                at = on_wall(walls, i, n, box)
+                if at: again.append(([boxed(walls.photo(n), box)], PLATE_WORDS, PLATE_CHOICE)); which.append((i, [{'label': 'switch or socket', **dict(zip(('from', 'to', 'low', 'high'), at))}]))
+            continue
         if strip:
             if answer_['pipe'] >= SURE_PIPE:
                 rows = np.where((~np.isnan(front[:, int(strip[0] / c):int(strip[1] / c) + 1])).any(1))[0] * c
@@ -336,9 +423,18 @@ def look(scan, flat, ask, share=3):
             near = [p for p in (outlined(walls, i, box, n) for n in walls.shown_by(part, 3)) if p]
             line = [int(v / c) for v in box]
             again.append(([picture(walls.colours(i), line)] + near, ROUND_WORDS, ROUND_CHOICE)); which.append((i, whole))
-    for (i, whole), answer_ in zip(which, ask_all(again) if again else []):
+    for (i, whole), answer_ in zip(which, ask_all(again, must=False)):
+        if answer_ is None: continue
         said.append({'wall': i, 'round': whole, 'answer': answer_})
-        if answer_['door'] + answer_['cabinet'] >= SURE_DOOR: out[i] += whole
+        if 'knob' in answer_:
+            # (seen in two photos, or already in the first answer: once, as the surer look has it)
+            large = max(whole[0]['to'] - whole[0]['from'], whole[0]['high'] - whole[0]['low']) >= PLATE_LONG
+            if large and answer_['switch'] + answer_['socket'] >= SURE_PLATE: plates.append((answer_['switch'] + answer_['socket'], i, whole[0]))
+        elif answer_['door'] + answer_['cabinet'] >= SURE_DOOR: out[i] += whole
+    for _, i, plate in sorted(plates, key=lambda p: -p[0]):
+        same = [o for o in out[i] if o['label'] == plate['label'] and abs(o['from'] + o['to'] - plate['from'] - plate['to']) < .3 and abs(o['low'] + o['high'] - plate['low'] - plate['high']) < .3]
+        if any('close' in o for o in same): continue
+        out[i] = [o for o in out[i] if o not in same] + [{**plate, 'close': True}]
     return {'frames': walls.frames, 'walls': [[{k: round(v, 3) if isinstance(v, float) else v for k, v in o.items()} for o in L] for L in out], 'said': said}
 
 
@@ -350,5 +446,6 @@ if __name__ == '__main__':
         import modal
         ask = modal.Function.from_id(os.environ['LOOK_FN']).remote
     found = look(scan, flat, ask)
-    json.dump(found, open(out, 'w'))
+    with open(out + '.new', 'w') as f: json.dump(found, f)
+    os.replace(out + '.new', out)
     print(f"{sum(map(len, found['walls']))} things on {len(found['walls'])} walls in {time.time() - t0:.0f} s: " + ', '.join(o['label'] for L in found['walls'] for o in L))

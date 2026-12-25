@@ -21,12 +21,14 @@ const VOTE = 2;
 const VERY = 0.45;
 /** A fringe is a band: a patch wider than twice this (pixels) is a pale thing itself, and stays. */
 const BAND = 5;
+/** Pale specks of another colour than the wall's that fill a patch wider than twice this (pixels) are a thing: a bright screen. */
+const PALE_THING = 2;
 /** Fainter specks (opacity, of 255) say nothing about the outline. */
 const FAINT = 70;
 /** A part of a piece smaller than this (pixels: 0.016 m2) that touches nothing else of it is loose specks. */
 const LEAST_PART = 40;
-/** A wide speck in the wall's colour, wider (pixels, one sigma) than this, is one when it reaches out of the outline. */
-const WIDE = 2;
+/** A speck in the wall's very colour at a piece's edge is one when it reaches (so many sigma) out of the outline. */
+const REACH = 1.5;
 
 const slope = (from, to, v) => {
   const t = Math.max(0, Math.min(1, (v - from) / (to - from)));
@@ -127,22 +129,32 @@ export function* wallSmudges({ n, ids, box, words }, frames, layout, map) {
     // (specks leave single pixels empty: closed first, or no patch would look wide)
     const whole = yield* grow(yield* grow(cells, w, h, 1), w, h, 1, 0);
     const wide = yield* grow(yield* grow(whole, w, h, BAND, 0), w, h, 2 * BAND);
+    const thing = yield* paleThings(all, whole, w, h);
     for (let k = 0; k < pale.length; k += 3) {
       const [i, at] = [pale[k], pale[k + 1]];
       if (cells[at] && !wide[at]) smudge[i] = 255;
       else if (inside[at]) {
-        const s = Math.round(spread(places, i, frames[wall]) / WALL_PIXEL * 1.5);
-        if (s < WIDE * 1.5) continue;
+        const s = pale[k + 2] ? Math.round(spread(places, i, frames[wall]) / WALL_PIXEL * REACH) : 0;
+        if (!s) continue;
         const x = at % w;
         const y = (at - x) / w;
         let out = 0;
         for (const [dx, dy] of [[-s, 0], [s, 0], [0, -s], [0, s]]) if (x + dx < 0 || x + dx >= w || y + dy < 0 || y + dy >= h || !inside[(y + dy) * w + x + dx]) out++;
         if (out > 1) smudge[i] = 255;
-      } else if (!parts[at] && !wide[at]) smudge[i] = 255;
+      } else if (!parts[at] && !wide[at] && !thing[at]) smudge[i] = 255;
     }
     yield;
   }
   return smudge;
+}
+
+/** The pixels of pale things: where specks (`all`, a pixel) lie close and are not `like` the wall. */
+function* paleThings(all, like, w, h) {
+  const cells = Uint8Array.from(all, (count, k) => (count && !like[k] ? 1 : 0));
+  const whole = yield* grow(yield* grow(cells, w, h, 1), w, h, 1, 0);
+  const thick = yield* grow(yield* grow(whole, w, h, PALE_THING, 0), w, h, PALE_THING + 1);
+  yield* dropSpecks(thick, w, h, 1, LEAST_PART);
+  return thick;
 }
 
 /** A half-precision number from its 16 bits. */
@@ -151,10 +163,10 @@ const half = v => {
   return (v & 32768 ? -1 : 1) * (e ? 2 ** (e - 15) * (1 + (v & 1023) / 1024) : (v & 1023) / 1024 * 2 ** -14);
 };
 
-/** How wide (m, one sigma) speck i is along a wall, or up it if that is less: its covariance is xx xy | xz yy | yz zz. */
+/** How wide (m, one sigma) speck i is along a wall, or up it if that is less: its covariance (cm2) is xx xy | xz yy | yz zz. */
 function spread(places, i, { ux, uz }) {
   const [xx, , xz, yy, , zz] = [6, 7, 8, 9, 10, 11].map(k => half(places[i * 16 + k]));
-  return Math.sqrt(Math.max(0, Math.min(ux * ux * xx + 2 * ux * uz * xz + uz * uz * zz, yy)));
+  return Math.sqrt(Math.max(0, Math.min(ux * ux * xx + 2 * ux * uz * xz + uz * uz * zz, yy))) / 100;
 }
 
 /**

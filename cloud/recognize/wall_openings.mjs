@@ -180,12 +180,19 @@ function bestRectangle(score, w, h) {
   return best;
 }
 
-/** What the vision model saw, on `frames` ([{ wall, kind, from, to, low, high }] in m). */
-const look = lookFile && fs.existsSync(lookFile) ? json(lookFile) : null;
+/** What the vision model saw, on `frames` ([{ wall, kind, from, to, low, high }] in m). A file that cannot be read is as none:
+ * the list is then made of the photos' labels alone. */
+let look = null;
+try {
+  if (lookFile && fs.existsSync(lookFile)) look = json(lookFile);
+} catch (error) {
+  console.log('what the model saw cannot be read:', error.message);
+}
 const seenThings = openingsOn(frames, (look?.walls || []).flatMap((list, n) => {
-  const f = look.frames[n];
+  const f = look.frames?.[n];
+  if (!f || !Array.isArray(list)) return [];
   const at = s => [f.x + f.ux * s, f.z + f.uz * s];
-  return list.map(({ label, from, to, low, high }) => ({ kind: label, a: at(from), b: at(to), low, high }));
+  return list.filter(o => o?.label && [o.from, o.to, o.low, o.high].every(Number.isFinite)).map(({ label, from, to, low, high }) => ({ kind: label, a: at(from), b: at(to), low, high }));
 }));
 
 /** Flush with the wall (m), or a recess at least so deep; seen this much of it at least; and this near to the floor, the
@@ -194,6 +201,15 @@ const FLUSH = 0.25;
 const RECESS = 0.08;
 const SEEN = 0.55;
 const TO_END = 0.35;
+/** ... and a curtain or window goes on at most so far (m) past what the photos' labels know of it. */
+const WIDER = 0.6;
+/** Small things and an air conditioner: what the app knows them as (it finds their outline in the box), and their largest
+ * size (m). */
+const SMALL = {
+  'switch or socket': ['thing', 0.45],
+  ornament: ['thing', 1.6],
+  'air conditioner': ['air', 1.8]
+};
 const areaOf = o => Math.max(0, o.to - o.from) * Math.max(0, o.high - o.low);
 const shared = (a, b) => areaOf({ from: Math.max(a.from, b.from), to: Math.min(a.to, b.to), low: Math.max(a.low, b.low), high: Math.min(a.high, b.high) });
 
@@ -219,6 +235,13 @@ function lookedOn(n, wallAt, known) {
   });
   const toEnds = o => ({ ...o, low: o.low < TO_END ? 0 : o.low, high: o.high > height - TO_END ? height : o.high });
   const fits = (o, { wide, high }) => o.to - o.from >= wide[0] && o.to - o.from <= wide[1] && o.high - o.low >= high[0] && o.high - o.low <= high[1];
+  // (one it knows as curtain or window too, only wider or higher: things before it hid part of it from the labels)
+  for (const o of all) {
+    const same = known.find(k => k.kind === o.kind && (o.kind === 'curtain' || o.kind === 'window') && shared(k, o) > 0.6 * areaOf(o) && shared(k, o) > 0.8 * areaOf(k));
+    if (!same || o.seen < SEEN) continue;
+    if (same.from - o.from < WIDER) same.from = Math.min(same.from, o.from);
+    if (o.to - same.to < WIDER) same.to = Math.max(same.to, o.to);
+  }
   const out = [];
   const free = o => [...known, ...out].every(k => k.kind === 'pipe' || shared(k, o) < 0.3 * Math.min(areaOf(o), areaOf(k)));
   for (const o of all) {
@@ -233,6 +256,7 @@ function lookedOn(n, wallAt, known) {
     if (o.kind === 'door' && o.seen >= SEEN && Math.abs(o.proud) < FLUSH && whole.low === 0 && fits(whole, KINDS.door) && free(whole)) out.push(whole);
     if (o.kind === 'shelf niche' && o.seen >= 0.4 && o.proud < -RECESS && o.to - o.from > 0.3 && o.high - o.low > 0.25 && free(whole)) out.push({ ...whole, kind: 'niche' });
     if ((o.kind === 'window' || o.kind === 'curtain') && o.seen >= SEEN && fits(o, KINDS[o.kind]) && free(o)) out.push(o);
+    if (o.kind === 'picture' && o.seen >= SEEN && Math.abs(o.proud) < FLUSH && fits(o, KINDS.picture) && free(o)) out.push(o);
     if (o.kind === 'television' && o.seen >= SEEN && Math.abs(o.proud) < FLUSH && fits(o, KINDS.picture) && free(o)) out.push({ ...o, kind: 'picture' });
   }
   // a window's box that goes on below the window itself, where the wall is set back: the shelves under it
@@ -243,6 +267,15 @@ function lookedOn(n, wallAt, known) {
     const fronts = [];
     for (let y = Math.floor(under.low / CELL); y < under.high / CELL; y++) for (let x = Math.floor(under.from / CELL); x < Math.min(g.w, under.to / CELL); x++) if (g.top[y * g.w + x] > -5) fronts.push(g.top[y * g.w + x]);
     if (fronts.length > 100 && middle(fronts) - wallAt < -RECESS && free(under)) out.push(under);
+  }
+  for (const o of all) {
+    const [kind, most] = SMALL[o.kind] || [];
+    // (on a door or in a window it is left with that; a curtain's or shelf's box goes past it)
+    if (!kind || Math.max(o.to - o.from, o.high - o.low) > most) continue;
+    if ([...known, ...out].some(k => k.kind !== 'picture' && k.kind !== 'pipe' && shared(k, o) > (k.kind === kind ? 0.3 : 0.7) * areaOf(o))) continue;
+    // (a carving's middle may be known as a picture)
+    for (const list of [known, out]) for (let i = list.length - 1; i >= 0; i--) if (list[i].kind === 'picture' && shared(list[i], o) > 0.6 * areaOf(list[i])) list.splice(i, 1);
+    if (![...known, ...out].some(k => k.kind === 'picture' && shared(k, o) > 0.5 * areaOf(o))) out.push({ ...o, kind });
   }
   for (const o of all) {
     if (o.kind !== 'pipe') continue;

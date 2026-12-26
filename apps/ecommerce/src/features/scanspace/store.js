@@ -4,8 +4,8 @@ import * as Sharing from 'expo-sharing';
 import { Platform } from 'react-native';
 import { randomUuid } from '@/lib/crypto';
 import { storageGet, storageRemove, storageSet } from '@/lib/storage';
-import { clone, material, normalizeRoom, rectangle, scannedPlacementValid, surfaceAreas } from './core/domain';
-import { sanitizeScanCustomization } from './core/finishCatalog';
+import { asScanned, clone, material, normalizeRoom, rectangle, scannedPlacementValid, surfaceAreas } from './core/domain';
+import { floorFinishes, paintColors, sanitizeScanCustomization } from './core/finishCatalog';
 
 const DRAFT_KEY = 'scanspace:draft-v1';
 const SAVED_SPACES_KEY = 'scanspace:saved-spaces-v1';
@@ -236,6 +236,29 @@ function persistDraft(room) {
   }
 }
 
+/**
+ * Rooms saved before their walls and floor remembered how they were scanned: a store product or one of the app's colours
+ * (other than those a scan starts with) was chosen, so it still shows, and can be taken off again.
+ */
+const SCANNED_WALL = '#eee8dd';
+const SCANNED_FLOOR = '#b99d7a';
+function withScannedLooks(raw) {
+  if (!raw?.scanMesh || !Array.isArray(raw.walls)) return raw;
+  const has = (choices, look) => choices.some(c => c.color.toLowerCase() === String(look.color).toLowerCase());
+  const room = clone(raw);
+  room.walls.forEach((wall, i) => {
+    const look = wall.material;
+    if (!look || wall.scannedMaterial) return;
+    const base = raw.scanMesh.wallBaseColors?.[i] || SCANNED_WALL;
+    if (look.productId || (look.paintFinish || 'Matte') !== 'Matte' || (has(paintColors, look) && ![base, SCANNED_WALL].includes(look.color.toLowerCase()))) wall.scannedMaterial = material({ color: base });
+  });
+  const look = room.floorMaterial;
+  if (look && !room.scannedFloorMaterial && (look.productId || look.rotation || (look.kind || 'wood') !== 'wood' || (has(floorFinishes, look) && look.color.toLowerCase() !== SCANNED_FLOOR))) {
+    room.scannedFloorMaterial = material({ kind: 'wood', color: SCANNED_FLOOR, tileSize: 0.22 });
+  }
+  return room;
+}
+
 /** The cloud mesh's walls and ceiling, only where the room still has the scan's own values (never over a user's edit). */
 function applyRoomFit(room, fit) {
   if (!fit || typeof fit !== 'object') return room;
@@ -356,11 +379,11 @@ export const useScanSpaceStore = create((set, get) => ({
     });
   },
   openRoom: (raw, spaceId = null) => {
-    const normalized = normalizeRoom(raw);
+    const normalized = normalizeRoom(withScannedLooks(raw));
     persistDraft(normalized);
     set({
       room: normalized,
-      original: clone(normalized),
+      original: asScanned(clone(normalized)),
       draft: normalized,
       activeSpaceId: spaceId,
       history: [],

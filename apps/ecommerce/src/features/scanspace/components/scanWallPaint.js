@@ -813,6 +813,8 @@ export function* wallPaintSteps(renderer, scanned, patches, allFrames, height, o
     target.dispose();
     for (const material of materials) material.dispose();
   }
+  // (a graphics side that cannot draw this says nothing)
+  if (!pixels.some(v => v > 0)) throw new Error('the walls came out empty');
   const map = yield* wallPaintMap(pixels, places, layout, openingsOn(frames, openings), ceiling, outerCorners(frames));
   yield* cornersByColour(map, frames, layout, pixels, places);
   const smooth = (data, w, h) => {

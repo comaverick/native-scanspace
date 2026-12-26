@@ -86,10 +86,7 @@ void main() {
 `;
 
 /** Whether a wall has been given a new colour or finish. */
-function isPainted(wall, original) {
-  const { material } = wall;
-  return Boolean(material.productId) || Boolean(original && (material.color.toLowerCase() !== original.material.color.toLowerCase() || (material.paintFinish || 'Matte') !== (original.material.paintFinish || 'Matte')));
-}
+const isPainted = wall => Boolean(wall.material.productId || wall.scannedMaterial);
 
 function paintFinishSheenByte(finish) {
   if (finish === 'Satin') return 68;
@@ -628,6 +625,7 @@ function* wallPaintAhead(map, { wallPaintRef, rendererRef, builtScanRef, builtPa
     map.frames = frames;
   } catch (err) {
     console.warn('The walls stay unpainted', err);
+    map.failed = String(err?.message || err).slice(0, 160);
   }
   setWallPaint(wallPaintRef.current, map.frames, height, map.paint);
   dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 500);
@@ -651,6 +649,14 @@ function* wallLightAhead(map, { rendererRef, dirtyUntilRef }, height, scanObject
   }
   map.litKey = key;
   dirtyUntilRef.current = Math.max(dirtyUntilRef.current, Date.now() + 500);
+}
+
+/** Why the graphics side cannot draw `mesh`, or '' (three.js does not look, in a finished app). */
+function undrawable(renderer, mesh) {
+  const program = mesh && renderer.properties.get(mesh.material).currentProgram?.program;
+  const gl = renderer.getContext();
+  if (!program || gl.getProgramParameter(program, gl.LINK_STATUS)) return '';
+  return `graphics: ${gl.getProgramInfoLog(program) || 'no reason given'}`.slice(0, 160);
 }
 
 function dropWallMap(map) {
@@ -1563,7 +1569,6 @@ function disposeObject3D(root) {
 
 export function RoomViewport3D({
   room,
-  originalRoom,
   mode,
   selected,
   before,
@@ -1582,7 +1587,8 @@ export function RoomViewport3D({
   onToggleBefore,
   onMoveObject,
   onResetPieces,
-  onScannedObjects
+  onScannedObjects,
+  onProblem
 }) {
   const {
     colors,
@@ -1619,18 +1625,7 @@ export function RoomViewport3D({
     value: null
   });
   const showScanMesh = scanOverride.key === scanUriKey && scanOverride.value !== null ? scanOverride.value : hasTexturedScan;
-  const origFloor = originalRoom?.floorMaterial;
-  const floorCustomized = useMemo(() => {
-    if (before) return false;
-    return Boolean(
-      room.floorMaterial.productId ||
-      (origFloor && (
-        room.floorMaterial.color.toLowerCase() !== origFloor.color.toLowerCase() ||
-        room.floorMaterial.kind !== origFloor.kind ||
-        (room.floorMaterial.rotation || 0) !== (origFloor.rotation || 0)
-      ))
-    );
-  }, [before, room.floorMaterial, origFloor]);
+  const floorCustomized = !before && Boolean(room.floorMaterial.productId || room.scannedFloorMaterial);
   const [joyKnob, setJoyKnob] = useState({
     x: 0,
     y: 0
@@ -1727,6 +1722,10 @@ export function RoomViewport3D({
   const wallPaintRef = useRef(null); // (the uniforms every painted wall shares)
   const wallMapRef = useRef(null); // (what the walls of the loaded room are painted from)
   const wallPickedAtRef = useRef(0);
+  const onProblemRef = useRef(onProblem);
+  useEffect(() => {
+    onProblemRef.current = onProblem;
+  }, [onProblem]);
   const scanShaderMatsRef = useRef([]);
   // The built photo room and each scanned piece, kept between rebuilds of the room and made again only when they
   // change: rebuilding all ~300 photo sections on every tap and every moved piece stalled phones (and for a moment
@@ -2041,11 +2040,10 @@ export function RoomViewport3D({
     const data = paletteDataRef.current;
     for (let i = 0; i < 16; i++) {
       const wall = room.walls[i];
-      const origWall = originalRoom?.walls?.[i];
       const off = i * 4;
       const sheenOff = (16 + i) * 4;
       if (wall) {
-        const applied = !before && isPainted(wall, origWall);
+        const applied = !before && isPainted(wall);
         const [r, g, b] = parseHexBytes(wall.material.color);
         data[off] = r;
         data[off + 1] = g;
@@ -2080,7 +2078,7 @@ export function RoomViewport3D({
         mat.uniforms.uMaxY.value = scanMaxY;
       }
     }
-  }, [room.walls, room.ceilingHeight, originalRoom, before, floorCustomized, mode, scanMeshVersion, showScanMesh, contextReady]);
+  }, [room.walls, room.ceilingHeight, before, floorCustomized, mode, scanMeshVersion, showScanMesh, contextReady]);
 
   // The chosen wall lights up for a moment and keeps a line round it
   useEffect(() => {
@@ -2594,12 +2592,15 @@ export function RoomViewport3D({
         wallMapRef.current.steps = wallPaintAhead(wallMapRef.current, { wallPaintRef, rendererRef, builtScanRef, builtPatchesRef, dirtyUntilRef }, room.floorPolygon, room.ceilingHeight, scanObjects, openings);
       }
       const { steps } = wallMapRef.current;
-      const painted = !before && room.walls.some((wall, i) => isPainted(wall, originalRoom?.walls?.[i]));
+      const painted = !before && room.walls.some(isPainted);
       if (!aheadRef.current || !scanObjects || painted) finish(steps);
       else aheadRef.current.work.paint = steps;
       const light = wallLightAhead(wallMapRef.current, { rendererRef, dirtyUntilRef }, room.ceilingHeight, scanObjects, glowPlaces(room.placedProducts.filter(item => item.kind === 'scanned')));
       if (aheadRef.current && scanObjects) aheadRef.current.work.light = light;
       else if (painted) finish(light);
+      // (said in the app: a phone shows no log)
+      const failed = painted && (wallMapRef.current.failed || undrawable(rendererRef.current, builtPatchesRef.current?.flat || builtScanRef.current.group.children[0]));
+      if (failed) onProblemRef.current?.(`The colour could not be put on the walls (${failed}).`);
     }
     // what was kept and is not shown any more
     if (keptPatches && keptPatches !== builtPatchesRef.current) disposePatches(keptPatches);
@@ -2607,7 +2608,7 @@ export function RoomViewport3D({
     for (const piece of keptPieces.values()) disposeObject3D(piece.group);
     setHasCrisp(!!crispRef.current);
     dirtyUntilRef.current = Date.now() + 1500;
-  }, [room, originalRoom, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
+  }, [room, selected, mode, isDark, contextReady, pbrVersion, scanMeshVersion, showScanMesh, hasTexturedScan, hasCapturedMesh, before, floorCustomized, scanLoad]);
 
   // Clean up animation frame & GPU assets on unmount
   useEffect(() => {
@@ -2972,7 +2973,8 @@ export function RoomViewport3D({
     const g = gestureRef.current;
     const dx = pageX - g.startX;
     const dy = pageY - g.startY;
-    if (Math.hypot(dx, dy) > 5) g.moved = true;
+    // (a finger that taps slides a little)
+    if (Math.hypot(dx, dy) > 10) g.moved = true;
     g.lastPageX = pageX;
     g.lastPageY = pageY;
     if (g.dragObjectId) {
@@ -3096,7 +3098,7 @@ export function RoomViewport3D({
     if (g.dragObjectId && (g.latestPos || g.latestRot !== null)) {
       const obj = room.placedProducts.find(o => o.id === g.dragObjectId);
       if (obj) onMoveObject(g.dragObjectId, g.latestPos || obj.position, g.latestRot !== null ? g.latestRot : undefined);
-    } else if (!g.moved && !before) {
+    } else if (!g.moved) {
       const hitId = raycastSelectId(locationX, locationY);
       if (hitId) onSelect(hitId);
     }

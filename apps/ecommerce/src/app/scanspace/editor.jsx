@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View } from 'react-native';
 import { router } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
@@ -114,9 +114,13 @@ export default function RoomEditorScreen() {
   const target = selected === 'floor' ? 'floor' : selected === 'walls' ? 'walls' : selectedWall ? 'wall' : '';
   const activeSurface = target === 'floor' ? activeRoom.floorMaterial : target === 'walls' ? activeRoom.walls[0]?.material : selectedWall?.material;
   const sameLook = (a, b) => Boolean(a && b) && a.color.toLowerCase() === b.color.toLowerCase() && a.kind === b.kind && (a.rotation || 0) === (b.rotation || 0) && (a.productId || '') === (b.productId || '');
-  const cabinetWall = useMemo(() => Boolean(selectedWall) && isCabinetWall(activeRoom.floorPolygon, activeRoom.ceilingHeight, activeRoom.scanMesh?.wallOpenings, activeRoom.walls.indexOf(selectedWall)), [activeRoom, selectedWall]);
-  const wallsAlike = target !== 'walls' || activeRoom.walls.every(w => sameLook(w.material, activeSurface));
-  const surfaceChanged = target === 'floor' ? !sameLook(activeSurface, original?.floorMaterial) : activeRoom.walls.some((w, i) => (target === 'walls' || w.id === selected) && !sameLook(w.material, original?.walls?.[i]?.material));
+  const cabinetWalls = useMemo(() => activeRoom.walls.filter((_, i) => isCabinetWall(activeRoom.floorPolygon, activeRoom.ceilingHeight, activeRoom.scanMesh?.wallOpenings, i)).map(w => w.id), [activeRoom]);
+  const cabinetWall = Boolean(selectedWall) && cabinetWalls.includes(selectedWall.id);
+  const hasCabinetWall = cabinetWalls.length > 0;
+  const cabinetToldRef = useRef(false);
+  const wallsAlike = target !== 'walls' || activeRoom.walls.every(w => sameLook(w.material, activeSurface) && !w.scannedMaterial === !activeRoom.walls[0].scannedMaterial);
+  // (what has a new look keeps its scanned one beside it)
+  const surfaceChanged = target === 'floor' ? Boolean(activeRoom.scannedFloorMaterial) : activeRoom.walls.some(w => (target === 'walls' || w.id === selected) && w.scannedMaterial);
   const selectedBranch = getBranchById(branchId);
   const cartCount = cartDraft?.items?.reduce((sum, i) => sum + Number(i.quantity || 0), 0) || 0;
   useEffect(() => {
@@ -133,19 +137,33 @@ export default function RoomEditorScreen() {
       setError(err instanceof Error ? err.message : 'Change could not apply.');
     }
   }
-  // Changes the look of what is chosen: `change(material, as it was scanned)`
+  // Changes the look of what is chosen: `change(owner, key of its look, key of its look as it was scanned)`
   function changeSurface(change) {
     if (!target) return;
     if (Platform.OS !== 'web') void Haptics.selectionAsync();
     safeEdit(r => {
-      if (target === 'floor') r.floorMaterial = change(r.floorMaterial, original?.floorMaterial);
-      else r.walls.forEach((w, i) => {
-        if (target === 'walls' || w.id === selected) w.material = change(w.material, original?.walls?.[i]?.material);
-      });
+      if (target === 'floor') change(r, 'floorMaterial', 'scannedFloorMaterial');
+      else for (const w of r.walls) if (target === 'walls' || w.id === selected) change(w, 'material', 'scannedMaterial');
     });
   }
   function chooseMaterial(values) {
-    changeSurface(old => material({ ...old, ...values }));
+    changeSurface((owner, look, scanned) => {
+      // (a finish it already has is no new look; a colour is, even the one the app takes an unpainted wall to have)
+      if (!values.color && Object.keys(values).every(k => owner[look][k] === values[k])) return;
+      owner[scanned] ||= owner[look];
+      owner[look] = material({ ...owner[look], ...values });
+    });
+    if (target === 'walls' && values.color && hasCabinetWall && !cabinetToldRef.current) {
+      cabinetToldRef.current = true;
+      setNotice('Built-in cabinets keep their look. Turn to another wall to see the colour.');
+    }
+  }
+  function restoreSurface() {
+    changeSurface((owner, look, scanned) => {
+      if (!owner[scanned]) return;
+      owner[look] = owner[scanned];
+      delete owner[scanned];
+    });
   }
   function chooseTarget(id) {
     select(id === 'wall' ? selectedWall?.id || null : id);
@@ -354,7 +372,7 @@ export default function RoomEditorScreen() {
   const bottomTaken = landscape ? safeBottom - 6 : showPaint ? safeBottom + 128 : safeBottom + 74 + (showSelectionBar ? 58 : 0);
   const openTab = id => {
     if (id === 'surfaces') {
-      if (paintOpen && !sheetOpen && !selectedObject) {
+      if (showPaint) {
         setPaintOpen(false);
         select(null);
         return;
@@ -418,14 +436,17 @@ export default function RoomEditorScreen() {
   }]}>
       {/* Full-Bleed Edge-to-Edge Interactive 3D Stage */}
       <View style={styles.stageWrap}>
-        <RoomViewport3D fullScreen topOffset={landscape ? safeTop : safeTop + 52} bottomOffset={bottomTaken} sideLeft={sideLeft} sideRight={sideRight} controlsHidden={sheetOpen} room={shownRoom} originalRoom={original} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
+        <RoomViewport3D fullScreen topOffset={landscape ? safeTop : safeTop + 52} bottomOffset={bottomTaken} sideLeft={sideLeft} sideRight={sideRight} controlsHidden={sheetOpen} room={shownRoom} mode={mode} selected={before ? null : selected} before={before} snap={snap} snapWall={snapWall} onSelect={id => {
         // (a wall or the floor opens the colours under the room; a piece shows its small bar; the design panel never
         // opens by itself over a drag)
-        select(id);
         const isPiece = activeRoom.placedProducts.some(o => o.id === id);
+        // (the room as it was takes no changes: a tap on a wall or the floor goes back to the design)
+        if (before && isPiece) return;
+        if (before) toggleBefore();
+        select(id);
         if (sheetOpen) setTab(isPiece ? 'objects' : 'surfaces');
         if (id) setPaintOpen(!isPiece);
-      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} wideRow={landscape ? { left: backButton, middle: tabs, right: undoRedo } : null} menuItems={landscape ? [['Save room', 'bookmark-outline', openSave], ['Reservation cart', 'cart-outline', showCart]] : null} />
+      }} onModeChange={setMode} onToggleBefore={toggleBefore} onMoveObject={handleMoveObject} onResetPieces={handleResetPieces} onScannedObjects={handleScannedObjects} onProblem={setError} wideRow={landscape ? { left: backButton, middle: tabs, right: undoRedo } : null} menuItems={landscape ? [['Save room', 'bookmark-outline', openSave], ['Reservation cart', 'cart-outline', showCart]] : null} />
 
         {/* Floating iOS Glass Top Bar */}
         {!landscape && <View style={[styles.floatingHeader, {
@@ -475,7 +496,8 @@ export default function RoomEditorScreen() {
 
         {/* Floating Feedback Toast when Designer Card is collapsed */}
         {!sheetOpen && Boolean(notice || error) && <View pointerEvents="box-none" style={[styles.floatingToast, {
-        top: safeTop + (landscape ? 48 : 98)
+        top: safeTop + (landscape ? 48 : 98),
+        backgroundColor: colors.background
       }, landscape && {
         left: Math.max(sideLeft, (winW - 440) / 2),
         right: Math.max(sideRight, (winW - 440) / 2)
@@ -1305,7 +1327,7 @@ export default function RoomEditorScreen() {
           kind: target === 'floor' ? choice.kind.toLowerCase() : 'paint',
           productId: '',
           textureUrl: ''
-        })} onOriginal={() => changeSurface((old, scanned) => scanned ? clone(scanned) : old)} onTurn={() => chooseMaterial({
+        })} onOriginal={restoreSurface} onTurn={() => chooseMaterial({
           rotation: ((activeRoom.floorMaterial.rotation || 0) + 45) % 180
         })} onMore={() => {
           if (!target) select('walls');
@@ -1466,7 +1488,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 14,
     right: 14,
-    zIndex: 10
+    zIndex: 10,
+    borderRadius: Radii.field
   },
   floatingSheetShadow: {
     position: 'absolute',

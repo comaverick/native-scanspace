@@ -363,7 +363,9 @@ export function normalizeRoom(input) {
       height,
       inferred: src.inferred === true,
       openings,
-      material: material(src.material)
+      material: material(src.material),
+      // (its look as it was scanned, once a new one was chosen: what has it is painted, whatever the colour)
+      ...(src.scannedMaterial ? { scannedMaterial: material(src.scannedMaterial) } : {})
     };
   });
   if (input.placedProducts && (!Array.isArray(input.placedProducts) || input.placedProducts.length > 80)) {
@@ -458,6 +460,7 @@ export function normalizeRoom(input) {
     ceilingHeight: height,
     walls,
     floorMaterial: material(input.floorMaterial),
+    ...(input.scannedFloorMaterial ? { scannedFloorMaterial: material(input.scannedFloorMaterial) } : {}),
     ceilingMaterial: material(input.ceilingMaterial),
     placedProducts,
     storedProducts,
@@ -572,6 +575,16 @@ export function lShapedRoom(height = 2.7) {
       deviceInfo: 'iPhone L-Shape Preset'
     }
   });
+}
+
+/** A room with its walls and floor as they were scanned. */
+export function asScanned(room) {
+  const { scannedFloorMaterial, ...rest } = room;
+  return {
+    ...rest,
+    floorMaterial: scannedFloorMaterial || room.floorMaterial,
+    walls: room.walls.map(({ scannedMaterial, ...wall }) => ({ ...wall, material: scannedMaterial || wall.material }))
+  };
 }
 
 export function surfaceAreas(room) {

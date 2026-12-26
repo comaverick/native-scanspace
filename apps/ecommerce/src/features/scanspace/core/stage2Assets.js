@@ -80,10 +80,23 @@ async function loadGlbParts(uri) {
   return { parts, textures, extras: glb.extras };
 }
 
+/** The flat ceiling and walls: { nodes, planes, picture, mask, ... } (cloud/holefill/flat_surfaces.py says what is in it). */
+async function loadFlatSheets(uri) {
+  const { nodes, images, extras } = parseGlb(await readBytes(uri));
+  const picture = await jpegTexture(uri, 0, images[0]);
+  const mask = await jpegTexture(uri, 1, images[1]);
+  if (!picture || !mask || !extras?.planes) throw new Error('no flat walls');
+  // (it tells, spot by spot, what belongs to the wall: never from a smaller, blended copy)
+  mask.generateMipmaps = false;
+  mask.minFilter = THREE.LinearFilter;
+  return { ...extras, nodes, picture, mask };
+}
+
 /**
  * @returns {Promise<null | { patches: { name: string, kind: string, surface: string, pieceId: string|null,
  *   geometry: THREE.BufferGeometry, texture: THREE.Texture }[], pieces: Map<string, { geometry, texture }[]>,
- *   ghosts: Record<string, number[][]>, dispose(): void }>}
+ *   ghosts: Record<string, number[][]>, flat: null | { nodes, planes, picture: THREE.Texture, mask: THREE.Texture },
+ *   dispose(): void }>}
  */
 export async function loadStage2Assets(manifest) {
   if (!manifest?.holePatchesUri && !manifest?.rebuiltPieces?.length) return null;
@@ -108,6 +121,16 @@ export async function loadStage2Assets(manifest) {
       // the room keeps its plain backing
     }
   }
+  // the ceiling and walls as clean flat pictures (components/flatSheets.js)
+  let flat = null;
+  if (patches.length && manifest.flatSheetsUri) {
+    try {
+      flat = await loadFlatSheets(manifest.flatSheetsUri);
+      owned.push({ texture: flat.picture }, { texture: flat.mask });
+    } catch {
+      flat = null; // the room shows them as they were scanned
+    }
+  }
   for (const e of manifest.rebuiltPieces || []) {
     try {
       const { parts, textures } = await loadGlbParts(e.uri);
@@ -121,6 +144,7 @@ export async function loadStage2Assets(manifest) {
     patches,
     pieces,
     ghosts,
+    flat,
     dispose() {
       for (const p of patches) if (p.inRoom && p.inRoom.geometry !== p.geometry) p.inRoom.geometry.dispose();
       for (const o of owned) {

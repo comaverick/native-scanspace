@@ -141,12 +141,13 @@ export function createCover() {
       });
       parts = next;
     },
-    /** Real things that may move: all that is seen of them and hides what is behind it. */
+    /** Real things that may move, or have holes (`userData.cover`: what draws only their depth): all that is seen of them
+     * and hides what is behind it. */
     setMoving(objects) {
       twins.clear();
       for (const object of objects) object.traverse(it => {
         if (!it.material || !(Array.isArray(it.material) ? it.material[0] : it.material).depthWrite) return;
-        const twin = it.isLineSegments ? new THREE.LineSegments(it.geometry, material) : it.isMesh ? new THREE.Mesh(it.geometry, material) : null;
+        const twin = it.isLineSegments ? new THREE.LineSegments(it.geometry, material) : it.isMesh ? new THREE.Mesh(it.geometry, it.userData.cover || material) : null;
         if (!twin) return;
         twin.matrixAutoUpdate = false;
         twin.matrixWorld = it.matrixWorld;

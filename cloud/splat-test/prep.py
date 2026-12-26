@@ -55,6 +55,8 @@ def cam_cv(k, flip_v):
     Ws, Hs = k['imageWidth'], k['imageHeight']
     tw, th = k['texWidth'], k['texHeight']
     s = th / Ws
+    if k.get('orientation') == 1:   # (the phone held sideways: the sensor image as it is)
+        return c2w, [x * tw / Ws for x in (fx, fy, cx, cy)], tw, th
     # upright = sensor turned 90 degrees (orientation 6): x_u = -y_s, y_u = x_s (flip_v tries the other way)
     if not flip_v:
         Rus = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float); K = [fy * s, fx * s, (Hs - cy) * s, cx * s]

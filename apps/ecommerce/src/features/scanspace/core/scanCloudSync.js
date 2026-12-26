@@ -325,8 +325,12 @@ async function waitForStage2(folder, scanDir, since = 0) {
 }
 
 const stage2StampOf = done => Math.max(0, Math.round(Number(done?.madeAt) || 0));
-/** When the crisp furniture was made (it can come later than the rest); 0 without any. */
-const crispStampOf = done => (done?.files?.includes?.('crisp.bin') ? Math.max(0, Math.round(Number(done.crispAt) || 0)) || stage2StampOf(done) : 0);
+/** When one file of the result was made, for those that can come later than the rest; 0 without it. */
+const fileStampOf = (done, file, at) => (done?.files?.includes?.(file) ? Math.max(0, Math.round(Number(done[at]) || 0)) || stage2StampOf(done) : 0);
+/** ... the crisp furniture. */
+const crispStampOf = done => fileStampOf(done, 'crisp.bin', 'crispAt');
+/** ... the ceiling and walls as clean flat pictures. */
+const flatStampOf = done => fileStampOf(done, 'flat.glb', 'flatAt');
 
 /** The doors, windows and curtains in the walls: in the result's own list, so there is nothing to download. */
 const openingsOf = done => (Array.isArray(done?.openings) ? sanitizeWallOpenings(done.openings) : []);
@@ -337,6 +341,14 @@ async function downloadCrisp(folder, scanDir, done) {
   const crispUri = `${scanDir}/da3_crisp_${crispStamp}.bin`;
   await new File(crispUri).write(await downloadStorageBinary(`${folder}/crisp.bin`, true));
   return { crispUri, crispStamp };
+}
+
+/** Saves the clean ceiling and walls beside the mesh. */
+async function downloadFlat(folder, scanDir, done) {
+  const flatStamp = flatStampOf(done);
+  const flatSheetsUri = `${scanDir}/da3_flat_${flatStamp}.glb`;
+  await new File(flatSheetsUri).write(await downloadStorageBinary(`${folder}/flat.glb`, true));
+  return { flatSheetsUri, flatStamp };
 }
 
 /** Saves a finished second stage beside the mesh: { fields: what arrived, complete: whether that is everything }. */
@@ -378,6 +390,8 @@ async function downloadStage2(folder, scanDir, done) {
     out.wallOpenings = openingsOf(done);
     if (crispStampOf(done)) Object.assign(out, await downloadCrisp(folder, scanDir, done));
     else out.crispUri = ''; // (made for other pieces than these)
+    if (flatStampOf(done)) Object.assign(out, await downloadFlat(folder, scanDir, done));
+    else out.flatSheetsUri = '';
     complete = true;
   } catch {
     // whatever arrived is used; the rest keeps the plain look
@@ -421,11 +435,13 @@ export async function fetchNewerStage2(room, onProgress) {
       // the same result, its doors and windows found since, or found better: they are in the list just read
       const list = openingsOf(done);
       const openings = list.length && JSON.stringify(list) !== JSON.stringify(sm.wallOpenings || []) ? { cloudScanId: scanId, wallOpenings: list } : null;
-      // ... or its crisp furniture made since: only that is fetched
-      if (crispStampOf(done) <= (sm.crispStamp || 0)) return openings;
+      // ... or its crisp furniture or its clean walls made since: only those are fetched
+      const crisp = crispStampOf(done) > (sm.crispStamp || 0);
+      const flat = flatStampOf(done) > (sm.flatStamp || 0);
+      if (!crisp && !flat) return openings;
       found = true;
       onProgress?.('found');
-      return { cloudScanId: scanId, ...openings, ...await downloadCrisp(folder, scanDir, done) };
+      return { cloudScanId: scanId, ...openings, ...(crisp ? await downloadCrisp(folder, scanDir, done) : {}), ...(flat ? await downloadFlat(folder, scanDir, done) : {}) };
     }
     found = true;
     onProgress?.('found');

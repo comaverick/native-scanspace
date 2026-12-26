@@ -1,8 +1,9 @@
 import * as THREE from 'three';
+import { PATCH_ON_SHEET_GLSL, PATCH_SHEET_VERTEX_GLSL, SHEET_GLSL } from './flatSheets';
 import { ceilingLine } from '../core/ceilingLine';
 import { isMovedFromScan } from '../core/scanObjects';
 import { glowAt, roomBlocks, wallGlow } from '../core/wallGlow';
-import { COLOUR_BLOCK, cornersByColour, FLAT_BYTE, LIGHT_BYTE, OPEN_BYTE, openingsOn, outerCorners, PIPE_OFF, PIPE_OUT, RECESS_IN, TOP_RANGE, WALL_GAP, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
+import { COLOUR_BLOCK, cornersByColour, FLAT_BYTE, LIGHT_BYTE, OPEN_BYTE, openingsOn, outerCorners, PIPE_OFF, PIPE_OUT, RECESS_IN, SHEET_ALONE, SHEET_SEEN, TOP_RANGE, WALL_GAP, WALL_PIXEL, WALL_REACH, wallLayout, wallPaintMap } from '../core/wallPaint';
 import { SPECK_ROW, wallSmudges } from '../core/wallSmudges';
 
 /**
@@ -34,7 +35,8 @@ export function createWallPaintUniforms(palette) {
     uWallScale: { value: new THREE.Vector4(1, 1, 2.5, 0) },
     uWallBright: { value: 0.94 },
     uWallPick: { value: -1 },
-    uWallGlow: { value: 0 }
+    uWallGlow: { value: 0 },
+    uWallSheets: { value: 0 }
   };
 }
 
@@ -53,6 +55,7 @@ export function setWallPaint(uniforms, frames, height, paint) {
   });
   const tile = paint?.layout.tiles[0];
   uniforms.uWallScale.value.set(paint ? 1 / WALL_PIXEL / paint.layout.width : 0, paint ? tile.h / height / paint.layout.height : 0, height, shown.length);
+  uniforms.uWallSheets.value = paint?.sheets ? 1 : 0;
   if (paint) {
     uniforms.uWallMap.value = paint.texture;
     if (paint.smudges) uniforms.uWallSmudges.value = paint.smudges;
@@ -128,7 +131,8 @@ const LEANS_HUE = [0.045, 0.08];
 const TINT_EDGE = (COLOUR_BLOCK * WALL_PIXEL / 2 + 0.01).toFixed(3);
 
 /** For a fragment shader: `paintWall(colour, at, normal, eye, slot)`; slot -1: whichever wall it lies on, if any (-2: the
- * same for a patch, which is no thing on the wall). */
+ * same for a patch, which is no thing on the wall); ON_SHEET more than the wall's: its flat picture (flatSheets.js). */
+export const ON_SHEET = 100;
 export const WALL_PAINT_GLSL = `
 uniform sampler2D uWallPalette;
 uniform sampler2D uWallMap;
@@ -143,6 +147,8 @@ uniform vec2 uWallOldScale;
 uniform float uWallBright;
 uniform float uWallPick;
 uniform float uWallGlow;
+// (1: the walls have flat pictures of their own (flatSheets.js); what of the scan is drawn yet stands before them)
+uniform float uWallSheets;
 float paintHash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
 }
@@ -163,6 +169,10 @@ vec3 paintOld(vec3 kept) {
   return share * exp((kept.b - 1.0) * 4.0) / max(0.05, dot(share, vec3(0.299, 0.587, 0.114)));
 }
 vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
+  bool sheet_ = slot > ${ON_SHEET - 1}.5;
+  // (where the walls have flat pictures, all else that is still drawn is no wall)
+  if (uWallSheets > 0.5 && !sheet_) return seen;
+  if (sheet_) slot -= ${ON_SHEET}.0;
   float wall = -1.0;
   float limit = slot < -0.5 ? 0.18 : 100.0;
   float nearest = limit;
@@ -248,6 +258,8 @@ vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
     float bit_ = sky.a > 0.5 ? clamp(paintUnlike(seen, sky.rgb) - paintUnlike(seen, paintOld(texture2D(uWallOld, at_ + up_ * 1.3).rgb)), 0.0, 1.0) : 0.0;
     under = smoothstep(-0.5, 0.5, (below - 0.005 - 0.6 * nearest - 0.02 * clamp(-normal.y, 0.0, 1.0) + ${TOP_BIT.toFixed(2)} * bit_) / max(pixel, 0.002));
   }
+  // (a flat picture ends where the ceiling's does: only a moulding under it is left)
+  else if (sheet_) under = smoothstep(-0.5, 0.5, (below + 0.015) / max(pixel, 0.002));
   vec3 col = seen;
   vec4 pal = texture2D(uWallPalette, vec2((wall + 0.5) / ${PAINT_WALLS}.0, 0.25));
   if (pal.a > 0.5) {
@@ -333,6 +345,7 @@ uniform vec2 uWallTrim[${PAINT_WALLS}];
 uniform vec3 uWallFlat[${PAINT_WALLS}];
 uniform vec4 uWallScale;
 uniform float uWallAny;
+uniform float uWallSheets;
 varying vec3 vAt;
 varying vec2 vMap;
 varying vec2 vInward;
@@ -345,8 +358,9 @@ void main() {
   vInward = vec2(0.0);
   vSlot = 0.0;
   vPlane = 0.0;
-  // (only for who stands in the room: from above, where the walls are cut off at uMaxY, its rough edge would show)
-  if (uMaxY < 500.0 || uWallAny < 0.5 || uWallScale.x == 0.0 || aSheet.x > uWallScale.w - 0.5) return;
+  // (only for who stands in the room: from above, where the walls are cut off at uMaxY, its rough edge would show; and
+  // where the walls' flat pictures close the gaps there is no need of it)
+  if (uWallSheets > 0.5 || uMaxY < 500.0 || uWallAny < 0.5 || uWallScale.x == 0.0 || aSheet.x > uWallScale.w - 0.5) return;
   int i = int(aSheet.x + 0.5);
   vSlot = abs(uWallBox[i].y) - 1.0;
   if (textureLod(uWallPalette, vec2((vSlot + 0.5) / ${PAINT_WALLS}.0, 0.25), 0.0).a < 0.5) return;
@@ -423,10 +437,12 @@ const FLAT_VERTEX = `
 precision highp float;
 uniform vec4 uWall;
 uniform vec3 uFrame;
+uniform float uDepths;
 attribute vec3 aVertGain;
 #ifdef PATCH
 attribute vec4 aRect;
 attribute float aSlot;
+attribute float aOwn;
 varying vec4 vRect;
 uniform float uSlot;
 #endif
@@ -434,8 +450,22 @@ varying vec2 vUv;
 varying vec3 vGain;
 varying float vFront;
 varying float vFacing;
+varying vec3 vAt;
+varying float vSheet;
+#if defined(SHEETS) && defined(PATCH)
+${PATCH_SHEET_VERTEX_GLSL}
+#elif defined(SHEETS)
+${SHEET_GLSL}
+#endif
 void main() {
   vUv = uv;
+  vAt = position;
+  vSheet = 0.0;
+#if defined(SHEETS) && defined(PATCH)
+  ownSheet(position, aOwn);
+#elif defined(SHEETS)
+  vSheet = onSheet(position, normal.y);
+#endif
   vec2 off = position.xz - uWall.xy;
   vec2 n = vec2(-uWall.w, uWall.z) * uFrame.y;
   vFront = dot(off, n);
@@ -448,6 +478,13 @@ void main() {
 #else
   vGain = aVertGain;
   vFacing = dot(normal.xz, n);
+#endif
+  // (how far off things stand the scan tells: the flat picture only where it has nothing, and what else fills holes only
+  // where that is open)
+#ifdef SHEET
+  if (uDepths > 0.5) gl_Position.z = 0.95;
+#elif defined(SHEETS) && defined(PATCH)
+  if (uDepths > 0.5) gl_Position.z = 0.97;
 #endif
 }
 `;
@@ -463,8 +500,23 @@ varying vec2 vUv;
 varying vec3 vGain;
 varying float vFront;
 varying float vFacing;
+varying vec3 vAt;
+varying float vSheet;
+#if defined(SHEETS) && defined(PATCH)
+${PATCH_ON_SHEET_GLSL}
+#endif
+#ifdef SHEET
+uniform sampler2D uSheetMask;
+uniform vec3 uSheetTold;
+#endif
 void main() {
-  if (vFacing < 0.3 || abs(vFront) > ${WALL_REACH.toFixed(2)}) discard;
+  if (vFacing < 0.3 || abs(vFront) > ${WALL_REACH.toFixed(2)} || (vSheet > 0.0 && uDepths < 0.5)) discard;
+#if defined(SHEETS) && defined(PATCH)
+  if (patchOnSheet()) discard;
+#endif
+#ifdef SHEET
+  if (texture2D(uSheetMask, vUv).r < uSheetTold.x * 0.5) discard;
+#endif
   if (uDepths > 0.5) {
     float depth = floor((vFront / ${(WALL_REACH * 2).toFixed(2)} + 0.5) * 65535.0 + 0.5);
     float high = floor(depth / 256.0);
@@ -473,12 +525,18 @@ void main() {
 #else
     gl_FragColor = vec4(high / 255.0, (depth - high * 256.0) / 255.0, 1.0, 1.0);
 #endif
+#ifdef SHEET
+    gl_FragColor.b = ${(SHEET_ALONE / 255).toFixed(5)};
+#endif
     return;
   }
 #ifdef PATCH
   gl_FragColor = vec4(texture2D(uMap, clamp(vUv, vRect.xy, vRect.zw)).rgb, 1.0);
 #else
   gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), 1.0);
+#endif
+#ifdef SHEET
+  gl_FragColor.a = ${(SHEET_SEEN / 255).toFixed(5)};
 #endif
 }
 `;
@@ -491,8 +549,16 @@ attribute vec3 aVertGain;
 varying vec2 vUv;
 varying vec3 vGain;
 varying vec2 vHow;
+varying float vSheet;
+#ifdef SHEETS
+${SHEET_GLSL}
+#endif
 void main() {
   vUv = uv;
+  vSheet = 0.0;
+#ifdef SHEETS
+  vSheet = onSheet(position, normal.y);
+#endif
   vGain = aVertGain;
   vHow = vec2(position.y, normal.y);
   gl_Position = vec4((position.xz - uBox.xy) / uBox.zw * 2.0 - 1.0, 0.0, 1.0);
@@ -505,8 +571,9 @@ uniform vec3 uLevel;
 varying vec2 vUv;
 varying vec3 vGain;
 varying vec2 vHow;
+varying float vSheet;
 void main() {
-  if (vHow.x < uLevel.x || vHow.x > uLevel.y || vHow.y * uLevel.z < 0.6) discard;
+  if (vSheet > 0.0 || vHow.x < uLevel.x || vHow.x > uLevel.y || vHow.y * uLevel.z < 0.6) discard;
   gl_FragColor = vec4(clamp(texture2D(uMap, vUv).rgb * vGain, 0.0, 1.0), (128.0 + 127.0 * (vHow.x - uLevel.x) / (uLevel.y - uLevel.x)) / 255.0);
 }
 `;
@@ -515,7 +582,7 @@ const ABOVE_CELL = 0.04;
 const CEILING_NEAR = [-0.3, 0.4];
 
 /** Draws `scene` into a part of `target` and reads it back (RGBA, rows bottom first). */
-function drawn(renderer, scene, camera, target, { x, y, w, h }) {
+export function drawn(renderer, scene, camera, target, { x, y, w, h }) {
   const before = renderer.getRenderTarget();
   const clear = renderer.getClearColor(new THREE.Color());
   const clearAlpha = renderer.getClearAlpha();
@@ -538,14 +605,17 @@ function drawn(renderer, scene, camera, target, { x, y, w, h }) {
   }
 }
 
-const flatTarget = (w, h) => {
+export const flatTarget = (w, h) => {
   const target = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true, stencilBuffer: false });
   target.scissorTest = true;
   return target;
 };
 
+/** What a part of the room needs in its material besides: a flat sheet, or what is not drawn since there are such. */
+const besideSheets = (part, sheets) => (sheets ? { defines: part.sheet ? { SHEET: 1 } : { SHEETS: 1 }, uniforms: sheets.uniforms } : { defines: {}, uniforms: {} });
+
 /** The scan's ceiling along each wall (core/ceilingLine.js). */
-function ceilingOf(renderer, scan, frames, height) {
+function ceilingOf(renderer, scan, frames, height, sheets) {
   const [xs, zs] = [frames.map(f => f.x), frames.map(f => f.z)];
   const [minX, minZ] = [Math.min(...xs), Math.min(...zs)];
   const w = Math.max(4, Math.min(512, Math.ceil((Math.max(...xs) - minX) / ABOVE_CELL)));
@@ -554,9 +624,11 @@ function ceilingOf(renderer, scan, frames, height) {
   const box = { value: new THREE.Vector4(minX, minZ, w * ABOVE_CELL, h * ABOVE_CELL) };
   const level = { value: new THREE.Vector3() };
   const materials = [];
-  for (const { geometry, texture } of scan) {
+  for (const part of scan) {
+    const { geometry, texture } = part;
     if (!texture || !geometry.index?.count) continue;
-    const material = new THREE.ShaderMaterial({ uniforms: { uMap: { value: texture }, uBox: box, uLevel: level }, vertexShader: ABOVE_VERTEX, fragmentShader: ABOVE_FRAGMENT, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
+    const { defines, uniforms } = besideSheets(part, sheets);
+    const material = new THREE.ShaderMaterial({ defines, uniforms: { ...uniforms, uMap: { value: texture }, uBox: box, uLevel: level }, vertexShader: ABOVE_VERTEX, fragmentShader: ABOVE_FRAGMENT, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
     materials.push(material);
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
@@ -676,12 +748,13 @@ export function* wallGlowSteps(paint, room, frames, height, places) {
 /**
  * The walls' map for one room, in steps. `scan`: [{ geometry, texture }] of the room's photo sections as they show (no
  * furniture), `patches`: the same of the cloud's patches; `openings`: see openingsOn; `crisp`: the crisp furniture's file as
- * read, if any. Returns { texture, smudges, old, oldScale, layout, data, ends, flat, bright }.
+ * read, if any; `sheets`: { geometry, texture, uniforms } of the flat walls (flatSheetMesh.js), if any. Returns { texture, smudges, old, oldScale, layout, data, ends, flat, bright, sheets }.
  */
-export function* wallPaintSteps(renderer, scan, patches, allFrames, height, openings, crisp) {
+export function* wallPaintSteps(renderer, scanned, patches, allFrames, height, openings, crisp, sheets) {
+  const scan = sheets ? [...scanned, { geometry: sheets.geometry, texture: sheets.texture, sheet: true }] : scanned;
   const frames = allFrames.slice(0, PAINT_WALLS);
   const layout = wallLayout(frames, height);
-  const ceiling = ceilingOf(renderer, scan, frames, height);
+  const ceiling = ceilingOf(renderer, scan, frames, height, sheets);
   yield;
   const target = flatTarget(layout.width, layout.height);
   const scene = new THREE.Scene();
@@ -690,11 +763,13 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
   const slot = { value: 0 };
   const depths = { value: 0 };
   const materials = [];
-  const add = ({ geometry, texture }, isPatch) => {
+  const add = (part, isPatch) => {
+    const { geometry, texture } = part;
     if (!texture || !geometry.index?.count) return;
+    const { defines, uniforms } = besideSheets(part, sheets);
     const material = new THREE.ShaderMaterial({
-      defines: isPatch ? { PATCH: 1 } : {},
-      uniforms: { uMap: { value: texture }, uWall: wall, uFrame: frame, uSlot: slot, uDepths: depths },
+      defines: isPatch ? { ...defines, PATCH: 1 } : defines,
+      uniforms: { ...uniforms, uMap: { value: texture }, uWall: wall, uFrame: frame, uSlot: slot, uDepths: depths },
       vertexShader: FLAT_VERTEX,
       fragmentShader: FLAT_FRAGMENT,
       side: THREE.DoubleSide
@@ -702,6 +777,18 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     materials.push(material);
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
+    // (what the flat pictures stand in for is not drawn in the room, but it tells how far off things stand)
+    const { whole } = geometry.userData;
+    if (whole) {
+      let count;
+      mesh.onBeforeRender = () => {
+        ({ count } = geometry.drawRange);
+        geometry.drawRange.count = whole;
+      };
+      mesh.onAfterRender = () => {
+        geometry.drawRange.count = count;
+      };
+    }
     scene.add(mesh);
   };
   for (const part of scan) add(part, false);
@@ -745,5 +832,5 @@ export function* wallPaintSteps(renderer, scan, patches, allFrames, height, open
     smudges = new THREE.DataTexture(data, SPECK_ROW, data.length / SPECK_ROW, THREE.RedFormat);
     smudges.needsUpdate = true;
   }
-  return { texture, smudges, old, oldScale, layout, data: map.data, ends: map.ends, flat: map.flat, bright: map.bright };
+  return { texture, smudges, old, oldScale, layout, data: map.data, ends: map.ends, flat: map.flat, bright: map.bright, sheets: !!sheets };
 }

@@ -59,9 +59,13 @@ def make(kind):
         a,b_=poly[int(kind[4:])],poly[(int(kind[4:])+1)%len(poly)];t=(b_-a)/np.linalg.norm(b_-a);nn=np.array([-t[1],t[0]]);d=np.abs((P[:,[0,2]]-a)@nn);al=np.abs(N[:,[0,2]]@nn)>.8
         uv=lambda X:np.stack([(X[:,[0,2]]-a)@t,X[:,1]],1);av=10;tol=.10
     else:return None
-    ok=(d<tol)&al;U=uv(P[ok]);lo=U.min(0)-.4;hi=U.max(0)+.4;sh=np.ceil((hi-lo)/G).astype(int);q=((U-lo)/G).astype(int)
+    ok=(d<tol)&al
+    if ok.sum()<50:return None    # (a sliver of a wall the scan has nothing of: its patches keep their tone)
+    U=uv(P[ok]);lo=U.min(0)-.4;hi=U.max(0)+.4;sh=np.ceil((hi-lo)/G).astype(int);q=((U-lo)/G).astype(int)
     c=np.zeros((*sh,3));n=np.zeros(sh);np.add.at(c,(q[:,0],q[:,1]),C[ok]);np.add.at(n,(q[:,0],q[:,1]),1)
-    kn=n>=3;kn=ndimage.binary_opening(kn,np.ones((2,2)));bl=lambda z:ndimage.gaussian_filter(z,2)
+    kn=n>=3;kn=ndimage.binary_opening(kn,np.ones((2,2)))
+    if not kn.any():return None
+    bl=lambda z:ndimage.gaussian_filter(z,2)
     c=np.where(kn[...,None],c/np.maximum(n,1)[...,None],0);F=np.stack([bl(c[...,k]) for k in range(3)],-1)/np.maximum(bl(kn.astype(float)),1e-6)[...,None]
     un=~kn;idx=-np.ones(sh,int);idx[un]=np.arange(un.sum());ii,jj=np.where(un);R,Co,Va=[],[],[];dg=np.full(len(ii),1e-9);rhs=np.zeros((len(ii),3))
     for di,dj,w in((1,0,1),(-1,0,1),(0,1,av),(0,-1,av)):

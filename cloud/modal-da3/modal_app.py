@@ -604,6 +604,7 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "patch_holes.py"), "/opt/scanspace/cloud/holefill/patch_holes.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "piece_parts.py"), "/opt/scanspace/cloud/holefill/piece_parts.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "level_patches.py"), "/opt/scanspace/cloud/holefill/level_patches.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "flat_surfaces.py"), "/opt/scanspace/cloud/holefill/flat_surfaces.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "holefill" / "stage2.py"), "/opt/scanspace/cloud/holefill/stage2.py")
         .add_local_dir(str(REPO_ROOT / "cloud" / "recognize"), "/opt/scanspace/cloud/recognize", ignore=["__pycache__"])
     )
@@ -768,6 +769,8 @@ if modal is not None:
                 uploads.append(("mesh_sl.bin", scan / "mesh.bin", "application/octet-stream"))
             if (scan / "holefill" / "patches.glb").exists():
                 uploads.append(("patches.glb", scan / "holefill" / "patches.glb", "model/gltf-binary"))
+                if report["steps"].get("flat_surfaces", {}).get("ok"):     # (the ceiling and walls as clean flat pictures)
+                    uploads.append(("flat.glb", scan / "holefill" / "flat.glb", "model/gltf-binary"))
             # the piece list the app takes (with recognize): the solid models stand in place
             if recognize and report["steps"].get("fit_check", {}).get("ok") and (work / "regroup.json").exists():
                 uploads.append(("regroup.json", work / "regroup.json", "application/json"))

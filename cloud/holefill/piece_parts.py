@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image
 
 THICK = 0.025    # m
+OFF_WALL = 0.015 # m: it stands so far before where it was scanned: the wall's own flat picture lies there (flat_surfaces.py)
 scan = Path(sys.argv[1]); info = json.loads(Path(sys.argv[2]).read_text()); parts = json.loads(Path(sys.argv[3]).read_text()).get('parts') or {}
 reb = Path(sys.argv[4]) if len(sys.argv) > 4 else scan / 'rebuilt'
 mb = (scan / 'mesh.bin').read_bytes()
@@ -64,7 +65,7 @@ for piece in info['pieces']:
         gain = np.median(W[:, 8:11], axis=0) if fpv == 11 else np.array(ch.get('colorGain') or [1, 1, 1]); gain = np.where(gain > 0, gain, 1)
         buf = io.BytesIO(); Image.fromarray(np.clip(np.asarray(im.crop((x0, y0, x1, y1)), np.float32) * gain, 0, 255).astype(np.uint8)).save(buf, 'JPEG', quality=88)
         uv = np.stack([(u - x0) / (x1 - x0), (v - y0) / (y1 - y0)], 1)
-        pos, idx = slab(inv.reshape(-1, 3), W[:, :3].astype(np.float64), n)
+        pos, idx = slab(inv.reshape(-1, 3), W[:, :3].astype(np.float64) - n * OFF_WALL, n)
         dx, dz = pos[:, 0] - o['x'], pos[:, 2] - o['z']
         pos = np.stack([dx * np.cos(th) - dz * np.sin(th), pos[:, 1], dx * np.sin(th) + dz * np.cos(th)], 1)
         prims.append((pos, np.concatenate([uv, uv]), idx, buf.getvalue()))

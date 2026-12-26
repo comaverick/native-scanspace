@@ -183,6 +183,9 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, PAINT_WALLS, roomForGlow, setWallPaint, wallGlowSteps, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallPaintSteps } from '/core/scanWallPaint.js';
     import { isCabinetWall, wallAt, wallFrames } from '/core/wallPaint.js';
     import { floorFinishes, paintColors } from '/core/finishCatalog.js';
+    import { createSheetUniforms, setFlatSheets, SHEET_GLSL, sheetUnder } from '/core/flatSheets.js';
+    import { createFlatSheets, SURFACE_FRAGMENT_SHADER, SURFACE_VERTEX_SHADER } from '/core/flatSheetMesh.js';
+    import { parseGlb } from '/core/glbLite.js';
     import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
@@ -197,10 +200,14 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       varying vec3 vAt;
       varying vec3 vNormal_;
       varying vec3 vVertGain;
+      varying float vSheet;
+      \${SHEET_GLSL}
       void main() {
         vUv = uv;
         vAt = position;
         vNormal_ = normal;
+        // (its part of the clean flat ceiling or a wall is not drawn: see components/flatSheets.js)
+        vSheet = onSheet(position, normal.y);
         vVertGain = aVertGain;
         vFade = aFade;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
@@ -216,10 +223,12 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       varying vec3 vNormal_;
       varying vec3 vVertGain;
       varying float vFade;
+      varying float vSheet;
       uniform float uFeather;
       uniform float uShowPaint;
       \${WALL_PAINT_GLSL}
       void main() {
+        if (vSheet > 0.0) discard;
         // Where the scan stops, it thins out into the filled surface behind it instead of a hard torn edge
         if (vAt.y > uMaxY || (uMaxY < 500.0 && vAt.y > uMaxY - 0.55 && vNormal_.y < -0.50)) discard;
         vec3 lit = texture2D(uMap, vUv).rgb * vVertGain;
@@ -234,29 +243,15 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
 
     // New paint, by the app's own code (components/scanWallPaint.js): every painted surface shares these settings
     const palette = new THREE.DataTexture(new Uint8Array(PAINT_WALLS * 2 * 4), PAINT_WALLS, 2, THREE.RGBAFormat);
-    const wallPaint = createWallPaintUniforms(palette);
+    const wallPaint = createWallPaintUniforms(palette), flatSheets = createSheetUniforms();
     const showsPaint = { value: 0 };   // (off while there is nothing to draw: no cost)
     const patchTop = { value: 999 };
     // The cloud's patches: a patch knows its wall, and is painted by the same map as the scan round it
     function patchMaterial(tex) {
       return new THREE.ShaderMaterial({
-        uniforms: { ...wallPaint, uMap: { value: tex }, uShowPaint: showsPaint, uMaxY: patchTop },
-        vertexShader: 'attribute float aSlot; varying float vSlot; varying vec2 vUv; varying vec3 vAt; void main() { vUv = uv; vSlot = aSlot; vAt = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-        fragmentShader: \`
-          precision highp float;
-          uniform sampler2D uMap;
-          uniform float uShowPaint;
-          uniform float uMaxY;
-          varying float vSlot;
-          varying vec2 vUv;
-          varying vec3 vAt;
-          \${WALL_PAINT_GLSL}
-          void main() {
-            if (vAt.y > uMaxY) discard;
-            vec3 tex = texture2D(uMap, vUv).rgb;
-            gl_FragColor = vec4(uShowPaint > 0.5 ? paintPatch(tex, vAt, cameraPosition, vSlot) : tex, 1.0);
-          }
-        \`,
+        uniforms: { ...wallPaint, ...flatSheets, uMap: { value: tex }, uShowPaint: showsPaint, uMaxY: patchTop },
+        vertexShader: SURFACE_VERTEX_SHADER,
+        fragmentShader: SURFACE_FRAGMENT_SHADER,
         side: THREE.FrontSide
       });
     }
@@ -996,6 +991,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       const mat = new THREE.ShaderMaterial({
         uniforms: {
           ...wallPaint,
+          ...flatSheets,
           uMap: { value: tex },
           uShowPaint: showsPaint,
           uMaxY: { value: mode === 'first' ? 999.0 : Math.max(1.5, ceilingHeight - 0.18) },
@@ -1244,6 +1240,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
             const n = q.pos.length / 3, wall = /__wall(\\d+)$/.exec(q.name);
             g.setAttribute('aSlot', new THREE.BufferAttribute(new Float32Array(n).fill(wall ? Number(wall[1]) : -1), 1));
             g.setAttribute('aRect', new THREE.BufferAttribute(new Float32Array(n * 4).map((_, i) => (i % 4 > 1 ? 1 : 0)), 4));
+            g.setAttribute('aOwn', new THREE.BufferAttribute(new Float32Array(n).fill(-1), 1));   // (see layOnSheets)
           }
           const m = new THREE.Mesh(g, mats.get(mk));
           m.name = q.name;
@@ -1366,6 +1363,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       scene.add(roomGroup);
       if (FAST) packRoom();
       loadHolePatches();
+      piecesState.sheets = loadFlatSheets();
       piecesState.chunks = parsed.chunks;
       piecesState.polygon = preview.metadata?.floorPolygon || header?.polygon || [];
       piecesState.found = null;
@@ -1621,6 +1619,34 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         if (FAST) { piecesState.rawHoles = gltf.scene; piecesState.holesDone = true; } else showHoles(gltf.scene);
       }, undefined, () => { piecesState.holesDone = true; });
     }
+    // The ceiling and walls as clean flat pictures: holefill/flat.glb, from cloud/holefill/flat_surfaces.py. ?flat=0: without
+    let sheetMesh = null, sheetPlanes = null;
+    // (each patch learns which flat surface it lies on, once both are here)
+    function layOnSheets() {
+      for (const m of (sheetPlanes && holesGroup?.children) || []) {
+        if (!m.geometry.attributes.aOwn) continue;
+        m.geometry.attributes.aOwn.array.fill(sheetUnder(m.geometry.attributes.position.array, m.geometry.index.array, sheetPlanes));
+        m.geometry.attributes.aOwn.needsUpdate = true;
+      }
+    }
+    async function loadFlatSheets() {
+      if (viewerParams.get('flat') === '0') return;
+      const r = await fetch('/scan/holefill/flat.glb?t=' + Date.now()).catch(() => null);
+      if (!r || !r.ok) return;
+      const { nodes, images, extras } = parseGlb(await r.arrayBuffer());
+      const [picture, mask] = await Promise.all(images.map(async (bytes, i) => {
+        const tex = await new THREE.TextureLoader().loadAsync(URL.createObjectURL(new Blob([bytes], { type: 'image/jpeg' })));
+        Object.assign(tex, { colorSpace: THREE.NoColorSpace, flipY: false, generateMipmaps: !i, minFilter: i ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter });
+        if (!i) tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        return tex;
+      }));
+      setFlatSheets(flatSheets, { ...extras, mask });
+      sheetMesh = window.scanSheets = createFlatSheets({ nodes, planes: extras.planes, picture }, { ...wallPaint, ...flatSheets }, { uShowPaint: showsPaint, uMaxY: patchTop });
+      scene.add(sheetMesh);
+      sheetPlanes = extras.planes;
+      layOnSheets();
+      dirty(1000);
+    }
     function showHoles(group) {
         holesGroup = group;
         window.scanHoles = holesGroup;
@@ -1643,6 +1669,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           if (m.material.map) m.material.map.colorSpace = THREE.SRGBColorSpace;
         });
         scene.add(holesGroup);
+        layOnSheets();
         showBacking = false;
         noBacking = true;
         scene.remove(backingGroup);
@@ -2139,7 +2166,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         const patches = (holesGroup?.children || []).filter(m => m.geometry.attributes.aSlot?.array[0] >= 0).map(m => ({ geometry: m.geometry, texture: m.material.uniforms.uMap.value }));
         const { splats, owners, ids } = splatState;
         const crisp = splats && readPackedSplats(packSplats(splats, owners, ids, []));
-        const steps = wallPaintSteps(renderer, scan, patches, frames, ceilingHeight, openings, crisp);
+        await piecesState.sheets;
+        const steps = wallPaintSteps(renderer, scan, patches, frames, ceilingHeight, openings, crisp, sheetMesh && { geometry: sheetMesh.userData.asScan, texture: sheetMesh.material.uniforms.uMap.value, uniforms: flatSheets });
         const map = await inSteps(steps);
         const at = packed.pages[0].mesh.geometry.attributes.uv.array;
         const sections = piecesState.chunks.map((c, ci) => (meshGroup.children[ci].userData.holeFill ? null : { positions: c.positions, uvs: at.subarray(packed.base[ci] * 2, packed.base[ci] * 2 + c.uvs.length), vertGains: c.vertGains, indices: c.indices, textures: packed.pages.map(p => p.tex), page: packed.vertPage[ci] })).filter(Boolean);
@@ -2238,7 +2266,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       pointerRay(e);
       const top = patchClip.constant, seen = h => h.point.y <= top && h.object.material.visible !== false;
       const thing = piecesState.on && piecesState.group ? pieceRay.intersectObjects(piecesState.group.children, true).find(h => h.object.userData.piece && seen(h)) : null;
-      const room = [...(packed.pages || []).map(p => p.mesh), ...(holesGroup?.children || []).filter(m => m.visible), ...(floorState.mesh ? [floorState.mesh] : [])];
+      const room = [...(packed.pages || []).map(p => p.mesh), ...(holesGroup?.children || []).filter(m => m.visible), ...(sheetMesh ? [sheetMesh] : []), ...(floorState.mesh ? [floorState.mesh] : [])];
       for (const h of pieceRay.intersectObjects(room, false)) {
         if (!seen(h)) continue;
         if (thing && thing.distance < h.distance - 0.02) return null;
@@ -2839,7 +2867,7 @@ async function roomFile(room, rel) {
 }
 
 async function roomVersion(room) {
-  const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json', 'rebuilt/openings.json'];
+  const files = ['room-preview.json', 'mesh.bin', 'holefill/patches.glb', 'holefill/patches.json', 'holefill/flat.glb', 'rebuilt/pieces.json', 'rebuilt/assign.json', 'rebuilt/photo_labels.json', 'rebuilt/openings.json'];
   const paths = [...await Promise.all(files.map(async f => path.join(room.dir, await roomFile(room, f)))), process.argv[1], path.resolve(APP_DIR, 'src/features/scanspace/core/scanObjects.js')];
   const times = await Promise.all(paths.map(f => fs.stat(f).then(s => Math.round(s.mtimeMs), () => 0)));
   return times.join('-');

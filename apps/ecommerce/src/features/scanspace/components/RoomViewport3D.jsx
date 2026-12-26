@@ -19,6 +19,8 @@ import { joinParts, packStage2 } from '../core/stage2Atlas';
 import { applyRegroup, dragOutline, dragOutlineSteps, keepInRoom, keepWallBits, outermost, outlineOf, roomCheck } from '../core/pieceLayout';
 import { createCover, giveBall, hitsAlong, RigidGroup, showInView } from './roomParts';
 import { createPackedLayer } from './scanSplats';
+import { createSheetUniforms, setFlatSheets, sheetUnder } from './flatSheets';
+import { createFlatSheets, readOnSheets, SURFACE_FRAGMENT_SHADER, SURFACE_VERTEX_SHADER } from './flatSheetMesh';
 import { wallAt, wallFrames } from '../core/wallPaint';
 import { storageGet, storageSet } from '@/lib/storage';
 
@@ -36,13 +38,16 @@ const SCAN_VERTEX_SHADER = `
 precision highp float;
 attribute vec3 aVertGain;
 attribute float aFade;
+attribute float aSheet;
 varying float vFade;
+varying float vSheet;
 varying vec2 vUv;
 varying vec3 vAt;
 varying vec3 vNormal_;
 varying vec3 vVertGain;
 void main() {
   vUv = uv;
+  vSheet = aSheet;
   vAt = position;
   vNormal_ = normal;
   vVertGain = aVertGain;
@@ -58,12 +63,15 @@ uniform float uShowPaint;
 uniform float uMaxY;
 uniform float uFeather;
 varying float vFade;
+varying float vSheet;
 varying vec2 vUv;
 varying vec3 vAt;
 varying vec3 vNormal_;
 varying vec3 vVertGain;
 ${WALL_PAINT_GLSL}
 void main() {
+  // (its part of the clean flat ceiling or a wall: see flatSheets.js)
+  if (vSheet > 0.0) discard;
   if (vAt.y > uMaxY || (uMaxY < 500.0 && vAt.y > uMaxY - 0.55 && vNormal_.y < -0.50)) {
     discard;
   }
@@ -614,7 +622,9 @@ function* wallPaintAhead(map, { wallPaintRef, rendererRef, builtScanRef, builtPa
     const frames = wallFrames(scanObjects?.outline || polygon, polygon);
     const scan = builtScanRef.current.group.children.map((mesh, i) => ({ geometry: mesh.geometry, texture: chunks[i].texture }));
     const patches = (builtPatchesRef.current?.pages || []).map(({ mesh }) => ({ geometry: mesh.geometry, texture: mesh.material.uniforms.uMap.value }));
-    map.paint = yield* wallPaintSteps(rendererRef.current, scan, patches, frames, height, openings, crisp);
+    const flat = builtPatchesRef.current?.flat;
+    const sheets = flat && { geometry: flat.userData.asScan, texture: flat.material.uniforms.uMap.value, uniforms: wallPaintRef.current };
+    map.paint = yield* wallPaintSteps(rendererRef.current, scan, patches, frames, height, openings, crisp, sheets);
     map.frames = frames;
   } catch (err) {
     console.warn('The walls stay unpainted', err);
@@ -701,15 +711,19 @@ const CRISP_SORT_MS = 5;
 
 /** The photo room and its patches as they are now, for the cover the crisp furniture hides behind. */
 function stillParts(scan, patches) {
-  const part = geometry => ({ positions: geometry.attributes.position.array, indices: geometry.index.array, count: Math.min(geometry.index.count, geometry.drawRange.count), version: geometry.index.version });
-  return [...(scan ? scan.geometries : []), ...(patches ? patches.pages.map(({ mesh }) => mesh.geometry) : [])].map(part);
+  const part = (geometry, count) => ({ positions: geometry.attributes.position.array, indices: geometry.index.array, count, version: geometry.index.version });
+  return [
+    ...(scan ? scan.geometries : []).map(geometry => part(geometry, Math.min(geometry.index.count, geometry.drawRange.count))),
+    ...(patches ? patches.pages : []).map(({ mesh, solid }) => part(mesh.geometry, solid))
+  ];
 }
 
-function disposePatches({ pages, sheet }) {
+function disposePatches({ pages, sheet, flat }) {
   // (their pictures belong to the loaded room)
-  for (const mesh of [sheet, ...pages.map(page => page.mesh)]) {
+  for (const mesh of [sheet, ...(flat ? [flat] : []), ...pages.map(page => page.mesh)]) {
     mesh.geometry.dispose();
     mesh.material.dispose();
+    mesh.userData.cover?.dispose();
   }
 }
 
@@ -957,23 +971,6 @@ function stage2Material(texture, side, packed = false) {
   return mat;
 }
 
-const PATCH_FRAGMENT_SHADER = `
-precision highp float;
-uniform sampler2D uMap;
-uniform float uShowPaint;
-uniform float uMaxY;
-varying float vSlot;
-varying vec4 vRect;
-varying vec2 vUv;
-varying vec3 vAt;
-${WALL_PAINT_GLSL}
-void main() {
-  if (vAt.y > uMaxY) discard;
-  vec3 tex = texture2D(uMap, clamp(vUv, vRect.xy, vRect.zw)).rgb;
-  gl_FragColor = vec4(uShowPaint > 0.5 ? paintPatch(tex, vAt, cameraPosition, vSlot) : tex, 1.0);
-}
-`;
-
 /**
  * The second stage's ghost triangles of each piece (wall and floor that go with a moved piece's spot: its shadow, wall
  * coloured from photos with the piece in front) as cutout parts, and as 'crisp' the scraps that would stick out of crisp
@@ -1030,8 +1027,9 @@ function patchGeometryInRoom(p, polygon, key) {
 
 /**
  * The cloud's patches: every hole in the scanned floor, walls and ceiling, and the spot each moved piece leaves
- * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows. Made once per loaded
- * room; `showStage2Patches` puts up those the room as it is now needs.
+ * (with the marks it left there). They sit on the room's surfaces, behind anything the scan shows. With them the clean
+ * flat ceiling and walls, which stand in for the patches there. Made once per loaded room; `showStage2Patches` puts up
+ * those the room as it is now needs.
  */
 function buildStage2Patches(stage2, paint) {
   const group = new RigidGroup();
@@ -1051,8 +1049,8 @@ function buildStage2Patches(stage2, paint) {
         uShowPaint: { value: 1.0 },
         uMaxY: { value: 999.0 }
       },
-      vertexShader: 'attribute vec4 aRect; attribute float aSlot; varying float vSlot; varying vec4 vRect; varying vec2 vUv; varying vec3 vAt; void main() { vUv = uv; vRect = aRect; vSlot = aSlot; vec4 w = modelMatrix * vec4(position, 1.0); vAt = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
-      fragmentShader: PATCH_FRAGMENT_SHADER,
+      vertexShader: SURFACE_VERTEX_SHADER,
+      fragmentShader: SURFACE_FRAGMENT_SHADER,
       // from outside the room (dollhouse view) a patch is not drawn, like the scanned surface around it
       side: THREE.FrontSide
     });
@@ -1061,43 +1059,54 @@ function buildStage2Patches(stage2, paint) {
     mesh.renderOrder = -5;
     mesh.frustumCulled = false; // (see showInView)
     group.add(mesh);
-    return { patches, mesh, parts: [], shown: '' };
+    return { patches, mesh, parts: [], shown: '', solid: 0 };
   });
   const sheet = createWallSheet(paint, { uShowPaint: { value: 1.0 }, uMaxY: { value: 999.0 } });
   group.add(sheet);
-  return { stage2, paint, group, pages, sheet, key: null };
+  const flat = stage2.flat && createFlatSheets(stage2.flat, paint, { uShowPaint: { value: 1.0 }, uMaxY: { value: 999.0 } });
+  if (flat) group.add(flat);
+  return { stage2, paint, group, pages, sheet, flat, key: null };
 }
 
 function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPaint, maxY) {
   // pieces moved off their spot, put away in storage or deleted: their spots show the fill
   const moved = new Set(leftIds);
   const key = (room.floorPolygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
-  built.sheet.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
-  built.sheet.material.uniforms.uMaxY.value = maxY;
+  for (const mesh of [built.sheet, built.flat]) {
+    if (!mesh) continue;
+    mesh.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
+    mesh.material.uniforms.uMaxY.value = maxY;
+  }
+  // (where there is a clean flat surface, a patch of it hides nothing: those come last, after what does)
+  const isFlat = part => part.own >= 0;
   for (const page of built.pages) {
     const { mesh } = page;
     if (built.key !== key) {
       let corners = 0;
       page.parts = page.patches.map(p => {
         const slot = p.surface.startsWith('wall') ? Number(p.surface.slice(4)) : -1;
-        const part = { p, packed: p.packed, geometry: patchGeometryInRoom(p, room.floorPolygon, key), slot: Number.isFinite(slot) ? slot : -1, from: corners };
+        const part = { p, packed: p.packed, geometry: patchGeometryInRoom(p, room.floorPolygon, key), slot: Number.isFinite(slot) ? slot : -1, own: sheetUnder(p.geometry.attributes.position.array, p.geometry.index?.array || [], built.stage2.flat?.planes), from: corners };
         corners += part.geometry.attributes.position.count;
         return part;
       });
       mesh.geometry.dispose();
-      mesh.geometry = giveBall(joinParts(page.parts, [['aSlot', part => part.slot]]));
+      mesh.geometry = giveBall(joinParts(page.parts, [['aSlot', part => part.slot], ['aOwn', part => part.own]]));
       page.shown = '';
     }
     mesh.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
     mesh.material.uniforms.uMaxY.value = maxY;
     // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
     const isShown = ({ p }) => !((p.kind === 'piece' && !moved.has(p.pieceId) && !p.surface.startsWith('wall')) || (p.surface === 'floor' && floorCustomized) || (p.surface === 'ceiling' && mode !== 'first'));
-    const parts = page.parts.filter(isShown);
+    const parts = page.parts.filter(isShown).sort((a, b) => isFlat(a) - isFlat(b));
     const shown = parts.map(part => part.from).join();
     if (page.shown !== shown || !shown) {
       const { index } = mesh.geometry;
       let at = 0;
-      for (const { geometry, from } of parts) for (const corner of geometry.index.array) index.array[at++] = corner + from;
+      page.solid = 0;
+      for (const part of parts) {
+        for (const corner of part.geometry.index.array) index.array[at++] = corner + part.from;
+        if (!isFlat(part)) page.solid = at;
+      }
       index.needsUpdate = true;
       mesh.geometry.setDrawRange(0, at);
       page.shown = shown;
@@ -1131,6 +1140,7 @@ function buildTexturedScanGroup(assets, paint, oldFloor) {
     geo.setAttribute('normal', new THREE.BufferAttribute(shape.normals, 3));
     geo.setAttribute('aVertGain', new THREE.BufferAttribute(chunk.vertGains, 3));
     geo.setAttribute('aFade', new THREE.BufferAttribute(new Float32Array(chunk.positions.length / 3).fill(1), 1));
+    geo.setAttribute('aSheet', new THREE.BufferAttribute(chunk.sheet?.corners || new Float32Array(chunk.positions.length / 3), 1));
     // (a copy: the triangles that show stand first in it, and only those are drawn)
     geo.setIndex(new THREE.BufferAttribute(chunk.indices.slice(), 1));
     geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(shape.x, shape.y, shape.z), shape.r);
@@ -1173,19 +1183,22 @@ function buildTexturedScanGroup(assets, paint, oldFloor) {
 /**
  * `hidden`: per chunk, triangles not drawn (pieces drawn on their own, spots they left). `floorCut`: the scanned floor
  * under a new floor, also not drawn, but still counted as there for the soft edges (what stood on the old floor keeps
- * its look instead of fading where it met it).
+ * its look instead of fading where it met it). What the clean flat ceiling and walls stand in for lies last in a
+ * section's index and is not drawn; the paint's map reads it (`userData.whole`: up to there).
  */
 function cutScanGroup(built, key, hidden, floorCut) {
   built.cutKey = key;
   const { chunks } = built.assets;
-  const shown = (chunk, cut) => {
-    if (!cut) return chunk.indices;
-    const kept = [];
-    for (let t = 0; t < cut.length; t++) if (!cut[t]) kept.push(t);
-    return pickTriangles(chunk.indices, kept);
+  const shown = (chunk, cut, flat) => {
+    if (!cut && !flat) return { indices: chunk.indices, drawn: chunk.indices.length };
+    const [kept, last] = [[], []];
+    for (let t = 0; t < chunk.indices.length / 3; t++) if (!cut?.[t]) (flat?.[t] ? last : kept).push(t);
+    for (const t of last) kept.push(t);
+    const indices = pickTriangles(chunk.indices, kept);
+    return { indices, drawn: indices.length - last.length * 3 };
   };
   if (built.feather) {
-    scanEdgeFade(chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shown(chunk, hidden?.[ci]), wallIndices: chunk.wallIndices }))).forEach((fade, ci) => {
+    scanEdgeFade(chunks.map((chunk, ci) => ({ positions: chunk.positions, indices: shown(chunk, hidden?.[ci]).indices, wallIndices: chunk.wallIndices }))).forEach((fade, ci) => {
       built.geometries[ci].attributes.aFade.array.set(fade);
       built.geometries[ci].attributes.aFade.needsUpdate = true;
     });
@@ -1193,19 +1206,20 @@ function cutScanGroup(built, key, hidden, floorCut) {
   chunks.forEach((chunk, ci) => {
     const cut = mergeCutouts([hidden?.[ci] || null], [floorCut?.[ci] || null])[0];
     const had = built.cut[ci];
-    if (cut === had) return;
+    const geo = built.geometries[ci];
+    if (cut === had && geo.userData.whole !== undefined) return;
     built.cut[ci] = cut;
     if (cut && had) {
       let t = 0;
       while (t < cut.length && !cut[t] === !had[t]) t++;
       if (t === cut.length) return;
     }
-    const geo = built.geometries[ci];
-    const indices = shown(chunk, cut);
+    const { indices, drawn } = shown(chunk, cut, chunk.sheet?.triangles);
     geo.index.array.set(indices);
     geo.index.needsUpdate = true;
-    geo.setDrawRange(0, indices.length);
-    built.group.children[ci].userData.none = !indices.length;
+    geo.setDrawRange(0, drawn);
+    geo.userData.whole = indices.length;
+    built.group.children[ci].userData.none = !drawn;
   });
 }
 
@@ -1912,6 +1926,15 @@ export function RoomViewport3D({
         } catch {
           // drawn from the whole photos, as before
         }
+        if (active && assets.stage2?.flat) {
+          try {
+            readOnSheets(rendererRef.current, assets.stage2.flat, assets.chunks);
+            assets.stage2.flat.picture.anisotropy = Math.min(8, rendererRef.current.capabilities.getMaxAnisotropy());
+          } catch (err) {
+            console.warn('The walls and ceiling stay as scanned', err);
+            assets.stage2.flat = null;
+          }
+        }
         if (!active) {
           assets.dispose();
           return;
@@ -2260,6 +2283,7 @@ export function RoomViewport3D({
       const stage2 = scanMeshAssetsRef.current?.stage2;
       const patched = !!stage2?.patches?.length && !!wallPaintRef.current;
       if (patched) {
+        setFlatSheets(wallPaintRef.current, stage2.flat);
         let patches = keptPatches;
         if (patches?.stage2 !== stage2 || patches.paint !== wallPaintRef.current) patches = buildStage2Patches(stage2, wallPaintRef.current);
         showStage2Patches(patches, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
@@ -2554,7 +2578,7 @@ export function RoomViewport3D({
     // the crisp furniture (only in Walk) stands behind all of this
     if (crispRef.current && mode === 'first') {
       coverRef.current ||= createCover();
-      coverRef.current.setMoving(roomGroup.children.filter(it => it !== builtScanRef.current?.group && it !== builtPatchesRef.current?.group).flatMap(it => (it.userData?.crisp === undefined ? [it] : it.children.slice(1))));
+      coverRef.current.setMoving(roomGroup.children.filter(it => it !== builtScanRef.current?.group && it !== builtPatchesRef.current?.group).flatMap(it => (it.userData?.crisp === undefined ? [it] : it.children.slice(1))).concat(builtPatchesRef.current?.flat || []));
       coverRef.current.setStill(stillParts(builtScanRef.current, builtPatchesRef.current));
     }
     if (aheadRef.current && scanObjects) aheadRef.current.work.pieces = piecesAhead({ builtPiecesRef, scanFloorRef, rendererRef, sceneRef, perspCamRef }, scanMeshAssetsRef.current, scanObjects, room.placedProducts);
@@ -2632,7 +2656,7 @@ export function RoomViewport3D({
         palTex.magFilter = THREE.NearestFilter;
         palTex.generateMipmaps = false;
         palTex.needsUpdate = true;
-        wallPaintRef.current = createWallPaintUniforms(palTex);
+        wallPaintRef.current = { ...createWallPaintUniforms(palTex), ...createSheetUniforms() };
       }
       const roomGroup = new THREE.Group();
       roomGroup.matrixAutoUpdate = false;
@@ -2864,12 +2888,12 @@ export function RoomViewport3D({
     const hits = hitsAlong(raycaster.ray, group.children);
     for (const hit of hits) {
       if (hit.object.userData?.isBackingShell) continue;
-      if (hit.object.userData?.isScanKeyframe) {
+      if (hit.object.userData?.isScanKeyframe || hit.object.userData?.isFlatWall) {
         // (by where it was hit: the scan's own marks miss much of the walls)
         if (hit.point.y < 0.08) return 'floor';
         const wall = hit.point.y < room.ceilingHeight - 0.06 ? wallAt(wallMapRef.current?.frames || wallFrames(room.floorPolygon), hit.point, wallMapRef.current?.paint) : -1;
         if (wall >= 0 && room.walls[wall]) return room.walls[wall].id;
-        if (hit.object.userData.wallIndices[hit.corner] < -1.5) return 'floor';
+        if (hit.object.userData.wallIndices?.[hit.corner] < -1.5) return 'floor';
         continue;
       }
       const id = hit.object.userData?.selectId;

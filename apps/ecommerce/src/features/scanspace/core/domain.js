@@ -124,6 +124,8 @@ function sanitizeScanMesh(raw) {
       // simplified pieces
       ...(sanitizeLocalUri(raw.segmentMeshUri) ? { segmentMeshUri: sanitizeLocalUri(raw.segmentMeshUri) } : {}),
       ...(sanitizeLocalUri(raw.holePatchesUri) ? { holePatchesUri: sanitizeLocalUri(raw.holePatchesUri) } : {}),
+      // the ceiling and walls as clean flat pictures, and when they were made
+      ...(sanitizeLocalUri(raw.flatSheetsUri) ? { flatSheetsUri: sanitizeLocalUri(raw.flatSheetsUri), flatStamp: Math.max(0, Math.round(Number(raw.flatStamp) || 0)) } : {}),
       // the cloud's own piece list (regroup.json): with it the pieces stand as their solid models
       ...(sanitizeLocalUri(raw.regroupUri) ? { regroupUri: sanitizeLocalUri(raw.regroupUri) } : {}),
       // when the cloud made the second stage; piecesStamp: set when a newer one replaced it, the pieces are cut again

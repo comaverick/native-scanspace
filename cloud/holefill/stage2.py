@@ -9,6 +9,7 @@ outline job made it, photo_labels.json) this lays the scan out the way the lapto
   simplify_pieces.py clean, closed furniture pieces for moving (rebuilt/<id>.glb + pieces.json)
   patch_holes.py     hole patches on the floor, walls and ceiling (holefill/patches.glb + .json)
   level_patches.py   their tone evened out to the scan round them
+  flat_surfaces.py   the ceiling and walls as clean flat pictures of all photos together (holefill/flat.glb)
   fit_check.py       with --recognize: a solid model that does not look like its scan is not used, and the scanned
                      bits a model lost are drawn with it (regroup.json)
 Each step's seconds go to stage2.json. A failing step is reported there and the others still run.
@@ -45,16 +46,19 @@ def unpack_photos(raw, prefix):
 
 
 def cam_cv(k):
-    """OpenCV camera-to-world and K of a photo, upright (the sensor image turned clockwise), as the laptop tools use."""
+    """OpenCV camera-to-world and K of a photo as it is stored: the sensor image, turned as its `orientation` says (6:
+    clockwise, the phone held upright; 1: as it is, held sideways)."""
     arr = lambda v: np.array(json.loads(v) if isinstance(v, str) else v, dtype=np.float64)
     T = arr(k['cameraTransform']).reshape(4, 4).T
     c2w = T @ np.diag([1, -1, -1, 1])
     fx, fy, cx, cy = arr(k['intrinsics'])[[0, 4, 6, 7]]
     Ws, Hs = k['imageWidth'], k['imageHeight']
-    tw, th = k.get('texWidth') or Hs, k.get('texHeight') or Ws
-    s = th / Ws
-    Rus = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], float)
-    K = [fy * s, fx * s, (Hs - cy) * s, cx * s]
+    turned = int(k.get('orientation') or 6)
+    tw, th = k.get('texWidth') or (Hs if turned in (6, 8) else Ws), k.get('texHeight') or (Ws if turned in (6, 8) else Hs)
+    s = (th if turned in (6, 8) else tw) / Ws
+    Rus, K = {6: ([[0, -1, 0], [1, 0, 0], [0, 0, 1]], [fy, fx, Hs - cy, cx]), 8: ([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], [fy, fx, cy, Ws - cx]),
+              3: (np.diag([-1, -1, 1]), [fx, fy, Ws - cx, Hs - cy])}.get(turned, (np.eye(3), [fx, fy, cx, cy]))
+    Rus, K = np.array(Rus, float), [x * s for x in K]
     out = np.eye(4); out[:3, :3] = c2w[:3, :3] @ Rus.T; out[:3, 3] = c2w[:3, 3]
     return out, K, tw, th
 
@@ -161,6 +165,15 @@ for k, (t0, pr) in procs.items():
 # the patches' broad tone brought to the scan round them (no grey block with hard edges on a darker wall)
 if report['steps'].get('patch_holes', {}).get('ok'):
     step('level_patches', lambda: print(run([py, tools / 'holefill' / 'level_patches.py', scan, work / 'pieces.json', scan / 'holefill'])[-300:]))
+# the clean ceiling and walls take what they miss from the patches; the rest goes on beside them
+flat = None
+if report['steps'].get('patch_holes', {}).get('ok'):
+    def flat_surfaces():
+        run(['node', tools / 'recognize' / 'wall_openings.mjs', 'walls', scan, work / 'walls.json'] + ([labels] if labels.exists() else []), 90)
+        out = run([py, tools / 'holefill' / 'flat_surfaces.py', scan, work / 'cameras.json', work / 'walls.json'], 400)
+        if not (scan / 'holefill' / 'flat.glb').exists(): raise RuntimeError(out[-400:])
+        print(out[-900:])
+    flat = ThreadPoolExecutor(1).submit(step, 'flat_surfaces', flat_surfaces)
 # a part of a piece the cut left on the wall (a chair's back), found by the hole patches: into the piece's model
 def fit_check():
     rb = scan / 'rebuilt'
@@ -180,6 +193,7 @@ if looking:
     if closer:
         step('look_closer', closer.result)      # (without it the list is made of the photos' labels alone)
     step('openings', openings)
+if flat: flat.result()
 report['sec'] = round(time.time() - t_all, 1)
 (work / 'stage2.json').write_text(json.dumps(report, indent=1))
 print(json.dumps(report))

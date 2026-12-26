@@ -4,6 +4,7 @@
 // usage: wall_openings.mjs photos <scan dir> <out.json>              the photos that show the walls, most of them first
 //        wall_openings.mjs flat <scan dir> <out.json> [photo_labels.json]   each wall straight on: which photo shows each
 //          spot, and where the surface is there (for wall_look.py)
+//        wall_openings.mjs walls <scan dir> <out.json> [photo_labels.json]  the walls alone (for flat_surfaces.py)
 //        wall_openings.mjs find <scan dir> <labels.json> <out.json> [photo_labels.json] [regroup.json] [wall_look.json]
 //   labels.json: { names: { id: name }, photos: { file: { w, h, at } } }, beside it labels.bin: at each `at` w x h bytes
 //   of what each spot is and w x h bytes of how sure (0..255), rows from the top
@@ -91,6 +92,10 @@ function wallsOf(outlinesFile, regroupFile) {
   return { frames: wallFrames(dragOutline(polygon, chunks, found), polygon), skip };
 }
 
+if (what === 'walls') {
+  fs.writeFileSync(rest[0], JSON.stringify({ frames: wallsOf(rest[1]).frames, height }));
+  process.exit(0);
+}
 if (what === 'flat') {
   // beside the json a .bin: for each wall w x h rows from the floor up of how far the surface is before the wall's line
   // (m, -9: not seen), then w x h x 3 of the photo's number (-1: none) and the place in it (0..1)

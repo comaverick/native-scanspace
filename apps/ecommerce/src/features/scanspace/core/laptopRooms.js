@@ -29,11 +29,12 @@ export async function openLaptopRoom(key, name) {
   const preview = await json(`${base}/room-preview.json`);
   const meta = preview?.metadata;
   if (!meta?.scanMesh || !Array.isArray(meta.floorPolygon)) throw new Error('This room has no scan files.');
-  const [pieces, regroup, labels, patches, crisp, openings] = await Promise.all([
+  const [pieces, regroup, labels, patches, flat, crisp, openings] = await Promise.all([
     json(`${base}/rebuilt/pieces.json`).catch(() => null),
     fetch(`${base}/rebuilt/regroup.json`, { method: 'HEAD' }).then(r => r.ok).catch(() => false),
     fetch(`${base}/rebuilt/photo_labels.json`, { method: 'HEAD' }).then(r => r.ok).catch(() => false),
     fetch(`${base}/holefill/patches.glb`, { method: 'HEAD' }).then(r => r.ok).catch(() => false),
+    fetch(`${base}/holefill/flat.glb`, { method: 'HEAD' }).then(r => r.ok).catch(() => false),
     fetch(`${base}/splats/crisp.bin`, { method: 'HEAD' }).then(r => r.ok).catch(() => false),
     json(`${base}/rebuilt/openings.json`).catch(() => null)
   ]);
@@ -66,6 +67,7 @@ export async function openLaptopRoom(key, name) {
       segmentMeshUri: `${base}/mesh.bin`,
       ...(labels ? { photoLabelsUri: `${base}/rebuilt/photo_labels.json` } : {}),
       ...(patches ? { holePatchesUri: `${base}/holefill/patches.glb` } : {}),
+      ...(flat ? { flatSheetsUri: `${base}/holefill/flat.glb` } : {}),
       ...(regroup ? { regroupUri: `${base}/rebuilt/regroup.json` } : {}),
       ...(openings ? { wallOpenings: openings } : {}),
       ...(crisp ? { crispUri: `${base}/splats/crisp.bin` } : {}),

@@ -11,7 +11,7 @@ import { formatPrice, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/da
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { PaintStrip, SurfaceTargets } from '@/features/scanspace/components/PaintStrip';
 import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
-import { fetchNewerStage2, pickUpFinishedCloudResult } from '@/features/scanspace/core/scanCloudSync';
+import { fetchNewerStage2, getScanCloudSyncState, pickUpFinishedCloudResult, subscribeScanCloudSync } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
@@ -79,6 +79,11 @@ export default function RoomEditorScreen() {
   const [branchModalOpen, setBranchModalOpen] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
+  // Opened before the cloud was done with it: said until it is (the finished room then takes its place)
+  const [unfinishedUri, setUnfinishedUri] = useState(() => getScanCloudSyncState().unfinishedUri);
+  useEffect(() => subscribeScanCloudSync(next => setUnfinishedUri(next.unfinishedUri)), []);
+  const [unfinishedRead, setUnfinishedRead] = useState(false);
+  const toast = error || notice || (rawCaptureUri && unfinishedUri === rawCaptureUri && !unfinishedRead ? 'Not finished yet: the cloud is still cleaning up this room. It gets better by itself in a few minutes. Keep the app open.' : '');
   // A cloud result that finished while the app was closed is collected when the room opens
   useEffect(() => {
     const tried = `${rawCaptureUri}${cloudEnhanced ? '#newer' : ''}`;
@@ -495,7 +500,7 @@ export default function RoomEditorScreen() {
         </View>}
 
         {/* Floating Feedback Toast when Designer Card is collapsed */}
-        {!sheetOpen && Boolean(notice || error) && <View pointerEvents="box-none" style={[styles.floatingToast, {
+        {!sheetOpen && Boolean(toast) && <View pointerEvents="box-none" style={[styles.floatingToast, {
         top: safeTop + (landscape ? 48 : 98),
         backgroundColor: colors.background
       }, landscape && {
@@ -509,9 +514,10 @@ export default function RoomEditorScreen() {
               <Text style={[styles.bannerText, {
             color: error ? colors.danger : colors.success
           }]}>
-                {error || notice}
+                {toast}
               </Text>
               <Pressable onPress={() => {
+            if (!error && !notice) setUnfinishedRead(true);
             setNotice('');
             setError('');
           }} hitSlop={8}>

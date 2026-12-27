@@ -13,7 +13,7 @@ const DA3_RUN_SEC = 8.5;
 const SHAPE_PHOTO_BYTES = 140 * 1024;
 const UPLOAD_BYTES_PER_SEC = 1.5 * 1024 * 1024;
 // Without any report from the worker (an older worker), the whole cloud part eases over about this long
-const CLOUD_ONLY_SEC = 330;
+const CLOUD_ONLY_SEC = 600;
 // Seconds without any worker report before the bar treats the worker as one that does not report
 const NO_REPORT_SEC = 75;
 
@@ -33,8 +33,8 @@ function expectedSeconds(sync) {
     save: 6,
     finish: 6,
     // (the room's mesh is on the phone by now; its furniture and wall fills are not: the room opens after both)
-    outlines: 40,
-    fill: 60
+    outlines: 30,
+    fill: 260
   };
 }
 

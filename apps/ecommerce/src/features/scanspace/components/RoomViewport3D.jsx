@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjects, strayBits, wallBulges } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, inSlices, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjectsSteps, strayBits, wallBulges, wallBulgesAhead } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
@@ -1965,8 +1965,9 @@ export function RoomViewport3D({
           return;
         }
       }
-      scanMeshAssetsRef.current = assets;
       // Only the cloud mesh is clean enough to cut into pieces; the phone mesh's walls are too wavy
+      // (in small steps, or no button answers for many seconds; the room is drawn only once it is cut)
+      let cutObjects = null;
       if (assets && manifest.cloudEnhanced) {
         try {
           const cached = scanSplitCacheRef.current;
@@ -1976,7 +1977,11 @@ export function RoomViewport3D({
           const cut = manifest.pieceCut || roomRef.current;
           let found = cached?.source === source ? cached.found : null;
           if (!found) {
-            found = segmentScanObjects(assets.chunks, cut.floorPolygon, cut.ceilingHeight, photoLabels);
+            found = await inSlices(segmentScanObjectsSteps(assets.chunks, cut.floorPolygon, cut.ceilingHeight, photoLabels), () => !active);
+            if (!found) {
+              assets.dispose();
+              return;
+            }
             if (regroup) {
               // furniture stands as solid models: bits of wall dropped from a piece stay, or the wall has holes
               keepWallBits(found, assets.chunks);
@@ -1988,7 +1993,7 @@ export function RoomViewport3D({
             source,
             found
           };
-          scanObjectsRef.current = {
+          cutObjects = {
             source,
             objects: found.objects,
             triangles: found.triangles,
@@ -1999,11 +2004,18 @@ export function RoomViewport3D({
             polygon: cut.floorPolygon,
             outline: null
           };
-          onScannedObjectsRef.current?.(found.objects, source);
+          if (regroup) await inSlices(wallBulgesAhead(assets.chunks, cutObjects.polygon), () => !active);
         } catch {
-          scanObjectsRef.current = null;
+          cutObjects = null;
+        }
+        if (!active) {
+          assets.dispose();
+          return;
         }
       }
+      scanMeshAssetsRef.current = assets;
+      scanObjectsRef.current = cutObjects;
+      if (cutObjects) onScannedObjectsRef.current?.(cutObjects.objects, cutObjects.source);
       const cam = cameraStateRef.current;
       const fitted = computeFittedBackingPolygon(roomRef.current.floorPolygon, assets?.chunks, roomRef.current.ceilingHeight);
       walkPolyRef.current = fitted;
@@ -2138,6 +2150,11 @@ export function RoomViewport3D({
     const scanObjects = showingTexturedScan && scanObjectsRef.current && room.scannedObjectsSource === scanObjectsRef.current.source
       ? scanObjectsRef.current
       : null;
+    if (!showingTexturedScan) {
+      // (the scan is away: work half done on it would fail, and its walls then took no colour once it is back)
+      aheadRef.current = null;
+      if (wallMapRef.current && !wallMapRef.current.paint) wallMapRef.current = null;
+    }
     // A new floor in the photo room: the scanned floor found triangle by triangle (all of it, and none of the pieces)
     // (found too once a piece has moved or was put away: it leaves the floor round its feet behind)
     const pieceMoved = !!scanObjects && leftPieceIds(scanObjects, room.placedProducts).length > 0;

@@ -413,10 +413,11 @@ function fitWalls(chunks, poly) {
  * off the outline. Any upright flat surface that runs from low down up to the ceiling is wall, wherever it stands, and
  * never part of a piece. Returns, per chunk, a flag per triangle.
  */
-function findStandingWalls(chunks, ceilingHeight) {
+function* findStandingWalls(chunks, ceilingHeight) {
   const flags = chunks.map(c => new Uint8Array(c.indices.length / 3));
   const tris = [];
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     for (let t = 0; t < I.length / 3; t++) {
@@ -434,7 +435,8 @@ function findStandingWalls(chunks, ceilingHeight) {
       const ca = Math.cos(ang), sa = Math.sin(ang);
       tris.push({ ci, t, x, y, z, ang, off: x * ca + z * sa, area: n.area });
     }
-  });
+  }
+  yield;
   const ANG_BINS = 60; // 3 degrees
   const OFF_BIN = 0.04;
   const votes = new Map();
@@ -453,6 +455,7 @@ function findStandingWalls(chunks, ceilingHeight) {
   });
   const top = ceilingHeight - STANDING_TOP_GAP;
   for (const [key] of peaks) {
+    yield;
     const [ai, oi] = key.split(',').map(Number);
     const ang = (ai + 0.5) / ANG_BINS * Math.PI;
     const off = (oi + 0.5) * OFF_BIN;
@@ -480,9 +483,13 @@ function findStandingWalls(chunks, ceilingHeight) {
     };
     const median = u => {
       const col = cols.get(u);
-      const o = (col.topOffs.length >= 3 ? col.topOffs : col.offs).slice().sort((p, q) => p - q);
-      return o[o.length >> 1];
+      if (col.median === undefined) {
+        const o = (col.topOffs.length >= 3 ? col.topOffs : col.offs).slice().sort((p, q) => p - q);
+        col.median = o[o.length >> 1];
+      }
+      return col.median;
     };
+    yield;
     for (const q of inliers) {
       const u = Math.floor((-q.x * sa + q.z * ca) / STANDING_COLUMN);
       const near = [u, u - 1, u + 1].find(isWall);
@@ -561,16 +568,23 @@ function photoLookup(photoLabels) {
 
 /** `photoLabels` ({ points: [[x, y, z]], labels: [n] }, optional) names the outlined object of mesh points as photos
  * see them; pieces that hold two big ones are cut between them. */
-export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLabels = null) {
+export function segmentScanObjects(...args) {
+  return finish(segmentScanObjectsSteps(...args));
+}
+
+/** The same a little at a time: a phone takes seconds for it, and answers no tap while one step runs. */
+export function* segmentScanObjectsSteps(chunks, floorPolygon, ceilingHeight, photoLabels = null) {
   const poly = floorPolygon;
   const photoAt = photoLookup(photoLabels);
   const ceilingY = ceilingHeight - CEILING_BAND;
   const walls = fitWalls(chunks, poly);
-  walls.standing = findStandingWalls(chunks, ceilingHeight);
+  yield;
+  walls.standing = yield* findStandingWalls(chunks, ceilingHeight);
   const voxels = new Map();
   const triVoxel = [];
 
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     const W = chunk.wallIndices;
@@ -610,7 +624,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       }
     }
     triVoxel.push(keys);
-  });
+  }
+  yield;
 
   // Pieces are voxels that share a face
   const cells = [...voxels.values()];
@@ -632,6 +647,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
     labelCount++;
   }
+  yield;
 
   const groups = Array.from({ length: labelCount }, () => ({ cells: [], tris: 0, area: 0, minY: Infinity, maxY: -Infinity }));
   for (const cell of cells) {
@@ -1073,7 +1089,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     const fp = fitFootprint(g.cells.map(c => [c.x, c.z]));
     kept.push({ label, fp, width: fp.width + VOXEL, depth: fp.depth + VOXEL, height: Math.max(SMALL_MIN_HEIGHT, Math.min(ceilingHeight, g.maxY + VOXEL / 2)), tris: g.tris, lying: true, extra });
   };
-  const consider = (g, label) => {
+  const consider = function* (g, label) {
+    yield;
     const reject = reason => {
       // Something small left standing on the open floor (shoes, a bag, a toy): a small piece of its own, so the room
       // can be cleared of it too
@@ -1102,13 +1119,13 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     // A pole or pipe on its own
     if (Math.max(width, depth) < 0.3 && Math.min(width, depth) < 0.12 && height > 1.0) return reject('pole or pipe');
     if (!g.fromFixture && height > FIXTURE_HEIGHT && g.area < FIXTURE_MAX_FILL * width * depth * height) {
-      for (const part of splitFixture(g)) consider(groups[part], part);
+      for (const part of splitFixture(g)) yield* consider(groups[part], part);
       return;
     }
     if (!g.fromStep) {
       const parts = (!g.fromSplit && splitNecks(g)) || splitSteps(g);
       if (parts) {
-        for (const part of parts) consider(groups[part], part);
+        for (const part of parts) yield* consider(groups[part], part);
         return;
       }
     }
@@ -1119,7 +1136,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     if (!g.fromPhoto && !builtIn) {
       const parts = splitByPhoto(g);
       if (parts) {
-        for (const part of parts) consider(groups[part], part);
+        for (const part of parts) yield* consider(groups[part], part);
         return;
       }
     }
@@ -1138,7 +1155,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       if (risers > 0 && risers <= RISER_MAX_COLUMNS && risers < RISER_MAX_SHARE * cols.size) {
         const parts = splitFixture(g);
         if (parts.length) {
-          for (const part of parts) consider(groups[part], part);
+          for (const part of parts) yield* consider(groups[part], part);
           return;
         }
       }
@@ -1149,7 +1166,7 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       if (!g.fromFixture) {
         const parts = splitFixture(g);
         if (parts.length) {
-          for (const part of parts) consider(groups[part], part);
+          for (const part of parts) yield* consider(groups[part], part);
           return;
         }
       }
@@ -1158,7 +1175,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     kept.push({ label, fp, width, depth, height, tris: g.tris, lying: lying && height < MIN_HEIGHT * 1.5 });
   };
   const firstGroups = groups.length;
-  for (let label = 0; label < firstGroups; label++) consider(groups[label], label);
+  for (let label = 0; label < firstGroups; label++) yield* consider(groups[label], label);
+  yield;
   const footprintCols = g => new Set(g.cells.map(c => Math.round(c.x / VOXEL) + ',' + Math.round(c.z / VOXEL)));
   // Two halves of one thing cut apart by shape (a carved cabinet): a long shared face, about the same height, neither
   // outlined as its own object in the photos, and together still one piece's size
@@ -1255,23 +1273,17 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
   kept.forEach((k, n) => {
     for (const cell of groups[k.label].cells) pieceOfCell.set(cell.key, n);
   });
+  const absorbReach = cellsByDistance(ABSORB_CELLS);
+  const nearestOf = new Map();
   const nearestPiece = (x, y, z) => {
     const vx = Math.floor(x / VOXEL);
     const vy = Math.floor(y / VOXEL);
     const vz = Math.floor(z / VOXEL);
-    let best = -1;
-    let bestD = Infinity;
-    for (let dx = -ABSORB_CELLS; dx <= ABSORB_CELLS; dx++) {
-      for (let dy = -ABSORB_CELLS; dy <= ABSORB_CELLS; dy++) {
-        for (let dz = -ABSORB_CELLS; dz <= ABSORB_CELLS; dz++) {
-          const n = pieceOfCell.get(`${vx + dx},${vy + dy},${vz + dz}`);
-          const d = dx * dx + dy * dy + dz * dz;
-          if (n !== undefined && d < bestD) {
-            bestD = d;
-            best = n;
-          }
-        }
-      }
+    const key = `${vx},${vy},${vz}`;
+    let best = nearestOf.get(key);
+    if (best === undefined) {
+      best = nearestCell(pieceOfCell, absorbReach, vx, vy, vz)?.piece ?? -1;
+      nearestOf.set(key, best);
     }
     return best;
   };
@@ -1285,7 +1297,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     perChunk.get(ci).push(t);
   };
   const pieceTris = new Map();
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     const keys = triVoxel[ci];
@@ -1338,16 +1351,19 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
       add(pieceTris, objects[n].id, ci, t);
       stats[n].absorbed++;
     }
-  });
-  attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
+  }
+  yield* attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add);
+  yield;
   // Loose bits of a piece (slivers, specks, ragged teeth, scraps above it) are confetti: hidden even with the piece in
   // place, so the room shows the piece clean. They are not wall or floor, so nothing else needs them.
   const loose = new Map();
   const above = dropAbovePiece(chunks, objects, pieceTris, loose, add);
-  const wallSheets = dropWallSheets(chunks, objects, walls, pieceTris);
-  const sheets = dropStretchedSheets(chunks, objects, pieceTris, loose, add);
-  const specks = dropPieceSpecks(chunks, objects, pieceTris, loose, add);
-  const spikes = trimRaggedEdges(chunks, objects, pieceTris, loose, add);
+  yield;
+  const wallSheets = yield* dropWallSheets(chunks, objects, walls, pieceTris);
+  const sheets = yield* dropStretchedSheets(chunks, objects, pieceTris, loose, add);
+  const specks = yield* dropPieceSpecks(chunks, objects, pieceTris, loose, add);
+  const spikes = yield* trimRaggedEdges(chunks, objects, pieceTris, loose, add);
+  yield;
   // Everything else in the space a piece stood in, a little wider, goes too once it moves: scraps of wall and floor
   // it was pressed against. The filled room surfaces show there instead.
   const takenTri = chunks.map(c => new Uint8Array(c.indices.length / 3));
@@ -1377,7 +1393,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
     }
   });
   const nearPieceColumn = (n, x, z) => pieceCols[n].has(`${Math.floor(x / VOXEL)},${Math.floor(z / VOXEL)}`);
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     for (let t = 0; t < I.length / 3; t++) {
@@ -1413,8 +1430,8 @@ export function segmentScanObjects(chunks, floorPolygon, ceilingHeight, photoLab
         stats[n].under++;
       }
     }
-  });
-  const swept = sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add);
+  }
+  const swept = yield* sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add);
   const toParts = perChunk => [...perChunk].map(([chunk, list]) => ({ chunk, triangles: Uint32Array.from(list) }));
   if (loose.has(ROOM_SCRAPS)) loose.set(ROOM_SCRAPS, toParts(loose.get(ROOM_SCRAPS)));
   for (const o of objects) {
@@ -1471,7 +1488,27 @@ function offWall(walls, x, z) {
   }
   return best;
 }
-function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add) {
+
+/** The cells within `reach` of one, nearest first (equally near ones in the order of their numbers). */
+function cellsByDistance(reach, round = false) {
+  const list = [];
+  for (let dx = -reach; dx <= reach; dx++) for (let dy = -reach; dy <= reach; dy++) for (let dz = -reach; dz <= reach; dz++) {
+    const d = dx * dx + dy * dy + dz * dz;
+    if (!round || d <= reach * reach) list.push([dx, dy, dz, d]);
+  }
+  return list.sort((p, q) => p[3] - q[3]);
+}
+
+/** The nearest cell of a piece round a cell: { piece, d } (d: squared, in cells), or null. */
+function nearestCell(pieceOfCell, cells, vx, vy, vz) {
+  for (const [dx, dy, dz, d] of cells) {
+    const piece = pieceOfCell.get(`${vx + dx},${vy + dy},${vz + dz}`);
+    if (piece !== undefined) return { piece, d };
+  }
+  return null;
+}
+
+function* sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris, under, loose, stats, add) {
   const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
   for (const map of [pieceTris, under, loose]) {
     for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) taken[ci][t] = 1;
@@ -1479,7 +1516,8 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
   // (only tall pieces have a frame: a wardrobe, a shelf unit)
   const middleOff = objects.map(o => o.dimensions.height < SWEEP_FRONT_MIN_HEIGHT ? Infinity : Math.max(SWEEP_FRONT_OFF_WALL, offWall(walls, o.scanOrigin.x, o.scanOrigin.z)));
   const cellTris = new Map();
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     const W = chunk.wallIndices;
@@ -1515,7 +1553,8 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
       if (!cellTris.has(key)) cellTris.set(key, { x, y, z, tris: [] });
       cellTris.get(key).tris.push([ci, t]);
     }
-  });
+  }
+  const sweepReach = cellsByDistance(SWEEP_REACH_CELLS, true);
   const seen = new Set();
   const out = { toPiece: 0, hidden: 0, kept: 0, bits: 0, big: [] };
   for (const start of cellTris.keys()) {
@@ -1535,17 +1574,12 @@ function sweepLeftovers(chunks, objects, walls, ceilingY, pieceOfCell, pieceTris
     out.bits++;
     const votes = new Map();
     let count = 0, touching = 0, byWall = 0;
-    for (const k of cells) {
+    for (const [i, k] of cells.entries()) {
+      if (i % 16 === 0) yield;
       const e = cellTris.get(k);
       count += e.tris.length;
       const vx = Math.floor(e.x / VOXEL), vy = Math.floor(e.y / VOXEL), vz = Math.floor(e.z / VOXEL);
-      let best = -1, bestD = Infinity;
-      for (let dx = -SWEEP_REACH_CELLS; dx <= SWEEP_REACH_CELLS; dx++) for (let dy = -SWEEP_REACH_CELLS; dy <= SWEEP_REACH_CELLS; dy++) for (let dz = -SWEEP_REACH_CELLS; dz <= SWEEP_REACH_CELLS; dz++) {
-        const d = dx * dx + dy * dy + dz * dz;
-        if (d >= bestD || d > SWEEP_REACH_CELLS * SWEEP_REACH_CELLS) continue;
-        const p = pieceOfCell.get(`${vx + dx},${vy + dy},${vz + dz}`);
-        if (p !== undefined) { bestD = d; best = p; }
-      }
+      const { piece: best, d: bestD } = nearestCell(pieceOfCell, sweepReach, vx, vy, vz) || { piece: -1, d: Infinity };
       if (best >= 0) votes.set(best, (votes.get(best) || 0) + e.tris.length);
       if (best >= 0 && bestD <= 4) touching += e.tris.length;
       if (offWall(walls, e.x, e.z) < 0.3) byWall++;
@@ -1623,11 +1657,14 @@ export function chunkCameraCentre(chunk) {
   const sc = Math.SQRT2 / (ids.reduce((a, v) => a + Math.hypot(P[v * 3] - mu[0], P[v * 3 + 1] - mu[1], P[v * 3 + 2] - mu[2]), 0) / ids.length || 1);
   const AtA = Array.from({ length: 11 }, () => new Array(11).fill(0));
   const Atb = new Array(11).fill(0);
+  // (half of it: the other half is the same mirrored)
   const addRow = (row, rhs) => {
     for (let i = 0; i < 11; i++) {
-      if (!row[i]) continue;
-      Atb[i] += row[i] * rhs;
-      for (let j = 0; j < 11; j++) AtA[i][j] += row[i] * row[j];
+      const at = row[i];
+      if (!at) continue;
+      Atb[i] += at * rhs;
+      const line = AtA[i];
+      for (let j = i; j < 11; j++) if (row[j]) line[j] += at * row[j];
     }
   };
   for (const v of ids) {
@@ -1639,6 +1676,7 @@ export function chunkCameraCentre(chunk) {
     addRow([X, Y, Z, 1, 0, 0, 0, 0, -u * X, -u * Y, -u * Z], u);
     addRow([0, 0, 0, 0, X, Y, Z, 1, -w * X, -w * Y, -w * Z], w);
   }
+  for (let i = 1; i < 11; i++) for (let j = 0; j < i; j++) AtA[i][j] = AtA[j][i];
   const p = solveLinear(AtA, Atb, 11);
   if (!p) return null;
   const c = solveLinear([[p[0], p[1], p[2]], [p[4], p[5], p[6]], [p[8], p[9], p[10]]], [-p[3], -p[7], -1], 3);
@@ -1648,9 +1686,10 @@ export function chunkCameraCentre(chunk) {
 
 /** A tall flat sheet of a piece standing close to a wall and parallel to it (a door leaf, a curtain, a bulge of the
  * wall itself): it is the room's, not the piece's. Left in the room as it was. Returns how many triangles went. */
-function dropWallSheets(chunks, objects, walls, pieceTris) {
+function* dropWallSheets(chunks, objects, walls, pieceTris) {
   let dropped = 0;
   for (const o of objects) {
+    yield;
     const perChunk = pieceTris.get(o.id);
     if (!perChunk) continue;
     // sheets: wall index and 4 cm offset band -> triangles, area, height span
@@ -1717,13 +1756,15 @@ function dropAbovePiece(chunks, objects, pieceTris, loose, add) {
   return dropped;
 }
 
-function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
-  const centres = chunks.map(c => chunkCameraCentre(c));
+function* dropStretchedSheets(chunks, objects, pieceTris, under, add) {
+  const centres = new Map();
   let dropped = 0;
   for (const o of objects) {
     const perChunk = pieceTris.get(o.id);
     if (!perChunk) continue;
     for (const [ci, list] of perChunk) {
+      yield;
+      if (!centres.has(ci)) centres.set(ci, chunkCameraCentre(chunks[ci]));
       const P = chunks[ci].positions;
       const I = chunks[ci].indices;
       const keep = [];
@@ -1735,7 +1776,7 @@ function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
         const nrm = triangleNormal(P, a, b, c);
         const sliver = e > STRETCH_MIN_EDGE ** 2 && e / Math.max(1e-10, 2 * nrm.area) > STRETCH_ASPECT;
         let grazing = false;
-        const cam = centres[ci];
+        const cam = centres.get(ci);
         if (cam) {
           const dx = cam.x - (P[a * 3] + P[b * 3] + P[c * 3]) / 3;
           const dy = cam.y - (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
@@ -1753,9 +1794,10 @@ function dropStretchedSheets(chunks, objects, pieceTris, under, add) {
 
 /** Loose specks of a piece (clumps of a few triangles not joined to the rest of it): spikes and torn scraps that float
  * around it once it moves. They stay behind, hidden with the floor under it. Returns how many triangles went. */
-function dropPieceSpecks(chunks, objects, pieceTris, under, add) {
+function* dropPieceSpecks(chunks, objects, pieceTris, under, add) {
   let dropped = 0;
   for (const o of objects) {
+    yield;
     const perChunk = pieceTris.get(o.id);
     if (!perChunk) continue;
     const cellOf = new Map();
@@ -1804,10 +1846,11 @@ function dropPieceSpecks(chunks, objects, pieceTris, under, add) {
 /** The ragged edge of a piece's surface: teeth of triangles that touch the rest of it by one edge or less (two or three
  * of their edges are open). Peeled off in a few passes, so the edge runs smoother; they stay behind, hidden. Vertices
  * are matched by position, since a surface continues across chunks (photos). Returns how many triangles went. */
-function trimRaggedEdges(chunks, objects, pieceTris, under, add) {
+function* trimRaggedEdges(chunks, objects, pieceTris, under, add) {
   let dropped = 0;
   const vkey = (P, v) => `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
   for (const o of objects) {
+    yield;
     const perChunk = pieceTris.get(o.id);
     if (!perChunk) continue;
     const tris = [];
@@ -1825,6 +1868,7 @@ function trimRaggedEdges(chunks, objects, pieceTris, under, add) {
     }
     let removed = 0;
     for (let pass = 0; pass < RAGGED_PASSES; pass++) {
+      yield;
       const peel = [];
       for (const tr of tris) {
         if (!tr.alive) continue;
@@ -1857,14 +1901,15 @@ function trimRaggedEdges(chunks, objects, pieceTris, under, add) {
 
 /** Furniture bits no piece took, in small connected clumps: a clump lying (nearly) all within reach of one piece joins
  * it, so moving the piece does not leave a shoe, a chair leg or a scrap on top of it behind. */
-function attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add) {
+function* attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, stats, add) {
   const taken = chunks.map(c => new Uint8Array(c.indices.length / 3));
   for (const map of [pieceTris, under]) {
     for (const perChunk of map.values()) for (const [ci, list] of perChunk) for (const t of list) taken[ci][t] = 1;
   }
   const cellTris = new Map();
   const centre = new Map();
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     const W = chunk.wallIndices;
@@ -1884,7 +1929,8 @@ function attachLooseIslands(chunks, objects, walls, ceilingY, pieceTris, under, 
       cellTris.get(key).push(ci, t);
       centre.set(`${ci}:${t}`, [x, y, z]);
     }
-  });
+  }
+  yield;
   const seen = new Set();
   for (const start of cellTris.keys()) {
     if (seen.has(start)) continue;
@@ -2167,6 +2213,20 @@ const BULGE_DEPTH_MAX_M = 0.01;
 // a piece's outline is a box round it: its back may stand this much further out than the box says
 const BULGE_BACK_SLACK_M = 0.03;
 
+/** The same work a few steps at a time, so that taps are answered in between. Undefined once `stopped()`. */
+export async function inSlices(steps, stopped) {
+  for (;;) {
+    const until = Date.now() + SLICE_MS;
+    do {
+      const { done, value } = steps.next();
+      if (done) return value;
+    } while (Date.now() < until);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (stopped?.()) return undefined;
+  }
+}
+const SLICE_MS = 24;
+
 /** Runs work written in steps (a generator) to its end: for who cannot wait for it to be done bit by bit. */
 export function finish(steps) {
   for (;;) {
@@ -2335,6 +2395,16 @@ const againstWalls = (chunks, polygon) => keptFor(chunks, 'walls', polygon, () =
   for (const at of cells) for (const l of at.values()) l.sort((p, q) => out[p] - out[q]);
   return { walls, map, wall, facing, along, out, cells, beside: null };
 });
+
+/** What `wallBulges` asks of the whole scan, worked out ahead in steps. */
+export function* wallBulgesAhead(chunks, polygon) {
+  yield;
+  cornerSpots(chunks);
+  yield;
+  scanMap(chunks);
+  yield;
+  againstWalls(chunks, polygon);
+}
 
 const COVER_CELL_M = 0.04;
 // per wall, the cells (along, up) the wall fill covers: (wall, along, y) -> covered
@@ -2686,6 +2756,11 @@ export function looseScraps(chunks, hidden) {
  * @returns {number} triangles removed
  */
 export function trimScanShards(chunks) {
+  return finish(trimScanShardsSteps(chunks));
+}
+
+/** The same a little at a time (see segmentScanObjectsSteps). */
+export function* trimScanShardsSteps(chunks) {
   const ids = new Map();
   const vid = (P, v) => {
     const key = `${Math.round(P[v * 3] * 500)},${Math.round(P[v * 3 + 1] * 500)},${Math.round(P[v * 3 + 2] * 500)}`;
@@ -2694,7 +2769,8 @@ export function trimScanShards(chunks) {
     return id;
   };
   const tris = [];
-  chunks.forEach((chunk, ci) => {
+  for (const [ci, chunk] of chunks.entries()) {
+    yield;
     const P = chunk.positions;
     const I = chunk.indices;
     for (let t = 0; t < I.length / 3; t++) {
@@ -2706,13 +2782,17 @@ export function trimScanShards(chunks) {
       const v = [vid(P, a), vid(P, b), vid(P, c)];
       tris.push({ ci, t, v, area, sliver: Math.max(...e) / Math.max(1e-10, 2 * area) > SHARD_ASPECT, gone: false });
     }
-  });
+  }
   const edgeKey = (p, q) => (p < q ? p * 4194304 + q : q * 4194304 + p);
   const edgeCount = new Map();
   const edgesOf = tri => [edgeKey(tri.v[0], tri.v[1]), edgeKey(tri.v[1], tri.v[2]), edgeKey(tri.v[2], tri.v[0])];
-  for (const tri of tris) for (const k of edgesOf(tri)) edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+  for (const [i, tri] of tris.entries()) {
+    if (i % 2048 === 0) yield;
+    for (const k of edgesOf(tri)) edgeCount.set(k, (edgeCount.get(k) || 0) + 1);
+  }
   // Slivers on a hole's edge, a few layers in
   for (let pass = 0; pass < SHARD_PASSES; pass++) {
+    yield;
     const peel = tris.filter(tri => !tri.gone && tri.sliver && edgesOf(tri).some(k => edgeCount.get(k) === 1));
     for (const tri of peel) {
       tri.gone = true;
@@ -2723,14 +2803,15 @@ export function trimScanShards(chunks) {
   const parent = new Int32Array(tris.length).map((_, i) => i);
   const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
   const firstOnEdge = new Map();
-  tris.forEach((tri, i) => {
-    if (tri.gone) return;
+  for (const [i, tri] of tris.entries()) {
+    if (i % 2048 === 0) yield;
+    if (tri.gone) continue;
     for (const k of edgesOf(tri)) {
       const j = firstOnEdge.get(k);
       if (j === undefined) firstOnEdge.set(k, i);
       else parent[find(i)] = find(j);
     }
-  });
+  }
   const size = new Map();
   tris.forEach((tri, i) => {
     if (tri.gone) return;
@@ -2740,20 +2821,23 @@ export function trimScanShards(chunks) {
     s.area += tri.area;
     size.set(r, s);
   });
+  yield;
   tris.forEach((tri, i) => {
     if (tri.gone) return;
     const s = size.get(find(i));
     if (s.n < SHARD_ISLAND_TRIS && s.area < SHARD_ISLAND_M2) tri.gone = true;
   });
+  yield;
+  // (all at once at the end: a room whose loading was stopped half way keeps its triangles)
   let removed = 0;
+  const keep = chunks.map(() => []);
+  for (const tri of tris) {
+    if (tri.gone) { removed++; continue; }
+    const I = chunks[tri.ci].indices;
+    keep[tri.ci].push(I[tri.t * 3], I[tri.t * 3 + 1], I[tri.t * 3 + 2]);
+  }
   chunks.forEach((chunk, ci) => {
-    const keep = [];
-    for (const tri of tris) {
-      if (tri.ci !== ci) continue;
-      if (tri.gone) { removed++; continue; }
-      keep.push(chunk.indices[tri.t * 3], chunk.indices[tri.t * 3 + 1], chunk.indices[tri.t * 3 + 2]);
-    }
-    chunk.indices = new chunk.indices.constructor(keep);
+    chunk.indices = new chunk.indices.constructor(keep[ci]);
   });
   return removed;
 }

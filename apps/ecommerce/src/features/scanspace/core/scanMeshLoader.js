@@ -2,7 +2,7 @@ import { File } from 'expo-file-system';
 import { Platform } from 'react-native';
 import * as THREE from 'three';
 import { parseScanMeshBinary } from './scanMeshBinary';
-import { trimCeilingFringe, trimScanShards } from './scanObjects';
+import { inSlices, trimCeilingFringe, trimScanShardsSteps } from './scanObjects';
 import { loadStage2Assets } from './stage2Assets';
 import { readPackedSplats } from '../components/scanSplats';
 import { storageGet, storageRemove, storageSet } from '@/lib/storage';
@@ -98,7 +98,7 @@ export async function loadScanMeshAssets(manifest) {
     const parsed = parseScanMeshBinary(bytes, manifest);
     if (!parsed.chunks.length) return null;
     // The cloud mesh's torn fringe along holes and its loose bits; before pieces are found, which number triangles
-    if (manifest.cloudEnhanced) trimScanShards(parsed.chunks);
+    if (manifest.cloudEnhanced) await inSlices(trimScanShardsSteps(parsed.chunks));
 
     // Filled walls, floor and ceiling from the cloud stand behind the scan; its saw-tooth under the ceiling can go
     const planes = SHOW_FILLED_SURFACES && Array.isArray(manifest.filledSurfaces?.planes) ? manifest.filledSurfaces.planes : [];

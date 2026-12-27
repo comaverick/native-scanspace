@@ -11,8 +11,8 @@ import { enhanceScanWithCloudDA3, getScanCloudSyncState, subscribeScanCloudSync,
 import { estimateScanProgress, scanProgressLabel } from '@/features/scanspace/core/scanProgress';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 
-// The worker itself stops at 15 minutes; a typical scan takes about 6
-const TIMEOUT_MS = 15 * 60 * 1000;
+// A typical scan takes about 11 minutes: 6 for the room, 5 for its furniture and walls
+const TIMEOUT_MS = 20 * 60 * 1000;
 const TICK_MS = 500;
 
 function formatElapsed(ms) {
@@ -152,7 +152,7 @@ export default function ScanProcessingScreen() {
   const stepText = !needsCloud || readyToOpen ? 'Opening your room…' : scanProgressLabel(estimate, megabytes);
 
   let problemTitle = 'This is taking longer than expected';
-  let problemText = 'DA3 has not finished after 15 minutes. You can try again or open the phone scan now.';
+  let problemText = 'DA3 has not finished after 20 minutes. You can try again or open the phone scan now.';
   if (openError) {
     problemTitle = 'This scan could not be opened';
     problemText = openError;
@@ -196,7 +196,7 @@ export default function ScanProcessingScreen() {
                 <Text accessibilityLiveRegion="polite" style={[styles.title, { color: colors.ink }]}>{stepText}</Text>
                 <ProgressBar value={progress} trackColor={colors.line} fillColor={colors.accent} />
                 <Text style={[styles.body, { color: colors.muted }]}>
-                  {formatElapsed(elapsedMs)} elapsed · about 6 minutes in all. Keep the app open.
+                  {formatElapsed(elapsedMs)} elapsed · about 11 minutes in all. Keep the app open.
                 </Text>
               </> : <>
                 <ActivityIndicator size="large" color={colors.link} />

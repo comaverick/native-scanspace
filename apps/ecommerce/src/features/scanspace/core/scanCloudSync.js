@@ -93,7 +93,9 @@ let cloudSyncState = {
   phaseTotal: 0,
   phaseDoneAt: 0,
   cloudStartedAt: 0,
-  workerProgress: false
+  workerProgress: false,
+  // The scan (its rawCaptureUri) the cloud still works on: opened early, its room says so
+  unfinishedUri: ''
 };
 
 function phasePatch(phase, extra = {}) {
@@ -287,8 +289,9 @@ async function waitForFilledSurfaces(folder, scanDir) {
 
 const STAGE2_POLL_MS = 4000;
 const STAGE2_WAIT_MS = 10 * 60 * 1000;
-// A new scan is shown once its second stage is in too, or at the latest this long (app in front) after the mesh
-const FINAL_WAIT_SEC = 240;
+// A new scan is shown once its second stage is in too (about 5 minutes, measured 2026-12-27), or at the latest this long
+// (app in front) after the mesh
+const FINAL_WAIT_SEC = 540;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -535,6 +538,7 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     scanId,
     bundlePath,
     error: '',
+    unfinishedUri: room.scanMesh.rawCaptureUri || '',
     ...phasePatch('queued', { cloudStartedAt: Date.now(), workerProgress: false })
   });
 
@@ -716,12 +720,13 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
     }
     // A new scan stays 'enhancing' until they are in, so it is first shown finished. If the second stage fails or takes
     // too long the room is shown as it is, and what still comes is swapped in.
+    let settled = false;
+    const all = Promise.all(waits).catch(() => {}).then(() => {
+      settled = true;
+      if (cloudSyncState.scanId === scanId) emitCloudSyncState({ unfinishedUri: '' });
+    });
     if (!finishedResult && stage2?.folder && waits.length) {
       if (cloudSyncState.scanId === scanId && cloudSyncState.phase === 'finish') emitCloudSyncState(phasePatch('outlines', { workerProgress: true }));
-      let settled = false;
-      const all = Promise.all(waits).catch(() => {}).then(() => {
-        settled = true;
-      });
       await Promise.race([all, finalWaitOver(() => settled || stage2Failed)]);
     }
     stopWatching();
@@ -741,7 +746,8 @@ export async function enhanceScanWithCloudDA3({ scanId, bundlePath, room, onEnha
       status: 'enhance_error',
       scanId,
       bundlePath,
-      error: message
+      error: message,
+      unfinishedUri: ''
     });
     return null;
   }
@@ -895,6 +901,7 @@ export async function uploadRawScanCapture(room, options = {}) {
     geoPhotoCount: Number(room.scanMesh.rawGeoCount) || 0,
     keyframeCount: Number(room.scanMesh.rawKeyframeCount) || 0,
     error: '',
+    unfinishedUri: room.scanMesh.rawCaptureUri,
     ...phasePatch('upload', { workerProgress: false })
   });
 
@@ -1028,7 +1035,8 @@ export async function uploadRawScanCapture(room, options = {}) {
     emitCloudSyncState({
       status: 'error',
       scanId,
-      error: message
+      error: message,
+      unfinishedUri: ''
     });
     return null;
   }

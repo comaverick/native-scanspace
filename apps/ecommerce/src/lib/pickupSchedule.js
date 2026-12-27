@@ -1,5 +1,7 @@
 const PHILIPPINE_OFFSET_MS = 8 * 60 * 60 * 1000;
 const MAX_PICKUP_AHEAD_MS = 7 * 24 * 60 * 60 * 1000;
+// The branch needs this long to put an order together.
+const MIN_PICKUP_AHEAD_MS = 60 * 60 * 1000;
 
 export function philippineFields(timestamp) {
   const local = new Date(timestamp + PHILIPPINE_OFFSET_MS).toISOString();
@@ -22,17 +24,9 @@ export function pickupError(date, time, now = Date.now()) {
   const pickupAt = pickupToIso(date, time);
   if (!pickupAt) return 'Choose a valid pickup date and time.';
   const ahead = new Date(pickupAt).getTime() - now;
-  if (ahead <= 0) return 'Choose a pickup time in the future (Philippine time).';
+  if (ahead < MIN_PICKUP_AHEAD_MS) return 'Choose a time at least an hour from now, so the branch can get it ready.';
   if (ahead > MAX_PICKUP_AHEAD_MS) return 'Choose a pickup time within the next seven days.';
   return '';
-}
-
-export function pickupBounds(now = Date.now()) {
-  const firstMinute = Math.floor(now / 60000) * 60000 + 60000;
-  return {
-    min: philippineFields(firstMinute),
-    max: philippineFields(now + MAX_PICKUP_AHEAD_MS)
-  };
 }
 
 export function formatPhilippineDateLabel(dateStr, now = Date.now()) {

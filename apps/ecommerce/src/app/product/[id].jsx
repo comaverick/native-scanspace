@@ -17,6 +17,7 @@ import { ShelfLabel } from '@/components/ui/ShelfLabel';
 import { Stepper } from '@/components/ui/Stepper';
 import { Radii, Type } from '@/constants/theme';
 import { branchLabel, distinctPaints, formatPrice, getBranchStock, getCatalogForBranch, getProductById, splitName, STORE_BRANCHES } from '@/data/catalog';
+import { useScanSpaceStore } from '@/features/scanspace/store';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -35,6 +36,7 @@ export default function ProductDetailsScreen() {
   const showCart = useReservationCart(s => s.show);
   const draft = useReservationCart(s => s.draft);
   const reservations = useReservationsStore(s => s.records);
+  const wantProduct = useScanSpaceStore(s => s.wantProduct);
 
   const [wanted, setWanted] = useState(1);
   const [added, setAdded] = useState(false);
@@ -157,6 +159,7 @@ export default function ProductDetailsScreen() {
       {product.scanSpace?.enabled ? <Pressable
           onPress={() => {
             haptics.tap();
+            wantProduct(product._id);
             router.push('/scanspace');
           }}
           accessibilityRole="button"
@@ -165,7 +168,7 @@ export default function ProductDetailsScreen() {
           <Icon sf="viewfinder" ion="scan-outline" size={24} strokeWidth={1.6} color={colors.link} />
           <View style={styles.scanCopy}>
             <Text style={[Type.headline, { color: colors.ink }]}>{product.scanSpace.materialType === 'object' ? 'See it in your own room' : isPaint ? 'Try it on your own wall' : 'Try it on your own floor'}</Text>
-            <Text style={[Type.subhead, { color: colors.muted }]}>Scan the room in ScanSpace</Text>
+            <Text style={[Type.subhead, { color: colors.muted }]}>Choose one of your rooms or scan a new one</Text>
           </View>
           <Icon sf="chevron.right" ion="chevron-forward" size={18} strokeWidth={1.7} color={colors.link} />
         </Pressable> : null}

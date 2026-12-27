@@ -2,10 +2,12 @@ import { create } from 'zustand';
 import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Platform } from 'react-native';
+import { splitName, STORE_PRODUCTS } from '@/data/catalog';
 import { randomUuid } from '@/lib/crypto';
 import { storageGet, storageRemove, storageSet } from '@/lib/storage';
 import { asScanned, clone, material, normalizeRoom, rectangle, scannedPlacementValid, surfaceAreas } from './core/domain';
 import { floorFinishes, paintColors, sanitizeScanCustomization } from './core/finishCatalog';
+import { putProduct } from './core/roomProducts';
 
 const DRAFT_KEY = 'scanspace:draft-v1';
 const SAVED_SPACES_KEY = 'scanspace:saved-spaces-v1';
@@ -303,6 +305,10 @@ export const useScanSpaceStore = create((set, get) => ({
   selected: null,
   mode: 'orbit',
   before: false,
+  // A product somebody wants to see in a room (from its page in the shop): the next room that is opened gets it
+  wantedProductId: null,
+  // What became of it: { text, failed }, said when the room is on the screen
+  wantedNote: null,
   hydrate: async () => {
     let draft = null;
     let savedSpaces = [];
@@ -379,19 +385,41 @@ export const useScanSpaceStore = create((set, get) => ({
       ...(savedChanged ? { savedSpaces: nextSavedSpaces } : {})
     });
   },
+  wantProduct: id => set({
+    wantedProductId: id
+  }),
   openRoom: (raw, spaceId = null) => {
     const normalized = normalizeRoom(withScannedLooks(raw));
-    persistDraft(normalized);
+    const wanted = STORE_PRODUCTS.find(p => p._id === get().wantedProductId && p.scanSpace?.enabled);
+    let room = normalized;
+    let selected = null;
+    let wantedNote = null;
+    if (wanted) {
+      const kind = wanted.scanSpace.materialType;
+      const { title } = splitName(wanted.name);
+      try {
+        const changed = clone(normalized);
+        selected = putProduct(changed, wanted);
+        room = normalizeRoom(changed);
+        wantedNote = { text: kind === 'object' ? `In the middle of the room: ${title}. Drag it to its place.` : `On ${kind === 'paint' ? 'all walls' : 'the floor'}: ${title}. Undo takes it off.` };
+      } catch (err) {
+        selected = null;
+        wantedNote = { failed: true, text: err instanceof Error ? err.message : `${title} could not be put in this room.` };
+      }
+    }
+    persistDraft(room);
     set({
-      room: normalized,
+      room,
       original: asScanned(clone(normalized)),
-      draft: normalized,
+      draft: room,
       activeSpaceId: spaceId,
-      history: [],
+      history: room === normalized ? [] : [normalized],
       future: [],
-      selected: null,
-      mode: normalized.scanMesh ? 'first' : 'orbit',
-      before: false
+      selected,
+      mode: selected && !['walls', 'floor'].includes(selected) ? 'top' : normalized.scanMesh ? 'first' : 'orbit',
+      before: false,
+      wantedProductId: null,
+      wantedNote
     });
   },
   openScan: (scan, spaceId = null) => {

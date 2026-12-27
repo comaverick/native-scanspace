@@ -14,6 +14,7 @@ import { getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
+import { searchProducts } from '@/lib/productSearch';
 import { useReservationCart } from '@/store/cartStore';
 import { computeReservedStockMap, useReservationsStore } from '@/store/reservationsStore';
 
@@ -63,12 +64,8 @@ export default function ProductsScreen() {
   const products = useMemo(() => getCatalogForBranch(branchId, reservedMap), [branchId, reservedMap]);
   const categories = useMemo(() => [...new Set(STORE_PRODUCTS.map(p => p.category || 'Other'))].sort((a, b) => a.localeCompare(b)), []);
 
-  const normalizedQuery = query.trim().toLowerCase();
-  const visibleProducts = useMemo(() => products.filter(product => {
-    const matchesCategory = activeCategory === 'All' || (product.category || 'Other') === activeCategory;
-    const matchesSearch = !normalizedQuery || `${product.name} ${product.category} ${product.description} ${product.sku} ${product.brand}`.toLowerCase().includes(normalizedQuery);
-    return matchesCategory && matchesSearch;
-  }), [products, activeCategory, normalizedQuery]);
+  const found = useMemo(() => searchProducts(products, query), [products, query]);
+  const visibleProducts = useMemo(() => activeCategory === 'All' ? found : found.filter(p => (p.category || 'Other') === activeCategory), [found, activeCategory]);
 
   function resetFilters() {
     haptics.select();
@@ -79,7 +76,7 @@ export default function ProductsScreen() {
 
   const categoryRow = category => {
     const chosen = activeCategory === category;
-    const count = category === 'All' ? products.length : products.filter(p => (p.category || 'Other') === category).length;
+    const size = category === 'All' ? found.length : found.filter(p => (p.category || 'Other') === category).length;
     return <Pressable
         key={category}
         // A category chosen on Home may stand outside the row
@@ -96,10 +93,10 @@ export default function ProductsScreen() {
       >
         {desktop ? <View style={[styles.menuMark, chosen && { backgroundColor: colors.tool }]} /> : null}
         <Text style={[Type.subhead, Type.medium, desktop && styles.menuName, { color: chosen && !desktop ? colors.onAccent : colors.ink }]} numberOfLines={1}>{category}</Text>
-        {desktop ? <Text style={[Type.footnote, { color: colors.muted }]}>{count}</Text> : null}
+        {desktop ? <Text style={[Type.footnote, { color: colors.muted }]}>{size}</Text> : null}
       </Pressable>;
   };
-  const found = `${visibleProducts.length} ${visibleProducts.length === 1 ? 'product' : 'products'}`;
+  const count = n => `${n} ${n === 1 ? 'product' : 'products'}`;
 
   const results = <>
       {Platform.OS === 'web' ? <SearchField ref={webSearchRef} value={query} onChange={setQuery} /> : null}
@@ -108,11 +105,13 @@ export default function ProductsScreen() {
         </ScrollView>}
       <View style={styles.meta}>
         <BranchLine branchId={branchId} onPress={() => setBranchModalOpen(true)} />
-        <Text style={[Type.subhead, styles.found, { color: colors.muted }]} numberOfLines={1}>{found}</Text>
+        <Text style={[Type.subhead, styles.found, { color: colors.muted }]} numberOfLines={1}>{count(visibleProducts.length)}</Text>
       </View>
       {visibleProducts.length > 0
         ? <ProductGrid products={visibleProducts} columns={columns} />
-        : <EmptyState title="Nothing found" message={query.trim() ? `No product matches “${query.trim()}”` : 'There is nothing in this category yet'} action={<Button title="Show all products" small onPress={resetFilters} style={styles.again} />} />}
+        : found.length > 0 && query.trim()
+          ? <EmptyState title={`Nothing in ${activeCategory}`} message={`“${query.trim()}” is in ${found.length === 1 ? 'one product' : count(found.length)} elsewhere`} action={<Button title="Look in all products" small onPress={() => setActiveCategory('All')} style={styles.again} />} />
+          : <EmptyState title="Nothing found" message={query.trim() ? `No product matches “${query.trim()}”` : 'There is nothing in this category yet'} action={<Button title="Show all products" small onPress={resetFilters} style={styles.again} />} />}
     </>;
 
   return <>

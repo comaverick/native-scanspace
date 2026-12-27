@@ -14,6 +14,7 @@ import { RoomViewport3D } from '@/features/scanspace/components/RoomViewport3D';
 import { fetchNewerStage2, getScanCloudSyncState, pickUpFinishedCloudResult, subscribeScanCloudSync } from '@/features/scanspace/core/scanCloudSync';
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintFinishes } from '@/features/scanspace/core/finishCatalog';
+import { productLook, productObject } from '@/features/scanspace/core/roomProducts';
 import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
 import { isCabinetWall } from '@/features/scanspace/core/wallPaint';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
@@ -69,12 +70,13 @@ export default function RoomEditorScreen() {
   const reservations = useReservationsStore(s => s.records);
   const [tab, setTab] = useState('surfaces');
   const [sheetOpen, setSheetOpen] = useState(false);
-  // The colour strip under the room: opened by tapping a wall or the floor, or from the tabs
-  const [paintOpen, setPaintOpen] = useState(false);
+  // The colour strip under the room: opened by tapping a wall or the floor, from the tabs, or by a product from the shop
+  const [paintOpen, setPaintOpen] = useState(() => ['walls', 'floor'].includes(useScanSpaceStore.getState().selected));
   const [snap, setSnap] = useState(true);
   const [snapWall, setSnapWall] = useState(false);
-  const [notice, setNotice] = useState('');
-  const [error, setError] = useState('');
+  const [wantedNote] = useState(() => useScanSpaceStore.getState().wantedNote);
+  const [notice, setNotice] = useState(wantedNote && !wantedNote.failed ? wantedNote.text : '');
+  const [error, setError] = useState(wantedNote?.failed ? wantedNote.text : '');
   const [estimate, setEstimate] = useState(null);
   const [branchModalOpen, setBranchModalOpen] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -180,41 +182,15 @@ export default function RoomEditorScreen() {
       addObject(product);
       return;
     }
-    chooseMaterial({
-      productId: product._id,
-      color: m.color || '#e6e1d8',
-      kind: m.materialType,
-      paintFinish: m.paintFinish || 'Matte',
-      textureUrl: m.textureUrl || '',
-      tileSize: m.tileSize || 0.6,
-      coats: m.recommendedCoats || 2,
-      waste: m.wastePercentage ?? 0.1
-    });
+    chooseMaterial(productLook(product));
     setNotice(`Applied ${product.name}.`);
   }
   function addObject(product) {
-    const dims = product.scanSpace?.modelDimensions;
-    if (!dims?.width || !dims.height || !dims.depth) {
-      setError('This product needs dimensions before it can be placed.');
-      return;
-    }
-    const center = roomCenter(activeRoom);
-    const item = {
-      id: randomUuid(),
-      productId: product._id,
-      name: product.name,
-      modelUrl: '',
-      position: {
-        x: Math.round(center.x * 100) / 100,
-        y: 0,
-        z: Math.round(center.z * 100) / 100
-      },
-      rotation: 0,
-      dimensions: dims,
-      color: product.scanSpace?.color || '#ad8563'
-    };
-    if (!placementValid(item, activeRoom.floorPolygon)) {
-      setError('This object is too large for the current room outline.');
+    let item;
+    try {
+      item = productObject(product, activeRoom);
+    } catch (err) {
+      setError(err.message);
       return;
     }
     safeEdit(r => {

@@ -3,6 +3,7 @@ import { storageGet, storageRemove, storageSet } from '@/lib/storage';
 
 const CART_STORAGE_KEY = 'customer:reservation-cart';
 const BRANCH_STORAGE_KEY = 'customer:pickup-branch';
+const DETAILS_STORAGE_KEY = 'customer:pickup-details';
 
 function recalculate(items) {
   const updated = items.map(item => {
@@ -32,6 +33,9 @@ function persistDraft(draft) {
 export const useReservationCart = create((set, get) => ({
   draft: null,
   branchId: 'branch-makati',
+  // Who picks it up, kept on this device for the next time
+  pickupName: '',
+  phone: '',
   open: false,
   hydrated: false,
   hydrate: async () => {
@@ -49,7 +53,15 @@ export const useReservationCart = create((set, get) => ({
       draft = null;
     }
     const savedBranch = await storageGet(BRANCH_STORAGE_KEY);
+    let details = {};
+    try {
+      details = JSON.parse(await storageGet(DETAILS_STORAGE_KEY)) || {};
+    } catch {
+      details = {};
+    }
     set({
+      pickupName: String(details.pickupName || '').slice(0, 100),
+      phone: String(details.phone || '').slice(0, 30),
       draft,
       branchId: savedBranch !== null ? savedBranch : 'branch-makati',
       hydrated: true
@@ -71,6 +83,14 @@ export const useReservationCart = create((set, get) => ({
     void storageSet(BRANCH_STORAGE_KEY, branchId);
     set({
       branchId
+    });
+  },
+  setPickupDetails: change => {
+    const { pickupName, phone } = { ...get(), ...change };
+    void storageSet(DETAILS_STORAGE_KEY, JSON.stringify({ pickupName, phone }));
+    set({
+      pickupName,
+      phone
     });
   },
   setPickupSchedule: (pickupDate, pickupTime) => {

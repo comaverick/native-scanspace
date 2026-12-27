@@ -7,15 +7,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { HeaderActions } from '@/components/HeaderActions';
 import { PageTitle } from '@/components/PageTitle';
 import { PaintedRoom } from '@/components/PaintedRoom';
+import { ProductVisual } from '@/components/ProductVisual';
 import { Button } from '@/components/ui/Button';
 import { GroupedSection, ListRow } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { Sheet } from '@/components/ui/Sheet';
 import { Radii, Type } from '@/constants/theme';
+import { splitName, STORE_PRODUCTS } from '@/data/catalog';
 import { listLaptopRooms, openLaptopRoom } from '@/features/scanspace/core/laptopRooms';
 import { exportJsonFile, formatBytes, parseImportedScanSpaceJson, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { ask } from '@/lib/ask';
 import { haptics } from '@/lib/haptics';
 import { getNativeARCapabilities } from '@/modules/scanspace-arkit';
 
@@ -41,11 +44,16 @@ export default function ScanSpaceHubScreen() {
   const openScan = useScanSpaceStore(s => s.openScan);
   const setReviewDraft = useScanSpaceStore(s => s.setReviewDraft);
   const deleteSavedSpace = useScanSpaceStore(s => s.deleteSavedSpace);
+  const wantedProductId = useScanSpaceStore(s => s.wantedProductId);
+  const wantProduct = useScanSpaceStore(s => s.wantProduct);
+  const wanted = STORE_PRODUCTS.find(p => p._id === wantedProductId);
 
   const [nativeArCaps] = useState(() => getNativeARCapabilities());
   const [startModalOpen, setStartModalOpen] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // (a browser has no list of choices to pop up, so it gets a small panel)
+  const [menuFor, setMenuFor] = useState(null);
   // (web build on the laptop only: the rooms the laptop viewer shows)
   const [laptopRooms, setLaptopRooms] = useState([]);
   useEffect(() => {
@@ -134,22 +142,10 @@ export default function ScanSpaceHubScreen() {
     }
   }
 
-  function confirmDeleteSpace(space) {
-    if (Platform.OS === 'web') {
-      deleteSavedSpace(space.id);
-      return;
-    }
-    Alert.alert('Delete this room?', `“${space.name}” will be removed from this device.`, [{
-      text: 'Cancel',
-      style: 'cancel'
-    }, {
-      text: 'Delete',
-      style: 'destructive',
-      onPress: () => {
-        haptics.warning();
-        deleteSavedSpace(space.id);
-      }
-    }]);
+  async function confirmDeleteSpace(space) {
+    if (!await ask({ title: 'Delete this room?', message: `“${space.name}” will be removed from this device.`, yes: 'Delete' })) return;
+    haptics.warning();
+    deleteSavedSpace(space.id);
   }
 
   function openSpaceActions(space) {
@@ -163,8 +159,12 @@ export default function ScanSpaceHubScreen() {
       }, index => {
         if (index === 0) handleOpenSaved(space);
         else if (index === 1) void handleExportSaved(space);
-        else if (index === 2) confirmDeleteSpace(space);
+        else if (index === 2) void confirmDeleteSpace(space);
       });
+      return;
+    }
+    if (Platform.OS === 'web') {
+      setMenuFor(space);
       return;
     }
     Alert.alert(space.name, 'What would you like to do?', [{
@@ -176,7 +176,7 @@ export default function ScanSpaceHubScreen() {
     }, {
       text: 'Delete',
       style: 'destructive',
-      onPress: () => confirmDeleteSpace(space)
+      onPress: () => void confirmDeleteSpace(space)
     }, {
       text: 'Cancel',
       style: 'cancel'
@@ -229,6 +229,17 @@ export default function ScanSpaceHubScreen() {
       <ScrollView style={{ backgroundColor: colors.background }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} showsVerticalScrollIndicator={false}>
         <PageTitle>ScanSpace</PageTitle>
 
+        {wanted ? <View style={[styles.wanted, { backgroundColor: colors.accentSoft }]}>
+            <View style={styles.wantedPicture}><ProductVisual product={wanted} icon={28} /></View>
+            <View style={styles.spaceCopy}>
+              <Text style={[Type.headline, { color: colors.ink }]} numberOfLines={2}>{splitName(wanted.name).title}</Text>
+              <Text style={[Type.subhead, { color: colors.muted }]}>Open a room to see it there</Text>
+            </View>
+            <Pressable onPress={() => wantProduct(null)} hitSlop={4} accessibilityRole="button" accessibilityLabel="Open rooms without it" style={styles.more}>
+              <Icon sf="xmark" ion="close" size={18} color={colors.ink} />
+            </Pressable>
+          </View> : null}
+
         <View style={[styles.start, wide && styles.startWide, { backgroundColor: colors.surface }]}>
           {isNew || wide ? <PaintedRoom color="#A0AFA4" label="Living room with a sage green wall" lift={wide ? 4 : 14} style={wide ? styles.pictureWide : styles.picture} /> : null}
           <View style={[styles.startCopy, wide && styles.startCopyWide]}>
@@ -256,23 +267,25 @@ export default function ScanSpaceHubScreen() {
           </GroupedSection> : null}
 
         {savedSpaces.length > 0 ? <GroupedSection header="Your rooms" footer={`${savedSpaces.length} of 30, kept on this device`} separatorInset={72}>
-            {savedSpaces.map(space => <Pressable key={space.id} onPress={() => {
+            {savedSpaces.map(space => <View key={space.id} style={styles.space}>
+                <Pressable onPress={() => {
               haptics.tap();
               handleOpenSaved(space);
-            }} onLongPress={() => openSpaceActions(space)} accessibilityRole="button" style={({ pressed }) => [styles.space, pressed && { opacity: 0.6 }]}>
-                <View style={[styles.spaceIcon, { backgroundColor: colors.fill }]}>
-                  <Icon sf={space.kind === 'scan' ? 'viewfinder' : 'square.split.2x2'} ion={space.kind === 'scan' ? 'scan-outline' : 'grid-outline'} size={20} color={colors.ink} />
-                </View>
-                <View style={styles.spaceCopy}>
-                  <Text style={[Type.headline, { color: colors.ink }]} numberOfLines={1}>{space.name}</Text>
-                  <Text style={[Type.footnote, { color: colors.muted }]} numberOfLines={1}>
-                    {space.floorArea ? `${space.floorArea.toFixed(1)} m², ${space.wallCount} walls` : 'Imported scan'}, {formatSavedDate(space.updatedAt)}, {formatBytes(space.byteSize)}
-                  </Text>
-                </View>
+            }} onLongPress={() => openSpaceActions(space)} accessibilityRole="button" style={({ pressed }) => [styles.spaceOpen, pressed && { opacity: 0.6 }]}>
+                  <View style={[styles.spaceIcon, { backgroundColor: colors.fill }]}>
+                    <Icon sf={space.kind === 'scan' ? 'viewfinder' : 'square.split.2x2'} ion={space.kind === 'scan' ? 'scan-outline' : 'grid-outline'} size={20} color={colors.ink} />
+                  </View>
+                  <View style={styles.spaceCopy}>
+                    <Text style={[Type.headline, { color: colors.ink }]} numberOfLines={1}>{space.name}</Text>
+                    <Text style={[Type.footnote, { color: colors.muted }]} numberOfLines={1}>
+                      {space.floorArea ? `${space.floorArea.toFixed(1)} m², ${space.wallCount} walls` : 'Imported scan'}, {formatSavedDate(space.updatedAt)}, {formatBytes(space.byteSize)}
+                    </Text>
+                  </View>
+                </Pressable>
                 <Pressable onPress={() => openSpaceActions(space)} hitSlop={6} accessibilityRole="button" accessibilityLabel={`Options for ${space.name}`} style={styles.more}>
                   <Icon sf="ellipsis" ion="ellipsis-horizontal" size={20} color={colors.muted} />
                 </Pressable>
-              </Pressable>)}
+              </View>)}
           </GroupedSection> : null}
 
         {laptopRooms.length > 0 ? <GroupedSection header="Laptop rooms" footer="The rooms of the laptop viewer, opened as the phone opens a cloud room">
@@ -307,6 +320,17 @@ export default function ScanSpaceHubScreen() {
           </GroupedSection>
         </ScrollView>
       </Sheet>
+
+      <Sheet visible={Boolean(menuFor)} title={menuFor?.name} onClose={() => setMenuFor(null)}>
+        <View style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, 28) }]}>
+          <GroupedSection>
+            {[['Open', 'cube-outline', handleOpenSaved], ['Export file', 'document-outline', handleExportSaved], ['Delete', 'trash-outline', confirmDeleteSpace]].map(([title, icon, act]) => <ListRow key={title} icon={icon} title={title} onPress={() => {
+              setMenuFor(null);
+              void act(menuFor);
+            }} />)}
+          </GroupedSection>
+        </View>
+      </Sheet>
     </>;
 }
 
@@ -320,9 +344,12 @@ const styles = StyleSheet.create({
   startCopyWide: { flex: 1, padding: 32, justifyContent: 'center' },
   startButtons: { flexDirection: 'row', gap: 12, marginTop: 8 },
   startButton: { flex: 1, paddingHorizontal: 12 },
+  wanted: { padding: 12, borderRadius: Radii.card, borderCurve: 'continuous', flexDirection: 'row', alignItems: 'center', gap: 16 },
+  wantedPicture: { width: 64, height: 64, borderRadius: Radii.cardSm, borderCurve: 'continuous', overflow: 'hidden' },
   grow: { flex: 1 },
   banner: { minHeight: 52, paddingHorizontal: 16, paddingVertical: 12, borderRadius: Radii.cardSm, borderCurve: 'continuous', flexDirection: 'row', alignItems: 'center', gap: 12 },
-  space: { minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, paddingVertical: 12, gap: 16 },
+  space: { flexDirection: 'row', alignItems: 'center', paddingRight: 8 },
+  spaceOpen: { flex: 1, minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingVertical: 12, gap: 16 },
   spaceIcon: { width: 40, height: 40, borderRadius: Radii.cardSm, borderCurve: 'continuous', alignItems: 'center', justifyContent: 'center' },
   spaceCopy: { flex: 1, gap: 2 },
   more: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },

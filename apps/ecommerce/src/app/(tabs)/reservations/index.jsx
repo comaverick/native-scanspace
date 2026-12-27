@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, Stack } from 'expo-router';
 import { HeaderActions } from '@/components/HeaderActions';
 import { PageTitle } from '@/components/PageTitle';
@@ -11,6 +11,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Radii, Type } from '@/constants/theme';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { ask } from '@/lib/ask';
 import { haptics } from '@/lib/haptics';
 import { isReservationHeld, useReservationsStore } from '@/store/reservationsStore';
 
@@ -69,21 +70,10 @@ export default function ReservationsScreen() {
     }
   }
 
-  function promptCancel(record) {
+  async function promptCancel(record) {
     haptics.tap();
     setMessage('');
-    if (Platform.OS === 'web') {
-      performCancel(record.id);
-      return;
-    }
-    Alert.alert('Cancel this reservation?', `${record.reservationNumber} is no longer held for you.`, [{
-      text: 'Keep it',
-      style: 'cancel'
-    }, {
-      text: 'Cancel reservation',
-      style: 'destructive',
-      onPress: () => performCancel(record.id)
-    }]);
+    if (await ask({ title: 'Cancel this reservation?', message: `The branch will no longer hold ${record.reservationNumber} for you.`, yes: 'Cancel it' })) await performCancel(record.id);
   }
 
   return <>

@@ -4,6 +4,7 @@ import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { AskDialog } from '@/components/AskDialog';
 import { CartModal } from '@/components/CartModal';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useScanSpaceStore } from '@/features/scanspace/store';
@@ -89,6 +90,7 @@ function RootNavigator() {
       }} />
       </Stack>
       <CartModal />
+      {Platform.OS === 'web' ? <AskDialog /> : null}
     </ThemeProvider>;
 }
 

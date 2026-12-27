@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { applyShopCatalog, getBranchById, getBranchStock, STORE_PRODUCTS } from '@/data/catalog';
 import { randomUuid } from '@/lib/crypto';
+import { philippineFields, pickupError } from '@/lib/pickupSchedule';
 import { isShopOnline, shopCall } from '@/lib/shopApi';
 import { storageGet, storageSet } from '@/lib/storage';
 
@@ -108,8 +109,10 @@ export const useReservationsStore = create((set, get) => ({
       throw new Error('Enter a pickup name.');
     }
     const pickupMs = new Date(input.pickupAt).getTime();
-    if (!Number.isFinite(pickupMs) || pickupMs <= Date.now()) {
-      throw new Error('Choose a pickup time in the future (Philippine time).');
+    const pickup = Number.isFinite(pickupMs) ? philippineFields(pickupMs) : {};
+    const timeProblem = pickupError(pickup.date, pickup.time);
+    if (timeProblem) {
+      throw new Error(timeProblem);
     }
     const reservedMap = computeReservedStockMap(get().records);
     const items = [];

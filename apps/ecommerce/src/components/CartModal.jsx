@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { router } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
@@ -15,6 +15,7 @@ import { Stepper } from '@/components/ui/Stepper';
 import { Type } from '@/constants/theme';
 import { formatPrice, getBranchById, getCatalogForBranch, splitName } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { ask } from '@/lib/ask';
 import { haptics } from '@/lib/haptics';
 import { formatPickupTime, pickupError, pickupToIso } from '@/lib/pickupSchedule';
 import { useReservationCart } from '@/store/cartStore';
@@ -38,8 +39,9 @@ export function CartModal() {
   const reservations = useReservationsStore(s => s.records);
   const createReservation = useReservationsStore(s => s.createReservation);
 
-  const [pickupName, setPickupName] = useState('');
-  const [phone, setPhone] = useState('');
+  const pickupName = useReservationCart(s => s.pickupName);
+  const phone = useReservationCart(s => s.phone);
+  const setPickupDetails = useReservationCart(s => s.setPickupDetails);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState(null);
   const [sending, setSending] = useState(false);
@@ -99,23 +101,11 @@ export function CartModal() {
     router.push('/reservations');
   }
 
-  function promptClear() {
+  async function promptClear() {
     haptics.tap();
-    if (Platform.OS === 'web') {
-      clear();
-      return;
-    }
-    Alert.alert('Empty your bag?', 'This takes everything out of it.', [{
-      text: 'Keep it',
-      style: 'cancel'
-    }, {
-      text: 'Empty bag',
-      style: 'destructive',
-      onPress: () => {
-        haptics.warning();
-        clear();
-      }
-    }]);
+    if (!await ask({ title: 'Empty your bag?', message: 'This takes everything out of it.', yes: 'Empty bag' })) return;
+    haptics.warning();
+    clear();
   }
 
   async function handleReserve() {
@@ -230,17 +220,17 @@ export function CartModal() {
               }} />
             </GroupedSection>
 
-            <GroupedSection header="Your details" footer="No account needed. Your reservations are kept on this device.">
+            <GroupedSection header="Your details" footer="No account needed. Your name, phone and reservations are kept on this device for next time.">
               <View style={styles.inputRow}>
                 <Text style={[Type.body, styles.inputLabel, { color: colors.muted }]}>Name</Text>
                 <TextInput style={[Type.body, styles.input, { color: colors.ink }]} accessibilityLabel="Name for the pickup" placeholder="Who picks it up" placeholderTextColor={colors.tertiary} value={pickupName} onChangeText={v => {
-                  setPickupName(v);
+                  setPickupDetails({ pickupName: v });
                   setError('');
                 }} maxLength={100} autoComplete="name" returnKeyType="next" />
               </View>
               <View style={styles.inputRow}>
                 <Text style={[Type.body, styles.inputLabel, { color: colors.muted }]}>Phone</Text>
-                <TextInput style={[Type.body, styles.input, { color: colors.ink }]} accessibilityLabel="Phone, optional" placeholder="Optional" placeholderTextColor={colors.tertiary} keyboardType="phone-pad" autoComplete="tel" value={phone} onChangeText={setPhone} maxLength={30} />
+                <TextInput style={[Type.body, styles.input, { color: colors.ink }]} accessibilityLabel="Phone, optional" placeholder="Optional" placeholderTextColor={colors.tertiary} keyboardType="phone-pad" autoComplete="tel" value={phone} onChangeText={v => setPickupDetails({ phone: v })} maxLength={30} />
               </View>
             </GroupedSection>
           </ScrollView>

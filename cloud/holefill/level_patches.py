@@ -5,7 +5,7 @@ usage: level_patches.py <scan dir> <pieces.json> <holefill dir>   (rewrites <hol
 import sys,json,struct,io,os
 import numpy as np
 from PIL import Image
-from scipy import ndimage,sparse;from scipy.sparse.linalg import spsolve
+from scipy import ndimage,sparse;from scipy.sparse.linalg import spsolve;from scipy.spatial import cKDTree
 CT={5126:np.float32,5125:np.uint32,5123:np.uint16,5121:np.uint8};NC={'SCALAR':1,'VEC2':2,'VEC3':3,'VEC4':4}
 def load(p):
     b=open(p,'rb').read();jl=struct.unpack('<I',b[12:16])[0];return json.loads(b[20:20+jl]),b[28+jl:]
@@ -52,6 +52,12 @@ for ci,k in enumerate(man):
 P,C,N=map(np.concatenate,(P,C,N));print(len(P),'room samples')
 PL=json.load(open(f'{hf}/patches.json'));G=.03
 planes={}
+g,B=load(gi)
+# the floor laid anew at the feet of the person scanning lies ON the scan: what the scan shows under it are shoes and a
+# shadow, not the floor. No tone to go by, and no edge to fade into (all of the patch would turn into a smooth smear)
+over=[acc(g,B,pr['attributes']['POSITION']).astype(float)[acc(g,B,pr['indices']).reshape(-1,3)].mean(1)[:,[0,2]]
+      for nd in g['nodes'] if nd.get('name')=='hole__floor__feet' for pr in g['meshes'][nd['mesh']]['primitives']]
+over=cKDTree(np.concatenate(over)) if over else None
 def make(kind):
     if kind in('floor','ceiling'):
         y=PL['floorY'] if kind=='floor' else PL['ceilingY'];d=np.abs(P[:,1]-y);al=np.abs(N[:,1])>.8;uv=lambda X:X[:,[0,2]];av=1;tol=.07
@@ -60,6 +66,8 @@ def make(kind):
         uv=lambda X:np.stack([(X[:,[0,2]]-a)@t,X[:,1]],1);av=10;tol=.10
     else:return None
     ok=(d<tol)&al
+    if kind=='floor' and over is not None:
+        i=np.where(ok)[0];ok[i[over.query(P[i][:,[0,2]],distance_upper_bound=.02)[0]<.02]]=False
     if ok.sum()<50:return None    # (a sliver of a wall the scan has nothing of: its patches keep their tone)
     U=uv(P[ok]);lo=U.min(0)-.4;hi=U.max(0)+.4;sh=np.ceil((hi-lo)/G).astype(int);q=((U-lo)/G).astype(int)
     c=np.zeros((*sh,3));n=np.zeros(sh);np.add.at(c,(q[:,0],q[:,1]),C[ok]);np.add.at(n,(q[:,0],q[:,1]),1)
@@ -77,7 +85,7 @@ def make(kind):
         a_,b2=ii+di,jj+dj;inn=(a_>=0)&(a_<sh[0])&(b2>=0)&(b2<sh[1]);e=np.where(inn)[0];kk=e[idx[a_[e],b2[e]]<0];np.add.at(rhs,kk,w*L[a_[kk],b2[kk]])
     L[un]=np.stack([spsolve(M.tocsc(),rhs[:,k]) for k in range(3)],1)
     print(kind,sh,'known',round(float(kn.mean()),2));return L,lo,uv,ndimage.distance_transform_edt(~kn)*G
-g,B=load(gi);new={};cnt=0
+new={};cnt=0
 for nd in g['nodes']:
     nm=nd.get('name','').split('__')
     if nm[0]=='hole':k=nm[1]

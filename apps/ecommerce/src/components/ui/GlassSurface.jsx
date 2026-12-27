@@ -13,7 +13,7 @@ try {
 export const hasLiquidGlass = glassSupported;
 
 /**
- * Liquid Glass surface on iOS 26+, with a solid-enough architectural surface + hairline fallback elsewhere.
+ * Liquid Glass on iOS 26 and later, a nearly solid surface with a thin line elsewhere.
  * Never animate `opacity` on this view or its parents (Apple guidance); toggle instead.
  */
 export function GlassSurface({

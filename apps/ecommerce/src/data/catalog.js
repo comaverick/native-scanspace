@@ -692,9 +692,26 @@ export function splitName(name) {
   return { title, detail: size || bracket || '' };
 }
 
+/** Whole pesos without ".00", so a price reads like a shelf label. */
 export function formatPrice(price) {
-  return `₱${Number(price || 0).toLocaleString('en-PH', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  })}`;
+  const amount = Math.round(Number(price || 0) * 100) / 100;
+  const digits = Number.isInteger(amount) ? 0 : 2;
+  return `₱${amount.toLocaleString('en-PH', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+}
+
+/** "Makati Main Branch" is "Makati Main" where there is little room. */
+export function branchLabel(branch) {
+  return branch ? branch.name.replace(/ (Branch|Depot|Hardware)$/, '') : '';
+}
+
+/** One product for each paint colour. Where a colour comes in several sizes it is the size of `like`, or else 4 L. */
+export function distinctPaints(products, like) {
+  const size = like?.scanSpace?.packageVolume ?? 4;
+  const byColor = new Map();
+  for (const product of products) {
+    if (product.scanSpace?.materialType !== 'paint' || !product.scanSpace.color) continue;
+    const key = product.scanSpace.color.toLowerCase();
+    if (!byColor.has(key) || product.scanSpace.packageVolume === size) byColor.set(key, product);
+  }
+  return [...byColor.values()];
 }

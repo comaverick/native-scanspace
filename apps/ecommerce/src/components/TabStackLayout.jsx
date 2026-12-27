@@ -2,12 +2,12 @@ import React from 'react';
 import { Platform } from 'react-native';
 import { Stack } from 'expo-router';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
+import { Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 
 /**
- * Shared native Stack navigator used inside every tab.
- * Gives iOS large-title headers that collapse on scroll with native Liquid Glass
- * (iOS 26+) or translucent chrome blur (iOS 16.4–18), and calm architectural headers on Android/Web.
+ * The stack of screens inside every tab. The iPhone draws large titles that shrink on scrolling, with its own glass
+ * (iOS 26 and later) or blur (16.4 to 18); Android gets a plain header, and a browser WebTopBar.
  */
 export function TabStackLayout({
   initialRouteName,
@@ -30,11 +30,17 @@ export function TabStackLayout({
       backgroundColor: colors.background
     },
     headerTintColor: isIOS ? colors.link : colors.ink,
-    headerTitleStyle: isIOS ? undefined : {
-      color: colors.ink,
-      fontFamily: 'Inter_600SemiBold',
+    headerTitleStyle: {
+      fontFamily: Type.headline.fontFamily,
       fontWeight: '600',
-      fontSize: 18
+      fontSize: isIOS ? 17 : 20,
+      color: colors.ink
+    },
+    headerLargeTitleStyle: {
+      fontFamily: Type.largeTitle.fontFamily,
+      fontWeight: '600',
+      fontSize: 34,
+      color: colors.ink
     },
     contentStyle: {
       backgroundColor: colors.background

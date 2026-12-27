@@ -1,268 +1,88 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
-import { formatPrice } from '@/data/catalog';
+import { Paper, PaperLine } from '@/components/ui/Paper';
+import { Radii, Type } from '@/constants/theme';
+import { formatPrice, splitName } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
+import { formatPickupTime } from '@/lib/pickupSchedule';
 import { isReservationHeld } from '@/store/reservationsStore';
 
-function formatPickupDeadline(isoDate) {
-  const date = new Date(isoDate);
-  if (!Number.isFinite(date.getTime())) return isoDate;
-  // The day, then the time below it
-  const show = options => date.toLocaleString('en-PH', { timeZone: 'Asia/Manila', ...options });
-  return `${show({ month: 'short', day: 'numeric', year: 'numeric' })}\n${show({ hour: 'numeric', minute: '2-digit' })}`;
-}
-
-const STATUS_LABELS = {
-  ACTIVE: 'Stock Reserved',
-  READY_FOR_PICKUP: 'Ready for Pickup',
-  COMPLETED: 'Picked Up',
+const STATUS = {
+  ACTIVE: 'Reserved',
+  READY_FOR_PICKUP: 'Ready for pickup',
+  COMPLETED: 'Picked up',
   CANCELLED: 'Cancelled',
   EXPIRED: 'Expired'
 };
 
-export function ReservationReceiptCard({
-  reservation,
-  children
-}) {
-  const {
-    colors
-  } = useShopTheme();
+const sentence = text => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** A reservation as a paper receipt: when and where, its number for the counter, what is in it and what it costs. */
+export function ReservationReceiptCard({ reservation, children, style }) {
+  const { colors } = useShopTheme();
   const held = isReservationHeld(reservation);
-  const displayStatus = ['ACTIVE', 'READY_FOR_PICKUP'].includes(reservation.status) && !held ? 'EXPIRED' : reservation.status;
-  const statusColor = held ? colors.success : displayStatus === 'EXPIRED' ? colors.warning : colors.muted;
-  const statusBg = held ? colors.successSoft : displayStatus === 'EXPIRED' ? colors.warningSoft : colors.fill;
+  const status = ['ACTIVE', 'READY_FOR_PICKUP'].includes(reservation.status) && !held ? 'EXPIRED' : reservation.status;
+  const [ink, ground] = status === 'READY_FOR_PICKUP' || status === 'COMPLETED' ? [colors.success, colors.successSoft]
+    : status === 'ACTIVE' ? [colors.link, colors.accentSoft]
+      : status === 'EXPIRED' ? [colors.warning, colors.warningSoft] : [colors.muted, colors.fill];
+  const small = [Type.footnote, { color: colors.muted }];
 
-  return <View style={[styles.card, {
-    backgroundColor: colors.surface
-  }]}>
-      {/* iOS Wallet-Style Status Pill & Payment Terms */}
-      <View style={styles.topRow}>
-        <View style={[styles.statusPill, {
-        backgroundColor: statusBg
-      }]}>
-          <View style={[styles.statusDot, {
-          backgroundColor: statusColor
-        }]} />
-          <Text style={[Type.caption2, {
-          color: statusColor
-        }]}>
-            {STATUS_LABELS[displayStatus] || displayStatus}
-          </Text>
-        </View>
-        <Text style={[Type.caption, {
-        color: colors.tertiary
-      }]}>Pay at Pickup</Text>
+  return <Paper style={style} padding={20}>
+      <View style={styles.top}>
+        <Text style={[Type.title2, styles.when, { color: held ? colors.ink : colors.muted }]}>{sentence(formatPickupTime(reservation.pickupAt))}</Text>
+        <Text style={[Type.footnote, Type.semi, styles.status, { color: ink, backgroundColor: ground }]}>{STATUS[status] || status}</Text>
       </View>
+      <Text style={[Type.body, { color: colors.ink }]}>{reservation.branch.name}</Text>
+      {reservation.branch.address ? <Text style={small}>{reservation.branch.address}</Text> : null}
+      {held ? <Text style={[small, styles.until]}>Held until {formatPickupTime(reservation.expiresAt)}</Text> : null}
 
-      {/* Pickup Reference */}
-      <View style={styles.refBlock}>
-        <Text style={[Type.caption, {
-        color: colors.muted
-      }]}>Pickup Reference</Text>
-        <Text selectable style={[styles.refNumber, Type.tabular, {
-        color: colors.ink,
-        fontFamily: Fonts.mono
-      }]}>
-          {reservation.reservationNumber}
-        </Text>
-      </View>
-
-      {/* Branch & Schedule */}
-      <View style={[styles.detailsBlock, {
-      borderTopColor: colors.line
-    }]}>
-        <View style={styles.detailLine}>
-          <View style={styles.branchHeading}>
-            <Text style={[Type.caption, {
-            color: colors.muted
-          }]}>Branch</Text>
-            {reservation.branch.code ? <Text style={[Type.caption2, Type.tabular, {
-            color: colors.link
-          }]}>
-                {reservation.branch.code}
-              </Text> : null}
-          </View>
-          <Text style={[Type.subhead, styles.detailValue, {
-          color: colors.ink
-        }]}>{reservation.branch.name}</Text>
-          {reservation.branch.address ? <Text style={[Type.caption, {
-          color: colors.muted
-        }]}>{reservation.branch.address}</Text> : null}
+      <PaperLine style={styles.line} />
+      <View style={styles.pair}>
+        <View style={styles.grow}>
+          <Text style={small}>Pickup number</Text>
+          <Text selectable style={[Type.title3, { color: colors.ink }]}>{reservation.reservationNumber}</Text>
         </View>
-
-        <View style={styles.detailLine}>
-          <Text style={[Type.caption, {
-          color: colors.muted
-        }]}>Pickup Name</Text>
-          <Text style={[Type.subhead, styles.detailValue, {
-          color: colors.ink
-        }]}>
-            {reservation.customerName}
-            {reservation.customerPhone ? ` · ${reservation.customerPhone}` : ''}
-          </Text>
-        </View>
-
-        <View style={styles.metaSplit}>
-          <View style={styles.metaCol}>
-            <Text style={[Type.caption, {
-            color: colors.muted
-          }]}>Scheduled</Text>
-            <Text style={[Type.footnote, Type.tabular, styles.detailValue, {
-            color: colors.ink
-          }]}>
-              {formatPickupDeadline(reservation.pickupAt)}
-            </Text>
-          </View>
-          <View style={styles.metaCol}>
-            <Text style={[Type.caption, {
-            color: colors.muted
-          }]}>Hold Expires</Text>
-            <Text style={[Type.footnote, Type.tabular, styles.detailValue, {
-            color: held ? colors.link : colors.muted
-          }]}>
-              {formatPickupDeadline(reservation.expiresAt)}
-            </Text>
-          </View>
+        <View style={styles.name}>
+          <Text style={small}>Name</Text>
+          <Text style={[Type.title3, { color: colors.ink }]} numberOfLines={1}>{reservation.customerName}</Text>
+          {reservation.customerPhone ? <Text style={small}>{reservation.customerPhone}</Text> : null}
         </View>
       </View>
 
-      {/* Line Items */}
-      <View style={[styles.itemsList, {
-      borderTopColor: colors.line
-    }]}>
-        {reservation.items.map((item, idx) => <View key={item.productId} style={[styles.itemRow, idx > 0 && {
-        borderTopWidth: StyleSheet.hairlineWidth,
-        borderTopColor: colors.line
-      }]}>
-            <View style={styles.itemMeta}>
-              <Text style={[Type.subhead, styles.itemName, {
-            color: colors.ink
-          }]}>{item.name}</Text>
-              <Text style={[Type.caption, Type.tabular, {
-            color: colors.muted
-          }]}>
-                {item.quantity} × {formatPrice(item.unitPrice)} / {item.unit || 'unit'}
-              </Text>
-            </View>
-            <Text style={[Type.subhead, Type.tabular, styles.itemTotal, {
-          color: colors.ink
-        }]}>
-              {formatPrice(item.total)}
-            </Text>
-          </View>)}
+      <PaperLine style={styles.line} />
+      <View style={styles.items}>
+        {reservation.items.map(item => {
+          const { title, detail } = splitName(item.name);
+          return <View key={item.productId} style={styles.pair}>
+              <Text style={[Type.subhead, styles.quantity, { color: colors.muted }]}>{item.quantity} ×</Text>
+              <View style={styles.grow}>
+                <Text style={[Type.subhead, Type.medium, { color: colors.ink }]}>{title}</Text>
+                <Text style={small}>{[detail, `${formatPrice(item.unitPrice)} / ${item.unit || 'unit'}`].filter(Boolean).join(', ')}</Text>
+              </View>
+              <Text style={[Type.subhead, Type.medium, { color: colors.ink }]}>{formatPrice(item.total)}</Text>
+            </View>;
+        })}
       </View>
 
-      {/* Total */}
-      <View style={[styles.totalRow, {
-      borderTopColor: colors.line
-    }]}>
-        <Text style={[Type.subhead, {
-        color: colors.muted
-      }]}>Estimated Total</Text>
-        <Text style={[Type.title3, Type.tabular, styles.totalValue, {
-        color: colors.ink
-      }]}>
-          {formatPrice(reservation.total)}
-        </Text>
+      <PaperLine style={styles.line} />
+      <View style={styles.total}>
+        <Text style={[Type.body, { color: colors.muted }]}>{status === 'COMPLETED' ? 'Paid at the counter' : held ? 'Pay at the counter' : 'Total'}</Text>
+        <Text style={[Type.title1, { color: colors.ink }]}>{formatPrice(reservation.total)}</Text>
       </View>
-
       {children}
-    </View>;
+    </Paper>;
 }
 
 const styles = StyleSheet.create({
-  card: {
-    borderRadius: Radii.card,
-    borderCurve: 'continuous',
-    padding: Spacing.xl,
-    gap: Spacing.lg
-  },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.md
-  },
-  statusPill: {
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: Radii.pill,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6
-  },
-  statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: Radii.pill
-  },
-  refBlock: {
-    gap: 4
-  },
-  refNumber: {
-    fontSize: 20,
-    lineHeight: 26,
-    fontWeight: '600',
-    letterSpacing: 0.3
-  },
-  detailsBlock: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: Spacing.lg,
-    gap: Spacing.md
-  },
-  detailLine: {
-    gap: 2
-  },
-  branchHeading: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.sm
-  },
-  detailValue: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600'
-  },
-  metaSplit: {
-    flexDirection: 'row',
-    gap: Spacing.md
-  },
-  metaCol: {
-    flex: 1,
-    gap: 2
-  },
-  itemsList: {
-    borderTopWidth: StyleSheet.hairlineWidth
-  },
-  itemRow: {
-    paddingVertical: Spacing.md,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: Spacing.md
-  },
-  itemMeta: {
-    flex: 1,
-    gap: 2
-  },
-  itemName: {
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500'
-  },
-  itemTotal: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600'
-  },
-  totalRow: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: Spacing.md,
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center'
-  },
-  totalValue: {
-    fontFamily: Fonts.sansBold,
-    fontWeight: '700'
-  }
+  top: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginBottom: 4 },
+  when: { flex: 1 },
+  status: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: Radii.pill, overflow: 'hidden' },
+  until: { marginTop: 4 },
+  line: { marginVertical: 16 },
+  pair: { flexDirection: 'row', gap: 12 },
+  grow: { flex: 1 },
+  name: { flexShrink: 1, maxWidth: '45%', alignItems: 'flex-end' },
+  items: { gap: 12 },
+  quantity: { minWidth: 24 },
+  total: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' }
 });

@@ -1,14 +1,10 @@
 import React, { Children, Fragment, isValidElement } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Icon } from '@/components/ui/Icon';
-import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
+import { Radii, Spacing, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 
-/**
- * Native iOS Inset Grouped section (UITableView.Style.insetGrouped).
- * Wraps rows inside a crisp continuous-corner surface card with aligned
- * quiet monochrome icons and inset hairlines.
- */
+/** Rows on one white card, with thin lines between them. */
 export function GroupedSection({
   header,
   footer,
@@ -40,15 +36,12 @@ export function GroupedSection({
       })}
       </View>
       {footer ? <Text style={[styles.footer, {
-      color: colors.tertiary
+      color: colors.muted
     }]}>{footer}</Text> : null}
     </View>;
 }
 
-/**
- * Clean iOS Inset Grouped List Row with aligned 20px quiet monochrome icon column,
- * press highlight, tabular trailing value, checkmark, and disclosure chevron.
- */
+/** One row of such a card: icon, text, a value, and a tick or an arrow. */
 export function ListRow({
   sf,
   icon,
@@ -93,7 +86,7 @@ export function ListRow({
           {value}
         </Text> : null}
       {trailing}
-      {checked ? <Icon sf="checkmark" ion="checkmark" size={16} strokeWidth={1.75} color={colors.link} /> : null}
+      {checked ? <Icon sf="checkmark" ion="checkmark" size={18} strokeWidth={2.2} color={colors.tool} /> : null}
       {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.tertiary} /> : null}
     </>;
 
@@ -141,15 +134,13 @@ export function SectionHeading({
     }]}>
           <Text style={[Type.subhead, {
         color: colors.link,
-        fontFamily: Fonts.sansMedium,
         fontWeight: '500'
       }]}>{actionLabel}</Text>
-          <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.link} />
         </Pressable> : null}
     </View>;
 }
 
-/** Calm iOS ContentUnavailableView-style empty state. */
+/** What a list says when there is nothing in it. */
 export function EmptyState({
   sf = 'magnifyingglass',
   icon = 'search-outline',
@@ -184,12 +175,10 @@ const styles = StyleSheet.create({
     gap: Spacing.sm
   },
   header: {
-    ...Type.headline,
-    paddingLeft: Spacing.lg
+    ...Type.title3
   },
   footer: {
-    ...Type.footnote,
-    paddingHorizontal: Spacing.lg
+    ...Type.footnote
   },
   card: {
     borderRadius: Radii.card,

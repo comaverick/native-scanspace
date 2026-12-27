@@ -1,16 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
-import { Fonts, Motion, Type } from '@/constants/theme';
+import { Motion, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 
 const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
-/**
- * Authentic iOS UISegmentedControl with 2px inset sliding pill thumb
- * and crisp ease-out motion.
- */
+/** Two or three choices in one bar; a white pill slides under the chosen one. */
 export function SegmentedControl({
   segments,
   selectedIndex,
@@ -46,7 +43,7 @@ export function SegmentedControl({
   }, style]}>
       {segWidth > 0 && <Animated.View pointerEvents="none" style={[styles.thumb, thumbStyle, {
       width: segWidth,
-      backgroundColor: isDark ? '#636366' : '#FFFFFF'
+      backgroundColor: isDark ? colors.fillStrong : '#FFFFFF'
     }, !isDark && styles.thumbShadow]} />}
       {segments.map((label, index) => {
       const active = index === selectedIndex;
@@ -59,10 +56,8 @@ export function SegmentedControl({
         selected: active
       }} style={styles.segment}>
             <Text style={[styles.label, Type.tabular, {
-          color: colors.ink,
-          fontFamily: active ? Fonts.sansSemi : Fonts.sansMedium,
-          fontWeight: active ? '600' : '500',
-          opacity: active ? 1 : 0.72
+          color: active ? colors.ink : colors.muted,
+          fontWeight: active ? '600' : '500'
         }]} numberOfLines={1}>
               {label}
             </Text>
@@ -111,8 +106,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     zIndex: 1
   },
-  label: {
-    fontSize: 15,
-    lineHeight: 20
-  }
+  label: Type.subhead
 });

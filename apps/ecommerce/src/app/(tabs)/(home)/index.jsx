@@ -1,400 +1,220 @@
 import React, { useMemo, useState } from 'react';
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Image, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
+import { BranchLine } from '@/components/BranchLine';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { BrandLogo } from '@/components/BrandLogo';
-import { CategoryIcon } from '@/components/CategoryIcon';
 import { HeaderActions } from '@/components/HeaderActions';
+import { PaintedRoom } from '@/components/PaintedRoom';
 import { ProductCard, ProductGrid } from '@/components/ProductCard';
+import { CategoryVisual } from '@/components/ProductVisual';
+import { SearchField } from '@/components/SearchField';
+import { Button } from '@/components/ui/Button';
+import { Fade } from '@/components/ui/Fade';
+import { SectionHeading } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
 import { PressableScale } from '@/components/ui/PressableScale';
-import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
-import { getBranchById, getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
+import { Radii, Type } from '@/constants/theme';
+import { distinctPaints, formatPrice, getCatalogForBranch, splitName, STORE_PRODUCTS } from '@/data/catalog';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
+import { formatPickupTime } from '@/lib/pickupSchedule';
 import { useReservationCart } from '@/store/cartStore';
 import { computeReservedStockMap, isReservationHeld, useReservationsStore } from '@/store/reservationsStore';
 
-const scanSpaceImage = require('@/assets/store/scanspace-room-feature.webp');
+const TOOLS = { light: require('@/assets/store/hardware-hero-minimal.webp'), dark: require('@/assets/store/hardware-hero-dark.webp') };
+const TOOLS_LABEL = 'Cordless drill, hammer, paint roller and screws on a workbench';
+const HEADLINE = 'Held for you, paid at the counter';
 
 const POPULAR_IDS = ['prod-drill-18v', 'prod-claw-hammer', 'prod-fastener-kit', 'prod-paint-warm-white-4l'];
-
 const CATEGORY_ORDER = ['Power Tools', 'Hand Tools', 'Paint', 'Flooring', 'Fasteners', 'Electrical', 'Plumbing', 'Hardware', 'Safety'];
+const STEPS = [
+  ['bag', 'bag-outline', 'Fill your bag', 'See what each branch has in stock'],
+  ['clock', 'time-outline', 'Pick a pickup time', 'We hold it until two hours after'],
+  ['storefront', 'storefront-outline', 'Pay at the counter', 'Check your order in the store first']
+];
 
 export default function HomeScreen() {
-  const { colors } = useShopTheme();
-  const { wide, columns, page } = usePage();
+  const { colors, scheme } = useShopTheme();
+  const { width, wide, desktop, side, page } = usePage();
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
   const reservations = useReservationsStore(s => s.records);
+  const [choosingBranch, setChoosingBranch] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
 
-  const [branchModalOpen, setBranchModalOpen] = useState(false);
-
-  const selectedBranch = getBranchById(branchId);
-  const activePickup = useMemo(() => reservations.find(isReservationHeld) || null, [reservations]);
-  const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
-  const catalog = useMemo(() => getCatalogForBranch(branchId, reservedMap), [branchId, reservedMap]);
-
+  const pickup = useMemo(() => reservations.find(isReservationHeld) || null, [reservations]);
+  const catalog = useMemo(() => getCatalogForBranch(branchId, computeReservedStockMap(reservations)), [branchId, reservations]);
   const popular = useMemo(() => {
-    const byId = new Map(catalog.map(p => [p._id, p]));
-    const picked = POPULAR_IDS.map(id => byId.get(id)).filter(Boolean);
+    const picked = POPULAR_IDS.map(id => catalog.find(p => p._id === id)).filter(Boolean);
     return picked.length ? picked : catalog.slice(0, 4);
   }, [catalog]);
-
-  const paintProducts = useMemo(() => {
-    const seen = new Set();
-    return catalog.filter(p => {
-      if (p.scanSpace?.materialType !== 'paint' || !p.scanSpace?.color) return false;
-      const key = p.scanSpace.color.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  }, [catalog]);
-
-  const flooringProducts = useMemo(() => catalog.filter(p => p.category === 'Flooring'), [catalog]);
-
+  const paints = useMemo(() => distinctPaints(catalog), [catalog]);
+  const floors = useMemo(() => catalog.filter(p => p.category === 'Flooring').slice(0, 4), [catalog]);
   const categories = useMemo(() => {
     const existing = new Set(STORE_PRODUCTS.map(p => p.category || 'Other'));
-    const ordered = CATEGORY_ORDER.filter(c => existing.has(c));
-    for (const c of existing) {
-      if (!ordered.includes(c)) ordered.push(c);
-    }
-    return ordered;
+    return [...CATEGORY_ORDER.filter(c => existing.delete(c)), ...existing];
   }, []);
 
+  const showCategory = category => router.push({ pathname: '/products', params: { category } });
   function openSearch() {
     haptics.tap();
-    router.push({
-      pathname: '/products',
-      params: {
-        focusSearch: String(Date.now())
-      }
-    });
+    router.push({ pathname: '/products', params: { focusSearch: String(Date.now()) } });
   }
+  // A row that runs off the side of a phone, and stands in full on a wide window
+  const shelf = (items, gap, bottom = 0) => wide
+    ? <View style={[styles.shelf, { gap }]}>{items}</View>
+    : <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginHorizontal: -side }} contentContainerStyle={{ paddingHorizontal: side, paddingBottom: bottom, gap }}>{items}</ScrollView>;
+
+  const search = <View style={styles.search}>
+      <SearchField onPress={openSearch} />
+      <BranchLine branchId={branchId} onPress={() => setChoosingBranch(true)} />
+    </View>;
 
   return <>
-      <HeaderActions left={<BrandLogo width={118} />} />
+      <HeaderActions left={<BrandLogo width={118} />} ground={desktop ? undefined : colors.bench} scrolled={scrolled} />
 
       <ScrollView
-        style={[styles.screen, { backgroundColor: colors.background }]}
+        style={{ backgroundColor: colors.background }}
         contentInsetAdjustmentBehavior="automatic"
-        contentContainerStyle={[styles.content, page]}
+        contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
+        scrollEventThrottle={32}
+        onScroll={Platform.OS === 'web' ? event => setScrolled(event.nativeEvent.contentOffset.y > 16) : undefined}
       >
-        {/* Search field */}
-        <PressableScale
-          onPress={openSearch}
-          scaleTo={0.99}
-          accessibilityRole="search"
-          accessibilityLabel="Search tools, paint, tiles"
-          style={[styles.searchBar, { backgroundColor: colors.fill }]}
-        >
-          <Icon sf="magnifyingglass" ion="search" size={17} strokeWidth={1.75} color={colors.tertiary} />
-          <Text style={[styles.body, { color: colors.tertiary, flex: 1 }]} numberOfLines={1}>
-            Search tools, paint, tiles
-          </Text>
-        </PressableScale>
-
-        {/* Inset grouped: pickup store (and a held pickup) */}
-        <View style={[styles.group, { backgroundColor: colors.surface }]}>
-          <Pressable
-            onPress={() => {
-              haptics.tap();
-              setBranchModalOpen(true);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={`Pickup store: ${selectedBranch ? selectedBranch.name : 'choose a branch'}. Change`}
-            style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.fill }]}
-          >
-            <View style={[styles.iconTile, { backgroundColor: colors.accent }]}>
-              <Icon sf="mappin.and.ellipse" ion="location" size={17} strokeWidth={1.75} color="#FFFFFF" />
-            </View>
-            <View style={styles.rowText}>
-              <Text style={[styles.body, { color: colors.ink }]} numberOfLines={1}>
-                {selectedBranch ? selectedBranch.name : 'Choose a pickup store'}
-              </Text>
-              <Text style={[styles.footnote, { color: colors.muted }]} numberOfLines={1}>
-                Pickup store
-              </Text>
-            </View>
-            <Text style={[styles.body, { color: colors.tertiary }]}>Change</Text>
-            <Icon sf="chevron.right" ion="chevron-forward" size={15} strokeWidth={2} color={colors.tertiary} />
-          </Pressable>
-
-          {activePickup ? <>
-              <View style={[styles.separator, { backgroundColor: colors.line }]} />
-              <Pressable
-                onPress={() => {
-                  haptics.tap();
-                  router.push('/reservations');
-                }}
-                accessibilityRole="button"
-                style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.fill }]}
-              >
-                <View style={[styles.iconTile, { backgroundColor: colors.success }]}>
-                  <Icon sf="bag.fill.badge.checkmark" ion="checkmark-circle" size={17} strokeWidth={1.75} color="#FFFFFF" />
-                </View>
-                <View style={styles.rowText}>
-                  <Text style={[styles.body, { color: colors.ink }]} numberOfLines={1}>
-                    Pickup ready · {activePickup.reservationNumber}
-                  </Text>
-                  <Text style={[styles.footnote, { color: colors.muted }]} numberOfLines={1}>
-                    {activePickup.branch.name} · Tap for receipt
-                  </Text>
-                </View>
-                <Icon sf="chevron.right" ion="chevron-forward" size={15} strokeWidth={2} color={colors.tertiary} />
-              </Pressable>
-            </> : null}
-        </View>
-
-        {/* Categories */}
-        <View style={styles.section}>
-          <Text style={[styles.title2, { color: colors.ink }]}>Shop by category</Text>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.categoryScroll}
-            style={styles.bleedHorizontal}
-          >
-            {categories.map(category => (
-              <PressableScale
-                key={category}
-                haptic
-                scaleTo={0.96}
-                onPress={() => router.push({ pathname: '/products', params: { category } })}
-                accessibilityLabel={category}
-                style={styles.catTile}
-              >
-                <View style={[styles.catSquircle, { backgroundColor: colors.surface }]}>
-                  <CategoryIcon category={category} size={24} color={colors.link} strokeWidth={1.6} />
-                </View>
-                <Text style={[styles.footnote, styles.catLabel, { color: colors.ink }]} numberOfLines={1}>
-                  {category}
-                </Text>
-              </PressableScale>
-            ))}
-          </ScrollView>
-        </View>
-
-        {/* ScanSpace: the app's main feature, one clear primary button */}
-        <PressableScale
-          haptic
-          scaleTo={0.99}
-          onPress={() => router.push('/scanspace')}
-          accessibilityLabel="Open ScanSpace"
-          style={[styles.heroCard, wide && styles.heroWide, { backgroundColor: colors.surface }]}
-        >
-          <Image
-            source={scanSpaceImage}
-            resizeMode="cover"
-            style={[styles.heroImage, wide && styles.heroImageWide]}
-            accessibilityLabel="Living room preview with oak flooring and matte paint"
-          />
-          <View style={[styles.heroBody, wide && styles.heroBodyWide]}>
-            <Text style={[styles.eyebrow, { color: colors.link }]}>ScanSpace</Text>
-            <Text style={[styles.title2, { color: colors.ink }]}>See paints and floors in your own room</Text>
-            <Text style={[styles.subhead, { color: colors.muted }]}>
-              Scan a room with your iPhone, then try finishes at real scale.
-            </Text>
-            <View style={[styles.filledButton, { backgroundColor: colors.accent }]}>
-              <Icon sf="viewfinder" ion="scan-outline" size={18} strokeWidth={1.75} color={colors.onAccent} />
-              <Text style={[styles.headline, { color: colors.onAccent }]}>Open ScanSpace</Text>
-            </View>
-          </View>
-        </PressableScale>
-
-        {/* Popular products, two columns */}
-        <View style={styles.section}>
-          <SectionTitle title="Popular products" onSeeAll={() => router.push('/products')} colors={colors} />
-          <ProductGrid products={popular} columns={columns === 3 ? 2 : columns} />
-        </View>
-
-        {/* Paint & wall colours */}
-        {paintProducts.length > 0 ? (
-          <View style={styles.section}>
-            <SectionTitle
-              title="Paint & wall colors"
-              subtitle="Try them on your walls in ScanSpace"
-              onSeeAll={() => router.push({ pathname: '/products', params: { category: 'Paint' } })}
-              colors={colors}
-            />
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfScroll} style={styles.bleedHorizontal}>
-              {paintProducts.map(paint => <ProductCard key={paint._id} product={paint} swatch pictureHeight={112} style={styles.shelfCard} />)}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        {/* Flooring & tiles */}
-        {flooringProducts.length > 0 ? (
-          <View style={styles.section}>
-            <SectionTitle title="Flooring & tiles" onSeeAll={() => router.push({ pathname: '/products', params: { category: 'Flooring' } })} colors={colors} />
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfScroll} style={styles.bleedHorizontal}>
-              {flooringProducts.map(floor => <ProductCard key={floor._id} product={floor} pictureHeight={112} style={styles.shelfCard} />)}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        {/* Same-day pickup: how it works, then the catalog */}
-        <View style={styles.section}>
-          <Text style={[styles.title2, { color: colors.ink }]}>Same-day pickup</Text>
-          <View style={[styles.group, { backgroundColor: colors.surface }]}>
-            {[['bag.badge.plus', 'bag-add-outline', 'Add items to your bag', 'See live stock at your branch'], ['clock.fill', 'time-outline', 'Pick a pickup time', 'Free 2-hour hold, no account needed'], ['storefront.fill', 'storefront-outline', 'Pay at the counter', 'Check your order in store']].map(([sf, ion, title, sub], i) => <React.Fragment key={title}>
-                {i > 0 ? <View style={[styles.separator, { backgroundColor: colors.line }]} /> : null}
-                <View style={styles.row}>
-                  <View style={[styles.iconTile, { backgroundColor: colors.fill }]}>
-                    <Icon sf={sf} ion={ion} size={17} strokeWidth={1.75} color={colors.ink} />
-                  </View>
-                  <View style={styles.rowText}>
-                    <Text style={[styles.body, { color: colors.ink }]}>{title}</Text>
-                    <Text style={[styles.footnote, { color: colors.muted }]}>{sub}</Text>
-                  </View>
-                </View>
-              </React.Fragment>)}
-            <View style={[styles.separator, { backgroundColor: colors.line }]} />
-            <Pressable
-              onPress={() => {
-                haptics.tap();
-                router.push('/products');
-              }}
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.row, pressed && { backgroundColor: colors.fill }]}
-            >
-              <View style={[styles.iconTile, { backgroundColor: colors.accent }]}>
-                <Icon sf="square.grid.2x2" ion="grid-outline" size={16} strokeWidth={1.75} color="#FFFFFF" />
+        {wide ? <View style={[page, styles.wideHero]}>
+            <View style={[styles.panel, { backgroundColor: colors.benchWide }]}>
+              <Image source={TOOLS[scheme]} style={styles.panelTools} accessibilityLabel={TOOLS_LABEL} />
+              <Fade color={colors.benchWide} way="right" style={styles.panelFade} />
+              <View style={styles.panelCopy}>
+                <Text accessibilityRole="header" style={[Type.display, { color: colors.ink }]}>{HEADLINE}</Text>
+                {search}
               </View>
-              <Text style={[styles.body, styles.rowText, { color: colors.link }]}>Browse the catalog</Text>
-              <Icon sf="chevron.right" ion="chevron-forward" size={15} strokeWidth={2} color={colors.tertiary} />
-            </Pressable>
-          </View>
-        </View>
+            </View>
+          </View> : <PhoneHero width={width} colors={colors} photo={TOOLS[scheme]} />}
 
-        <View style={styles.signOff}>
-          <Text style={[styles.footnote, { color: colors.tertiary }]}>Multirays · Makati, QC & BGC</Text>
-          <Text style={[styles.footnote, Type.tabular, { color: colors.tertiary }]}>© {new Date().getFullYear()}</Text>
+        <View style={[page, styles.sections, !wide && styles.underHero, wide && styles.wideSections]}>
+          {wide ? null : search}
+
+          {pickup ? <PressableScale haptic scaleTo={0.99} onPress={() => router.push('/reservations')} accessibilityRole="button" style={[styles.pickup, { backgroundColor: colors.surface }]}>
+              <View style={[styles.pickupMark, { backgroundColor: pickup.status === 'READY_FOR_PICKUP' ? colors.success : colors.tool }]} />
+              <View style={styles.pickupCopy}>
+                <Text style={[Type.headline, { color: colors.ink }]} numberOfLines={1}>{pickup.status === 'READY_FOR_PICKUP' ? 'Ready for pickup' : `Reserved for ${formatPickupTime(pickup.pickupAt)}`}</Text>
+                <Text style={[Type.footnote, { color: colors.muted }]} numberOfLines={1}>{pickup.reservationNumber}, {pickup.branch.name}</Text>
+              </View>
+              <Icon sf="chevron.right" ion="chevron-forward" size={18} strokeWidth={1.7} color={colors.muted} />
+            </PressableScale> : null}
+
+          {shelf(categories.map(category => <PressableScale key={category} haptic scaleTo={0.97} onPress={() => showCategory(category)} accessibilityRole="button" accessibilityLabel={category} style={wide ? styles.shelfItem : styles.category}>
+              <View style={styles.categoryPicture}><CategoryVisual category={category} icon={36} /></View>
+              <Text style={[styles.categoryName, { color: colors.ink }]} numberOfLines={1}>{category}</Text>
+            </PressableScale>), 12)}
+
+          <View style={styles.section}>
+            <SectionHeading title="Popular" actionLabel="See all" onAction={() => router.push('/products')} />
+            <ProductGrid products={popular} columns={wide ? 4 : 2} />
+          </View>
+
+          {paints.length > 0 ? <View style={styles.section}>
+              <SectionHeading title="Paint colours" actionLabel="See all" onAction={() => showCategory('Paint')} />
+              {shelf(paints.map(paint => <PressableScale key={paint._id} haptic scaleTo={0.97} onPress={() => router.push(`/product/${paint._id}`)} accessibilityRole="button" accessibilityLabel={paint.name} style={[styles.chip, wide && styles.shelfItem, { backgroundColor: colors.surface }]}>
+                  <View style={[styles.chipColor, { backgroundColor: paint.scanSpace.color, borderBottomColor: colors.line }]} />
+                  <View style={styles.chipCopy}>
+                    <Text style={[styles.chipName, { color: colors.ink }]} numberOfLines={2}>{splitName(paint.name).title.replace(/ Interior( Latex)? Paint$/, '')}</Text>
+                    <Text style={[Type.footnote, { color: colors.muted }]}>{formatPrice(paint.sellingPrice)}</Text>
+                  </View>
+                </PressableScale>), 8, 4)}
+            </View> : null}
+
+          {floors.length > 0 ? <View style={styles.section}>
+              <SectionHeading title="Floors and tiles" actionLabel="See all" onAction={() => showCategory('Flooring')} />
+              {shelf(floors.map(floor => <ProductCard key={floor._id} product={floor} style={wide ? styles.shelfItem : styles.floor} />), 12, 4)}
+            </View> : null}
+
+          <View style={[styles.room, wide && styles.roomWide, { backgroundColor: colors.surface }]}>
+            <PaintedRoom color="#A0AFA4" label="Living room with a sage green wall" lift={wide ? 6 : 14} style={wide ? styles.roomPictureWide : styles.roomPicture} />
+            <View style={[styles.roomCopy, wide && styles.roomCopyWide]}>
+              <Text style={[wide ? Type.title1 : Type.title2, { color: colors.ink }]}>See a colour on your own wall</Text>
+              <Text style={[Type.body, { color: colors.muted }]}>Scan the room with your iPhone and paint it before you buy</Text>
+              <Button title="Open ScanSpace" sf="viewfinder" icon="scan-outline" onPress={() => router.push('/scanspace')} style={[styles.roomButton, wide && styles.roomButtonWide]} />
+            </View>
+          </View>
+
+          <View style={styles.section}>
+            <SectionHeading title="How pickup works" />
+            <View style={wide ? styles.stepsWide : styles.steps}>
+              {STEPS.map(([sf, icon, title, text]) => <View key={title} style={[styles.step, wide && styles.shelfItem]}>
+                  <Icon sf={sf} ion={icon} size={24} strokeWidth={1.5} color={colors.link} />
+                  <View style={styles.stepCopy}>
+                    <Text style={[Type.headline, { color: colors.ink }]}>{title}</Text>
+                    <Text style={[Type.subhead, { color: colors.muted }]}>{text}</Text>
+                  </View>
+                </View>)}
+            </View>
+          </View>
         </View>
       </ScrollView>
 
-      <BranchPickerModal
-        visible={branchModalOpen}
-        selectedBranchId={branchId}
-        onSelect={setBranchId}
-        onClose={() => setBranchModalOpen(false)}
-      />
+      <BranchPickerModal visible={choosingBranch} selectedBranchId={branchId} onSelect={setBranchId} onClose={() => setChoosingBranch(false)} />
     </>;
 }
 
-/** Section title (Title 2) with a "See all" link (body size, tint colour). */
-function SectionTitle({ title, subtitle, onSeeAll, colors }) {
-  return <View style={styles.sectionTitleRow}>
-      <View style={styles.sectionTitleCopy}>
-        <Text style={[styles.title2, { color: colors.ink }]}>{title}</Text>
-        {subtitle ? <Text style={[styles.subhead, { color: colors.muted }]}>{subtitle}</Text> : null}
+/** The tools on their bench. The bench's colour goes on above the page, behind the phone's own top bar. */
+function PhoneHero({ width, colors, photo }) {
+  const photoWidth = Math.max(474, width * 1.215);
+  const photoHeight = photoWidth / 1.5;
+  const bar = Platform.OS === 'web' ? 64 : 0;
+  return <View style={{ height: bar + 44 + photoHeight, backgroundColor: colors.bench }}>
+      <View style={[styles.above, { backgroundColor: colors.bench }]} />
+      <View style={styles.frame}>
+        <Image source={photo} style={{ position: 'absolute', right: -20, bottom: 0, width: photoWidth, height: photoHeight }} accessibilityLabel={TOOLS_LABEL} />
+        <Fade color={colors.bench} style={[styles.across, { top: bar + 43, height: 44 }]} />
+        <Fade color={colors.background} way="up" style={[styles.across, { bottom: -1, height: 72 }]} />
       </View>
-      <Pressable
-        onPress={() => {
-          haptics.tap();
-          onSeeAll();
-        }}
-        hitSlop={8}
-        accessibilityRole="button"
-        accessibilityLabel={`See all ${title}`}
-        style={({ pressed }) => [styles.seeAll, pressed && { opacity: 0.5 }]}
-      >
-        <Text style={[styles.body, { color: colors.link }]}>See all</Text>
-      </Pressable>
+      <Text accessibilityRole="header" maxFontSizeMultiplier={1.2} style={[Type.largeTitle, styles.headline, { marginTop: bar + 12, color: colors.ink }]}>{HEADLINE}</Text>
     </View>;
 }
 
-// Apple's type sizes (Large Title 34, Title 2 22, Headline 17 semibold, Body 17, Subhead 15, Footnote 13, Caption 12)
-const sansSemi = { fontFamily: Fonts.sansSemi, fontWeight: '600' };
-const sansBold = { fontFamily: Fonts.sansBold, fontWeight: '700' };
 const styles = StyleSheet.create({
-  screen: { flex: 1 },
-  content: {
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.sm,
-    paddingBottom: 40,
-    gap: 28
-  },
-  title2: { ...sansBold, fontSize: 22, lineHeight: 28, letterSpacing: -0.26 },
-  headline: { ...sansSemi, fontSize: 17, lineHeight: 22, letterSpacing: -0.43 },
-  body: { fontFamily: Fonts.sans, fontSize: 17, lineHeight: 22, letterSpacing: -0.43 },
-  subhead: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 20, letterSpacing: -0.23 },
-  footnote: { fontFamily: Fonts.sans, fontSize: 13, lineHeight: 18, letterSpacing: -0.08 },
-  caption: { fontFamily: Fonts.sans, fontSize: 12, lineHeight: 16 },
-  eyebrow: { ...sansSemi, fontSize: 15, lineHeight: 20, letterSpacing: -0.23 },
-  searchBar: {
-    height: 44,
-    paddingHorizontal: 16,
-    borderRadius: 22,
-    borderCurve: 'continuous',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: -12
-  },
-  group: {
-    borderRadius: Radii.card,
-    borderCurve: 'continuous',
-    overflow: 'hidden'
-  },
-  row: {
-    minHeight: 60,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12
-  },
-  rowText: { flex: 1, gap: 2 },
-  iconTile: {
-    width: 30,
-    height: 30,
-    borderRadius: 10,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  separator: { height: StyleSheet.hairlineWidth, marginLeft: 58 },
-  section: { gap: 12 },
-  sectionTitleRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 12 },
-  sectionTitleCopy: { flex: 1, gap: 2 },
-  seeAll: { minHeight: 44, justifyContent: 'flex-end', paddingBottom: 3 },
-  bleedHorizontal: { marginHorizontal: -Spacing.lg },
-  categoryScroll: { paddingHorizontal: 10, gap: 12 },
-  catTile: { width: 76, alignItems: 'center', gap: 8 },
-  catSquircle: {
-    width: 64,
-    height: 64,
-    borderRadius: 20,
-    borderCurve: 'continuous',
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  catLabel: { textAlign: 'center' },
-  heroCard: {
-    borderRadius: Radii.card,
-    borderCurve: 'continuous',
-    overflow: 'hidden'
-  },
-  heroImage: { width: '100%', height: 184 },
-  heroBody: { padding: 16, gap: 6 },
-  heroWide: { flexDirection: 'row' },
-  heroImageWide: { width: '56%', height: 320 },
-  heroBodyWide: { flex: 1, padding: 32, justifyContent: 'center' },
-  filledButton: {
-    marginTop: 10,
-    height: 52,
-    borderRadius: 26,
-    borderCurve: 'continuous',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8
-  },
-  shelfScroll: { paddingHorizontal: Spacing.lg, gap: 12 },
-  shelfCard: { width: 172 },
-  signOff: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 4 }
+  content: { flexGrow: 1 },
+  above: { position: 'absolute', left: 0, right: 0, top: -600, height: 601 },
+  frame: { ...StyleSheet.absoluteFill, overflow: 'hidden' },
+  across: { left: 0, right: 0 },
+  headline: { paddingHorizontal: 16, maxWidth: 324 },
+  wideHero: { paddingTop: 8, paddingBottom: 0 },
+  panel: { height: 400, borderRadius: Radii.panel, borderCurve: 'continuous', overflow: 'hidden', justifyContent: 'center' },
+  panelTools: { position: 'absolute', right: 0, top: -64, width: 750, height: 500 },
+  panelFade: { right: 560, top: 0, bottom: 0, width: 191 },
+  panelCopy: { width: '46%', minWidth: 320, maxWidth: 480, paddingLeft: 40, gap: 28 },
+  search: { gap: 4 },
+  sections: { gap: 32 },
+  wideSections: { gap: 56, paddingTop: 32 },
+  underHero: { marginTop: -20, paddingBottom: Platform.OS === 'web' ? 112 : 40 },
+  pickup: { minHeight: 72, marginVertical: -8, paddingVertical: 12, paddingRight: 16, borderRadius: Radii.card, borderCurve: 'continuous', overflow: 'hidden', flexDirection: 'row', alignItems: 'center', gap: 16 },
+  pickupMark: { alignSelf: 'stretch', marginVertical: -12, width: 6 },
+  pickupCopy: { flex: 1, gap: 2 },
+  section: { gap: 16 },
+  shelf: { flexDirection: 'row' },
+  shelfItem: { flex: 1, width: undefined },
+  category: { width: 104 },
+  categoryPicture: { width: '100%', aspectRatio: 1, borderRadius: Radii.card, borderCurve: 'continuous', overflow: 'hidden' },
+  categoryName: { ...Type.subhead, ...Type.medium, marginTop: 8 },
+  chip: { width: 120, borderRadius: Radii.cardSm, borderCurve: 'continuous', overflow: 'hidden', boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)' },
+  chipColor: { height: 120, borderBottomWidth: 1 },
+  chipCopy: { flex: 1, justifyContent: 'space-between', paddingHorizontal: 12, paddingTop: 10, paddingBottom: 12, gap: 2 },
+  chipName: { ...Type.subhead, ...Type.semi },
+  floor: { width: 172 },
+  room: { borderRadius: Radii.panel, borderCurve: 'continuous', overflow: 'hidden' },
+  roomWide: { flexDirection: 'row' },
+  roomPicture: { width: '100%', height: 220 },
+  roomPictureWide: { width: '58%', height: 380 },
+  roomCopy: { padding: 16, gap: 8 },
+  roomCopyWide: { flex: 1, padding: 40, justifyContent: 'center' },
+  roomButton: { marginTop: 8 },
+  roomButtonWide: { marginTop: 16, alignSelf: 'flex-start' },
+  steps: { gap: 20 },
+  stepsWide: { flexDirection: 'row', gap: 24 },
+  step: { flexDirection: 'row', gap: 16 },
+  stepCopy: { flex: 1, gap: 2 }
 });

@@ -2,12 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, Stack } from 'expo-router';
 import { HeaderActions } from '@/components/HeaderActions';
+import { PageTitle } from '@/components/PageTitle';
 import { ReservationReceiptCard } from '@/components/ReservationReceiptCard';
+import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
-import { PressableScale } from '@/components/ui/PressableScale';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
+import { Radii, Type } from '@/constants/theme';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -17,7 +18,7 @@ export default function ReservationsScreen() {
   const {
     colors
   } = useShopTheme();
-  const { page } = usePage(672);
+  const { wide, page } = usePage();
   const records = useReservationsStore(s => s.records);
   const cancelReservation = useReservationsStore(s => s.cancelReservation);
 
@@ -62,9 +63,9 @@ export default function ReservationsScreen() {
     }
     if (updated?.status === 'CANCELLED') {
       haptics.warning();
-      setMessage('Reservation cancelled and stock released.');
+      setMessage('Cancelled. The branch can sell these again.');
     } else {
-      setMessage('This reservation is no longer active.');
+      setMessage('This reservation had already ended.');
     }
   }
 
@@ -75,11 +76,11 @@ export default function ReservationsScreen() {
       performCancel(record.id);
       return;
     }
-    Alert.alert('Cancel Reservation?', `Release all reserved items for ${record.reservationNumber}?`, [{
-      text: 'Keep Hold',
+    Alert.alert('Cancel this reservation?', `${record.reservationNumber} is no longer held for you.`, [{
+      text: 'Keep it',
       style: 'cancel'
     }, {
-      text: 'Cancel Reservation',
+      text: 'Cancel reservation',
       style: 'destructive',
       onPress: () => performCancel(record.id)
     }]);
@@ -89,107 +90,44 @@ export default function ReservationsScreen() {
       {Platform.OS !== 'web' ? <Stack.Title large>Pickups</Stack.Title> : null}
       <HeaderActions title="Pickups" />
 
-      <ScrollView style={[styles.screen, {
-      backgroundColor: colors.background
-    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} showsVerticalScrollIndicator={false}>
-        <SegmentedControl segments={[activeRecords.length > 0 ? `Active (${activeRecords.length})` : 'Active', pastRecords.length > 0 ? `History (${pastRecords.length})` : 'History']} selectedIndex={segment} onChange={setSegment} />
+      <ScrollView style={{ backgroundColor: colors.background }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} showsVerticalScrollIndicator={false}>
+        <PageTitle>Pickups</PageTitle>
+        <SegmentedControl segments={[activeRecords.length > 0 ? `Waiting (${activeRecords.length})` : 'Waiting', pastRecords.length > 0 ? `Earlier (${pastRecords.length})` : 'Earlier']} selectedIndex={segment} onChange={setSegment} style={wide && styles.switch} />
 
-        {Boolean(message) && <View style={[styles.feedbackBanner, {
-        backgroundColor: colors.successSoft
-      }]}>
-            <Text style={[Type.footnote, styles.feedbackText, {
-          color: colors.success
-        }]}>{message}</Text>
-            <Pressable onPress={() => setMessage('')} hitSlop={8}>
-              <Icon sf="xmark.circle.fill" ion="close-circle" size={16} color={colors.success} />
+        {message ? <View style={[styles.message, { backgroundColor: colors.surface }]}>
+            <Text accessibilityRole="alert" style={[Type.subhead, styles.grow, { color: colors.ink }]}>{message}</Text>
+            <Pressable onPress={() => setMessage('')} hitSlop={12} accessibilityRole="button" accessibilityLabel="Close">
+              <Icon sf="xmark" ion="close" size={18} color={colors.muted} />
             </Pressable>
-          </View>}
+          </View> : null}
 
-        {visibleRecords.length > 0 ? <View style={styles.list}>
-            {visibleRecords.map(record => {
-          const held = isReservationHeld(record);
-          return <ReservationReceiptCard key={record.id} reservation={record}>
-                  {held ? <Pressable onPress={() => promptCancel(record)} style={({
-              pressed
-            }) => [styles.cancelBtn, {
-              borderTopColor: colors.line,
-              opacity: pressed ? 0.55 : 1
-            }]}>
-                      <Text style={[Type.subhead, styles.cancelBtnText, {
-                color: colors.danger
-              }]}>
-                        Cancel Reservation
-                      </Text>
-                    </Pressable> : null}
-                </ReservationReceiptCard>;
-        })}
-          </View> : <EmptyState sf={segment === 0 ? 'bag' : 'clock'} icon={segment === 0 ? 'bag-handle-outline' : 'time-outline'} title={segment === 0 ? 'No active pickups' : 'No past reservations'} message={segment === 0 ? 'Reserve tools and supplies from your bag to hold branch stock.' : 'Cancelled and expired reservation receipts appear here.'} action={segment === 0 ? <PressableScale haptic onPress={() => router.push('/products')} style={[styles.primaryBtn, {
-        backgroundColor: colors.accent
-      }]}>
-                <Text style={[Type.subhead, styles.primaryBtnText, {
-          color: colors.onAccent
-        }]}>Browse Products</Text>
-              </PressableScale> : null} />}
+        {visibleRecords.length > 0 ? <View style={[styles.list, wide && styles.listWide]}>
+            {visibleRecords.map(record => <ReservationReceiptCard key={record.id} reservation={record} style={wide && styles.receiptWide}>
+                {isReservationHeld(record) ? <Pressable onPress={() => promptCancel(record)} accessibilityRole="button" style={({ pressed }) => [styles.cancel, { opacity: pressed ? 0.55 : 1 }]}>
+                    <Text style={[Type.subhead, Type.medium, { color: colors.danger }]}>Cancel reservation</Text>
+                  </Pressable> : null}
+              </ReservationReceiptCard>)}
+          </View> : <EmptyState
+              sf={segment === 0 ? 'shippingbox' : 'clock'}
+              icon={segment === 0 ? 'cube-outline' : 'time-outline'}
+              title={segment === 0 ? 'Nothing to pick up' : 'No earlier pickups'}
+              message={segment === 0 ? 'What you reserve waits here with its pickup number' : 'Receipts you picked up, cancelled or let expire'}
+              action={segment === 0 ? <Button title="Browse products" small onPress={() => router.push('/products')} style={styles.browse} /> : null}
+            />}
 
-        <Text style={[Type.footnote, styles.policyText, {
-        color: colors.tertiary
-      }]}>
-          Holds expire two hours after your scheduled pickup time. Show your pickup reference at the branch counter to collect and pay.
-        </Text>
+        {visibleRecords.length > 0 && segment === 0 ? <Text style={[Type.footnote, { color: colors.muted }]}>Show the receipt at the counter and pay there. We hold it until two hours after your pickup time.</Text> : null}
       </ScrollView>
     </>;
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1
-  },
-  content: {
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.sm,
-    paddingBottom: 48,
-    gap: Spacing.lg
-  },
-  feedbackBanner: {
-    paddingHorizontal: Spacing.md,
-    paddingVertical: Spacing.md,
-    borderRadius: Radii.field,
-    borderCurve: 'continuous',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm
-  },
-  feedbackText: {
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500',
-    flex: 1
-  },
-  list: {
-    gap: Spacing.lg
-  },
-  cancelBtn: {
-    marginTop: Spacing.xs,
-    paddingTop: Spacing.md,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center'
-  },
-  cancelBtnText: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600'
-  },
-  primaryBtn: {
-    marginTop: Spacing.sm,
-    height: 44,
-    paddingHorizontal: Spacing.xl,
-    borderRadius: Radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  primaryBtnText: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600'
-  },
-  policyText: {
-    paddingHorizontal: Spacing.xs
-  }
+  content: { paddingTop: 8, paddingBottom: 48, gap: 20 },
+  switch: { width: 360 },
+  message: { minHeight: 52, paddingHorizontal: 16, paddingVertical: 12, borderRadius: Radii.cardSm, borderCurve: 'continuous', flexDirection: 'row', alignItems: 'center', gap: 12 },
+  grow: { flex: 1 },
+  list: { gap: 20 },
+  listWide: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 24 },
+  receiptWide: { width: 520, maxWidth: '100%' },
+  cancel: { minHeight: 44, marginTop: 8, marginBottom: -12, alignItems: 'center', justifyContent: 'center' },
+  browse: { marginTop: 8 }
 });

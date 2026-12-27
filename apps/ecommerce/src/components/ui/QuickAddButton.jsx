@@ -9,17 +9,8 @@ import { haptics } from '@/lib/haptics';
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
-/**
- * Native iOS circular quick-add button with tinted accent or frosted floating style
- * and crisp ease-out confirmation feedback.
- */
-export function QuickAddButton({
-  onPress,
-  disabled,
-  accessibilityLabel = 'Add to cart',
-  size = 32,
-  variant = 'surface'
-}) {
+/** Adds one to the bag with one tap, and answers with a green tick. */
+export function QuickAddButton({ onPress, disabled, accessibilityLabel = 'Add to bag', size = 44 }) {
   const {
     colors,
     isDark
@@ -54,32 +45,14 @@ export function QuickAddButton({
     onPress?.();
   }
 
-  const idleBg = variant === 'floating' ? isDark ? 'rgba(28, 28, 30, 0.90)' : 'rgba(255, 255, 255, 0.94)' : colors.fill;
-  const idleIcon = colors.ink;
+  const back = disabled ? colors.fill : added ? colors.success : colors.accent;
+  const ink = disabled ? colors.tertiary : added && isDark ? colors.background : colors.onAccent;
 
-  return <AnimatedPressable disabled={disabled} onPress={handlePress} accessibilityRole="button" accessibilityLabel={disabled ? 'Out of stock' : accessibilityLabel} hitSlop={8} style={[styles.btn, animStyle, {
-    width: size,
-    height: size,
-    borderRadius: Radii.pill,
-    backgroundColor: disabled ? colors.fill : added ? colors.success : idleBg
-  }, variant === 'floating' && !added && !isDark && styles.floatingShadow]}>
-      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={16} strokeWidth={1.5} color={disabled ? colors.tertiary : added ? '#ffffff' : idleIcon} />
+  return <AnimatedPressable disabled={disabled} onPress={handlePress} accessibilityRole="button" accessibilityLabel={disabled ? 'Out of stock' : accessibilityLabel} style={[styles.btn, animStyle, { width: size, height: size, backgroundColor: back }]}>
+      <Icon sf={disabled ? 'minus' : added ? 'checkmark' : 'plus'} ion={disabled ? 'remove' : added ? 'checkmark' : 'add'} size={20} strokeWidth={2} color={ink} />
     </AnimatedPressable>;
 }
 
 const styles = StyleSheet.create({
-  btn: {
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  floatingShadow: {
-    shadowColor: '#000',
-    shadowOpacity: 0.10,
-    shadowRadius: 6,
-    shadowOffset: {
-      width: 0,
-      height: 2
-    },
-    elevation: 2
-  }
+  btn: { borderRadius: Radii.pill, alignItems: 'center', justifyContent: 'center' }
 });

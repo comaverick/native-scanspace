@@ -1,23 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { AppState, Platform } from 'react-native';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
-import { useFonts } from 'expo-font';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold } from '@expo-google-fonts/inter';
 import { CartModal } from '@/components/CartModal';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useScanSpaceStore } from '@/features/scanspace/store';
+import { Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { useStoreAppearance } from '@/store/appearanceStore';
 import { useReservationCart } from '@/store/cartStore';
 import { isShopOnline } from '@/lib/shopApi';
-import { addInterOnWeb, loadIconsOnWeb } from '@/lib/webFont';
+import { addFontOnWeb, loadIconsOnWeb } from '@/lib/webFont';
 import { useReservationsStore } from '@/store/reservationsStore';
 
 void SplashScreen.preventAutoHideAsync();
-addInterOnWeb();
+addFontOnWeb();
 loadIconsOnWeb();
 
 function RootNavigator() {
@@ -67,10 +66,8 @@ function RootNavigator() {
         headerBackButtonDisplayMode: 'minimal',
         headerTintColor: colors.ink,
         headerTitleStyle: isIOS ? undefined : {
-          color: colors.ink,
-          fontFamily: 'Inter_600SemiBold',
-          fontWeight: '600',
-          fontSize: 17
+          ...Type.headline,
+          color: colors.ink
         },
         headerStyle: isIOS ? undefined : {
           backgroundColor: colors.background
@@ -103,13 +100,6 @@ export default function RootLayout() {
   const hydrateScanSpace = useScanSpaceStore(s => s.hydrate);
   const [storesReady, setStoresReady] = useState(false);
 
-  const [fontsLoaded, fontError] = useFonts({
-    Inter_400Regular,
-    Inter_500Medium,
-    Inter_600SemiBold,
-    Inter_700Bold
-  });
-
   useEffect(() => {
     Promise.all([hydrateAppearance(), hydrateCart(), hydrateReservations(), hydrateScanSpace()]).finally(() => {
       setStoresReady(true);
@@ -133,10 +123,8 @@ export default function RootLayout() {
   }, [storesReady, syncShop]);
 
   useEffect(() => {
-    if (storesReady && (fontsLoaded || fontError)) {
-      void SplashScreen.hideAsync();
-    }
-  }, [storesReady, fontsLoaded, fontError]);
+    if (storesReady) void SplashScreen.hideAsync();
+  }, [storesReady]);
 
   return <SafeAreaProvider>
       <RootNavigator />

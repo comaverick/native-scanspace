@@ -1,93 +1,90 @@
 import { Platform } from 'react-native';
 
 /**
- * Multirays — Native iOS Human Interface Guidelines palette.
- * Uses iOS systemGroupedBackground (#F2F2F7 / #000000) with crisp elevated
- * grouped cards (#FFFFFF / #1C1C1E), native Apple semantic accents,
- * and Multirays Deep Architectural Navy & Brushed Brass identity.
+ * The Workbench look, shared with the staff site: photos first on a warm ground, the logo's navy for buttons, and the
+ * orange of the tools for what is chosen. Dark mode is warm charcoal.
  */
 export const ShopColors = {
   light: {
-    background: '#F2F2F7',
+    background: '#F1EEEA',
     surface: '#FFFFFF',
     elevated: '#FFFFFF',
-    fill: '#E9E9EE',
-    fillStrong: '#D1D1D6',
-    ink: '#1C1C1E',
-    muted: '#5F5F66',
-    tertiary: '#6E6E73',
-    line: 'rgba(60, 60, 67, 0.12)',
-    // One blue for the whole shop, the same as the staff system's: accent under white text, link for text and icons
-    accent: '#0066DC',
-    link: '#005BC7',
-    accentHover: '#0057BE',
-    accentSoft: 'rgba(0, 102, 220, 0.12)',
+    fill: '#E8E4DD',
+    fillStrong: '#D3CDC3',
+    ink: '#1D1F22',
+    muted: '#5C5D62',
+    tertiary: '#69696D',
+    line: 'rgba(29, 31, 34, 0.12)',
+    // accent under white text, link for text and icons
+    accent: '#0F2D5E',
+    link: '#1B4FA0',
+    accentSoft: '#E1E9F6',
     onAccent: '#FFFFFF',
+    tool: '#F0692A',
+    onTool: '#22100A',
+    // under the white number of the iPhone's own tab bar badge
+    toolDeep: '#C44E12',
+    // behind the goods: the grey of the product photos, and the wall behind the tools on the bench
+    studio: '#DCDDE0',
+    bench: '#DADBDD',
+    benchWide: '#EDEEF0',
     brandNavy: '#0F2D5E',
     brandBrass: '#DDB259',
-    promoSurface: '#1C1C1E',
-    promoInk: '#FFFFFF',
-    promoMuted: 'rgba(255, 255, 255, 0.72)',
-    promoEyebrow: '#DDB259',
-    promoAction: '#FFFFFF',
-    promoActionInk: '#1C1C1E',
-    glass: 'rgba(249, 249, 251, 0.94)',
-    glassBorder: 'rgba(60, 60, 67, 0.12)',
+    glass: 'rgba(255, 255, 255, 0.94)',
+    glassBorder: 'rgba(29, 31, 34, 0.1)',
     overlay: 'rgba(0, 0, 0, 0.32)',
-    success: '#248A3D',
-    successSoft: 'rgba(36, 138, 61, 0.12)',
-    danger: '#D70015',
-    dangerSoft: 'rgba(215, 0, 21, 0.11)',
-    warning: '#B25000',
-    warningSoft: 'rgba(178, 80, 0, 0.12)',
-    imageBackdrop: '#F2F2F7',
-    tabBarBg: 'rgba(255, 255, 255, 0.72)'
+    success: '#1C6B3C',
+    successSoft: '#DFF0E4',
+    danger: '#C4001A',
+    dangerSoft: '#FDE8EA',
+    warning: '#7A4F00',
+    warningSoft: '#FAEED3',
+    bar: 'rgba(255, 255, 255, 0.78)'
   },
   dark: {
-    background: '#000000',
-    surface: '#1C1C1E',
-    elevated: '#2C2C2E',
-    fill: '#2C2C2E',
-    fillStrong: '#3A3A3C',
-    ink: '#FFFFFF',
-    muted: '#AEAEB2',
-    tertiary: '#8E8E93',
-    line: 'rgba(84, 84, 88, 0.45)',
-    accent: '#0A6CE0',
-    link: '#6CB6FF',
-    accentHover: '#005EC8',
-    accentSoft: 'rgba(61, 155, 255, 0.2)',
+    background: '#161514',
+    surface: '#242220',
+    elevated: '#2F2C2A',
+    fill: '#35322F',
+    fillStrong: '#4C4843',
+    ink: '#F7F4EF',
+    muted: '#ADA8A1',
+    tertiary: '#9A958E',
+    line: 'rgba(247, 244, 239, 0.14)',
+    accent: '#2F64B8',
+    link: '#9CC2FA',
+    accentSoft: '#1C2F4D',
     onAccent: '#FFFFFF',
+    tool: '#F0692A',
+    onTool: '#22100A',
+    toolDeep: '#C44E12',
+    studio: '#383633',
+    bench: '#302E2B',
+    benchWide: '#35322E',
     brandNavy: '#0F2D5E',
     brandBrass: '#DDB259',
-    promoSurface: '#2C2C2E',
-    promoInk: '#FFFFFF',
-    promoMuted: 'rgba(235, 235, 245, 0.68)',
-    promoEyebrow: '#DDB259',
-    promoAction: '#F2F2F7',
-    promoActionInk: '#1C1C1E',
-    glass: 'rgba(28, 28, 30, 0.94)',
-    glassBorder: 'rgba(84, 84, 88, 0.45)',
+    glass: 'rgba(44, 42, 40, 0.94)',
+    glassBorder: 'rgba(247, 244, 239, 0.14)',
     overlay: 'rgba(0, 0, 0, 0.62)',
-    success: '#30D158',
-    successSoft: 'rgba(48, 209, 88, 0.16)',
-    danger: '#FF453A',
-    dangerSoft: 'rgba(255, 69, 58, 0.16)',
-    warning: '#FF9F0A',
-    warningSoft: 'rgba(255, 159, 10, 0.16)',
-    imageBackdrop: '#2C2C2E',
-    tabBarBg: 'rgba(44, 44, 48, 0.76)'
+    success: '#6FD694',
+    successSoft: '#1B3525',
+    danger: '#FF8A84',
+    dangerSoft: '#401D1E',
+    warning: '#F0C56B',
+    warningSoft: '#362B12',
+    bar: 'rgba(44, 42, 40, 0.8)'
   }
 };
 
-/** Continuous iOS squircle radii. */
+/** Corners: a sheet or a large picture, a card, a small picture, and the shelf label. */
 export const Radii = {
-  panel: 32,
-  card: 24,
-  cardSm: 20,
-  row: 16,
+  panel: 20,
+  card: 16,
+  cardSm: 12,
+  row: 12,
   field: 16,
-  chip: 18,
+  chip: 12,
+  tag: 6,
   pill: 999
 };
 
@@ -99,21 +96,12 @@ export const Spacing = {
   lg: 16,
   xl: 20,
   xxl: 24,
-  section: 28
+  section: 32
 };
 
-/**
- * Native Apple SF Pro on iOS (automatic optical sizing & UIKit cohesion);
- * clean Inter on Web & Android.
- */
-const isIOS = Platform.OS === 'ios';
-
+/** Hanken Grotesk: built into the phone app by app.json, and loaded in a browser by lib/webFont. Its digits are all one width. */
 export const Fonts = {
-  sans: isIOS ? undefined : 'Inter_400Regular',
-  sansMedium: isIOS ? undefined : 'Inter_500Medium',
-  sansSemi: isIOS ? undefined : 'Inter_600SemiBold',
-  sansBold: isIOS ? undefined : 'Inter_700Bold',
-  rounded: isIOS ? 'ui-rounded' : 'Inter_500Medium',
+  sans: 'Hanken Grotesk',
   mono: Platform.select({
     ios: 'Menlo',
     android: 'monospace',
@@ -121,19 +109,23 @@ export const Fonts = {
   })
 };
 
-/** Apple HIG Dynamic-Type-inspired scale. */
+const text = (fontSize, lineHeight, fontWeight = '400', letterSpacing = 0) => ({ fontFamily: Fonts.sans, fontSize, lineHeight, fontWeight, letterSpacing });
+
 export const Type = {
-  largeTitle: { fontFamily: Fonts.sansBold, fontSize: 34, lineHeight: 41, fontWeight: '700', letterSpacing: -0.6 },
-  title1: { fontFamily: Fonts.sansBold, fontSize: 24, lineHeight: 30, fontWeight: '700', letterSpacing: -0.4 },
-  title2: { fontFamily: Fonts.sansBold, fontSize: 22, lineHeight: 28, fontWeight: '700', letterSpacing: -0.35 },
-  title3: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.15 },
-  headline: { fontFamily: Fonts.sansSemi, fontSize: 17, lineHeight: 22, fontWeight: '600', letterSpacing: -0.2 },
-  body: { fontFamily: Fonts.sans, fontSize: 17, lineHeight: 24, fontWeight: '400', letterSpacing: -0.2 },
-  callout: { fontFamily: Fonts.sans, fontSize: 16, lineHeight: 22, fontWeight: '400', letterSpacing: 0 },
-  subhead: { fontFamily: Fonts.sans, fontSize: 15, lineHeight: 20, fontWeight: '400', letterSpacing: 0 },
-  footnote: { fontFamily: Fonts.sans, fontSize: 13, lineHeight: 18, fontWeight: '400', letterSpacing: 0 },
-  caption: { fontFamily: Fonts.sans, fontSize: 12, lineHeight: 16, fontWeight: '400', letterSpacing: 0 },
-  caption2: { fontFamily: Fonts.sansSemi, fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0 },
+  display: text(48, 52, '600', -0.8),
+  largeTitle: text(34, 38, '600', -0.4),
+  title1: text(26, 32, '600', -0.2),
+  title2: text(22, 28, '600', -0.1),
+  title3: text(18, 24, '600'),
+  headline: text(16, 22, '600'),
+  body: text(16, 24),
+  callout: text(16, 22),
+  subhead: text(15, 20),
+  footnote: text(13, 18),
+  caption: text(12, 16),
+  caption2: text(12, 16, '600'),
+  medium: { fontWeight: '500' },
+  semi: { fontWeight: '600' },
   tabular: { fontVariant: ['tabular-nums'] }
 };
 
@@ -141,22 +133,4 @@ export const Motion = {
   fast: 140,
   normal: 180,
   slow: 280
-};
-
-// Backwards-compatible exports
-export const Colors = {
-  light: {
-    text: ShopColors.light.ink,
-    background: ShopColors.light.background,
-    backgroundElement: ShopColors.light.surface,
-    backgroundSelected: ShopColors.light.accentSoft,
-    textSecondary: ShopColors.light.muted
-  },
-  dark: {
-    text: ShopColors.dark.ink,
-    background: ShopColors.dark.background,
-    backgroundElement: ShopColors.dark.surface,
-    backgroundSelected: ShopColors.dark.accentSoft,
-    textSecondary: ShopColors.dark.muted
-  }
 };

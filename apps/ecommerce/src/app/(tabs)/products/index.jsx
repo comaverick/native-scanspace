@@ -1,14 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Stack, useLocalSearchParams } from 'expo-router';
+import { BranchLine } from '@/components/BranchLine';
 import { BranchPickerModal } from '@/components/BranchPickerModal';
 import { HeaderActions } from '@/components/HeaderActions';
+import { PageTitle } from '@/components/PageTitle';
 import { ProductGrid } from '@/components/ProductCard';
+import { SearchField } from '@/components/SearchField';
+import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/Grouped';
-import { Icon } from '@/components/ui/Icon';
-import { PressableScale } from '@/components/ui/PressableScale';
-import { Fonts, Radii, Spacing, Type } from '@/constants/theme';
-import { getBranchById, getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
+import { Radii, Type } from '@/constants/theme';
+import { getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
@@ -20,9 +22,10 @@ export default function ProductsScreen() {
   const {
     colors
   } = useShopTheme();
-  const { columns, page } = usePage();
+  const { columns, desktop, side, page } = usePage();
   const searchRef = useRef(null);
   const webSearchRef = useRef(null);
+  const chipsRef = useRef(null);
 
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
@@ -59,7 +62,6 @@ export default function ProductsScreen() {
   const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
   const products = useMemo(() => getCatalogForBranch(branchId, reservedMap), [branchId, reservedMap]);
   const categories = useMemo(() => [...new Set(STORE_PRODUCTS.map(p => p.category || 'Other'))].sort((a, b) => a.localeCompare(b)), []);
-  const selectedBranch = getBranchById(branchId);
 
   const normalizedQuery = query.trim().toLowerCase();
   const visibleProducts = useMemo(() => products.filter(product => {
@@ -75,93 +77,55 @@ export default function ProductsScreen() {
     searchRef.current?.clearText?.();
   }
 
+  const categoryRow = category => {
+    const chosen = activeCategory === category;
+    const count = category === 'All' ? products.length : products.filter(p => (p.category || 'Other') === category).length;
+    return <Pressable
+        key={category}
+        // A category chosen on Home may stand outside the row
+        onLayout={chosen && !desktop ? event => chipsRef.current?.scrollTo({ x: Math.max(0, event.nativeEvent.layout.x - side - 56), animated: false }) : undefined}
+        onPress={() => {
+          if (!chosen) haptics.select();
+          setActiveCategory(category);
+        }}
+        accessibilityRole="tab"
+        accessibilityState={{ selected: chosen }}
+        style={({ hovered }) => desktop
+          ? [styles.menuRow, (chosen || hovered) && { backgroundColor: chosen ? colors.surface : colors.fill }]
+          : [styles.chip, { backgroundColor: chosen ? colors.accent : colors.surface }]}
+      >
+        {desktop ? <View style={[styles.menuMark, chosen && { backgroundColor: colors.tool }]} /> : null}
+        <Text style={[Type.subhead, Type.medium, desktop && styles.menuName, { color: chosen && !desktop ? colors.onAccent : colors.ink }]} numberOfLines={1}>{category}</Text>
+        {desktop ? <Text style={[Type.footnote, { color: colors.muted }]}>{count}</Text> : null}
+      </Pressable>;
+  };
+  const found = `${visibleProducts.length} ${visibleProducts.length === 1 ? 'product' : 'products'}`;
+
+  const results = <>
+      {Platform.OS === 'web' ? <SearchField ref={webSearchRef} value={query} onChange={setQuery} /> : null}
+      {desktop ? null : <ScrollView ref={chipsRef} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.chips, { paddingHorizontal: side }]} style={{ marginHorizontal: -side }}>
+          {['All', ...categories].map(categoryRow)}
+        </ScrollView>}
+      <View style={styles.meta}>
+        <BranchLine branchId={branchId} onPress={() => setBranchModalOpen(true)} />
+        <Text style={[Type.subhead, styles.found, { color: colors.muted }]} numberOfLines={1}>{found}</Text>
+      </View>
+      {visibleProducts.length > 0
+        ? <ProductGrid products={visibleProducts} columns={columns} />
+        : <EmptyState title="Nothing found" message={query.trim() ? `No product matches “${query.trim()}”` : 'There is nothing in this category yet'} action={<Button title="Show all products" small onPress={resetFilters} style={styles.again} />} />}
+    </>;
+
   return <>
       {Platform.OS !== 'web' ? <Stack.Title large>Products</Stack.Title> : null}
       <HeaderActions title="Products" />
-      {Platform.OS !== 'web' ? <Stack.SearchBar ref={searchRef} placement="automatic" placeholder="Search" hideWhenScrolling={false} tintColor={colors.link} onChangeText={event => setQuery(event.nativeEvent.text)} onCancelButtonPress={() => setQuery('')} /> : null}
+      {Platform.OS !== 'web' ? <Stack.SearchBar ref={searchRef} placement="automatic" placeholder="Search tools, paint, tiles" hideWhenScrolling={false} tintColor={colors.link} onChangeText={event => setQuery(event.nativeEvent.text)} onCancelButtonPress={() => setQuery('')} /> : null}
 
-      <ScrollView style={[styles.screen, {
-      backgroundColor: colors.background
-    }]} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        {/* Native iOS-style UISearchBar for Web */}
-        {Platform.OS === 'web' ? <View style={[styles.webSearchField, {
-        backgroundColor: colors.fill
-      }]}>
-            <Icon sf="magnifyingglass" ion="search" size={16} color={colors.tertiary} />
-            <TextInput ref={webSearchRef} value={query} onChangeText={setQuery} placeholder="Search drills, paint, tiles, SKUs" placeholderTextColor={colors.tertiary} style={[Type.callout, styles.webSearchInput, {
-          color: colors.ink
-        }]} />
-            {query.length > 0 ? <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
-                <Icon sf="xmark.circle.fill" ion="close-circle" size={16} color={colors.tertiary} />
-              </Pressable> : null}
-          </View> : null}
-
-        {/* Quiet Monochrome Store Selector */}
-        <PressableScale haptic scaleTo={0.99} onPress={() => setBranchModalOpen(true)} style={[styles.branchBar, {
-        backgroundColor: colors.surface
-      }]}>
-          <Icon sf="mappin.and.ellipse" ion="location" size={16} strokeWidth={1.5} color={colors.muted} />
-          <Text style={[Type.footnote, {
-          color: colors.muted
-        }]}>Pickup</Text>
-          <Text style={[Type.subhead, styles.branchValue, {
-          color: colors.ink
-        }]} numberOfLines={1}>
-            {selectedBranch ? selectedBranch.name : 'All Branches'}
-          </Text>
-          {selectedBranch ? <Text style={[Type.caption2, Type.tabular, {
-          color: colors.muted
-        }]}>
-              {selectedBranch.code}
-            </Text> : null}
-          <Icon sf="chevron.right" ion="chevron-forward" size={13} strokeWidth={1.6} color={colors.tertiary} />
-        </PressableScale>
-
-        {/* iOS Capsule Category Filter Strip */}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryRow} style={styles.bleedHorizontal}>
-          {['All', ...categories].map(category => {
-          const selected = activeCategory === category;
-          return <Pressable key={category} onPress={() => {
-            if (!selected) haptics.select();
-            setActiveCategory(category);
-          }} accessibilityRole="tab" accessibilityState={{
-            selected
-          }} style={[styles.chip, {
-            backgroundColor: selected ? colors.accent : colors.surface
-          }]}>
-                <Text style={[Type.footnote, styles.chipText, {
-              color: selected ? colors.onAccent : colors.ink
-            }]}>
-                  {category === 'All' ? 'All' : category}
-                </Text>
-              </Pressable>;
-        })}
-        </ScrollView>
-
-        {/* Results Meta */}
-        <View style={styles.metaRow}>
-          <Text style={[Type.footnote, Type.tabular, {
-          color: colors.muted
-        }]}>
-            {visibleProducts.length} {visibleProducts.length === 1 ? 'product' : 'products'}
-            {query.trim() ? ` for “${query.trim()}”` : activeCategory !== 'All' ? ` in ${activeCategory}` : ''}
-          </Text>
-          {(query.length > 0 || activeCategory !== 'All') ? <Pressable onPress={resetFilters} hitSlop={8}>
-              <Text style={[Type.footnote, styles.resetText, {
-            color: colors.link
-          }]}>Clear</Text>
-            </Pressable> : null}
-        </View>
-
-                {visibleProducts.length > 0 ? <ProductGrid products={visibleProducts} columns={columns} /> : <EmptyState sf="magnifyingglass" icon="search-outline" title="No products found" message="Try another search term or view all categories." action={<PressableScale haptic onPress={resetFilters} style={[styles.emptyBtn, {
-        backgroundColor: colors.accent
-      }]}>
-                <Text style={[Type.subhead, {
-          color: colors.onAccent,
-          fontFamily: Fonts.sansSemi,
-          fontWeight: '600'
-        }]}>Show All Products</Text>
-              </PressableScale>} />}
+      <ScrollView style={{ backgroundColor: colors.background }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={[styles.content, page]} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+        <PageTitle>Products</PageTitle>
+        {desktop ? <View style={styles.split}>
+            <View style={styles.menu} accessibilityRole="tablist">{['All', ...categories].map(categoryRow)}</View>
+            <View style={styles.results}>{results}</View>
+          </View> : results}
       </ScrollView>
 
       <BranchPickerModal visible={branchModalOpen} selectedBranchId={branchId} allowEmpty onSelect={setBranchId} onClose={() => setBranchModalOpen(false)} />
@@ -169,77 +133,16 @@ export default function ProductsScreen() {
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1
-  },
-  content: {
-    paddingHorizontal: Spacing.lg,
-    paddingTop: Spacing.sm,
-    paddingBottom: 48,
-    gap: Spacing.md
-  },
-  webSearchField: {
-    height: 44,
-    paddingHorizontal: Spacing.lg,
-    borderRadius: 22,
-    borderCurve: 'continuous',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm
-  },
-  webSearchInput: {
-    flex: 1,
-    paddingVertical: Spacing.xs,
-    outlineStyle: 'none'
-  },
-  branchBar: {
-    height: 48,
-    paddingHorizontal: Spacing.lg,
-    borderRadius: 24,
-    borderCurve: 'continuous',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm
-  },
-  branchValue: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600',
-    flex: 1
-  },
-  bleedHorizontal: {
-    marginHorizontal: -Spacing.lg
-  },
-  categoryRow: {
-    paddingHorizontal: Spacing.lg,
-    gap: Spacing.sm
-  },
-  chip: {
-    height: 36,
-    paddingHorizontal: 16,
-    borderRadius: Radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  chipText: {
-    fontFamily: Fonts.sansMedium,
-    fontWeight: '500'
-  },
-  metaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 2
-  },
-  resetText: {
-    fontFamily: Fonts.sansSemi,
-    fontWeight: '600'
-  },
-  emptyBtn: {
-    marginTop: Spacing.sm,
-    height: 44,
-    paddingHorizontal: Spacing.xl,
-    borderRadius: Radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center'
-  }
+  content: { paddingTop: 8, paddingBottom: 48, gap: 16 },
+  chips: { gap: 8 },
+  chip: { height: 40, paddingHorizontal: 16, borderRadius: Radii.pill, alignItems: 'center', justifyContent: 'center' },
+  meta: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: -4 },
+  found: { marginLeft: 'auto', flexShrink: 0 },
+  again: { marginTop: 8 },
+  split: { flexDirection: 'row', alignItems: 'flex-start', gap: 32, paddingTop: 8 },
+  menu: { width: 208, gap: 2, marginLeft: -12 },
+  menuRow: { height: 40, paddingHorizontal: 12, borderRadius: Radii.cardSm, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  menuMark: { width: 3, height: 16, borderRadius: 2 },
+  menuName: { flex: 1 },
+  results: { flex: 1, gap: 16 }
 });

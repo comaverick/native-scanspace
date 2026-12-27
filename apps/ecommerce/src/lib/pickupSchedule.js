@@ -73,3 +73,12 @@ export function getUpcomingPhilippineDates(now = Date.now()) {
   }
   return dates;
 }
+
+/** When a pickup is, in a few words: "today, 2:00 PM", "tomorrow, 9:00 AM" or "Sat, Jan 3, 2:00 PM". */
+export function formatPickupTime(iso, now = Date.now()) {
+  const at = new Date(iso).getTime();
+  if (!Number.isFinite(at)) return iso;
+  const { date, time } = philippineFields(at);
+  const [day, short] = formatPhilippineDateLabel(date, now).split(' · ');
+  return `${short ? day.toLowerCase() : day}, ${formatTime12h(time)}`;
+}

@@ -99,13 +99,12 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
+    alignSelf: 'center',
     flexShrink: 0,
     paddingVertical: 2
   },
   wordmark: {
-    fontFamily: Fonts.sansBold,
-    fontWeight: '700',
-    letterSpacing: -0.4
+    fontFamily: Fonts.sans,
+    fontWeight: '600'
   }
 });

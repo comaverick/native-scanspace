@@ -8,10 +8,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { useReservationCart } from '@/store/cartStore';
 
-/**
- * Calm iOS 26 NativeTabs.BottomAccessory mini-cart bar.
- * Sits cleanly inside UIKit's native Liquid Glass pill above the tab bar.
- */
+/** The bag above the iPhone's tab bar, in the glass strip iOS 26 has for this. */
 export function MiniCartAccessory() {
   const placement = NativeTabs.BottomAccessory.usePlacement();
   const {
@@ -31,44 +28,44 @@ export function MiniCartAccessory() {
   }
 
   if (placement === 'inline') {
-    return <Pressable onPress={handleOpen} accessibilityRole="button" accessibilityLabel={`Open reservation cart, ${count} items, ${formatPrice(total)}`} style={({
+    return <Pressable onPress={handleOpen} accessibilityRole="button" accessibilityLabel={`Open your bag, ${count} items, ${formatPrice(total)}`} style={({
       pressed
     }) => [styles.inlineRow, pressed && {
       opacity: 0.65
     }]}>
-        <Icon sf="bag.fill" ion="bag" size={14} color={colors.link} />
+        <Icon sf="bag.fill" ion="bag" size={14} color={colors.tool} />
         <Text style={[styles.inlineText, Type.tabular, {
         color: colors.ink
       }]} numberOfLines={1}>
-          {count} · {formatPrice(total)}
+          {count}, {formatPrice(total)}
         </Text>
       </Pressable>;
   }
 
-  return <Pressable onPress={handleOpen} accessibilityRole="button" accessibilityLabel={`Open reservation cart, ${count} items, ${formatPrice(total)}`} style={({
+  return <Pressable onPress={handleOpen} accessibilityRole="button" accessibilityLabel={`Open your bag, ${count} items, ${formatPrice(total)}`} style={({
     pressed
   }) => [styles.regularRow, pressed && {
     opacity: 0.65
   }]}>
-      <Icon sf="bag.fill" ion="bag" size={18} color={colors.link} />
+      <Icon sf="bag.fill" ion="bag" size={20} color={colors.tool} />
 
       <View style={styles.copy}>
         <Text style={[styles.title, Type.tabular, {
         color: colors.ink
       }]} numberOfLines={1}>
-          {count} {count === 1 ? 'item' : 'items'} · {formatPrice(total)}
+          {count} {count === 1 ? 'item' : 'items'}, {formatPrice(total)}
         </Text>
         <Text style={[styles.subtitle, {
         color: colors.muted
       }]} numberOfLines={1}>
-          {branch ? `${branch.name} · ${branch.code}` : 'Tap to review cart'}
+          {branch ? branch.name : 'Choose a branch'}
         </Text>
       </View>
 
       <View style={styles.action}>
         <Text style={[styles.actionText, {
         color: colors.link
-      }]}>Review</Text>
+      }]}>Your bag</Text>
         <Icon sf="chevron.right" ion="chevron-forward" size={12} weight="medium" color={colors.link} />
       </View>
     </Pressable>;

@@ -140,7 +140,7 @@ function alignmentScale(before, after) {
  * downward-facing surface near the top. A wall or the ceiling without clear evidence keeps the phone's value.
  * Returns null when nothing changed by at least 1 cm.
  */
-function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
+function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs, phoneCeiling = ceilingHeight) {
   const n = polygon.length;
   if (n < 3 || n > 16) return null;
   let area2 = 0;
@@ -239,15 +239,57 @@ function fitRoomToMesh(mesh, polygon, floorY, ceilingHeight, depthInputs) {
     if (best >= 250) ceiling = bestK * 0.02;
   }
   const moved = fitted.some((p, i) => Math.hypot(p[0] - polygon[i][0], p[1] - polygon[i][1]) >= 0.01);
-  if (!moved && Math.abs(ceiling - ceilingHeight) < 0.01) return null;
+  if (!moved && Math.abs(ceiling - phoneCeiling) < 0.01) return null;
   return {
     polygon: fitted.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]),
     ceilingHeight: Math.round(ceiling * 100) / 100,
     fromPolygon: polygon.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]),
-    fromCeilingHeight: ceilingHeight,
+    fromCeilingHeight: phoneCeiling,
     wallShifts,
     ceilingVotes,
   };
+}
+
+/**
+ * How far (m) the mesh's floor lies above the phone's floorY. The phone's guess can be 10 cm off when its tracking
+ * drifted (bd02593c), and all that comes after takes floorY for the floor: the floor is then cut out as part of the
+ * furniture. 0: the guess is good (the app follows a floor up to 3 cm off by itself), or no floor is seen.
+ */
+function floorLiftOf(mesh, floorY) {
+  const BIN = 0.01, REACH = 0.4, LEVEL = 0.95;
+  const MIN_LIFT = 0.03, MIN_AREA = 1.0;
+  // The floor is the lowest level with at least this share of the widest one's area (a low bed can be wider), and of the
+  // levels up to SAME above it the widest: photos that disagree leave a second layer a few cm under the floor. Where they
+  // disagree so much that no level holds two thirds of the floor, the phone's guess stays (09385e1f: 50%; bd02593c: 94%)
+  const SHARE = 0.3, SAME = 0.1, AGREE = 2 / 3;
+  const V = mesh.vertices, I = mesh.indices;
+  const n = Math.round(2 * REACH / BIN);
+  const area = new Float64Array(n);
+  for (let t = 0; t + 2 < I.length; t += 3) {
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    const h = (V[a + 1] + V[b + 1] + V[c + 1]) / 3 - floorY;
+    if (Math.abs(h) >= REACH) continue;
+    const ux = V[b] - V[a], uy = V[b + 1] - V[a + 1], uz = V[b + 2] - V[a + 2];
+    const vx = V[c] - V[a], vy = V[c + 1] - V[a + 1], vz = V[c + 2] - V[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const size = Math.hypot(nx, ny, nz);
+    if (!(ny > LEVEL * size)) continue;
+    area[Math.min(n - 1, Math.floor((h + REACH) / BIN))] += size / 2;
+  }
+  // What lies within 2.5 cm of each height
+  const band = area.map((_, i) => { let s = 0; for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) s += area[j]; return s; });
+  const widest = Math.max(...band);
+  if (widest < MIN_AREA) return 0;
+  const lowest = band.findIndex(a => a >= SHARE * widest);
+  const near = band.slice(lowest, lowest + Math.round(SAME / BIN) + 1);
+  const at = lowest + near.indexOf(Math.max(...near));
+  let sum = 0, weight = 0;
+  for (let j = Math.max(0, at - 2); j <= Math.min(n - 1, at + 2); j++) { sum += area[j] * ((j + 0.5) * BIN - REACH); weight += area[j]; }
+  const lift = sum / weight;
+  const reach = Math.round(SAME / BIN);
+  const all = area.slice(Math.max(0, at - reach), at + reach + 1).reduce((s, a) => s + a, 0);
+  console.error(`[floor] ${(lift * 100).toFixed(1)} cm from the phone's guess (${weight.toFixed(1)} of ${all.toFixed(1)} m2)`);
+  return Math.abs(lift) < MIN_LIFT || weight < AGREE * all ? 0 : Math.round(lift * 1000) / 1000;
 }
 
 function writePly(file, mesh) {
@@ -923,8 +965,9 @@ async function main() {
     }
 
     const polygon = header.polygon || [];
-    const floorY = Number(header.floorY) || 0;
-    const ceilingHeight = Number(header.ceilingHeight) || 2.6;
+    let floorY = Number(header.floorY) || 0;
+    let ceilingHeight = Number(header.ceilingHeight) || 2.6;
+    const phoneCeiling = ceilingHeight;
     const minX = Number(header.minX) || 0;
     const minZ = Number(header.minZ) || 0;
     const walls = buildWallSegments(polygon);
@@ -976,15 +1019,25 @@ async function main() {
     }
     mark('align');
     const tsdfInputs = geoInputs.length ? alignedInputs.concat(geoInputs) : alignedInputs;
-    let fusedMesh = reconstructTSDF(
+    const fuse = () => reconstructTSDF(
       dropPointsAboveCeiling(tsdfInputs, floorY, ceilingHeight),
       polygon,
       floorY,
       ceilingHeight,
       { fineDetail: true }
     );
+    let fusedMesh = fuse();
     if (!fusedMesh) {
       throw new Error('DA3 TSDF reconstruction returned null');
+    }
+    // The phone's floor is off: the mesh once more, round the floor as it is (it evens and closes the floor by its height)
+    const floorLift = floorLiftOf(fusedMesh, floorY);
+    if (floorLift) {
+      floorY += floorLift;
+      ceilingHeight -= floorLift;
+      ceilingHeight = fitRoomToMesh(fusedMesh, polygon, floorY, ceilingHeight, alignedInputs)?.ceilingHeight ?? ceilingHeight;
+      console.error(`[floor] corrected, ceiling ${ceilingHeight.toFixed(2)} m: the mesh made again`);
+      fusedMesh = fuse() || fusedMesh;
     }
     mark('tsdf');
     if (process.env.SCANSPACE_FLATTEN === '1') fusedMesh = flattenFlatFaces(fusedMesh);
@@ -1021,7 +1074,7 @@ async function main() {
     // The room as the mesh shows it (walls and ceiling), in the app's room coordinates (minus minX/minZ)
     let roomFit = null;
     try {
-      const fit = fitRoomToMesh(fusedMesh, polygon, floorY, ceilingHeight, alignedInputs);
+      const fit = fitRoomToMesh(fusedMesh, polygon, floorY, ceilingHeight, alignedInputs, phoneCeiling);
       if (fit) {
         const local = pts => pts.map(p => ({ x: Math.round((p[0] - minX) * 1000) / 1000, z: Math.round((p[1] - minZ) * 1000) / 1000 }));
         roomFit = { ...fit, floorPolygon: local(fit.polygon), fromFloorPolygon: local(fit.fromPolygon) };
@@ -1035,6 +1088,8 @@ async function main() {
     const finalManifest = {
       ...out.manifest,
       ...(roomFit ? { roomFit } : {}),
+      // (what reads the capture beside this mesh adds it to the capture's floorY)
+      ...(floorLift ? { floorLift } : {}),
       cloudEnhanced: true,
       cloudModel: metaJson.model || 'DA3NESTED-GIANT-LARGE-1.1',
       stats: {

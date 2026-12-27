@@ -23,6 +23,7 @@ def arr(v): return np.array(json.loads(v) if isinstance(v, str) else v, dtype=np
 
 # Mesh vertices with colours from their textures (room coordinates -> AR world)
 man = json.loads((scan / 'room-preview.json').read_text())['metadata']['scanMesh']
+floorY += man.get('floorLift') or 0     # (the floor as the mesh step found it)
 mb = open(scan / 'mesh.bin', 'rb').read()
 magic, ver, nv, ni = struct.unpack('<4I', mb[:16])
 fpv = 11 if ver == 2 else 8

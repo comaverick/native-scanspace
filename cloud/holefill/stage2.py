@@ -89,7 +89,9 @@ def layout():
         cams += [(f'geo_{i}.jpg', k) for i, k in enumerate(g.get('keyframes') or [])]
     shutil.copy(work / 'mesh_da3.bin', scan / 'mesh.bin')
     manifest = json.loads((work / 'manifest_da3.json').read_text())
-    min_x, min_z, floor_y = float(h.get('minX') or 0), float(h.get('minZ') or 0), float(h.get('floorY') or 0)
+    # (floorLift: the floor as the mesh step found it, where the phone's guess was off)
+    h['floorY'] = float(h.get('floorY') or 0) + float(manifest.get('floorLift') or 0)
+    min_x, min_z, floor_y = float(h.get('minX') or 0), float(h.get('minZ') or 0), h['floorY']
     polygon = [{'x': float(p[0]) - min_x, 'z': float(p[1]) - min_z} for p in h.get('polygon') or []]
     ceiling = float(h.get('ceilingHeight') or 2.5)
     # the app moves the walls and ceiling to where the cloud mesh shows them (applyRoomFit in store.js) and cuts the

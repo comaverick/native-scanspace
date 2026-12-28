@@ -8,13 +8,14 @@ const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
 /**
- * Calm ease-out press feedback: subtle scale down without overshoot bounce.
+ * Calm ease-out press feedback: subtle scale down without overshoot bounce. `ground` is its colour, which changes softly.
  */
 export function PressableScale({
   children,
   style,
   scaleTo = 0.98,
   dimTo = 0.9,
+  ground,
   haptic = false,
   onPressIn,
   onPressOut,
@@ -30,6 +31,7 @@ export function PressableScale({
     }],
     opacity: opacity.get()
   }));
+  const groundStyle = useAnimatedStyle(() => ground ? { backgroundColor: withTiming(ground, { duration: Motion.normal }) } : {});
   return <AnimatedPressable {...rest} disabled={disabled} onPressIn={event => {
     scale.set(withTiming(scaleTo, {
       duration: Motion.fast,
@@ -53,7 +55,7 @@ export function PressableScale({
   }} onPress={event => {
     if (haptic) haptics.tap();
     onPress?.(event);
-  }} style={[style, animatedStyle, disabled && {
+  }} style={[style, groundStyle, animatedStyle, disabled && {
     opacity: 0.45
   }]}>
       {children}

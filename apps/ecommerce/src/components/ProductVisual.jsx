@@ -1,8 +1,12 @@
 import React from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 import { useShopTheme } from '@/hooks/use-shop-theme';
-import { STORE_PRODUCTS } from '@/data/catalog';
+import { isWhite } from '@/lib/paint';
 import { CategoryIcon } from './CategoryIcon';
+
+const CAN = require('@/assets/store/product-paint.webp');
+// the bench under the lamp
+const PLATE = require('@/assets/store/bench/plate.webp');
 
 // Grain that lies over the floor's own colour, so a floor the shop adds later gets it too
 const GRAIN = {
@@ -11,39 +15,34 @@ const GRAIN = {
   tile: require('@/assets/store/floor-tile.webp')
 };
 
-/** A product's picture, edge to edge: its photo, its paint colour or its floor. What has none of these gets a line drawing. */
-export function ProductVisual({ product, icon = 40 }) {
+/**
+ * A product's picture, edge to edge: a paint on its own colour, a floor as itself, anything else on the lit bench. What has
+ * no photo gets a line drawing. `top` and `bottom` keep the product away from what lies over the picture there.
+ */
+export function ProductVisual({ product, icon = 56, top = 0, bottom = 0 }) {
   const { colors, isDark } = useShopTheme();
-  const finish = product.scanSpace;
-  const color = finish?.enabled && /^#[0-9a-f]{6}$/i.test(finish.color || '') ? finish.color : null;
+  const kind = product.scanSpace?.materialType;
+  const paint = kind === 'paint' ? product.scanSpace.color : null;
+  const photo = product.localImage || (kind === 'paint' ? CAN : null);
 
-  if (product.localImage) {
-    return <View style={[styles.fill, { backgroundColor: colors.studio }]}>
-        <Image source={product.localImage} resizeMode="cover" style={styles.image} accessibilityLabel={product.name || 'Product'} />
-        {isDark ? <View pointerEvents="none" style={styles.dim} /> : null}
+  if (GRAIN[kind] && product.scanSpace.color && !photo) {
+    return <View style={[styles.fill, { backgroundColor: product.scanSpace.color }]}>
+        <Image source={GRAIN[kind]} resizeMode="cover" style={styles.fill} />
       </View>;
   }
-  if (color && finish.materialType === 'paint') return <View style={[styles.fill, { backgroundColor: color }]} />;
-  if (color && GRAIN[finish.materialType]) {
-    return <View style={[styles.fill, { backgroundColor: color }]}>
-        <Image source={GRAIN[finish.materialType]} resizeMode="cover" style={styles.image} />
-      </View>;
-  }
-  return <View style={[styles.fill, styles.drawn, { backgroundColor: colors.studio }]}>
-      <CategoryIcon category={product.category} productId={product._id} size={icon} color={isDark ? colors.muted : '#4A4D54'} strokeWidth={1.25} />
+  return <View style={[styles.fill, { backgroundColor: paint || colors.studio }, paint && !isDark && isWhite(paint) && [styles.edge, { borderColor: colors.line }]]}>
+      {isDark && !paint ? <Image source={PLATE} fadeDuration={0} resizeMode="stretch" style={styles.plate} /> : null}
+      <View style={[styles.place, { top, bottom }]}>
+        {photo ? <Image source={photo} resizeMode="contain" style={styles.cutOut} accessibilityLabel={product.name || 'Product'} />
+          : <CategoryIcon category={product.category} productId={product._id} size={icon} color={colors.ink} strokeWidth={1.25} />}
+      </View>
     </View>;
-}
-
-/** A category is pictured by the first of its goods that has a photo, or else a floor. */
-export function CategoryVisual({ category, icon }) {
-  const goods = STORE_PRODUCTS.filter(p => p.category === category);
-  const shown = goods.find(p => p.localImage) || goods.find(p => GRAIN[p.scanSpace?.materialType]) || { category, name: category };
-  return <ProductVisual product={{ ...shown, name: category, _id: shown.localImage ? shown._id : undefined }} icon={icon} />;
 }
 
 const styles = StyleSheet.create({
   fill: { width: '100%', height: '100%', overflow: 'hidden' },
-  image: { width: '100%', height: '100%' },
-  drawn: { alignItems: 'center', justifyContent: 'center' },
-  dim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(22, 21, 20, 0.14)' }
+  plate: { position: 'absolute', width: '100%', height: '100%' },
+  place: { position: 'absolute', left: 0, right: 0, alignItems: 'center', justifyContent: 'center' },
+  cutOut: { width: '90%', height: '90%' },
+  edge: { borderBottomWidth: StyleSheet.hairlineWidth }
 });

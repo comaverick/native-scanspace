@@ -2,6 +2,7 @@ import React from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Icon } from '@/components/ui/Icon';
+import { Rise } from '@/components/ui/Moves';
 import { Radii, Type } from '@/constants/theme';
 import { usePage } from '@/hooks/use-page';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -12,10 +13,13 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
  */
 export function Sheet({ visible, title, onClose, start, drawer = false, children }) {
   const { desktop } = usePage();
+  const { colors } = useShopTheme();
   return <Modal visible={visible} transparent={desktop} animationType={desktop ? 'fade' : 'slide'} presentationStyle={desktop ? 'overFullScreen' : 'pageSheet'} onRequestClose={onClose}>
       {desktop ? <View style={[styles.behind, drawer && styles.behindDrawer]}>
-          <Pressable onPress={onClose} accessibilityLabel="Close" style={styles.scrim} />
-          <SheetPage title={title} onClose={onClose} start={start} style={drawer ? styles.drawer : styles.panel}>{children}</SheetPage>
+          <Pressable onPress={onClose} accessibilityLabel="Close" style={[styles.scrim, { backgroundColor: colors.overlay }]} />
+          <Rise by={drawer ? 0 : 16} across={drawer ? 80 : 0} style={drawer ? styles.drawer : styles.panel}>
+            <SheetPage title={title} onClose={onClose} start={start} style={[styles.sheet, drawer ? styles.sheetDrawer : styles.sheetPanel]}>{children}</SheetPage>
+          </Rise>
         </View> : <SheetPage title={title} onClose={onClose} start={start} style={styles.page}>{children}</SheetPage>}
     </Modal>;
 }
@@ -41,11 +45,14 @@ const styles = StyleSheet.create({
   page: { flex: 1 },
   behind: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   behindDrawer: { alignItems: 'flex-end', justifyContent: 'flex-start', padding: 0 },
-  scrim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(22, 21, 20, 0.45)' },
-  panel: { width: 520, maxWidth: '100%', maxHeight: '100%', borderRadius: Radii.panel, borderWidth: 1, overflow: 'hidden' },
-  drawer: { width: 480, height: '100%', borderLeftWidth: 1 },
+  scrim: { ...StyleSheet.absoluteFill },
+  panel: { width: 520, maxWidth: '100%', maxHeight: '100%' },
+  drawer: { width: 480, height: '100%' },
+  sheet: { flexShrink: 1 },
+  sheetPanel: { borderRadius: Radii.panel, borderWidth: 1, overflow: 'hidden' },
+  sheetDrawer: { flex: 1, borderLeftWidth: 1 },
   grabber: { alignSelf: 'center', width: 36, height: 5, borderRadius: Radii.pill },
-  top: { minHeight: 64, paddingLeft: 16, paddingRight: 12, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  top: { minHeight: 72, paddingLeft: 16, paddingRight: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
   title: { flex: 1 },
-  close: { width: 40, height: 40, borderRadius: Radii.pill, alignItems: 'center', justifyContent: 'center' }
+  close: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' }
 });

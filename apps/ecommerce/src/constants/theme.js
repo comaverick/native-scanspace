@@ -1,90 +1,84 @@
 import { Platform } from 'react-native';
 
 /**
- * The Workbench look, shared with the staff site: photos first on a warm ground, the logo's navy for buttons, and the
- * orange of the tools for what is chosen. Dark mode is warm charcoal.
+ * A workshop in the evening: warm dark grounds, the light on the goods, and the orange of the tools on what you press.
+ * `light` is the same shop by day, for who chooses it.
  */
 export const ShopColors = {
-  light: {
-    background: '#F1EEEA',
-    surface: '#FFFFFF',
-    elevated: '#FFFFFF',
-    fill: '#E8E4DD',
-    fillStrong: '#D3CDC3',
-    ink: '#1D1F22',
-    muted: '#5C5D62',
-    tertiary: '#69696D',
-    line: 'rgba(29, 31, 34, 0.12)',
-    // accent under white text, link for text and icons
-    accent: '#0F2D5E',
-    link: '#1B4FA0',
-    accentSoft: '#E1E9F6',
-    onAccent: '#FFFFFF',
-    tool: '#F0692A',
-    onTool: '#22100A',
+  dark: {
+    background: '#171513',
+    surface: '#23201D',
+    elevated: '#2A2623',
+    fill: '#2F2B27',
+    fillStrong: '#4A433C',
+    ink: '#F7F3ED',
+    muted: '#ACA59B',
+    tertiary: '#9A9288',
+    line: 'rgba(247, 243, 237, 0.14)',
+    // accent under dark text, link for text and icons
+    accent: '#FF7D38',
+    onAccent: '#1D0F06',
+    link: '#FFA672',
+    accentSoft: '#3B2618',
+    tool: '#FF7D38',
+    onTool: '#1D0F06',
     // under the white number of the iPhone's own tab bar badge
     toolDeep: '#C44E12',
-    // behind the goods: the grey of the product photos, and the wall behind the tools on the bench
-    studio: '#DCDDE0',
-    bench: '#DADBDD',
-    benchWide: '#EDEEF0',
+    // behind the goods, where the lit ground (assets/store/bench/plate) is not drawn
+    studio: '#38322D',
     brandNavy: '#0F2D5E',
     brandBrass: '#DDB259',
-    glass: 'rgba(255, 255, 255, 0.94)',
-    glassBorder: 'rgba(29, 31, 34, 0.1)',
-    overlay: 'rgba(0, 0, 0, 0.32)',
-    success: '#1C6B3C',
+    glass: 'rgba(42, 38, 35, 0.96)',
+    glassBorder: 'rgba(255, 255, 255, 0.08)',
+    overlay: 'rgba(0, 0, 0, 0.6)',
+    success: '#6FD694',
+    successSoft: '#1D3325',
+    danger: '#FF8A84',
+    dangerSoft: '#41201E',
+    warning: '#F0C56B',
+    warningSoft: '#372C14',
+    bar: '#2A2623'
+  },
+  light: {
+    background: '#F6F3EE',
+    surface: '#FFFFFF',
+    elevated: '#FFFFFF',
+    fill: '#EAE5DD',
+    fillStrong: '#CDC5B9',
+    ink: '#1B1815',
+    muted: '#5F5850',
+    tertiary: '#6B645B',
+    line: 'rgba(27, 24, 21, 0.12)',
+    accent: '#FF7D38',
+    onAccent: '#1D0F06',
+    link: '#A8420C',
+    accentSoft: '#FCE6D8',
+    tool: '#FF7D38',
+    onTool: '#1D0F06',
+    toolDeep: '#C44E12',
+    studio: '#E9E4DB',
+    brandNavy: '#0F2D5E',
+    brandBrass: '#DDB259',
+    glass: 'rgba(255, 255, 255, 0.96)',
+    glassBorder: 'rgba(27, 24, 21, 0.1)',
+    overlay: 'rgba(0, 0, 0, 0.4)',
+    success: '#1C7A45',
     successSoft: '#DFF0E4',
     danger: '#C4001A',
     dangerSoft: '#FDE8EA',
     warning: '#7A4F00',
     warningSoft: '#FAEED3',
-    bar: 'rgba(255, 255, 255, 0.78)'
-  },
-  dark: {
-    background: '#161514',
-    surface: '#242220',
-    elevated: '#2F2C2A',
-    fill: '#35322F',
-    fillStrong: '#4C4843',
-    ink: '#F7F4EF',
-    muted: '#ADA8A1',
-    tertiary: '#9A958E',
-    line: 'rgba(247, 244, 239, 0.14)',
-    accent: '#2F64B8',
-    link: '#9CC2FA',
-    accentSoft: '#1C2F4D',
-    onAccent: '#FFFFFF',
-    tool: '#F0692A',
-    onTool: '#22100A',
-    toolDeep: '#C44E12',
-    studio: '#383633',
-    bench: '#302E2B',
-    benchWide: '#35322E',
-    brandNavy: '#0F2D5E',
-    brandBrass: '#DDB259',
-    glass: 'rgba(44, 42, 40, 0.94)',
-    glassBorder: 'rgba(247, 244, 239, 0.14)',
-    overlay: 'rgba(0, 0, 0, 0.62)',
-    success: '#6FD694',
-    successSoft: '#1B3525',
-    danger: '#FF8A84',
-    dangerSoft: '#401D1E',
-    warning: '#F0C56B',
-    warningSoft: '#362B12',
-    bar: 'rgba(44, 42, 40, 0.8)'
+    bar: '#FFFFFF'
   }
 };
 
-/** Corners: a sheet or a large picture, a card, a small picture, and the shelf label. */
+/** Corners: a sheet, a card or picture, a small picture, and what you press or type in. */
 export const Radii = {
-  panel: 20,
-  card: 16,
-  cardSm: 12,
-  row: 12,
-  field: 16,
-  chip: 12,
-  tag: 6,
+  panel: 28,
+  card: 20,
+  cardSm: 14,
+  field: 14,
+  control: 14,
   pill: 999
 };
 
@@ -99,9 +93,10 @@ export const Spacing = {
   section: 32
 };
 
-/** Hanken Grotesk: built into the phone app by app.json, and loaded in a browser by lib/webFont. Its digits are all one width. */
+/** Instrument Sans: built into the phone app by app.json, and loaded in a browser by lib/webFont. */
 export const Fonts = {
-  sans: 'Hanken Grotesk',
+  // a browser shows its own plain letters until ours have come
+  sans: Platform.OS === 'web' ? '"Instrument Sans", system-ui, sans-serif' : 'Instrument Sans',
   mono: Platform.select({
     ios: 'Menlo',
     android: 'monospace',
@@ -112,10 +107,9 @@ export const Fonts = {
 const text = (fontSize, lineHeight, fontWeight = '400', letterSpacing = 0) => ({ fontFamily: Fonts.sans, fontSize, lineHeight, fontWeight, letterSpacing });
 
 export const Type = {
-  display: text(48, 52, '600', -0.8),
-  largeTitle: text(34, 38, '600', -0.4),
-  title1: text(26, 32, '600', -0.2),
-  title2: text(22, 28, '600', -0.1),
+  largeTitle: text(34, 40, '600', -0.7),
+  title1: text(28, 34, '600', -0.4),
+  title2: text(22, 28, '600', -0.2),
   title3: text(18, 24, '600'),
   headline: text(16, 22, '600'),
   body: text(16, 24),
@@ -131,6 +125,6 @@ export const Type = {
 
 export const Motion = {
   fast: 140,
-  normal: 180,
-  slow: 280
+  normal: 200,
+  slow: 320
 };

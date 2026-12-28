@@ -1,7 +1,7 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { Paper, PaperLine } from '@/components/ui/Paper';
-import { Radii, Type } from '@/constants/theme';
+import { Type } from '@/constants/theme';
 import { formatPrice, splitName } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { formatPickupTime } from '@/lib/pickupSchedule';
@@ -17,37 +17,27 @@ const STATUS = {
 
 const sentence = text => text.charAt(0).toUpperCase() + text.slice(1);
 
-/** A reservation as a paper receipt: when and where, its number for the counter, what is in it and what it costs. */
+/** A reservation: its number large for the counter, when and where, what is in it and what it costs. */
 export function ReservationReceiptCard({ reservation, children, style }) {
   const { colors } = useShopTheme();
   const held = isReservationHeld(reservation);
   const status = ['ACTIVE', 'READY_FOR_PICKUP'].includes(reservation.status) && !held ? 'EXPIRED' : reservation.status;
-  const [ink, ground] = status === 'READY_FOR_PICKUP' || status === 'COMPLETED' ? [colors.success, colors.successSoft]
-    : status === 'ACTIVE' ? [colors.link, colors.accentSoft]
-      : status === 'EXPIRED' ? [colors.warning, colors.warningSoft] : [colors.muted, colors.fill];
+  const ink = status === 'READY_FOR_PICKUP' || status === 'COMPLETED' ? colors.success : status === 'ACTIVE' ? colors.link : status === 'EXPIRED' ? colors.warning : colors.muted;
   const small = [Type.footnote, { color: colors.muted }];
 
   return <Paper style={style} padding={20}>
       <View style={styles.top}>
-        <Text style={[Type.title2, styles.when, { color: held ? colors.ink : colors.muted }]}>{sentence(formatPickupTime(reservation.pickupAt))}</Text>
-        <Text style={[Type.footnote, Type.semi, styles.status, { color: ink, backgroundColor: ground }]}>{STATUS[status] || status}</Text>
+        <Text style={[small, styles.grow]}>Pickup number</Text>
+        <Text style={[Type.footnote, Type.semi, { color: ink }]}>{STATUS[status] || status}</Text>
       </View>
+      <Text selectable maxFontSizeMultiplier={1.2} adjustsFontSizeToFit numberOfLines={Platform.OS === 'web' ? undefined : 1} style={[Type.title1, { color: held ? colors.ink : colors.muted }]}>{reservation.reservationNumber}</Text>
+      <Text style={[Type.body, { color: colors.ink }]}>{reservation.customerName}{reservation.customerPhone ? <Text style={{ color: colors.muted }}>, {reservation.customerPhone}</Text> : null}</Text>
+
+      <PaperLine style={styles.line} />
+      <Text style={[Type.headline, { color: held ? colors.ink : colors.muted }]}>{sentence(formatPickupTime(reservation.pickupAt))}</Text>
       <Text style={[Type.body, { color: colors.ink }]}>{reservation.branch.name}</Text>
       {reservation.branch.address ? <Text style={small}>{reservation.branch.address}</Text> : null}
       {held ? <Text style={[small, styles.until]}>Held until {formatPickupTime(reservation.expiresAt)}</Text> : null}
-
-      <PaperLine style={styles.line} />
-      <View style={styles.pair}>
-        <View style={styles.grow}>
-          <Text style={small}>Pickup number</Text>
-          <Text selectable style={[Type.title3, { color: colors.ink }]}>{reservation.reservationNumber}</Text>
-        </View>
-        <View style={styles.name}>
-          <Text style={small}>Name</Text>
-          <Text style={[Type.title3, { color: colors.ink }]} numberOfLines={1}>{reservation.customerName}</Text>
-          {reservation.customerPhone ? <Text style={small}>{reservation.customerPhone}</Text> : null}
-        </View>
-      </View>
 
       <PaperLine style={styles.line} />
       <View style={styles.items}>
@@ -74,14 +64,11 @@ export function ReservationReceiptCard({ reservation, children, style }) {
 }
 
 const styles = StyleSheet.create({
-  top: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginBottom: 4 },
-  when: { flex: 1 },
-  status: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: Radii.pill, overflow: 'hidden' },
+  top: { flexDirection: 'row', gap: 12, marginBottom: 4 },
   until: { marginTop: 4 },
   line: { marginVertical: 16 },
   pair: { flexDirection: 'row', gap: 12 },
   grow: { flex: 1 },
-  name: { flexShrink: 1, maxWidth: '45%', alignItems: 'flex-end' },
   items: { gap: 12 },
   quantity: { minWidth: 24 },
   total: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' }

@@ -13,7 +13,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { useStoreAppearance } from '@/store/appearanceStore';
 import { useReservationCart } from '@/store/cartStore';
 import { isShopOnline } from '@/lib/shopApi';
-import { addFontOnWeb, loadIconsOnWeb } from '@/lib/webFont';
+import { addFontOnWeb, inExpoGo, loadFontInExpoGo, loadIconsOnWeb } from '@/lib/webFont';
 import { useReservationsStore } from '@/store/reservationsStore';
 
 void SplashScreen.preventAutoHideAsync();
@@ -103,7 +103,7 @@ export default function RootLayout() {
   const [storesReady, setStoresReady] = useState(false);
 
   useEffect(() => {
-    Promise.all([hydrateAppearance(), hydrateCart(), hydrateReservations(), hydrateScanSpace()]).finally(() => {
+    Promise.all([hydrateAppearance(), hydrateCart(), hydrateReservations(), hydrateScanSpace(), loadFontInExpoGo()]).finally(() => {
       setStoresReady(true);
     });
   }, [hydrateAppearance, hydrateCart, hydrateReservations, hydrateScanSpace]);
@@ -127,6 +127,9 @@ export default function RootLayout() {
   useEffect(() => {
     if (storesReady) void SplashScreen.hideAsync();
   }, [storesReady]);
+
+  // (text drawn before the font has come would keep the phone's own)
+  if (inExpoGo && !storesReady) return null;
 
   return <SafeAreaProvider>
       <RootNavigator />

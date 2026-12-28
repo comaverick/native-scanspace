@@ -105,7 +105,7 @@ export default function ReservationsScreen() {
               action={segment === 0 ? <Button title="Browse products" small onPress={() => router.push('/products')} style={styles.browse} /> : null}
             />}
 
-        {visibleRecords.length > 0 && segment === 0 ? <Text style={[Type.footnote, { color: colors.muted }]}>Show the receipt at the counter and pay there. We hold it until two hours after your pickup time.</Text> : null}
+        {visibleRecords.length > 0 && segment === 0 ? <Text style={[Type.footnote, { color: colors.muted }]}>Show the number at the counter and pay there. We hold it until two hours after your pickup time.</Text> : null}
       </ScrollView>
     </>;
 }

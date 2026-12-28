@@ -8,14 +8,14 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 const HINT = 'Search tools, paint, tiles';
 
 /** The search field. With `onPress` it is a button that leads to the search on Products. */
-export function SearchField({ ref, value = '', onChange, onPress, style }) {
+export function SearchField({ ref, value = '', onChange, onPress, hint = HINT, style }) {
   const { colors } = useShopTheme();
-  const look = [styles.field, { backgroundColor: colors.surface }, style];
+  const look = [styles.field, { backgroundColor: colors.fill }, style];
   const glass = <Icon sf="magnifyingglass" ion="search" size={20} strokeWidth={1.7} color={colors.muted} />;
   if (onPress) {
     return <PressableScale onPress={onPress} scaleTo={0.99} accessibilityRole="search" accessibilityLabel={HINT} style={look}>
         {glass}
-        <Text style={[Type.body, styles.text, { color: colors.muted }]} numberOfLines={1}>{HINT}</Text>
+        <Text style={[Type.body, styles.text, { color: colors.muted }]} numberOfLines={1}>{hint}</Text>
       </PressableScale>;
   }
   return <View style={look}>

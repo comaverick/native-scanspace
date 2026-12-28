@@ -63,6 +63,7 @@ export function BrandMark({
 
 export function BrandLogo({
   width = 120,
+  ink,
   style
 }) {
   const { colors } = useShopTheme();
@@ -82,7 +83,7 @@ export function BrandLogo({
         style={[
           styles.wordmark,
           {
-            color: colors.ink,
+            color: ink || colors.ink,
             fontSize,
             lineHeight: Math.round(fontSize * 1.15)
           }

@@ -18,7 +18,8 @@ function applyNativeColorScheme(appearance) {
 }
 
 export const useStoreAppearance = create(set => ({
-  appearance: 'system',
+  // the shop is made for the dark; light, or as the phone has it, is a choice
+  appearance: 'dark',
   hydrated: false,
   setAppearance: appearance => {
     applyNativeColorScheme(appearance);
@@ -29,7 +30,7 @@ export const useStoreAppearance = create(set => ({
   },
   hydrate: async () => {
     const saved = await storageGet(STORAGE_KEY);
-    const appearance = saved === 'light' || saved === 'dark' ? saved : 'system';
+    const appearance = ['light', 'system'].includes(saved) ? saved : 'dark';
     applyNativeColorScheme(appearance);
     set({
       appearance,

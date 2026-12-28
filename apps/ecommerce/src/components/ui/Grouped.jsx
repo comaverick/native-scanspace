@@ -4,7 +4,7 @@ import { Icon } from '@/components/ui/Icon';
 import { Radii, Spacing, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 
-/** Rows on one white card, with thin lines between them. */
+/** Rows on one card, with thin lines between them. */
 export function GroupedSection({
   header,
   footer,
@@ -86,7 +86,7 @@ export function ListRow({
           {value}
         </Text> : null}
       {trailing}
-      {checked ? <Icon sf="checkmark" ion="checkmark" size={18} strokeWidth={2.2} color={colors.tool} /> : null}
+      {checked ? <Icon sf="checkmark" ion="checkmark" size={18} strokeWidth={2.2} color={colors.link} /> : null}
       {chevron ? <Icon sf="chevron.right" ion="chevron-forward" size={14} strokeWidth={1.5} color={colors.tertiary} /> : null}
     </>;
 
@@ -120,7 +120,7 @@ export function SectionHeading({
   } = useShopTheme();
   return <View style={[styles.headingRow, style]}>
       <View style={styles.headingCopy}>
-        <Text style={[Type.title2, {
+        <Text accessibilityRole="header" style={[Type.title2, {
         color: colors.ink
       }]}>{title}</Text>
         {subtitle ? <Text style={[Type.footnote, {
@@ -152,12 +152,8 @@ export function EmptyState({
     colors
   } = useShopTheme();
   return <View style={styles.empty}>
-      <View style={[styles.emptyGlyph, {
-      backgroundColor: colors.fill
-    }]}>
-        <Icon sf={sf} ion={icon} size={24} strokeWidth={1.5} color={colors.muted} />
-      </View>
-      <Text style={[Type.title3, {
+      <Icon sf={sf} ion={icon} size={32} strokeWidth={1.4} color={colors.tertiary} />
+      <Text style={[Type.title2, {
       color: colors.ink,
       textAlign: 'center'
     }]}>{title}</Text>
@@ -224,13 +220,5 @@ const styles = StyleSheet.create({
     gap: Spacing.md,
     paddingVertical: 48,
     paddingHorizontal: Spacing.xl
-  },
-  emptyGlyph: {
-    width: 56,
-    height: 56,
-    borderRadius: Radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 4
   }
 });

@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, { Easing, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
-import { Motion, Type } from '@/constants/theme';
+import { Motion, Radii, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 
 const EASE_OUT = Easing.bezier(0.22, 1, 0.36, 1);
 
-/** Two or three choices in one bar; a white pill slides under the chosen one. */
+/** Two or three choices in one bar; a lighter pill slides under the chosen one. */
 export function SegmentedControl({
   segments,
   selectedIndex,
@@ -20,7 +20,7 @@ export function SegmentedControl({
   } = useShopTheme();
   const [trackWidth, setTrackWidth] = useState(0);
   const count = Math.max(segments.length, 1);
-  const segWidth = trackWidth > 0 ? (trackWidth - 4) / count : 0;
+  const segWidth = trackWidth > 0 ? (trackWidth - 6) / count : 0;
   const translateX = useSharedValue(selectedIndex * segWidth);
 
   useEffect(() => {
@@ -68,19 +68,19 @@ export function SegmentedControl({
 
 const styles = StyleSheet.create({
   track: {
-    height: 44,
-    borderRadius: 22,
+    height: 48,
+    borderRadius: Radii.control,
     borderCurve: 'continuous',
-    padding: 2,
+    padding: 3,
     flexDirection: 'row',
     position: 'relative'
   },
   thumb: {
     position: 'absolute',
-    top: 2,
-    left: 2,
-    bottom: 2,
-    borderRadius: 20,
+    top: 3,
+    left: 3,
+    bottom: 3,
+    borderRadius: Radii.control - 3,
     borderCurve: 'continuous'
   },
   thumbShadow: Platform.select({

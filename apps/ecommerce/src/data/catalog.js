@@ -1,7 +1,6 @@
 const drillImg = require('@/assets/store/product-drill.webp');
 const hammerImg = require('@/assets/store/product-hammer.webp');
 const fastenersImg = require('@/assets/store/product-fasteners.webp');
-const paintImg = require('@/assets/store/product-paint.webp');
 
 export const STORE_BRANCHES = [{
   _id: 'branch-makati',
@@ -123,7 +122,6 @@ export const STORE_PRODUCTS = [{
   description: 'Low-VOC, ultra-washable interior acrylic latex in Warm White. Smooth matte sheen hides minor wall imperfections with 10 m²/L coverage per coat.',
   unit: 'can',
   sellingPrice: 285,
-  localImage: paintImg,
   branchStock: {
     'branch-makati': 45,
     'branch-qc': 30,
@@ -149,7 +147,6 @@ export const STORE_PRODUCTS = [{
   description: '4-liter low-VOC Warm White matte interior paint for living rooms and bedrooms. Fast recoat in 2 hours with superior hiding power.',
   unit: 'can',
   sellingPrice: 980,
-  localImage: paintImg,
   branchStock: {
     'branch-makati': 34,
     'branch-qc': 22,
@@ -692,7 +689,12 @@ export function splitName(name) {
   return { title, detail: size || bracket || '' };
 }
 
-/** Whole pesos without ".00", so a price reads like a shelf label. */
+/** "Sage Leaf" for "Sage Leaf Interior Latex Paint · Matte (4 L)" */
+export function paintName(paint) {
+  return splitName(paint.name).title.replace(/ Interior( Latex)? Paint$/, '');
+}
+
+/** Whole pesos without ".00", so a price is short. */
 export function formatPrice(price) {
   const amount = Math.round(Number(price || 0) * 100) / 100;
   const digits = Number.isInteger(amount) ? 0 : 2;

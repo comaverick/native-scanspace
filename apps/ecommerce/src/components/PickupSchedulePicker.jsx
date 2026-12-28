@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { Type } from '@/constants/theme';
+import { Radii, Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { haptics } from '@/lib/haptics';
 import { formatPhilippineDateLabel, formatTime12h, getUpcomingPhilippineDates, pickupError } from '@/lib/pickupSchedule';
@@ -30,9 +30,9 @@ export function PickupSchedulePicker({
       }}
       accessibilityRole="radio"
       accessibilityState={{ checked: chosen, disabled }}
-      style={({ pressed }) => [styles.choice, style, { backgroundColor: chosen ? colors.accent : colors.fill, opacity: disabled ? 0.4 : pressed ? 0.7 : 1 }]}
+      style={({ pressed }) => [styles.choice, style, { backgroundColor: chosen ? colors.ink : colors.fill, opacity: disabled ? 0.4 : pressed ? 0.7 : 1 }]}
     >
-      <Text style={[Type.subhead, Type.medium, { color: chosen ? colors.onAccent : colors.ink }]} numberOfLines={1}>{label}</Text>
+      <Text style={[Type.subhead, Type.medium, { color: chosen ? colors.background : colors.ink }]} numberOfLines={1}>{label}</Text>
     </Pressable>;
 
   return <View style={styles.container}>
@@ -50,7 +50,7 @@ const styles = StyleSheet.create({
   container: { padding: 16, gap: 12 },
   bleed: { marginHorizontal: -16 },
   days: { paddingHorizontal: 16, gap: 8 },
-  choice: { height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  choice: { height: 44, borderRadius: Radii.cardSm, borderCurve: 'continuous', alignItems: 'center', justifyContent: 'center' },
   day: { paddingHorizontal: 16 },
   times: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   time: { flexGrow: 1, flexBasis: '30%' }

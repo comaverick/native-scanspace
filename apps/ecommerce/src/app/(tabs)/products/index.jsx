@@ -9,6 +9,7 @@ import { ProductGrid } from '@/components/ProductCard';
 import { SearchField } from '@/components/SearchField';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/Grouped';
+import { Slide, Swap } from '@/components/ui/Moves';
 import { Radii, Type } from '@/constants/theme';
 import { getCatalogForBranch, STORE_PRODUCTS } from '@/data/catalog';
 import { usePage } from '@/hooks/use-page';
@@ -26,7 +27,7 @@ export default function ProductsScreen() {
   const { columns, desktop, side, page } = usePage();
   const searchRef = useRef(null);
   const webSearchRef = useRef(null);
-  const chipsRef = useRef(null);
+  const tabsRef = useRef(null);
 
   const branchId = useReservationCart(s => s.branchId);
   const setBranchId = useReservationCart(s => s.setBranchId);
@@ -35,6 +36,16 @@ export default function ProductsScreen() {
   const [activeCategory, setActiveCategory] = useState(typeof params.category === 'string' && params.category ? params.category : 'All');
   const [query, setQuery] = useState(typeof params.search === 'string' ? params.search : '');
   const [branchModalOpen, setBranchModalOpen] = useState(false);
+  // where each category stands in its row, once that is known
+  const [places, setPlaces] = useState({});
+  const place = places[activeCategory]?.x;
+  const shown = useRef(false);
+  useEffect(() => {
+    // A category chosen on Home may stand outside the row
+    if (place === undefined) return;
+    tabsRef.current?.scrollTo({ x: Math.max(0, place - side - 56), animated: shown.current });
+    shown.current = true;
+  }, [place, side]);
 
   const [syncedParamKey, setSyncedParamKey] = useState(`${params.category ?? ''}|${params.search ?? ''}`);
   const incomingParamKey = `${params.category ?? ''}|${params.search ?? ''}`;
@@ -79,8 +90,10 @@ export default function ProductsScreen() {
     const size = category === 'All' ? found.length : found.filter(p => (p.category || 'Other') === category).length;
     return <Pressable
         key={category}
-        // A category chosen on Home may stand outside the row
-        onLayout={chosen && !desktop ? event => chipsRef.current?.scrollTo({ x: Math.max(0, event.nativeEvent.layout.x - side - 56), animated: false }) : undefined}
+        onLayout={desktop ? undefined : event => {
+          const { x, width } = event.nativeEvent.layout;
+          setPlaces(all => all[category]?.x === x && all[category].width === width ? all : { ...all, [category]: { x, width } });
+        }}
         onPress={() => {
           if (!chosen) haptics.select();
           setActiveCategory(category);
@@ -88,30 +101,30 @@ export default function ProductsScreen() {
         accessibilityRole="tab"
         accessibilityState={{ selected: chosen }}
         style={({ hovered }) => desktop
-          ? [styles.menuRow, (chosen || hovered) && { backgroundColor: chosen ? colors.surface : colors.fill }]
-          : [styles.chip, { backgroundColor: chosen ? colors.accent : colors.surface }]}
+          ? [styles.menuRow, (chosen || hovered) && { backgroundColor: chosen ? colors.ink : colors.surface }]
+          : styles.tab}
       >
-        {desktop ? <View style={[styles.menuMark, chosen && { backgroundColor: colors.tool }]} /> : null}
-        <Text style={[Type.subhead, Type.medium, desktop && styles.menuName, { color: chosen && !desktop ? colors.onAccent : colors.ink }]} numberOfLines={1}>{category}</Text>
-        {desktop ? <Text style={[Type.footnote, { color: colors.muted }]}>{size}</Text> : null}
+        <Text style={[Type.subhead, Type.medium, desktop && styles.menuName, { color: chosen ? colors.background : colors.ink }]} numberOfLines={1}>{category}</Text>
+        {desktop ? <Text style={[Type.footnote, { color: chosen ? colors.background : colors.muted }]}>{size}</Text> : null}
       </Pressable>;
   };
   const count = n => `${n} ${n === 1 ? 'product' : 'products'}`;
 
   const results = <>
       {Platform.OS === 'web' ? <SearchField ref={webSearchRef} value={query} onChange={setQuery} /> : null}
-      {desktop ? null : <ScrollView ref={chipsRef} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.chips, { paddingHorizontal: side }]} style={{ marginHorizontal: -side }}>
+      {desktop ? null : <ScrollView ref={tabsRef} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.tabs, { paddingHorizontal: side }]} style={{ marginHorizontal: -side }}>
+          {place === undefined ? null : <Slide to={place} width={places[activeCategory].width} style={[styles.tabMark, { backgroundColor: colors.ink }]} />}
           {['All', ...categories].map(categoryRow)}
         </ScrollView>}
       <View style={styles.meta}>
         <BranchLine branchId={branchId} onPress={() => setBranchModalOpen(true)} />
         <Text style={[Type.subhead, styles.found, { color: colors.muted }]} numberOfLines={1}>{count(visibleProducts.length)}</Text>
       </View>
-      {visibleProducts.length > 0
+      <Swap id={activeCategory} by={12}>{visibleProducts.length > 0
         ? <ProductGrid products={visibleProducts} columns={columns} />
         : found.length > 0 && query.trim()
           ? <EmptyState title={`Nothing in ${activeCategory}`} message={`“${query.trim()}” is in ${found.length === 1 ? 'one product' : count(found.length)} elsewhere`} action={<Button title="Look in all products" small onPress={() => setActiveCategory('All')} style={styles.again} />} />
-          : <EmptyState title="Nothing found" message={query.trim() ? `No product matches “${query.trim()}”` : 'There is nothing in this category yet'} action={<Button title="Show all products" small onPress={resetFilters} style={styles.again} />} />}
+          : <EmptyState title="Nothing found" message={query.trim() ? `No product matches “${query.trim()}”` : 'There is nothing in this category yet'} action={<Button title="Show all products" small onPress={resetFilters} style={styles.again} />} />}</Swap>
     </>;
 
   return <>
@@ -133,15 +146,15 @@ export default function ProductsScreen() {
 
 const styles = StyleSheet.create({
   content: { paddingTop: 8, paddingBottom: 48, gap: 16 },
-  chips: { gap: 8 },
-  chip: { height: 40, paddingHorizontal: 16, borderRadius: Radii.pill, alignItems: 'center', justifyContent: 'center' },
-  meta: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: -4 },
+  tabs: { gap: 4 },
+  tab: { height: 44, paddingHorizontal: 16, justifyContent: 'center' },
+  tabMark: { position: 'absolute', left: 0, top: 0, bottom: 0, borderRadius: Radii.control },
+  meta: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: -12, marginBottom: -4 },
   found: { marginLeft: 'auto', flexShrink: 0 },
   again: { marginTop: 8 },
   split: { flexDirection: 'row', alignItems: 'flex-start', gap: 32, paddingTop: 8 },
-  menu: { width: 208, gap: 2, marginLeft: -12 },
-  menuRow: { height: 40, paddingHorizontal: 12, borderRadius: Radii.cardSm, flexDirection: 'row', alignItems: 'center', gap: 8 },
-  menuMark: { width: 3, height: 16, borderRadius: 2 },
+  menu: { width: 208, gap: 4, marginLeft: -16 },
+  menuRow: { height: 44, paddingHorizontal: 16, borderRadius: Radii.cardSm, flexDirection: 'row', alignItems: 'center', gap: 8 },
   menuName: { flex: 1 },
   results: { flex: 1, gap: 16 }
 });

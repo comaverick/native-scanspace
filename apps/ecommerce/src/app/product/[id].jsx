@@ -4,8 +4,7 @@ import { Link, router, Stack, useLocalSearchParams } from 'expo-router';
 import ShareIcon from '@expo/material-symbols/share.xml';
 import ShoppingCartIcon from '@expo/material-symbols/shopping_cart.xml';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { PaintDots } from '@/components/PaintDots';
-import { PaintedRoom } from '@/components/PaintedRoom';
+import { PaintRow } from '@/components/PaintRow';
 import { ProductCard } from '@/components/ProductCard';
 import { ProductVisual } from '@/components/ProductVisual';
 import { WebTopBar } from '@/components/WebTopBar';
@@ -13,7 +12,8 @@ import { Button } from '@/components/ui/Button';
 import { GlassSurface, hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { EmptyState, SectionHeading } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
-import { ShelfLabel } from '@/components/ui/ShelfLabel';
+import { LightsOn, Rise, Swap } from '@/components/ui/Moves';
+import { Price } from '@/components/ui/Price';
 import { Stepper } from '@/components/ui/Stepper';
 import { Radii, Type } from '@/constants/theme';
 import { branchLabel, distinctPaints, formatPrice, getBranchStock, getCatalogForBranch, getProductById, splitName, STORE_BRANCHES } from '@/data/catalog';
@@ -104,30 +104,30 @@ export default function ProductDetailsScreen() {
   }
 
   const { title, detail } = splitName(product.name);
-  const picture = isPaint
-    ? <PaintedRoom color={product.scanSpace.color} label={`Living room with its wall in ${title}`} style={styles.fill} />
-    : <ProductVisual product={product} icon={wide ? 120 : 96} />;
+  // on a phone the picture goes on under the phone's own bar, and its end lies under the page
+  const overlaid = Platform.OS === 'ios' ? insets.top * 0.6 : 0;
+  const picture = <>
+      <ProductVisual product={product} icon={wide ? 160 : 128} top={wide ? 0 : overlaid} bottom={wide ? 0 : Radii.panel - 8} />
+      <LightsOn />
+    </>;
   const buy = <>
       <Stepper value={quantity} onChange={setWanted} max={most} disabled={soldOut} height={52} />
       <Button title={added ? 'In your bag' : soldOut ? `Out of stock at ${branchLabel(STORE_BRANCHES.find(b => b._id === branchId))}` : `Add ${formatPrice(product.sellingPrice * quantity)}`} sf={added ? 'checkmark' : undefined} icon="checkmark" done={added} disabled={soldOut} onPress={addToBag} style={styles.addButton} />
     </>;
 
-  const details = <View style={[styles.details, wide && styles.detailsWide]}>
-      <ShelfLabel price={product.sellingPrice} unit={product.unit} big />
-      <View style={styles.names}>
+  const choosePaint = paint => {
+    setWanted(1);
+    setAdded(false);
+    router.setParams({ id: paint._id });
+  };
+
+  const details = <Rise by={16} delay={60} style={[styles.details, wide && styles.detailsWide]}>
+      <Swap id={product._id} style={styles.names}>
         <Text accessibilityRole="header" style={[Type.title1, wide && styles.nameWide, { color: colors.ink }]}>{title}</Text>
         {detail ? <Text style={[Type.body, { color: colors.muted }]}>{detail}</Text> : null}
-      </View>
-
-      {paints.length > 1 ? <PaintDots
-          paints={paints}
-          chosenColor={product.scanSpace.color}
-          onChoose={paint => {
-            setWanted(1);
-            setAdded(false);
-            router.setParams({ id: paint._id });
-          }}
-        /> : null}
+        <Price price={product.sellingPrice} unit={product.unit} big style={styles.price} />
+      </Swap>
+      {paints.length > 1 ? <PaintRow paints={paints} chosenColor={product.scanSpace.color} onChoose={choosePaint} /> : null}
 
       <View style={[styles.branches, { backgroundColor: colors.surface }]} accessibilityRole="radiogroup" accessibilityLabel="Pickup branch">
         {STORE_BRANCHES.map((branch, i) => {
@@ -145,7 +145,7 @@ export default function ProductDetailsScreen() {
               accessibilityLabel={`${branch.name}, ${left} in stock`}
               style={({ pressed }) => [styles.branch, i > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line }, pressed && { opacity: 0.6 }]}
             >
-              <View style={[styles.radio, { borderColor: chosen ? colors.tool : colors.fillStrong }]}>{chosen ? <View style={[styles.radioDot, { backgroundColor: colors.tool }]} /> : null}</View>
+              <View style={[styles.radio, { borderColor: chosen ? colors.accent : colors.fillStrong }]}>{chosen ? <Rise by={0} grow={0.3} style={[styles.radioDot, { backgroundColor: colors.accent }]} /> : null}</View>
               <Text style={[Type.body, styles.branchName, chosen && Type.semi, { color: chosen ? colors.ink : colors.muted }]} numberOfLines={1}>{branch.name}</Text>
               <Text style={[Type.body, Type.semi, { color: left === 0 ? colors.danger : chosen ? colors.ink : colors.muted }]}>{left === 0 ? 'Out of stock' : `${left} left`}</Text>
             </Pressable>;
@@ -163,18 +163,18 @@ export default function ProductDetailsScreen() {
             router.push('/scanspace');
           }}
           accessibilityRole="button"
-          style={({ pressed }) => [styles.scan, { backgroundColor: colors.accentSoft, opacity: pressed ? 0.7 : 1 }]}
+          style={({ pressed }) => [styles.scan, { backgroundColor: colors.surface, opacity: pressed ? 0.7 : 1 }]}
         >
-          <Icon sf="viewfinder" ion="scan-outline" size={24} strokeWidth={1.6} color={colors.link} />
+          <Icon sf="viewfinder" ion="scan-outline" size={28} strokeWidth={1.7} color={colors.link} />
           <View style={styles.scanCopy}>
             <Text style={[Type.headline, { color: colors.ink }]}>{product.scanSpace.materialType === 'object' ? 'See it in your own room' : isPaint ? 'Try it on your own wall' : 'Try it on your own floor'}</Text>
             <Text style={[Type.subhead, { color: colors.muted }]}>Choose one of your rooms or scan a new one</Text>
           </View>
-          <Icon sf="chevron.right" ion="chevron-forward" size={18} strokeWidth={1.7} color={colors.link} />
+          <Icon sf="chevron.right" ion="chevron-forward" size={18} strokeWidth={1.7} color={colors.muted} />
         </Pressable> : null}
 
       <Text style={[Type.subhead, { color: colors.muted }]}>{[product.brand, product.sku].filter(Boolean).join(', ')}{'\n'}Pay at the counter, where the final price is checked. We hold your order until two hours after your pickup time.</Text>
-    </View>;
+    </Rise>;
 
   return <View style={[styles.screen, { backgroundColor: colors.background }]}>
       {topBar}
@@ -189,8 +189,10 @@ export default function ProductDetailsScreen() {
               {details}
             </View>
           </View> : <>
-            <View style={{ height: Math.min(width * 1.04, 520) }}>{picture}</View>
-            <View style={styles.under}>{details}</View>
+            {/* what shows above the picture when the page is pulled down */}
+            <View pointerEvents="none" style={[styles.above, { backgroundColor: isPaint ? product.scanSpace.color : colors.studio }]} />
+            <View style={{ height: Math.min(width + insets.top * 0.6, 560) }}>{picture}</View>
+            <View style={[styles.under, { backgroundColor: colors.background }]}>{details}</View>
           </>}
 
         {related.length > 0 ? <View style={[styles.related, wide && [page, styles.relatedWide]]}>
@@ -202,7 +204,7 @@ export default function ProductDetailsScreen() {
           </View> : null}
       </ScrollView>
 
-      {wide ? null : <View style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 16) }, !hasLiquidGlass && [styles.dockSolid, { backgroundColor: colors.bar, borderTopColor: colors.line }], !hasLiquidGlass && Platform.OS === 'android' && { backgroundColor: colors.surface }]}>
+      {wide ? null : <View style={[styles.dock, { paddingBottom: Math.max(insets.bottom, 16) }, !hasLiquidGlass && [styles.dockSolid, { backgroundColor: colors.bar, borderTopColor: colors.line }], !hasLiquidGlass && Platform.OS === 'android' && { backgroundColor: colors.background }]}>
           {hasLiquidGlass ? <GlassSurface style={styles.dockGlass}>{buy}</GlassSurface> : <View style={styles.dockRow}>{buy}</View>}
         </View>}
     </View>;
@@ -210,13 +212,14 @@ export default function ProductDetailsScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  fill: { width: '100%', height: '100%' },
-  under: { marginTop: -24, paddingHorizontal: 16 },
+  above: { position: 'absolute', left: 0, right: 0, top: -600, height: 600 },
+  under: { marginTop: -Radii.panel, paddingTop: 28, paddingHorizontal: 16, borderTopLeftRadius: Radii.panel, borderTopRightRadius: Radii.panel, borderCurve: 'continuous' },
   details: { gap: 24 },
   detailsWide: { flex: 1, gap: 24 },
   names: { gap: 4 },
-  nameWide: { fontSize: 34, lineHeight: 40 },
-  branches: { borderRadius: Radii.card, borderCurve: 'continuous', paddingHorizontal: 16 },
+  nameWide: { fontSize: 44, lineHeight: 48, letterSpacing: -1.1 },
+  price: { marginTop: 8 },
+  branches: { borderRadius: Radii.card, borderCurve: 'continuous', paddingHorizontal: 16, paddingVertical: 4 },
   branch: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 12 },
   branchName: { flex: 1 },
   radio: { width: 20, height: 20, borderRadius: 10, borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
@@ -230,11 +233,11 @@ const styles = StyleSheet.create({
   relatedCard: { width: 172 },
   wide: { paddingTop: 16, paddingBottom: 0, gap: 20 },
   split: { flexDirection: 'row', alignItems: 'flex-start', gap: 48 },
-  pictureWide: { width: '52%', aspectRatio: 1, borderRadius: Radii.panel, borderCurve: 'continuous', overflow: 'hidden' },
+  pictureWide: { width: '52%', aspectRatio: 1, borderRadius: Radii.card, borderCurve: 'continuous', overflow: 'hidden' },
   buyWide: { flexDirection: 'row', gap: 12 },
   dock: { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 16 },
-  dockSolid: { paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, backdropFilter: 'blur(20px) saturate(1.6)', WebkitBackdropFilter: 'blur(20px) saturate(1.6)' },
-  dockGlass: { borderRadius: Radii.pill, padding: 8, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  dockSolid: { paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth },
+  dockGlass: { borderRadius: Radii.control + 8, padding: 8, flexDirection: 'row', alignItems: 'center', gap: 8 },
   dockRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   addButton: { flex: 1, paddingHorizontal: 12 },
   missing: { flex: 1, justifyContent: 'center' }

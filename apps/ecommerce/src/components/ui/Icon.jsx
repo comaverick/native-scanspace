@@ -15,6 +15,7 @@ import {
   LayoutGrid,
   MapPin,
   Minus,
+  Move,
   Package,
   Plus,
   Ruler,
@@ -43,6 +44,8 @@ const ICON_MAP = {
   'chevron-down': ChevronDown,
   'arrow.right': ArrowRight,
   'arrow-forward': ArrowRight,
+  'arrow.up.and.down.and.arrow.left.and.right': Move,
+  'move-outline': Move,
   // Actions & quantity
   plus: Plus,
   add: Plus,

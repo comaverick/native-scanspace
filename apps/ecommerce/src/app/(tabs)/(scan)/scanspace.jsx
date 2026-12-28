@@ -1,12 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { ActionSheetIOS, Alert, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActionSheetIOS, Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router, Stack } from 'expo-router';
 import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { HeaderActions } from '@/components/HeaderActions';
 import { PageTitle } from '@/components/PageTitle';
-import { PaintedRoom } from '@/components/PaintedRoom';
 import { ProductVisual } from '@/components/ProductVisual';
 import { Button } from '@/components/ui/Button';
 import { GroupedSection, ListRow } from '@/components/ui/Grouped';
@@ -21,6 +20,8 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { ask } from '@/lib/ask';
 import { haptics } from '@/lib/haptics';
 import { getNativeARCapabilities } from '@/modules/scanspace-arkit';
+
+const ROOM = require('@/assets/store/scanspace-room-feature.webp');
 
 function formatSavedDate(value) {
   const date = new Date(value);
@@ -241,7 +242,7 @@ export default function ScanSpaceHubScreen() {
           </View> : null}
 
         <View style={[styles.start, wide && styles.startWide, { backgroundColor: colors.surface }]}>
-          {isNew || wide ? <PaintedRoom color="#A0AFA4" label="Living room with a sage green wall" lift={wide ? 4 : 14} style={wide ? styles.pictureWide : styles.picture} /> : null}
+          {isNew || wide ? <Image source={ROOM} accessibilityLabel="A living room with a sofa and a wooden floor" resizeMode="cover" style={wide ? styles.pictureWide : styles.picture} /> : null}
           <View style={[styles.startCopy, wide && styles.startCopyWide]}>
             <Text style={[Type.title2, { color: colors.ink }]}>See it in your own room first</Text>
             <Text style={[Type.body, { color: colors.muted }]}>Scan a room with your iPhone, try the shop’s paints and floors in it, and get the number of cans and boxes to buy</Text>

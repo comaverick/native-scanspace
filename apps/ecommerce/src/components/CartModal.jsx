@@ -9,10 +9,11 @@ import { ReservationReceiptCard } from '@/components/ReservationReceiptCard';
 import { Button } from '@/components/ui/Button';
 import { EmptyState, GroupedSection, ListRow } from '@/components/ui/Grouped';
 import { Icon } from '@/components/ui/Icon';
+import { Rise, Swap } from '@/components/ui/Moves';
 import { Paper, PaperLine } from '@/components/ui/Paper';
 import { Sheet } from '@/components/ui/Sheet';
 import { Stepper } from '@/components/ui/Stepper';
-import { Type } from '@/constants/theme';
+import { Radii, Type } from '@/constants/theme';
 import { formatPrice, getBranchById, getCatalogForBranch, splitName } from '@/data/catalog';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { ask } from '@/lib/ask';
@@ -153,7 +154,7 @@ export function CartModal() {
 
   const count = lines.reduce((sum, item) => sum + item.quantity, 0);
   const next = !selectedBranch ? 'Choose a branch' : lines.some(l => l.issue) ? 'Check the stock' : scheduleError ? 'Choose a pickup time' : !pickupName.trim() ? 'Enter your name' : `Reserve ${count} ${count === 1 ? 'item' : 'items'}`;
-  const footer = { backgroundColor: colors.surface, borderTopColor: colors.line, paddingBottom: Math.max(insets.bottom, 16) };
+  const footer = { backgroundColor: colors.background, borderTopColor: colors.line, paddingBottom: Math.max(insets.bottom, 16) };
 
   return <Sheet
       visible={open}
@@ -165,10 +166,10 @@ export function CartModal() {
       {confirmation ? <>
           <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
             <View style={styles.done}>
-              <View style={[styles.tick, { backgroundColor: colors.success }]}><Icon sf="checkmark" ion="checkmark" size={24} strokeWidth={2.4} color={colors.background} /></View>
-              <Text style={[Type.body, styles.doneText, { color: colors.ink }]}>Pick it up {formatPickupTime(confirmation.pickupAt)}, at {confirmation.branch.name}. Show this receipt at the counter.</Text>
+              <Rise by={0} grow={0.5} delay={80} style={[styles.tick, { backgroundColor: colors.success }]}><Icon sf="checkmark" ion="checkmark" size={24} strokeWidth={2.4} color={colors.background} /></Rise>
+              <Text style={[Type.body, styles.doneText, { color: colors.ink }]}>Pick it up {formatPickupTime(confirmation.pickupAt)}, at {confirmation.branch.name}. Show this number at the counter.</Text>
             </View>
-            <ReservationReceiptCard reservation={confirmation} />
+            <Rise by={24} delay={160}><ReservationReceiptCard reservation={confirmation} /></Rise>
           </ScrollView>
           <View style={[styles.footer, footer]}>
             <Button title="Keep shopping" quiet onPress={continueShopping} style={styles.half} />
@@ -190,7 +191,7 @@ export function CartModal() {
                             <Text style={[Type.subhead, Type.semi, { color: colors.ink }]} numberOfLines={3}>{title}</Text>
                             <Text style={[Type.footnote, { color: colors.muted }]}>{[detail, `${formatPrice(item.unitPrice)} / ${item.product?.unit || item.unit || 'unit'}`].filter(Boolean).join(', ')}</Text>
                           </View>
-                          <Text style={[Type.subhead, Type.semi, { color: colors.ink }]}>{formatPrice(item.total)}</Text>
+                          <Swap id={item.total}><Text style={[Type.subhead, Type.semi, { color: colors.ink }]}>{formatPrice(item.total)}</Text></Swap>
                         </View>
                         <View style={styles.itemBottom}>
                           <Text style={[Type.footnote, Type.medium, styles.stock, { color: item.issue ? colors.danger : colors.muted }]}>
@@ -205,7 +206,7 @@ export function CartModal() {
               })}
               <View style={styles.total}>
                 <Text style={[Type.body, { color: colors.muted }]}>Pay at the counter</Text>
-                <Text style={[Type.title1, { color: colors.ink }]}>{formatPrice(total)}</Text>
+                <Swap id={total}><Text style={[Type.title1, { color: colors.ink }]}>{formatPrice(total)}</Text></Swap>
               </View>
             </Paper>
 
@@ -240,7 +241,7 @@ export function CartModal() {
             <View style={styles.footerRow}>
               <View>
                 <Text style={[Type.footnote, { color: colors.muted }]}>Total</Text>
-                <Text style={[Type.title3, { color: colors.ink }]}>{formatPrice(total)}</Text>
+                <Swap id={total}><Text style={[Type.title3, { color: colors.ink }]}>{formatPrice(total)}</Text></Swap>
               </View>
               <Button title={sending ? 'Reserving' : next} disabled={!canReserve || sending} onPress={handleReserve} style={styles.reserve} />
             </View>
@@ -263,7 +264,7 @@ const styles = StyleSheet.create({
   body: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 32, gap: 28 },
   item: { flexDirection: 'row', gap: 12, paddingBottom: 16 },
   nextItem: { paddingTop: 16 },
-  thumb: { width: 64, height: 64, borderRadius: 10, borderCurve: 'continuous', overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  thumb: { width: 72, height: 72, borderRadius: Radii.cardSm, borderCurve: 'continuous', overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
   itemCopy: { flex: 1, gap: 8 },
   itemTop: { flexDirection: 'row', gap: 12 },
   itemName: { flex: 1, gap: 2 },
@@ -278,7 +279,7 @@ const styles = StyleSheet.create({
   footerRow: { flexDirection: 'row', alignItems: 'center', gap: 16 },
   reserve: { flex: 1, paddingHorizontal: 12 },
   half: { flex: 1, paddingHorizontal: 12 },
-  error: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 10, overflow: 'hidden' },
+  error: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: Radii.cardSm, overflow: 'hidden' },
   empty: { flex: 1, justifyContent: 'center' },
   emptyActions: { marginTop: 8, gap: 4, alignItems: 'center' },
   quiet: { minHeight: 44, justifyContent: 'center' },

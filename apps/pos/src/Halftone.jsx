@@ -2,8 +2,7 @@ import { useEffect, useRef } from 'react';
 
 const REACH = 16; // how far from the pointer the dots move aside, in dots
 const PUSH = 3.6; // how far the nearest ones move, in dots
-const TALL = 0.62, WIDE = 0.68; // the most of the board the picture takes
-const RIM = 22; // the edge of the board without holes, in px
+const HOLES = 17; // how far apart the empty holes are, about, in px
 const TURN = 1100; // how long one picture takes to become the next, in ms
 
 /** The picture at `src`, without the empty space around it. */
@@ -35,9 +34,11 @@ function stamp(color) {
 }
 const ease = t => 1 - (1 - t) ** 3;
 
-/** A cut-out picture drawn in dots, as on a pegboard. The dots make way for the pointer, and a new `src` grows out of the old one. */
+/** A pegboard behind the whole page, with a cut-out picture drawn in its dots where the `.stage` stands. The dots make way for
+    the pointer, and a new `src` grows out of the old one. */
 export function Halftone({ src }) {
   const ref = useRef(null);
+  const stage = useRef(null);
   const show = useRef(null);
 
   useEffect(() => {
@@ -50,8 +51,8 @@ export function Halftone({ src }) {
 
     /** Reads the picture at one pixel per dot. `keep` grows it out of the dots now shown. */
     function measure(keep) {
-      const box = canvas.getBoundingClientRect();
-      if (!image || !box.width || !box.height) return;
+      const box = canvas.getBoundingClientRect(), place = stage.current.getBoundingClientRect();
+      if (!image || !place.width || !place.height) return;
       const before = keep ? dots.map(d => d.to) : [];
       const sharp = Math.min(devicePixelRatio, 2);
       width = box.width;
@@ -60,10 +61,11 @@ export function Halftone({ src }) {
       canvas.height = height * sharp;
       ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
       isWhole = false;
-      const fit = Math.min(width * WIDE / image.width, height * TALL / image.height);
+      const fit = Math.min(place.width / image.width, place.height / image.height);
       gap = Math.max(3.6, Math.min(9, image.height * fit / 62));
-      // An odd number of rows and columns puts a hole in the very middle, and the same rim on every side.
-      const odd = length => Math.floor((length / gap - 1) / 2) * 2 + 1;
+      const every = Math.max(1, Math.round(HOLES / gap));
+      // An odd number of rows and columns puts a hole in the very middle, so the edges are alike.
+      const odd = length => Math.ceil((length / gap - 1) / 2) * 2 + 1;
       cols = odd(width);
       const rows = odd(height);
       atX = (width - cols * gap) / 2;
@@ -71,7 +73,7 @@ export function Halftone({ src }) {
       const small = Object.assign(document.createElement('canvas'), { width: cols, height: rows }).getContext('2d', { willReadFrequently: true });
       small.imageSmoothingQuality = 'high';
       const w = image.width * fit / gap, h = image.height * fit / gap;
-      small.drawImage(image.image, image.left, image.top, image.width, image.height, (cols - w) / 2, (rows - h) / 2, w, h);
+      small.drawImage(image.image, image.left, image.top, image.width, image.height, (place.left - box.left + place.width / 2 - atX) / gap - w / 2, (place.top - box.top + place.height / 2 - atY) / gap - h / 2, w, h);
       const { data } = small.getImageData(0, 0, cols, rows);
       const style = getComputedStyle(canvas);
       look = { ink: stamp(style.color), orange: stamp(style.borderBottomColor), hole: style.borderTopColor };
@@ -83,8 +85,10 @@ export function Halftone({ src }) {
         const size = a < 110 ? 0 : orange ? 0.5 : onDark ? 0.16 + light * 0.62 : 0.54 - light * 0.44;
         const col = i % cols, row = Math.floor(i / cols);
         const x = atX + (col + 0.5) * gap, y = atY + (row + 0.5) * gap;
-        const hole = (col - (cols - 1) / 2) % 2 === 0 && (row - (rows - 1) / 2) % 2 === 0 && Math.min(x, y, width - x, height - y) > RIM;
-        return { x, y, hole, from: before[i] ?? 0, to: Math.min(0.54, size), orange };
+        const hole = (col - (cols - 1) / 2) % every === 0 && (row - (rows - 1) / 2) % every === 0;
+        // The change runs over the picture from the lower left.
+        const along = ((x + box.left - place.left) / place.width + (place.bottom - y - box.top) / place.height) / 2;
+        return { x, y, hole, wait: Math.min(1, Math.max(0, along)) * 0.55, from: before[i] ?? 0, to: Math.min(0.54, size), orange };
       });
     }
 
@@ -110,9 +114,7 @@ export function Halftone({ src }) {
       ctx.fillStyle = look.hole;
       for (let row = top; row < bottom; row++) for (let col = left; col < right; col++) {
         const d = dots[row * cols + col];
-        // The change runs over the picture from the lower left.
-        const wait = (d.x / width + 1 - d.y / height) / 2 * 0.55;
-        const size = t === 1 ? d.to : d.from + (d.to - d.from) * ease(Math.min(1, Math.max(0, (t - wait) / 0.45)));
+        const size = t === 1 ? d.to : d.from + (d.to - d.from) * ease(Math.min(1, Math.max(0, (t - d.wait) / 0.45)));
         if (size < 0.09 && !d.hole) continue;
         let { x, y } = d;
         if (pointer.push > 0.01) {
@@ -149,6 +151,7 @@ export function Halftone({ src }) {
     const redo = () => { measure(false); start = 0; again(); };
     const size = new ResizeObserver(redo);
     size.observe(canvas);
+    size.observe(stage.current);
     dark.addEventListener('change', redo);
     addEventListener('pointermove', follow);
     document.documentElement.addEventListener('pointerleave', leave);
@@ -176,5 +179,5 @@ export function Halftone({ src }) {
 
   useEffect(() => { show.current(src); }, [src]);
 
-  return <canvas ref={ref} className="halftone" aria-hidden="true" />;
+  return <><canvas ref={ref} className="halftone" aria-hidden="true" /><div ref={stage} className="stage" /></>;
 }

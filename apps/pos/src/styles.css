@@ -396,51 +396,78 @@ label.field.tall > span { padding-top: 10px; }
 .settings .field > .segments { flex: none; margin-left: auto; }
 
 /* ---- Sign in ---- */
-/* Two equal halves: the form, and a pegboard with one tool drawn in dots (Halftone.jsx). */
-.sign-in { min-height: max(100dvh, 560px); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 12px; background: light-dark(#fff, #0b0b0d); }
-.gate { width: min(380px, 100% - 48px); margin-inline: auto; display: grid; grid-template-rows: 1fr auto 1fr; }
-.gate .brand { align-self: start; padding: 24px 0 0; font-size: 1rem; letter-spacing: -0.01em; }
-.gate form { display: grid; gap: 10px; }
-.gate h1 { margin-bottom: 18px; font-size: 2.75rem; line-height: 1.05; letter-spacing: -0.045em; white-space: nowrap; }
-.gate .segments { position: relative; isolation: isolate; margin-bottom: 10px; border-radius: 14px; }
-.gate .segments::before { content: ''; position: absolute; z-index: -1; inset: 4px 50% 4px 4px; border-radius: 10px; background: var(--raised); box-shadow: 0 1px 3px rgb(0 0 0 / 0.14); transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1); }
-.gate .segments:has(:last-child[aria-pressed='true'])::before { transform: translateX(100%); }
-.gate .segments button { min-height: 40px; background: none; box-shadow: none; }
+/* One pegboard for the whole page (Halftone.jsx): the shop and the time at the top, the form beside a tool drawn in dots, and
+   the branches at the bottom. */
+.sign-in { --page: light-dark(#f7f7f9, #0c0c0e); --edge-x: clamp(28px, 3.4vw, 64px); position: relative; isolation: isolate; min-height: max(100dvh, 600px); display: grid; grid-template: auto 1fr auto / minmax(0, 1fr) minmax(0, 1fr); padding: clamp(24px, 4dvh, 44px) var(--edge-x); background: var(--page); overflow: clip; }
 /* Its colors for the script: the tool, the empty holes, and what is orange on the tool. */
-.halftone { position: sticky; top: 12px; width: 100%; height: max(calc(100dvh - 24px), 536px); border: 0 solid; border-radius: 28px; background: light-dark(#f1f1f3, #151518); color: light-dark(#1b1b1f, #ededf1); border-top-color: light-dark(#c6c6cd, #3c3c44); border-bottom-color: light-dark(#ee6a24, #ff7a33); }
+.halftone { position: absolute; z-index: -1; inset: 0; width: 100%; height: 100%; border: 0 solid; color: light-dark(#1b1b1f, #ededf1); border-top-color: light-dark(#c9c9d0, #35353c); border-bottom-color: light-dark(#ee6a24, #ff7a33); }
+/* The holes fade away behind what there is to read. */
+.sign-in :is(.brand, .clock, form, .call) { background: var(--page); box-shadow: 0 0 14px 12px var(--page); }
+.sign-in header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.sign-in .brand { padding: 0; letter-spacing: -0.015em; }
+.clock { display: grid; justify-items: end; line-height: 1.3; }
+.clock strong { font-size: 1.0625rem; letter-spacing: -0.015em; font-variant-numeric: tabular-nums; }
+.stage { align-self: center; justify-self: center; width: 84%; height: 88%; pointer-events: none; }
+.sign-in form { align-self: center; justify-self: center; width: min(420px, 100%); margin-block: 28px; display: grid; gap: 10px; }
+.sign-in h1 { font-size: clamp(2.75rem, 3.9vw, 4rem); line-height: 1; letter-spacing: -0.05em; white-space: nowrap; }
+.about { margin: 4px 0 18px; color: var(--muted); font-size: 1.0625rem; letter-spacing: -0.01em; }
+.call { grid-column: 1 / -1; min-height: 58px; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 20px; padding-top: 16px; border-top: 1px solid light-dark(#dcdce1, #2c2c32); }
+.call li { display: grid; align-content: start; gap: 2px; animation: branch-in 400ms cubic-bezier(0.22, 1, 0.36, 1); }
+.call strong { font-weight: 500; line-height: 1.35; }
+.call small { font-variant-numeric: tabular-nums; }
+@keyframes branch-in { from { opacity: 0; transform: translateY(8px); } }
+.sign-in .segments { position: relative; isolation: isolate; margin-bottom: 10px; border-radius: 14px; }
+.sign-in .segments::before { content: ''; position: absolute; z-index: -1; inset: 4px 50% 4px 4px; border-radius: 10px; background: var(--raised); box-shadow: 0 1px 3px rgb(0 0 0 / 0.14); transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sign-in .segments:has(:last-child[aria-pressed='true'])::before { transform: translateX(100%); }
+.sign-in .segments button { min-height: 40px; background: none; box-shadow: none; }
 .entry { position: relative; display: block; }
-.entry input:not([type='checkbox']) { height: 58px; padding: 22px 16px 6px; border-radius: 14px; background: none; box-shadow: inset 0 0 0 1px light-dark(#d9d9de, #35353b); font-size: 1rem; font-weight: 500; transition: box-shadow var(--ease); }
+.entry input:not([type='checkbox']) { height: 58px; padding: 22px 16px 6px 50px; border-radius: 14px; background: var(--surface); box-shadow: inset 0 0 0 1px light-dark(#d9d9de, #35353b); font-size: 1rem; font-weight: 500; transition: box-shadow var(--ease); }
 .entry input:hover { box-shadow: inset 0 0 0 1px light-dark(#b4b4bc, #55555e); }
 .entry input:focus-visible { outline: 0; box-shadow: inset 0 0 0 2px var(--ink); }
 .entry input[aria-invalid='true'] { box-shadow: inset 0 0 0 1.5px var(--danger); }
-.entry span { position: absolute; left: 16px; top: 18px; color: var(--muted); font-size: 1rem; line-height: 22px; transform-origin: 0 0; transition: transform var(--ease); pointer-events: none; }
+.entry label, label.entry { display: block; }
+.entry label > .icon, label.entry > .icon { position: absolute; left: 17px; top: calc(50% - 9px); color: var(--muted); pointer-events: none; transition: color var(--ease); }
+.entry input:focus ~ .icon { color: var(--ink); }
+.entry span { position: absolute; left: 50px; top: 18px; color: var(--muted); font-size: 1rem; line-height: 22px; transform-origin: 0 0; transition: transform var(--ease); pointer-events: none; }
 .entry input:is(:focus, :not(:placeholder-shown)) + span { transform: translateY(-9px) scale(0.78); }
 .entry input:-webkit-autofill + span { transform: translateY(-9px) scale(0.78); }
 div.entry input:not([type='checkbox']) { padding-right: 60px; }
 .entry .icon-button { position: absolute; right: 8px; top: calc(50% - var(--control) / 2); }
-.gate form > small { padding-left: 2px; }
-.gate .primary { min-height: 58px; margin-top: 10px; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; border-radius: 14px; font-size: 1rem; }
-.gate .primary .icon { width: 20px; height: 20px; transition: transform var(--ease); }
-.gate .primary:hover:enabled .icon { transform: translateX(4px); }
+.sign-in form > small { padding-left: 2px; }
+.sign-in .primary { min-height: 58px; margin-top: 10px; padding: 0 20px; display: flex; align-items: center; justify-content: space-between; border-radius: 14px; font-size: 1rem; }
+.sign-in .primary .icon { width: 20px; height: 20px; transition: transform var(--ease); }
+.sign-in .primary:hover:enabled .icon { transform: translateX(4px); }
+@media (min-width: 861px) and (max-height: 760px) {
+  .sign-in form { margin-block: 14px; gap: 8px; }
+  .sign-in h1 { font-size: 2.5rem; }
+  .about { margin-bottom: 8px; }
+  .sign-in .segments { margin-bottom: 4px; }
+  .sign-in .primary { margin-top: 4px; }
+  .entry input:not([type='checkbox']), .sign-in .primary { height: 54px; min-height: 54px; }
+  .entry span { top: 16px; }
+}
 @media (min-width: 1600px) and (min-height: 900px) {
-  .gate { width: 440px; }
-  .gate form { gap: 12px; }
-  .gate h1 { margin-bottom: 22px; font-size: 3.25rem; }
-  .gate .segments { margin-bottom: 12px; }
-  .gate .segments button { min-height: 44px; }
-  .entry input:not([type='checkbox']), .gate .primary { height: 64px; }
+  .sign-in form { width: 460px; gap: 12px; }
+  .about { margin-bottom: 24px; font-size: 1.125rem; }
+  .sign-in .segments { margin-bottom: 12px; }
+  .sign-in .segments button { min-height: 44px; }
+  .entry input:not([type='checkbox']), .sign-in .primary { height: 64px; }
   .entry span { top: 21px; }
 }
-/* On a phone or an upright tablet the board is at the top. */
+/* On a phone or an upright tablet the tool is above the form. */
 @media (max-width: 860px) {
-  .sign-in { grid-template: auto auto 1fr / minmax(0, 1fr); padding: 10px; }
-  .gate { display: contents; }
-  .gate .brand { grid-row: 1; padding: 6px 8px 14px; }
-  .halftone { position: static; grid-row: 2; height: 34dvh; min-height: 200px; border-radius: 24px; }
-  .gate form { grid-row: 3; width: min(400px, 100% - 20px); margin: 0 auto; padding-block: 26px 16px; align-content: start; }
-  .gate h1 { margin-bottom: 14px; font-size: 2.125rem; }
+  .sign-in { grid-template: auto auto 1fr auto / minmax(0, 1fr); padding: 16px 20px; }
+  .sign-in .brand img { width: 34px; height: 34px; }
+  .stage { grid-row: 2; width: 72%; height: 24dvh; min-height: 130px; margin-block: 24px 12px; }
+  .sign-in form { grid-row: 3; align-self: start; margin-block: 16px 24px; }
+  .sign-in h1 { font-size: 2.25rem; }
+  .about { margin-bottom: 10px; font-size: 1rem; }
+  .call { grid-row: 4; min-height: 0; gap: 10px; padding-top: 12px; }
+  .sign-in :is(form, .call) { box-shadow: 0 0 6px 6px var(--page); }
+  .call strong { font-size: 0.8125rem; }
+  .call small { font-size: 0.75rem; }
 }
-@media (max-width: 860px) and (max-height: 720px) { .halftone { height: 24dvh; min-height: 140px; } .gate form { padding-top: 18px; } }
+@media (max-width: 860px) and (max-height: 720px) { .stage { height: 17dvh; min-height: 90px; margin-block: 14px 8px; } .sign-in form { margin-block: 8px 16px; } }
 
 /* ---- Dialogs: a sheet at the right, so the list it came from stays in sight. Short ones stand in the middle. ---- */
 dialog { --box: 0 0 0 1px var(--edge); width: min(500px, calc(100vw - 24px)); height: calc(100dvh - 24px); max-width: none; max-height: none; margin: 12px 12px 12px auto; padding: 0; border: 0; border-radius: 22px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); overflow: hidden; }

@@ -29,6 +29,11 @@ function localBackend() {
   }
   return {
     hasSession: async () => Boolean(sessionStorage.getItem(TOKEN_KEY)),
+    catalog: async () => {
+      const res = await fetch('/rest/v1/rpc/shop_catalog', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error('The branches could not be loaded.');
+      return res.json();
+    },
     signUp: async credentials => {
       await post('/sign-up', credentials);
       return 'Sign-in created. Ask the owner to add you to the staff.';
@@ -49,6 +54,11 @@ function supabaseBackend() {
   client.auth.onAuthStateChange(event => event === 'SIGNED_OUT' && onSignedOut());
   return {
     hasSession: async () => Boolean((await client.auth.getSession()).data.session),
+    catalog: async () => {
+      const { data, error } = await client.rpc('shop_catalog');
+      if (error) throw new Error(error.message);
+      return data;
+    },
     signIn: async ({ email, password }) => {
       const { error } = await client.auth.signInWithPassword({ email, password });
       if (error) throw new Error(error.message);
@@ -73,6 +83,8 @@ function supabaseBackend() {
 const backend = isLocalShop ? localBackend() : supabaseBackend();
 
 export const { hasSession, signIn, signOut, signUp } = backend;
+/** The branches and their phone numbers, from the list the customer app reads too, so no sign-in is needed. */
+export const listBranches = async () => (await backend.catalog()).branches;
 export const shop = createShopApi((name, args) => backend.rpc(name, args, shownBranch()));
 /** The same calls for a branch that is not on the screen yet. */
 export const shopAt = branch => createShopApi((name, args) => backend.rpc(name, args, branch));

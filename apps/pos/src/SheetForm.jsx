@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Sheet } from './Sheet.jsx';
 
 /** A dialog with one main button, and `extra` buttons across from it. Stays open, with the message, when `onSubmit` fails. */
-export function SheetForm({ title, action, dismiss = 'Cancel', extra, valid = true, onSubmit, onClose, children }) {
+export function SheetForm({ title, action, dismiss = 'Cancel', slim, extra, valid = true, onSubmit, onClose, children }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -19,7 +19,7 @@ export function SheetForm({ title, action, dismiss = 'Cancel', extra, valid = tr
     }
   }
 
-  return <Sheet title={title} locked={busy} onClose={onClose} onSubmit={submit} footer={<>
+  return <Sheet title={title} slim={slim} locked={busy} onClose={onClose} onSubmit={submit} footer={<>
       {extra && <div className="extra">{extra}</div>}
       <button type="button" className="secondary" disabled={busy} onClick={onClose}>{action ? dismiss : 'Close'}</button>
       {action && <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : action}</button>}
@@ -28,6 +28,13 @@ export function SheetForm({ title, action, dismiss = 'Cancel', extra, valid = tr
       {error && <p className="error" role="alert">{error}</p>}
     </Sheet>;
 }
+
+/** A box for a long name or address: it grows to more lines, so all of it can be read. */
+export const LongBox = ({ onChange, ...rest }) => <textarea rows={1} className="long" {...rest} onKeyDown={e => e.key === 'Enter' && e.preventDefault()}
+  onChange={e => {
+    e.target.value = e.target.value.replace(/\s*\n\s*/g, ' ');
+    onChange(e);
+  }} />;
 
 /** Asks once more before doing something that can't be undone. */
 export function ConfirmButton({ label, confirm, onConfirm }) {

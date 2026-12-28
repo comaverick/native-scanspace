@@ -79,7 +79,7 @@ function App() {
     setStatus('signed-out');
   }
 
-  if (status === 'loading') return <p className="empty">Loading…</p>;
+  if (status === 'loading') return <p className="empty late">Loading…</p>;
   if (status === 'failed') {
     return <main className="empty">
         <p role="alert">{error}</p>

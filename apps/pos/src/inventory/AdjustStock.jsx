@@ -34,12 +34,12 @@ export function AdjustStock({ product, onSave, onClose }) {
     }
   }
 
-  return <Sheet title="Adjust stock" locked={busy} onClose={onClose} onSubmit={submit} footer={<>
+  return <Sheet title="Adjust stock" slim locked={busy} onClose={onClose} onSubmit={submit} footer={<>
       <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
       <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
     </>}>
         <p className="subject">{product.name}</p>
-        <fieldset className="segments">
+        <fieldset className="segments" style={{ '--of': 3, '--at': Object.keys(REASONS).indexOf(reason) }}>
           <legend className="sr-only">Reason</legend>
           {Object.entries(REASONS).map(([key, { label }]) => <label key={key}>
               <input type="radio" name="reason" checked={reason === key} onChange={() => setReason(key)} /><span>{label}</span></label>)}

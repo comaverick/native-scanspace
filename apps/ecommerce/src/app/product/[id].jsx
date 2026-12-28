@@ -50,8 +50,9 @@ export default function ProductDetailsScreen() {
   const related = useMemo(() => {
     if (!product) return [];
     const others = getCatalogForBranch(branchId, reservedMap).filter(p => p._id !== product._id);
-    const alike = others.filter(p => p.category === product.category);
-    return (alike.length ? alike : others).slice(0, wide ? 5 : 6);
+    // Those of its own kind first, then others, so the row is always full.
+    const isAlike = p => p.category === product.category;
+    return [...others.filter(isAlike), ...others.filter(p => !isAlike(p))].slice(0, wide ? 5 : 6);
   }, [product, branchId, reservedMap, wide]);
 
   const soldOut = Boolean(branchId && product?.availableQuantity === 0);

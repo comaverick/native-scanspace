@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { formatDateTime, formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
+import { formatPrice, lineCentavos } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { when } from '../days.js';
 import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
 import { AtRest, Pane, Panel } from '../Pane.jsx';
@@ -28,9 +29,9 @@ export function PurchasingScreen({ me, products, refreshProducts }) {
       {data && <div className="columns">
           <Panel title={`Deliveries to ${me.branch.name}`}>
             {data.purchases.length ? <Table label="Purchases" rows={data.purchases} onOpen={p => setSheet({ purchase: p.id })} columns={[
-              { label: 'Supplier', cell: p => p.supplier, sub: p => `${p.number} · ${formatDateTime(p.createdAt)}` },
+              { label: 'Supplier', cell: p => p.supplier, sub: p => `${p.number} · ${when(p.createdAt)}` },
               { label: 'Number', wide: true, cell: p => p.number },
-              { label: 'Ordered', wide: true, cell: p => formatDateTime(p.createdAt) },
+              { label: 'Ordered', wide: true, cell: p => when(p.createdAt) },
               { label: 'Cost', wide: true, end: true, cell: p => cost(p.items.map(i => ({ ...i, quantity: i.ordered }))) },
               { label: 'Status', cell: p => p.status === 'ordered' && p.items.some(i => i.received > 0)
                 ? <span className="status part">Partly received</span> : <span className={`status ${p.status}`}>{STATUS[p.status]}</span> }
@@ -75,7 +76,7 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
   const waiting = p.items.filter(i => left(i) > 0);
   const [counts, setCounts] = useState(() => Object.fromEntries(waiting.map(i => [i.productId, String(left(i))])));
   const open = p.status === 'ordered';
-  return <SheetForm title={p.number} dismiss="Close" action={open ? 'Receive' : undefined} valid={countsReady(waiting, counts, left)} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title={p.supplier} dismiss="Close" action={open ? 'Receive' : undefined} valid={countsReady(waiting, counts, left)} onClose={onClose} onSubmit={async () => {
     await shop.receivePurchase({ requestId, id: p.id, items: countsToItems(counts) });
     await onDone();
   }} extra={open && isOwner && <ConfirmButton label={p.items.some(i => i.received > 0) ? 'Close without the rest' : 'Cancel purchase'} confirm="Stop waiting for these items?" onConfirm={async () => {
@@ -83,8 +84,8 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
       await onDone();
     }} />}>
       <div className="group">
-        <p className="field"><span>Supplier</span><span>{p.supplier}</span></p>
-        <p className="field"><span>Ordered by</span><span>{p.orderedBy}, {formatDateTime(p.createdAt)}</span></p>
+        <p className="field"><span>Number</span><span>{p.number}</span></p>
+        <p className="field"><span>Ordered by</span><span>{p.orderedBy} · {when(p.createdAt)}</span></p>
         {p.note && <p className="field"><span>Note</span><span>{p.note}</span></p>}
       </div>
       <ul className="group">{p.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{i.received} of {quantityOf(i.ordered, i.unit)} received</small></span><span>{formatPrice(i.unitCost)}</span></li>)}</ul>
@@ -96,7 +97,7 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
 function SupplierSheet({ supplier, onClose, onDone }) {
   const [s, setS] = useState(supplier);
   const set = key => e => setS({ ...s, [key]: e.target.value });
-  return <SheetForm title={supplier.name ? 'Supplier' : 'New supplier'} action="Save" valid={s.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
+  return <SheetForm slim title={supplier.name ? 'Supplier' : 'New supplier'} action="Save" valid={s.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
     await shop.saveSupplier(s);
     await onDone();
   }}>

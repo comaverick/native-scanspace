@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
-import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { when } from '../days.js';
 import { quantityOf } from '../quantity.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
@@ -34,7 +34,7 @@ export function StockScreen({ products, branches, here, refresh, canAdjust }) {
       <ProductFinder products={lowOnly ? low : products} note={message && <p className="note" role="status">{message}</p>}
         action={<button className="secondary" aria-pressed={lowOnly} onClick={() => setLowOnly(!lowOnly)}>{lowOnly ? 'Show all' : `Low stock (${low.length})`}</button>}>
         {shown => <Panel><Table label="Stock" rows={shown} onOpen={p => setOpenId(p.id)} columns={[
-          { label: 'Product', cell: p => <PicturedName product={p} />, sub: p => `${p.sku}${reserved(p) > 0 ? ` · ${reserved(p)} reserved` : ''}` },
+          { label: 'Product', cell: p => <PicturedName product={p} />, sub: p => `${p.sku}${reserved(p) > 0 ? ` · ${reserved(p)}\u00a0reserved` : ''}` },
           { label: 'SKU', wide: true, cell: p => p.sku },
           { label: 'Category', wide: true, extraWide: true, cell: p => p.category || '–' },
           ...branches.filter(b => b.id !== here).map(b => ({ label: b.code, wide: true, extraWide: true, end: true, cell: p => p.branches[b.id] ?? 0 })),
@@ -59,7 +59,7 @@ function ProductStock({ product, branches, onClose, onAdjust }) {
       <section><h2>Changes at this branch</h2>
         {error && <p className="error" role="alert">{error}</p>}
         {data && (data.length ? <ul className="group">{data.map(m => <li key={m.id} className="row">
-            <span className="row-text"><span className="first-capital">{m.reason}{m.reference && ` · ${m.reference}`}</span><small>{formatDateTime(m.createdAt)} · {m.staff}{m.note && ` · ${m.note}`}</small></span>
+            <span className="row-text"><span className="first-capital">{m.reason}{m.reference && ` · ${m.reference}`}</span><small>{when(m.createdAt)} · {m.staff}{m.note && ` · ${m.note}`}</small></span>
             <span className="row-end"><strong>{m.change > 0 ? '+' : ''}{m.change}</strong><small>{m.balance} left</small></span>
           </li>)}</ul> : <p className="note">No changes yet</p>)}</section>
     </Sheet>;

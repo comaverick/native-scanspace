@@ -1,6 +1,8 @@
 import { useCallback, useState } from 'react';
-import { formatDateTime, formatPrice, manilaDay } from '../../../../packages/shared/index.js';
+import { formatPrice, manilaDay } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { DayPicker } from '../DayPicker.jsx';
+import { when } from '../days.js';
 import { Icon } from '../Icon.jsx';
 import { CountItems, countsReady, countsToItems } from '../ItemsEditor.jsx';
 import { AtRest, Pane, Panel, Segments } from '../Pane.jsx';
@@ -26,12 +28,12 @@ export function ReceiptsScreen({ canRefund, refreshProducts }) {
 
   return <Pane title="Receipts" error={error || problem} loading={!data} action={<>
       <label className="search"><Icon name="search" /><input type="search" aria-label="Find a receipt" placeholder="Receipt number, any day" value={search} onChange={e => setSearch(e.target.value)} /></label>
-      <input type="date" aria-label="Day" max={manilaDay()} value={day} disabled={Boolean(search)} onChange={e => setDay(e.target.value)} />
+      <DayPicker today={manilaDay()} value={day} disabled={Boolean(search)} onChange={setDay} />
     </>}>
       <Panel>
         {data?.length > 0 ? <Table label="Receipts" rows={data} onOpen={openReceipt} columns={[
-          { label: 'Receipt', cell: s => s.receiptNo, sub: s => `${formatDateTime(s.createdAt)} · ${s.cashier}` },
-          { label: 'Time', wide: true, cell: s => formatDateTime(s.createdAt) },
+          { label: 'Receipt', cell: s => s.receiptNo, sub: s => `${when(s.createdAt)} · ${s.cashier}` },
+          { label: 'Time', wide: true, cell: s => when(s.createdAt) },
           { label: 'Cashier', wide: true, cell: s => s.cashier },
           { label: 'Refunded', wide: true, end: true, cell: s => s.refunded > 0 ? <span className="error">{formatPrice(s.refunded)}</span> : '–' },
           { label: 'Total', end: true, cell: s => formatPrice(s.total) }

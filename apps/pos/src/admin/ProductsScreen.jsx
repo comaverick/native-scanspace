@@ -3,7 +3,7 @@ import { formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
-import { SheetForm } from '../SheetForm.jsx';
+import { LongBox, SheetForm } from '../SheetForm.jsx';
 import { PicturedName } from '../Picture.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
@@ -43,7 +43,7 @@ function ProductSheet({ product, categories, onClose, onDone }) {
     await onDone();
   }}>
       <div className="group">
-        <label className="field"><span>Name</span><input required maxLength={150} {...text('name')} /></label>
+        <label className="field"><span>Name</span><LongBox required maxLength={150} {...text('name')} /></label>
         <label className="field"><span>SKU</span><input required maxLength={40} {...text('sku')} /></label>
         <label className="field"><span>Barcode</span><input maxLength={60} placeholder="Scan or type, optional" {...text('barcode')} onKeyDown={e => e.key === 'Enter' && e.preventDefault()} /></label>
         <label className="field"><span>Brand</span><input maxLength={80} placeholder="Optional" {...text('brand')} /></label>

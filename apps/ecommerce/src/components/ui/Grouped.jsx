@@ -210,9 +210,14 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: Spacing.xs
   },
+  // as tall as a finger needs, without moving the heading apart
   actionWrap: {
+    minHeight: 44,
+    minWidth: 44,
+    marginVertical: -12,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'flex-end',
     gap: Spacing.xs
   },
   empty: {

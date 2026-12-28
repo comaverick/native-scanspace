@@ -161,7 +161,7 @@ export function CartModal() {
       title={confirmation ? 'Reserved' : 'Your bag'}
       onClose={closeCart}
       drawer
-      start={!confirmation && items.length > 0 ? <Pressable onPress={promptClear} hitSlop={12} accessibilityRole="button"><Text style={[Type.subhead, Type.medium, { color: colors.muted }]}>Empty bag</Text></Pressable> : null}
+      start={!confirmation && items.length > 0 ? <Pressable onPress={promptClear} accessibilityRole="button" style={styles.emptyBag}><Text style={[Type.subhead, Type.medium, { color: colors.muted }]}>Empty bag</Text></Pressable> : null}
     >
       {confirmation ? <>
           <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
@@ -197,7 +197,7 @@ export function CartModal() {
                           <Text style={[Type.footnote, Type.medium, styles.stock, { color: item.issue ? colors.danger : colors.muted }]}>
                             {item.available === null ? '' : !item.product ? 'No longer sold' : item.available === 0 ? 'Out of stock at this branch' : item.issue ? `Only ${item.available} left` : `${item.available} in stock`}
                           </Text>
-                          <Stepper value={item.quantity} removes height={36} name={item.name} max={Math.min(9999, item.available ?? 9999)} onChange={value => changeQuantity(item.productId, value)} />
+                          <Stepper value={item.quantity} removes name={item.name} max={Math.min(9999, item.available ?? 9999)} onChange={value => changeQuantity(item.productId, value)} />
                         </View>
                       </View>
                     </View>
@@ -278,6 +278,7 @@ const styles = StyleSheet.create({
   footerStack: { gap: 12, borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingTop: 12 },
   footerRow: { flexDirection: 'row', alignItems: 'center', gap: 16 },
   reserve: { flex: 1, paddingHorizontal: 12 },
+  emptyBag: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 8 },
   half: { flex: 1, paddingHorizontal: 12 },
   error: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: Radii.cardSm, overflow: 'hidden' },
   empty: { flex: 1, justifyContent: 'center' },

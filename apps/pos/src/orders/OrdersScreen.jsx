@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { formatDateTime, formatPrice } from '../../../../packages/shared/index.js';
+import { formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { when } from '../days.js';
 import { quantityOf } from '../quantity.js';
 import { AtRest, Pane, Panel, Segments } from '../Pane.jsx';
 import { isPaid, toCash } from '../sales/cash.js';
@@ -22,10 +23,10 @@ export function OrdersScreen({ orders, error, refresh, refreshProducts }) {
     action={<Segments label="Show" options={{ open: 'Open', done: 'Finished' }} value={tab} onChange={setTab} />}>
       {orders && <Panel>
           {orders[tab].length ? <Table label="Orders" rows={orders[tab]} onOpen={o => setOpenId(o.id)} columns={[
-            { label: 'Customer', cell: o => o.customerName, sub: o => `${o.number} · pickup ${formatDateTime(o.pickupAt)}` },
+            { label: 'Customer', cell: o => o.customerName, sub: o => `${when(o.pickupAt)} · ${o.number}` },
             { label: 'Number', wide: true, cell: o => o.number },
             { label: 'Phone', extraWide: true, wide: true, cell: o => o.customerPhone || '–' },
-            { label: 'Pickup', wide: true, cell: o => formatDateTime(o.pickupAt) },
+            { label: 'Pickup', wide: true, cell: o => when(o.pickupAt) },
             { label: 'Items', wide: true, extraWide: true, end: true, cell: o => o.items.length },
             { label: 'Total', wide: true, end: true, cell: o => formatPrice(o.total) },
             { label: 'Status', cell: o => <Status value={o.status} /> }
@@ -50,7 +51,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
   const open = ['placed', 'ready', 'expired'].includes(order.status);
   const total = Math.round(order.total * 100);
 
-  return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(cash, total)} onClose={onClose}
+  return <SheetForm title={order.customerName} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(cash, total)} onClose={onClose}
     extra={open && <>
         <ConfirmButton label="Cancel order" confirm="Cancel this order?" onConfirm={async () => {
         await shop.updateOrder(order.id, 'cancelled');
@@ -62,10 +63,10 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
     onSubmit={async () => onCollected(await shop.recordSale({ saleId, orderId: order.id, cash: toCash(cash), total: order.total }))}>
       <div className="group">
         <p className="field"><span>Status</span><Status value={order.status} /></p>
-        <p className="field"><span>Customer</span><span>{order.customerName}</span></p>
+        <p className="field"><span>Number</span><span>{order.number}</span></p>
         {order.customerPhone && <p className="field"><span>Phone</span><span>{order.customerPhone}</span></p>}
-        <p className="field"><span>Pickup</span><span>{formatDateTime(order.pickupAt)}</span></p>
-        {open && <p className="field"><span>Held until</span><span>{formatDateTime(order.expiresAt)}</span></p>}
+        <p className="field"><span>Pickup</span><span>{when(order.pickupAt)}</span></p>
+        {open && <p className="field"><span>Held until</span><span>{when(order.expiresAt)}</span></p>}
       </div>
       <ul className="group">
         {order.items.map(i => <li key={i.productId} className="field"><span className="grow">{i.name}<br /><small>{quantityOf(i.quantity, i.unit)} × {formatPrice(i.unitPrice)}</small></span><span>{formatPrice(i.total)}</span></li>)}

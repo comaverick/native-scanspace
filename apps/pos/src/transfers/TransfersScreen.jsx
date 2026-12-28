@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { when } from '../days.js';
 import { quantityOf } from '../quantity.js';
 import { CountItems, countsReady, countsToItems, ItemsEditor, linesReady, toItems } from '../ItemsEditor.jsx';
 import { AtRest, Pane, Panel } from '../Pane.jsx';
@@ -30,9 +30,9 @@ export function TransfersScreen({ me, products, refreshProducts }) {
   return <Pane title="Transfers" error={error} loading={!data} action={<button className="primary" onClick={() => setAsking(true)}>Request stock</button>}>
       <div className="stack">{groups?.map(([title, list]) => <Panel key={title} title={title}>
           <Table label={title} rows={list} onOpen={t => setOpenId(t.id)} columns={[
-            { label: 'Branch', cell: t => t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`, sub: t => `${t.number} · ${formatDateTime(t.createdAt)}` },
+            { label: 'Branch', cell: t => t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`, sub: t => `${t.number} · ${when(t.createdAt)}` },
             { label: 'Number', wide: true, cell: t => t.number },
-            { label: 'Requested', wide: true, cell: t => formatDateTime(t.createdAt) },
+            { label: 'Requested', wide: true, cell: t => when(t.createdAt) },
             { label: 'By', wide: true, extraWide: true, cell: t => t.requestedBy },
             { label: 'Items', wide: true, end: true, cell: t => t.items.length },
             { label: 'Status', cell: t => t.items.some(i => i.received !== null && i.received < i.sent)
@@ -76,7 +76,7 @@ function TransferSheet({ transfer: t, here, name, onClose, onDone }) {
   const items = step === 'received' ? t.items.filter(i => i.sent > 0) : t.items;
   const [counts, setCounts] = useState(() => Object.fromEntries(t.items.map(i => [i.productId, String((step === 'sent' ? i.requested : i.sent) ?? 0)])));
 
-  return <SheetForm title={t.number} dismiss="Close" action={step === 'sent' ? 'Send' : step === 'received' ? 'Receive' : undefined}
+  return <SheetForm title={t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`} dismiss="Close" action={step === 'sent' ? 'Send' : step === 'received' ? 'Receive' : undefined}
     valid={step === 'received' ? items.every(i => counts[i.productId] !== '' && Number(counts[i.productId]) >= 0 && Number(counts[i.productId]) <= limit(i)) : countsReady(items, counts, limit)} onClose={onClose} onSubmit={async () => {
     await shop.updateTransfer(t.id, step, countsToItems(counts));
     await onDone();
@@ -85,11 +85,12 @@ function TransferSheet({ transfer: t, here, name, onClose, onDone }) {
       await onDone();
     }} />}>
       <div className="group">
+        <p className="field"><span>Number</span><span>{t.number}</span></p>
         <p className="field"><span>From</span><span>{name(t.from)}</span></p>
         <p className="field"><span>To</span><span>{name(t.to)}</span></p>
         <p className="field"><span>Requested by</span><span>{t.requestedBy}</span></p>
-        {t.sentAt && <p className="field"><span>Sent</span><span>{t.sentBy}, {formatDateTime(t.sentAt)}</span></p>}
-        {t.receivedAt && <p className="field"><span>Received</span><span>{t.receivedBy}, {formatDateTime(t.receivedAt)}</span></p>}
+        {t.sentAt && <p className="field"><span>Sent</span><span>{t.sentBy} · {when(t.sentAt)}</span></p>}
+        {t.receivedAt && <p className="field"><span>Received</span><span>{t.receivedBy} · {when(t.receivedAt)}</span></p>}
         {t.note && <p className="field"><span>Note</span><span>{t.note}</span></p>}
       </div>
       {step ? <CountItems items={items} counts={counts} onChange={setCounts} label={step === 'sent' ? 'Sending' : 'Arrived'} limit={limit} />

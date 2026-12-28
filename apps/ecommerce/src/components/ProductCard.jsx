@@ -42,7 +42,7 @@ export function ProductCard({ product, big = false, wrap, style }) {
         style={[styles.body, big && styles.roomyBody]}
       >
         <Text style={[Type.subhead, Type.medium, { color: colors.ink }]} numberOfLines={3}>{title}</Text>
-        {detail ? <Text style={[Type.footnote, { color: colors.muted }]} numberOfLines={1}>{detail}</Text> : null}
+        {detail ? <Text style={[Type.footnote, { color: colors.muted }]} numberOfLines={2}>{detail}</Text> : null}
         {left <= FEW ? <Text style={[Type.footnote, Type.medium, { color: left === 0 ? colors.danger : colors.warning }]}>
             {left === 0 ? 'Out of stock' : `Only ${left} left`}
           </Text> : null}

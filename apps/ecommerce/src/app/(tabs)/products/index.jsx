@@ -19,6 +19,9 @@ import { searchProducts } from '@/lib/productSearch';
 import { useReservationCart } from '@/store/cartStore';
 import { computeReservedStockMap, useReservationsStore } from '@/store/reservationsStore';
 
+// the row of categories fades at the right edge, so it is clear that there are more
+const FADE = Platform.OS === 'web' ? { maskImage: 'linear-gradient(to right, #000 calc(100% - 44px), transparent)' } : null;
+
 export default function ProductsScreen() {
   const params = useLocalSearchParams();
   const {
@@ -112,7 +115,7 @@ export default function ProductsScreen() {
 
   const results = <>
       {Platform.OS === 'web' ? <SearchField ref={webSearchRef} value={query} onChange={setQuery} /> : null}
-      {desktop ? null : <ScrollView ref={tabsRef} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.tabs, { paddingHorizontal: side }]} style={{ marginHorizontal: -side }}>
+      {desktop ? null : <ScrollView ref={tabsRef} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[styles.tabs, { paddingHorizontal: side }]} style={[{ marginHorizontal: -side }, FADE]}>
           {place === undefined ? null : <Slide to={place} width={places[activeCategory].width} style={[styles.tabMark, { backgroundColor: colors.ink }]} />}
           {['All', ...categories].map(categoryRow)}
         </ScrollView>}

@@ -135,7 +135,7 @@ export default function HomeScreen() {
   const heading = (title, action, onAction) => <Arrive style={styles.heading}>
       <View style={styles.grow}><RisingLine accessibilityRole="header" style={[wide ? styles.titleWide : Type.title2, { color: colors.ink }]}>{title}</RisingLine></View>
       <Appear wait={300}>
-        <Pressable onPress={onAction} hitSlop={12} accessibilityRole="button" accessibilityLabel={`${title}: ${action.toLowerCase()}`} style={({ pressed, hovered }) => ({ opacity: pressed || hovered ? 0.6 : 1 })}>
+        <Pressable onPress={onAction} accessibilityRole="button" accessibilityLabel={`${title}: ${action.toLowerCase()}`} style={({ pressed, hovered }) => [styles.action, { opacity: pressed || hovered ? 0.6 : 1 }]}>
           <Text style={[Type.subhead, Type.medium, { color: colors.link }]}>{action}</Text>
         </Pressable>
       </Appear>
@@ -211,7 +211,7 @@ export default function HomeScreen() {
             {heading('Paint, by the can', `All ${sold('Paint')}`, () => seeAll('Paint'))}
             {row(paints.slice(0, wide ? 5 : undefined).map((paint, i) => <PressableScale key={paint._id} haptic onPress={() => router.push(`/product/${paint._id}`)} accessibilityRole="button" accessibilityLabel={`${paintName(paint)}, ${formatPrice(paint.sellingPrice)}`}>
                 <View style={[styles.can, wide && styles.canWide, { backgroundColor: colors.surface }]}><Fill order={Math.min(i, 4)} color={paint.scanSpace.color} height={wide ? 170 : 132} /></View>
-                <Text style={[Type.subhead, Type.medium, { color: colors.ink }]} numberOfLines={1}>{paintName(paint)}</Text>
+                <Text style={[Type.subhead, Type.medium, { color: colors.ink }]} numberOfLines={2}>{paintName(paint)}</Text>
                 <Text style={[Type.subhead, { color: colors.muted }]}>{formatPrice(paint.sellingPrice)}</Text>
               </PressableScale>), 132)}
 
@@ -236,7 +236,9 @@ const styles = StyleSheet.create({
   sections: { gap: 12 },
   gap: { height: 20 },
   gapWide: { height: 56 },
-  heading: { flexDirection: 'row', alignItems: 'baseline', gap: 12 },
+  heading: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  // as tall as a finger needs, without moving the heading apart
+  action: { minHeight: 44, minWidth: 44, marginVertical: -8, alignItems: 'flex-end', justifyContent: 'center' },
   titleWide: { ...Type.title1, lineHeight: 36 },
   row: { flexDirection: 'row', gap: 12 },
   cell: { flex: 1 },

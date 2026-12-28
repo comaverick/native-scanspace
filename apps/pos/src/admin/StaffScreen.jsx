@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { formatDateTime } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
+import { when } from '../days.js';
 import { Pane, Panel } from '../Pane.jsx';
-import { SheetForm } from '../SheetForm.jsx';
+import { LongBox, SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
@@ -29,10 +29,10 @@ export function StaffScreen({ me, refreshMe }) {
               { label: 'Role', cell: s => s.active ? ROLES[s.role] : <span className="status bad">No access</span> }
             ]} /></Panel>
             {data.activity.length > 0 && <Panel title="Activity"><Table label="Activity" rows={data.activity} columns={[
-              { label: 'What', cell: a => a.what, sub: a => `${a.staff} · ${a.branch} · ${formatDateTime(a.createdAt)}` },
+              { label: 'What', cell: a => a.what, sub: a => `${a.staff} · ${a.branch} · ${when(a.createdAt)}` },
               { label: 'Who', wide: true, cell: a => a.staff },
               { label: 'Branch', wide: true, extraWide: true, cell: a => a.branch },
-              { label: 'When', wide: true, cell: a => formatDateTime(a.createdAt) }
+              { label: 'When', wide: true, cell: a => when(a.createdAt) }
             ]} /></Panel>}
           </div>
           <Panel title="Branches"><Table label="Branches" rows={me.branches} onOpen={setBranch} columns={[
@@ -49,7 +49,7 @@ function PersonSheet({ person, me, onClose, onDone }) {
   const [p, setP] = useState(person);
   const set = key => e => setP({ ...p, [key]: e.target.value });
   const isMe = person.id === me.id;
-  return <SheetForm title={person.id ? 'Edit person' : 'Add person'} action="Save" valid={p.name.trim() !== '' && p.email.trim() !== ''} onClose={onClose} onSubmit={async () => {
+  return <SheetForm slim title={person.id ? 'Edit person' : 'Add person'} action="Save" valid={p.name.trim() !== '' && p.email.trim() !== ''} onClose={onClose} onSubmit={async () => {
     await shop.saveStaff(p);
     await onDone();
   }}>
@@ -67,13 +67,14 @@ function PersonSheet({ person, me, onClose, onDone }) {
 export function BranchSheet({ branch, onClose, onDone }) {
   const [b, setB] = useState(branch);
   const set = key => e => setB({ ...b, [key]: e.target.value });
-  return <SheetForm title={branch.code} action="Save" valid={b.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
+  return <SheetForm slim title="Edit branch" action="Save" valid={b.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
     await shop.saveBranch(b);
     await onDone();
   }}>
       <div className="group">
+        <p className="field"><span>Code</span><span>{branch.code}</span></p>
         <label className="field"><span>Name</span><input required maxLength={100} value={b.name} onChange={set('name')} /></label>
-        <label className="field"><span>Address</span><input maxLength={200} value={b.address} onChange={set('address')} /></label>
+        <label className="field"><span>Address</span><LongBox maxLength={200} value={b.address} onChange={set('address')} /></label>
         <label className="field"><span>Phone</span><input maxLength={30} value={b.phone} onChange={set('phone')} /></label>
       </div>
     </SheetForm>;

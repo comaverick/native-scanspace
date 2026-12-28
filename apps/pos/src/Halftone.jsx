@@ -1,6 +1,9 @@
 import { useEffect, useRef } from 'react';
 
-const REACH = 150; // how far from the pointer the dots move aside, in px
+const REACH = 16; // how far from the pointer the dots move aside, in dots
+const PUSH = 3.6; // how far the nearest ones move, in dots
+const TALL = 0.62, WIDE = 0.68; // the most of the board the picture takes
+const RIM = 22; // the edge of the board without holes, in px
 const TURN = 1100; // how long one picture takes to become the next, in ms
 
 /** The picture at `src`, without the empty space around it. */
@@ -43,7 +46,7 @@ export function Halftone({ src }) {
     const still = matchMedia('(prefers-reduced-motion: reduce)');
     const dark = matchMedia('(prefers-color-scheme: dark)');
     const pointer = { x: 0, y: 0, toX: 0, toY: 0, push: 0, toPush: 0 };
-    let image, look, dots = [], cols = 0, gap = 10, width = 0, height = 0, start = 0, frame = 0, isWhole = false;
+    let image, look, dots = [], cols = 0, gap = 9, atX = 0, atY = 0, width = 0, height = 0, start = 0, frame = 0, isWhole = false;
 
     /** Reads the picture at one pixel per dot. `keep` grows it out of the dots now shown. */
     function measure(keep) {
@@ -57,13 +60,17 @@ export function Halftone({ src }) {
       canvas.height = height * sharp;
       ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
       isWhole = false;
-      gap = Math.max(5, Math.min(10, Math.min(width, height) / 82));
-      cols = Math.ceil(width / gap);
-      const rows = Math.ceil(height / gap);
+      const fit = Math.min(width * WIDE / image.width, height * TALL / image.height);
+      gap = Math.max(3.6, Math.min(9, image.height * fit / 62));
+      // An odd number of rows and columns puts a hole in the very middle, and the same rim on every side.
+      const odd = length => Math.floor((length / gap - 1) / 2) * 2 + 1;
+      cols = odd(width);
+      const rows = odd(height);
+      atX = (width - cols * gap) / 2;
+      atY = (height - rows * gap) / 2;
       const small = Object.assign(document.createElement('canvas'), { width: cols, height: rows }).getContext('2d', { willReadFrequently: true });
       small.imageSmoothingQuality = 'high';
-      const scale = Math.min(cols / image.width, rows / image.height) * 0.84;
-      const w = image.width * scale, h = image.height * scale;
+      const w = image.width * fit / gap, h = image.height * fit / gap;
       small.drawImage(image.image, image.left, image.top, image.width, image.height, (cols - w) / 2, (rows - h) / 2, w, h);
       const { data } = small.getImageData(0, 0, cols, rows);
       const style = getComputedStyle(canvas);
@@ -74,9 +81,10 @@ export function Halftone({ src }) {
         const light = (0.3 * r + 0.59 * g + 0.11 * b) / 255;
         const orange = a > 110 && r - b > 70;
         const size = a < 110 ? 0 : orange ? 0.5 : onDark ? 0.16 + light * 0.62 : 0.54 - light * 0.44;
-        // The empty holes fade out toward the form.
-        const x = (i % cols + 0.5) * gap;
-        return { x, y: (Math.floor(i / cols) + 0.5) * gap, fade: Math.min(1, x / (width * 0.18)), hole: i % cols % 2 === 0 && Math.floor(i / cols) % 2 === 0, from: before[i] ?? 0, to: Math.min(0.54, size), orange };
+        const col = i % cols, row = Math.floor(i / cols);
+        const x = atX + (col + 0.5) * gap, y = atY + (row + 0.5) * gap;
+        const hole = (col - (cols - 1) / 2) % 2 === 0 && (row - (rows - 1) / 2) % 2 === 0 && Math.min(x, y, width - x, height - y) > RIM;
+        return { x, y, hole, from: before[i] ?? 0, to: Math.min(0.54, size), orange };
       });
     }
 
@@ -89,14 +97,14 @@ export function Halftone({ src }) {
       pointer.y += (pointer.toY - pointer.y) * 0.16;
       pointer.push += (pointer.toPush - pointer.push) * 0.1;
       // Once the picture stands, only the dots around the pointer change.
-      const edge = REACH + gap;
-      const cells = (from, to, most) => isWhole ? [Math.max(0, Math.floor((Math.min(from, to) - edge) / gap)), Math.min(most, Math.ceil((Math.max(from, to) + edge) / gap))] : [0, most];
-      const [left, right] = cells(last.x, pointer.x, cols);
-      const [top, bottom] = cells(last.y, pointer.y, dots.length / cols);
+      const reach = REACH * gap;
+      const cells = (from, to, at, most) => isWhole ? [Math.max(0, Math.floor((Math.min(from, to) - at) / gap - REACH - 1)), Math.min(most, Math.ceil((Math.max(from, to) - at) / gap + REACH + 1))] : [0, most];
+      const [left, right] = cells(last.x, pointer.x, atX, cols);
+      const [top, bottom] = cells(last.y, pointer.y, atY, dots.length / cols);
       isWhole = t === 1;
       ctx.save();
       ctx.beginPath();
-      ctx.rect(left * gap, top * gap, (right - left) * gap, (bottom - top) * gap);
+      ctx.rect(atX + left * gap, atY + top * gap, (right - left) * gap, (bottom - top) * gap);
       ctx.clip();
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = look.hole;
@@ -109,18 +117,15 @@ export function Halftone({ src }) {
         let { x, y } = d;
         if (pointer.push > 0.01) {
           const dx = x - pointer.x, dy = y - pointer.y, far = Math.hypot(dx, dy);
-          if (far < REACH && far > 0) {
-            const move = (1 - far / REACH) ** 2 * 34 * pointer.push;
+          if (far < reach && far > 0) {
+            const move = (1 - far / reach) ** 2 * PUSH * gap * pointer.push;
             x += dx / far * move;
             y += dy / far * move;
           }
         }
         const r = size * gap;
-        if (size < 0.09) {
-          ctx.globalAlpha = d.fade;
-          ctx.fillRect(x - 1, y - 1, 2, 2);
-          ctx.globalAlpha = 1;
-        } else ctx.drawImage(d.orange ? look.orange : look.ink, x - r, y - r, r * 2, r * 2);
+        if (size < 0.09) ctx.fillRect(x - 1, y - 1, 2, 2);
+        else ctx.drawImage(d.orange ? look.orange : look.ink, x - r, y - r, r * 2, r * 2);
       }
       ctx.restore();
       const isMoving = Math.abs(pointer.toPush - pointer.push) > 0.005 || pointer.push > 0.01 && Math.hypot(pointer.toX - pointer.x, pointer.toY - pointer.y) > 0.3;

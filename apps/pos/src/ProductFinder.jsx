@@ -13,8 +13,8 @@ export function ProductFinder({ products, action, note, onPick, searchRef, child
   const shown = useMemo(() => filterProducts(products, search).filter(p => !category || (p.category || 'Other') === category),
     [products, search, category]);
 
-  const choices = categories.length > 1 && <div className="chips" role="group" aria-label="Category">
-      {['', ...categories].map(c => <button key={c} type="button" aria-pressed={c === category} onClick={() => setChosen(c)}>{onPick && c && <Picture category={c} />}{c || 'All'}</button>)}
+  const choices = categories.length > 1 && <div className={onPick ? 'chips tiles' : 'chips'} role="group" aria-label="Category">
+      {['', ...categories].map(c => <button key={c} type="button" aria-pressed={c === category} onClick={() => setChosen(c)}>{onPick && (c ? <Picture category={c} /> : <span className="picture" aria-hidden="true"><Icon name="all" /></span>)}<span>{c || 'All'}</span></button>)}
     </div>;
 
   return <>

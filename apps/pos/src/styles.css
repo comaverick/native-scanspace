@@ -396,36 +396,45 @@ label.field.tall > span { padding-top: 10px; }
 .settings .field > .segments { flex: none; margin-left: auto; }
 
 /* ---- Sign in ---- */
-/* The tools are cut out of one photo, each with its own shadow, and stand on the page at both sides of the form.
-   --s is the size on screen of one pixel of that photo, so they keep their sizes among each other. */
-.sign-in { position: relative; isolation: isolate; min-height: 100dvh; display: grid; justify-items: center; align-content: start; padding: clamp(24px, 9dvh, 104px) 24px 24px; overflow: clip; background: linear-gradient(light-dark(#f4f4f5, #0f0f10) 40%, light-dark(#e3e3e6, #1d1d20)); }
-.sign-in .brand { padding: 0; }
-.sign-in form { width: min(360px, 100%); margin-top: 32px; display: grid; gap: 16px; }
-.sign-in h1 { margin-bottom: 12px; font-size: 2.25rem; line-height: 1.1; letter-spacing: -0.03em; text-align: center; }
-.scene { position: absolute; z-index: -1; inset: 0; container-type: size; }
-.scene img { --s: min((100cqw - 360px) / 1560, 100cqh / 1120); --form: calc(50cqw + 180px); position: absolute; animation: tool-in 600ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
-.scene .paint { width: calc(488 * var(--s)); right: calc(var(--form) + 130 * var(--s)); bottom: calc(350 * var(--s)); }
-.scene .hammer { width: calc(675 * var(--s)); right: calc(var(--form) + 10 * var(--s)); bottom: calc(40 * var(--s)); animation-delay: 120ms; }
-.scene .drill { width: calc(725 * var(--s)); left: calc(var(--form) + 48 * var(--s)); bottom: calc(110 * var(--s)); animation-delay: 60ms; }
-@keyframes tool-in { from { opacity: 0; transform: translateY(24px); } }
-.entry { position: relative; display: grid; gap: 6px; }
-.entry > :is(label, span) { font-weight: 500; }
-.sign-in .entry > input { min-height: 48px; box-shadow: inset 0 0 0 1px light-dark(#d5d5d9, #3a3a3e); }
-.sign-in .entry > input:has(+ .icon-button) { padding-right: 52px; }
-.entry > .icon-button { position: absolute; right: 1px; top: calc(1.45em + 7px); width: 46px; height: 46px; }
-.sign-in :is(.primary, .plain) { min-height: 48px; }
-.sign-in .primary { margin-top: 8px; }
-.sign-in .plain { margin-top: -8px; }
+/* Laid out like the till behind it: the panel stands where the sale is, and what the shop sells where the products are. */
+.sign-in { height: 100dvh; min-height: 560px; display: grid; grid-template-columns: minmax(0, 1fr) clamp(400px, 34vw, 500px); gap: var(--gap); padding: 12px 12px 12px 0; overflow: clip; }
+.wall { --gap: 14px; min-height: 0; margin-block: -12px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); padding-left: 12px; overflow: clip; }
+.wall > div { min-height: 0; height: 112%; display: flex; flex-direction: column; gap: var(--gap); margin-top: -9%; animation: wall-in 900ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.wall > div:nth-child(2) { --from: -72px; margin-top: -22%; animation-delay: 60ms; }
+.wall > div:nth-child(3) { margin-top: -4%; animation-delay: 120ms; }
+@keyframes wall-in { from { opacity: 0; transform: translateY(var(--from, 72px)); } }
+.wall span { flex: 1 1 0; min-height: 0; position: relative; display: grid; place-items: center; overflow: hidden; border-radius: 24px; }
+.wall .floor { background-size: cover; background-position: center; background-blend-mode: soft-light; }
+.wall .paint { place-items: end start; padding: 18px 20px; color: #141416; font-size: 0.9375rem; font-weight: 500; }
+.wall .tool { container-type: size; }
+.wall .tool img { max-width: 84cqw; max-height: 84cqh; }
+.door { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 28px clamp(28px, 3vw, 48px); border-radius: 24px; background: var(--surface); box-shadow: var(--box); }
+.door .brand { padding: 0; width: 100%; max-width: 400px; margin-inline: auto; }
+.door form { width: 100%; max-width: 400px; margin: auto; padding-block: 24px; display: grid; gap: 16px; }
+.door h1 { margin-bottom: 12px; font-size: 2.5rem; line-height: 1.05; letter-spacing: -0.04em; }
+.entries { border-radius: 18px; box-shadow: inset 0 0 0 1px light-dark(#d9d9de, #3a3a40); }
+.entries > * { position: relative; display: block; }
+.entries > * + * { border-top: 1px solid light-dark(#d9d9de, #3a3a40); }
+.entries label > span { position: absolute; left: 18px; top: 12px; color: var(--muted); font-size: var(--text-s); pointer-events: none; }
+.entries input:not([type='checkbox']) { height: 68px; padding: 26px 18px 6px; border-radius: 18px; background: none; box-shadow: none; font-size: 1.0625rem; font-weight: 500; }
+.entries div input:not([type='checkbox']) { padding-right: 60px; }
+.entries .icon-button { position: absolute; right: 10px; top: calc(50% - var(--control) / 2); }
+.door .primary { min-height: 58px; border-radius: 18px; font-size: 1.0625rem; }
+.swap { max-width: 400px; width: 100%; margin-inline: auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); }
+.swap .secondary { color: var(--ink); }
+@media (max-width: 1100px) { .wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } .wall > div:nth-child(3) { display: none; } }
+/* On a phone or an upright tablet the wall is at the top, and the panel comes up over it. */
 @media (max-width: 860px) {
-  .sign-in { grid-template-rows: auto auto 1fr; padding: 28px 24px 16px; }
-  .sign-in form { width: min(420px, 100%); margin-top: 24px; }
-  .sign-in h1 { font-size: 1.875rem; }
-  .scene { position: relative; inset: auto; align-self: end; width: min(520px, 100%); height: auto; aspect-ratio: 1080 / 790; margin-top: 20px; container-type: inline-size; }
-  .scene img { --s: calc(100cqw / 1080); }
-  .scene .paint { left: 0; right: auto; bottom: calc(208 * var(--s)); }
-  .scene .hammer { left: calc(264 * var(--s)); right: auto; bottom: 0; }
-  .scene .drill { left: calc(355 * var(--s)); bottom: calc(109 * var(--s)); }
+  .sign-in { height: auto; min-height: 100dvh; grid-template: 32dvh 1fr / minmax(0, 1fr); gap: 0; padding: 0; }
+  .wall { --gap: 8px; margin: 0; padding: 0 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .wall > div, .wall > div:nth-child(n) { display: flex; height: 160%; }
+  .wall span { border-radius: 16px; }
+  .wall .paint { padding: 10px 12px; font-size: 0.75rem; }
+  .door { position: relative; margin-top: -24px; padding: 24px 24px 20px; border-radius: 28px 28px 0 0; }
+  .door form { margin: 0 auto auto; }
+  .door h1 { font-size: 2rem; }
 }
+@media (min-width: 600px) and (max-width: 860px) { .sign-in { grid-template-rows: 46dvh 1fr; } .door { padding-top: 36px; } }
 
 /* ---- Dialogs: a sheet at the right, so the list it came from stays in sight. Short ones stand in the middle. ---- */
 dialog { --box: 0 0 0 1px var(--edge); width: min(500px, calc(100vw - 24px)); height: calc(100dvh - 24px); max-width: none; max-height: none; margin: 12px 12px 12px auto; padding: 0; border: 0; border-radius: 22px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); overflow: hidden; }

@@ -35,7 +35,7 @@ export function ReceiptsScreen({ canRefund, refreshProducts }) {
           { label: 'Cashier', wide: true, cell: s => s.cashier },
           { label: 'Refunded', wide: true, end: true, cell: s => s.refunded > 0 ? <span className="error">{formatPrice(s.refunded)}</span> : '–' },
           { label: 'Total', end: true, cell: s => formatPrice(s.total) }
-        ]} /> : <AtRest>{search ? 'No receipt with that number' : day === manilaDay() ? 'No sales yet today' : day ? 'No sales on this day' : 'No sales yet'}</AtRest>}
+        ]} /> : <AtRest icon="receipts">{search ? 'No receipt with that number' : day === manilaDay() ? 'No sales yet today' : day ? 'No sales on this day' : 'No sales yet'}</AtRest>}
       </Panel>
       {receipt && !refunding && <Sheet title="Receipt" slim onClose={() => setReceipt(null)} footer={<>
           {canRefund && receipt.items.some(i => i.returned < i.quantity) && <div className="extra"><button className="secondary" onClick={() => setRefunding(true)}>Refund…</button></div>}
@@ -67,7 +67,7 @@ function RefundSheet({ receipt, onClose, onDone }) {
       items: countsToItems(counts).filter(i => i.quantity > 0) }))}>
       <p className="subject">{receipt.receiptNo}</p>
       <CountItems items={items} counts={counts} onChange={setCounts} label="Returned" limit={left} />
-      <button type="button" className="secondary" onClick={() => setCounts(Object.fromEntries(items.map(i => [i.productId, String(left(i))])))}>Return Everything</button>
+      <button type="button" className="secondary" onClick={() => setCounts(Object.fromEntries(items.map(i => [i.productId, String(left(i))])))}>Return everything</button>
       {receipt.payment !== 'cash' && <Segments label="Give the money back by" options={{ [receipt.payment]: `Back to ${PAYMENTS[receipt.payment]}`, cash: 'Cash' }} value={method} onChange={setMethod} />}
       <div className="group">
         <label className="field"><span>Reason</span><input required maxLength={200} value={reason} onChange={e => setReason(e.target.value)} /></label>

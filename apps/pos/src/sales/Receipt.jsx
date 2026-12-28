@@ -38,7 +38,7 @@ export function SaleComplete({ receipt, done, onClose }) {
     printed.current = true;
     window.print();
   }, []);
-  return <Sheet title="Sale Complete" slim onClose={onClose} footer={<>
+  return <Sheet title="Sale complete" slim onClose={onClose} footer={<>
       <button className="secondary" onClick={() => window.print()}>Print</button>
       <button className="primary" data-focus onClick={onClose}>{done}</button>
     </>}>

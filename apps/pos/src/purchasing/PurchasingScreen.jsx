@@ -24,7 +24,7 @@ export function PurchasingScreen({ me, products, refreshProducts }) {
   };
 
   return <Pane title="Purchasing" error={error} loading={!data}
-    action={isOwner && data && <button className="primary" disabled={!data.suppliers.some(s => s.active)} onClick={() => setSheet('new')}>New Purchase</button>}>
+    action={isOwner && data && <button className="primary" disabled={!data.suppliers.some(s => s.active)} onClick={() => setSheet('new')}>New purchase</button>}>
       {data && <div className="columns">
           <Panel title={`Deliveries to ${me.branch.name}`}>
             {data.purchases.length ? <Table label="Purchases" rows={data.purchases} onOpen={p => setSheet({ purchase: p.id })} columns={[
@@ -34,9 +34,9 @@ export function PurchasingScreen({ me, products, refreshProducts }) {
               { label: 'Cost', wide: true, end: true, cell: p => cost(p.items.map(i => ({ ...i, quantity: i.ordered }))) },
               { label: 'Status', cell: p => p.status === 'ordered' && p.items.some(i => i.received > 0)
                 ? <span className="status part">Partly received</span> : <span className={`status ${p.status}`}>{STATUS[p.status]}</span> }
-            ]} /> : <AtRest>No purchases yet</AtRest>}
+            ]} /> : <AtRest icon="purchasing">No purchases yet</AtRest>}
           </Panel>
-          <Panel title="Suppliers" action={isOwner && <button className="plain" onClick={() => setSheet({ supplier: { id: crypto.randomUUID(), name: '', contact: '', phone: '', active: true } })}>Add Supplier</button>}>
+          <Panel title="Suppliers" action={isOwner && <button className="plain" onClick={() => setSheet({ supplier: { id: crypto.randomUUID(), name: '', contact: '', phone: '', active: true } })}>Add supplier</button>}>
             {data.suppliers.length ? <Table label="Suppliers" rows={data.suppliers} onOpen={isOwner ? s => setSheet({ supplier: s }) : undefined} columns={[
               { label: 'Name', cell: s => s.name, sub: s => s.contact },
               { label: 'Phone', end: true, cell: s => s.active ? s.phone || '–' : 'No longer used' }
@@ -54,7 +54,7 @@ function NewPurchase({ me, products, suppliers, onClose, onDone }) {
   const [supplierId, setSupplierId] = useState(suppliers[0].id);
   const [lines, setLines] = useState({});
   const [note, setNote] = useState('');
-  return <SheetForm title="New Purchase" action="Order" valid={linesReady(lines, true)} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title="New purchase" action="Order" valid={linesReady(lines, true)} onClose={onClose} onSubmit={async () => {
     await shop.createPurchase({ id, supplierId, items: toItems(lines, true), note });
     await onDone();
   }}>
@@ -78,7 +78,7 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
   return <SheetForm title={p.number} dismiss="Close" action={open ? 'Receive' : undefined} valid={countsReady(waiting, counts, left)} onClose={onClose} onSubmit={async () => {
     await shop.receivePurchase({ requestId, id: p.id, items: countsToItems(counts) });
     await onDone();
-  }} extra={open && isOwner && <ConfirmButton label={p.items.some(i => i.received > 0) ? 'Close Without the Rest' : 'Cancel Purchase'} confirm="Stop waiting for these items?" onConfirm={async () => {
+  }} extra={open && isOwner && <ConfirmButton label={p.items.some(i => i.received > 0) ? 'Close without the rest' : 'Cancel purchase'} confirm="Stop waiting for these items?" onConfirm={async () => {
       await shop.closePurchase(p.id);
       await onDone();
     }} />}>
@@ -96,7 +96,7 @@ function PurchaseSheet({ purchase: p, isOwner, onClose, onDone }) {
 function SupplierSheet({ supplier, onClose, onDone }) {
   const [s, setS] = useState(supplier);
   const set = key => e => setS({ ...s, [key]: e.target.value });
-  return <SheetForm title={supplier.name ? 'Supplier' : 'New Supplier'} action="Save" valid={s.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title={supplier.name ? 'Supplier' : 'New supplier'} action="Save" valid={s.name.trim() !== ''} onClose={onClose} onSubmit={async () => {
     await shop.saveSupplier(s);
     await onDone();
   }}>

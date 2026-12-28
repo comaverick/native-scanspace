@@ -28,7 +28,7 @@ export function OrdersScreen({ orders, error, refresh, refreshProducts }) {
             { label: 'Items', wide: true, extraWide: true, end: true, cell: o => o.items.length },
             { label: 'Total', wide: true, end: true, cell: o => formatPrice(o.total) },
             { label: 'Status', cell: o => <Status value={o.status} /> }
-          ]} /> : <AtRest>{tab === 'open' ? 'No orders waiting' : 'No finished orders yet'}</AtRest>}
+          ]} /> : <AtRest icon="orders">{tab === 'open' ? 'No orders waiting' : 'No finished orders yet'}</AtRest>}
         </Panel>}
       {order && <OrderSheet key={order.id} order={order} onClose={() => setOpenId(null)} reload={reload}
           onCollected={async done => {
@@ -51,7 +51,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
 
   return <SheetForm title={order.number} dismiss="Close" action={open ? 'Collect' : undefined} valid={isPaid(cash, total)} onClose={onClose}
     extra={open && <>
-        <ConfirmButton label="Cancel Order" confirm="Cancel this order?" onConfirm={async () => {
+        <ConfirmButton label="Cancel order" confirm="Cancel this order?" onConfirm={async () => {
         await shop.updateOrder(order.id, 'cancelled');
         await reload();
         onClose();
@@ -77,7 +77,7 @@ function OrderSheet({ order, onClose, onCollected, reload }) {
 function ReadyButton({ order, reload }) {
   const [error, setError] = useState('');
   return <div className="confirm">
-      <button type="button" className="secondary" onClick={() => shop.updateOrder(order.id, 'ready').then(reload).catch(err => setError(err.message))}>Mark Ready</button>
+      <button type="button" className="secondary" onClick={() => shop.updateOrder(order.id, 'ready').then(reload).catch(err => setError(err.message))}>Mark ready</button>
       {error && <p className="error" role="alert">{error}</p>}
     </div>;
 }

@@ -27,7 +27,7 @@ export function TransfersScreen({ me, products, refreshProducts }) {
     ['Finished', data.filter(t => !open(t))]
   ].filter(([, list]) => list.length);
 
-  return <Pane title="Transfers" error={error} loading={!data} action={<button className="primary" onClick={() => setAsking(true)}>Request Stock</button>}>
+  return <Pane title="Transfers" error={error} loading={!data} action={<button className="primary" onClick={() => setAsking(true)}>Request stock</button>}>
       <div className="stack">{groups?.map(([title, list]) => <Panel key={title} title={title}>
           <Table label={title} rows={list} onOpen={t => setOpenId(t.id)} columns={[
             { label: 'Branch', cell: t => t.to === here ? `From ${name(t.from)}` : `To ${name(t.to)}`, sub: t => `${t.number} · ${formatDateTime(t.createdAt)}` },
@@ -39,7 +39,7 @@ export function TransfersScreen({ me, products, refreshProducts }) {
               ? <span className="status bad">Items missing</span> : <span className={`status ${t.status}`}>{STATUS[t.status]}</span> }
           ]} />
         </Panel>)}</div>
-      {groups && !groups.length && <Panel><AtRest>No transfers yet</AtRest></Panel>}
+      {groups && !groups.length && <Panel><AtRest icon="transfers">No transfers yet</AtRest></Panel>}
       {asking && <RequestSheet me={me} products={products} onClose={() => setAsking(false)} onDone={async () => {
         setAsking(false);
         await refresh();
@@ -57,7 +57,7 @@ function RequestSheet({ me, products, onClose, onDone }) {
   const [from, setFrom] = useState(others[0].id);
   const [lines, setLines] = useState({});
   const [note, setNote] = useState('');
-  return <SheetForm title="Request Stock" action="Send" valid={linesReady(lines)} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title="Request stock" action="Send" valid={linesReady(lines)} onClose={onClose} onSubmit={async () => {
     await shop.requestTransfer({ id, from, items: toItems(lines), note });
     await onDone();
   }}>
@@ -80,7 +80,7 @@ function TransferSheet({ transfer: t, here, name, onClose, onDone }) {
     valid={step === 'received' ? items.every(i => counts[i.productId] !== '' && Number(counts[i.productId]) >= 0 && Number(counts[i.productId]) <= limit(i)) : countsReady(items, counts, limit)} onClose={onClose} onSubmit={async () => {
     await shop.updateTransfer(t.id, step, countsToItems(counts));
     await onDone();
-  }} extra={t.status === 'requested' && <ConfirmButton label={step ? 'Decline Request' : 'Cancel Request'} confirm={step ? 'Decline this request?' : 'Cancel this request?'} onConfirm={async () => {
+  }} extra={t.status === 'requested' && <ConfirmButton label={step ? 'Decline request' : 'Cancel request'} confirm={step ? 'Decline this request?' : 'Cancel this request?'} onConfirm={async () => {
       await shop.updateTransfer(t.id, 'cancelled');
       await onDone();
     }} />}>

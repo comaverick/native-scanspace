@@ -1,6 +1,6 @@
 import {
-  ArrowLeftRight, Banknote, Bolt, Cable, ChevronRight, Drill, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, LayoutGrid, Minus, Package, PaintRoller, Plug, Plus,
-  ReceiptText, RulerDimensionLine, Search, Settings, ShelvingUnit, ShoppingBag, ShoppingCart, Sofa, Table2, Tag, Toolbox, Trash2, Truck, Users, X
+  ArrowLeftRight, Banknote, Bolt, Cable, ChevronRight, Drill, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, Minus, Package, PaintRoller, Plug, Plus,
+  LogOut, ReceiptText, RulerDimensionLine, Search, Settings, ShelvingUnit, ShoppingBag, ShoppingCart, Sofa, Table2, Tag, Toolbox, Trash2, Truck, Users, X
 } from 'lucide-react';
 
 // Lucide's icons, by what they stand for here. Size and stroke are set once, in styles.css.
@@ -11,6 +11,7 @@ const ICONS = {
   trash: Trash2,
   chevron: ChevronRight,
   close: X,
+  leave: LogOut,
   dashboard: LayoutDashboard,
   sell: ShoppingCart,
   orders: ShoppingBag,
@@ -23,7 +24,6 @@ const ICONS = {
   staff: Users,
   settings: Settings,
   // What a product without a photo shows
-  all: LayoutGrid,
   electrical: Plug,
   fasteners: Bolt,
   flooring: Grid2x2,

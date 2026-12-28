@@ -12,7 +12,7 @@ const Difference = ({ value }) => value === 0 ? <span className="good">Exact</sp
 export function CashScreen() {
   const { data, error, refresh } = useLoad(shop.cash);
   const [counting, setCounting] = useState(false);
-  return <Pane title="Cash Drawer" error={error} loading={!data} action={<button className="primary" disabled={!data} onClick={() => setCounting(true)}>Count Cash</button>}>
+  return <Pane title="Cash drawer" error={error} loading={!data} action={<button className="primary" disabled={!data} onClick={() => setCounting(true)}>Count cash</button>}>
       {data && <div className="columns even">
           <section className="paper slip" aria-label="Cash since the last count">
             <h2>{data.counts.length ? 'Since the last count' : 'Not counted yet'}</h2>
@@ -49,7 +49,7 @@ function CountSheet({ expected, onClose, onDone }) {
   const [note, setNote] = useState('');
   const typed = counted !== '' && leftIn !== '';
   const difference = Math.round((Number(counted) - expected) * 100) / 100;
-  return <SheetForm title="Count Cash" action="Save" valid={typed && Number(counted) >= 0 && Number(leftIn) >= 0 && Number(leftIn) <= Number(counted)} onClose={onClose}
+  return <SheetForm title="Count cash" action="Save" valid={typed && Number(counted) >= 0 && Number(leftIn) >= 0 && Number(leftIn) <= Number(counted)} onClose={onClose}
     onSubmit={async () => {
       await shop.countCash({ id, counted: Number(counted), leftIn: Number(leftIn), note });
       await onDone();

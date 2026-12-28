@@ -52,7 +52,7 @@ export function SignIn({ onSignedIn, problem }) {
         </div>
         {(error || problem) && <p className="error" role="alert">{error || problem}</p>}
         {done && <p className="note" role="status">{done}</p>}
-        <button className="primary" disabled={busy}>{isNew ? 'Create Sign-In' : 'Sign In'}</button>
+        <button className="primary" disabled={busy}>{isNew ? 'Create sign-in' : 'Sign in'}</button>
         <button type="button" className="plain" disabled={busy} onClick={() => {
         setIsNew(!isNew);
         setError('');

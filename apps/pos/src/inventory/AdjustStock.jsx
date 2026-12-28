@@ -34,7 +34,7 @@ export function AdjustStock({ product, onSave, onClose }) {
     }
   }
 
-  return <Sheet title="Adjust Stock" locked={busy} onClose={onClose} onSubmit={submit} footer={<>
+  return <Sheet title="Adjust stock" locked={busy} onClose={onClose} onSubmit={submit} footer={<>
       <button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button>
       <button className="primary" disabled={!valid || busy}>{busy ? 'Saving…' : 'Save'}</button>
     </>}>

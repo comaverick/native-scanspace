@@ -18,8 +18,8 @@ export function StaffScreen({ me, refreshMe }) {
     setBranch(null);
     await Promise.all([refresh(), refreshMe()]);
   };
-  return <Pane title="Staff and Branches" error={error} loading={!data}
-    action={<button className="primary" onClick={() => setPerson({ email: '', name: '', role: 'cashier', branchId: me.branch.id, active: true })}>Add Person</button>}>
+  return <Pane title="Staff and branches" error={error} loading={!data}
+    action={<button className="primary" onClick={() => setPerson({ email: '', name: '', role: 'cashier', branchId: me.branch.id, active: true })}>Add person</button>}>
       {data && <div className="columns">
           <div className="stack">
             <Panel title="Staff"><Table label="Staff" rows={data.staff} onOpen={setPerson} columns={[
@@ -49,7 +49,7 @@ function PersonSheet({ person, me, onClose, onDone }) {
   const [p, setP] = useState(person);
   const set = key => e => setP({ ...p, [key]: e.target.value });
   const isMe = person.id === me.id;
-  return <SheetForm title={person.id ? 'Edit Person' : 'Add Person'} action="Save" valid={p.name.trim() !== '' && p.email.trim() !== ''} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title={person.id ? 'Edit person' : 'Add person'} action="Save" valid={p.name.trim() !== '' && p.email.trim() !== ''} onClose={onClose} onSubmit={async () => {
     await shop.saveStaff(p);
     await onDone();
   }}>

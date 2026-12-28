@@ -19,6 +19,7 @@ import '@fontsource-variable/inter';
 import './styles.css';
 
 const ROLES = ['cashier', 'manager', 'owner'];
+const ROLE_NAMES = { cashier: 'Cashier', manager: 'Branch manager', owner: 'Owner' };
 // The modules, the lowest role that uses each, and the part of the sidebar it is in. The database checks the role again on
 // every call.
 const SCREENS = {
@@ -26,7 +27,7 @@ const SCREENS = {
   sell: ['Sell', 'cashier', 'Counter'],
   orders: ['Orders', 'cashier', 'Counter'],
   receipts: ['Receipts', 'cashier', 'Counter'],
-  cash: ['Cash Drawer', 'cashier', 'Counter'],
+  cash: ['Cash drawer', 'cashier', 'Counter'],
   stock: ['Stock', 'cashier', 'Inventory'],
   transfers: ['Transfers', 'manager', 'Inventory'],
   purchasing: ['Purchasing', 'manager', 'Inventory'],
@@ -82,8 +83,8 @@ function App() {
   if (status === 'failed') {
     return <main className="empty">
         <p role="alert">{error}</p>
-        <button className="secondary" onClick={() => open()}>Try Again</button>
-        <button className="plain" onClick={leave}>Sign Out</button>
+        <button className="secondary" onClick={() => open()}>Try again</button>
+        <button className="plain" onClick={leave}>Sign out</button>
       </main>;
   }
   if (status === 'signed-out') return <SignIn onSignedIn={open} problem={error} />;
@@ -127,7 +128,7 @@ function Shop({ me, products, refresh, reload, leave }) {
 
   return <div className="app">
       <header className="sidebar">
-        <p className="brand"><img src="/mark.png" alt="" width="36" height="36" />Multirays</p>
+        <p className="brand"><img src="/mark.png" alt="" width="32" height="32" /><span>Multirays</span></p>
         <div className="where">
           {me.role === 'owner'
             ? <select aria-label="Branch you are working in" value={here} onChange={e => switchBranch(e.target.value)}>{me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select>
@@ -144,7 +145,7 @@ function Shop({ me, products, refresh, reload, leave }) {
                 </button>)}
             </div>)}
         </nav>
-        <div className="who"><span>{me.name}</span><button className="plain" onClick={leave}>Sign Out</button></div>
+        <div className="who"><span className="initials" aria-hidden="true">{me.name.split(/\s+/).map(w => w[0]).slice(0, 2).join('')}</span><span className="who-name">{me.name}<small>{ROLE_NAMES[me.role]}</small></span><button className="icon-button" aria-label="Sign out" title="Sign out" onClick={leave}><Icon name="leave" /></button></div>
       </header>
       {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
       <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} branch={me.branch.name} refresh={refresh} /></main>

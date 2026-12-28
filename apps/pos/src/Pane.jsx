@@ -1,4 +1,4 @@
-import counter from '../../ecommerce/assets/store/multirays-hero.webp';
+import { Icon } from './Icon.jsx';
 
 /** One module's page: a title, its buttons, and what it shows. */
 export function Pane({ title, action, error, loading, children }) {
@@ -15,7 +15,7 @@ export function Panel({ title, action, children }) {
 }
 
 /** Says that a page has nothing to show. */
-export const AtRest = ({ children }) => <div className="at-rest"><p>{children}</p><img src={counter} alt="" /></div>;
+export const AtRest = ({ icon, children }) => <div className="at-rest"><Icon name={icon} /><p>{children}</p></div>;
 
 export function Segments({ label, options, value, onChange }) {
   return <div className="segments" role="group" aria-label={label}>

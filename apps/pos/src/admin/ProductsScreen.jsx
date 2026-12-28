@@ -16,7 +16,7 @@ const blank = () => ({
 export function ProductsScreen({ refreshProducts }) {
   const { data, error, refresh } = useLoad(shop.catalog);
   const [editing, setEditing] = useState(null);
-  return <Pane title="Products" error={error} loading={!data} action={<button className="primary" onClick={() => setEditing(blank())}>Add Product</button>}>
+  return <Pane title="Products" error={error} loading={!data} action={<button className="primary" onClick={() => setEditing(blank())}>Add product</button>}>
       {data && <ProductFinder products={data}>{shown => <Panel><Table label="Products" rows={shown} onOpen={setEditing} columns={[
           { label: 'Product', cell: p => <PicturedName product={p} />, sub: p => `${p.sku}${p.active ? '' : ' · Not sold'}` },
           { label: 'SKU', wide: true, cell: p => p.sku },
@@ -38,7 +38,7 @@ function ProductSheet({ product, categories, onClose, onDone }) {
   const text = key => ({ value: p[key], onChange: e => setP({ ...p, [key]: e.target.value }) });
   const check = key => ({ type: 'checkbox', checked: p[key], onChange: e => setP({ ...p, [key]: e.target.checked }) });
   const valid = p.name.trim() && p.sku.trim() && p.unit.trim() && p.price !== '' && Number(p.price) >= 0 && p.lowStockAt !== '';
-  return <SheetForm title={product.name ? 'Edit Product' : 'New Product'} action="Save" valid={Boolean(valid)} onClose={onClose} onSubmit={async () => {
+  return <SheetForm title={product.name ? 'Edit product' : 'New product'} action="Save" valid={Boolean(valid)} onClose={onClose} onSubmit={async () => {
     await shop.saveProduct({ ...p, price: Number(p.price), lowStockAt: Number(p.lowStockAt) });
     await onDone();
   }}>

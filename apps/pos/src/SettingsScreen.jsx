@@ -25,7 +25,7 @@ export function SettingsScreen({ me, refreshMe, leave }) {
             <p className="field"><span>Phone</span><span>{branch.phone || 'Not set'}</span></p>
           </div>
         </Panel>
-        <Panel title="Signed in" action={<button className="plain" onClick={leave}>Sign Out</button>}>
+        <Panel title="Signed in" action={<button className="plain" onClick={leave}>Sign out</button>}>
           <div className="group">
             <p className="field"><span>Name</span><span>{me.name}</span></p>
             <p className="field"><span>Role</span><span>{ROLES[me.role]}</span></p>

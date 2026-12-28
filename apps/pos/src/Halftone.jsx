@@ -153,6 +153,9 @@ export function Halftone({ src }) {
     size.observe(canvas);
     size.observe(stage.current);
     dark.addEventListener('change', redo);
+    // Light or dark chosen in the settings, maybe in another tab
+    const theme = new MutationObserver(redo);
+    theme.observe(document.documentElement, { attributeFilter: ['data-theme'] });
     addEventListener('pointermove', follow);
     document.documentElement.addEventListener('pointerleave', leave);
 
@@ -172,6 +175,7 @@ export function Halftone({ src }) {
       cancelAnimationFrame(frame);
       size.disconnect();
       dark.removeEventListener('change', redo);
+      theme.disconnect();
       removeEventListener('pointermove', follow);
       document.documentElement.removeEventListener('pointerleave', leave);
     };

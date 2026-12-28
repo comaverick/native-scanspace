@@ -17,13 +17,17 @@ import { mix, part } from '@/lib/scroll';
 const POINTS = require('@/assets/store/scan/points.webp');
 const ROOM = require('@/assets/store/scan/room.webp');
 const GLOW = require('@/assets/store/scan/glow.webp');
-const RING = require('@/assets/store/scan/ring.webp');
 // The pictures are 760 wide. The furniture was drawn in 3D with the camera and the light of the photo. For each piece: its
-// picture and the part of it that is not shade, the foot it stands on, where it stands at first and where it ends up.
+// picture and the part of it that is not shade, the ring on the floor round it, the foot it stands on, where it stands in
+// the scan and where it ends up, and the floor it keeps for itself: round spots, from the foot, on a floor as seen from above.
 const WIDTH = 760;
 const SHAPE = WIDTH / 800;
-const CHAIR = { photo: require('@/assets/store/scan/chair.webp'), name: 'armchair', box: [-26.7, 419.3, 435.3, 366.7], body: [2, 418, 286, 306], foot: [165, 680], first: [430, 728], home: [150, 680] };
-const TABLE = { photo: require('@/assets/store/scan/table.webp'), name: 'coffee table', box: [294.7, 499.3, 426.7, 265.3], body: [348, 498, 272, 190], foot: [480, 650], first: [648, 726], home: [470, 640] };
+const RING = { photo: require('@/assets/store/scan/ring.webp'), box: [-210, -108, 420, 230] };
+const PIECES = [
+  { photo: require('@/assets/store/scan/sofa.webp'), name: 'couch', box: [234.7, 285.3, 634, 378], body: [270, 292, 524, 306], foot: [531, 522], ring: { photo: require('@/assets/store/scan/ring-wide.webp'), box: [-380, -150, 760, 340] }, first: [600, 600], home: [480, 480], solid: [[-140, -29, 78], [-47, -10, 78], [47, 10, 78], [140, 29, 78]] },
+  { photo: require('@/assets/store/scan/chair.webp'), name: 'armchair', box: [-26.7, 419.3, 435.3, 366.7], body: [2, 418, 286, 306], foot: [165, 680], ring: RING, first: [610, 735], home: [150, 685], solid: [[0, 0, 70]] },
+  { photo: require('@/assets/store/scan/table.webp'), name: 'coffee table', box: [294.7, 499.3, 426.7, 265.3], body: [348, 498, 272, 190], foot: [480, 650], ring: RING, first: [215, 640], home: [470, 662], solid: [[0, 0, 70]] }
+];
 // the eyes of the camera are this high in the picture: what stands lower is nearer, and so larger
 const EYES = 43;
 // a little smaller than life, so that there is floor left to move on
@@ -35,8 +39,8 @@ const FOLLOW = { dampingRatio: 1, duration: 650 };
 
 /**
  * ScanSpace, told by scrolling: a line goes over a room that is only points in the dark and leaves the real room behind it,
- * a paint follows onto the wall, and a chair and a table move to their places. Then the wall can be given any of the `paints`
- * and the furniture put anywhere on the floor. All of it is done when the picture stands in the middle of the window, and it goes back with the page.
+ * a paint follows onto the wall, and the couch, the table and the armchair move to their places. Then the wall can be given any
+ * of the `paints` and the furniture put anywhere on the floor. All of it is done when the picture stands in the middle of the window, and it goes back with the page.
  */
 export function ScanRoom({ paints, width, wide }) {
   const { colors } = useShopTheme();
@@ -57,15 +61,18 @@ export function ScanRoom({ paints, width, wide }) {
   const scan = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 0.4, 0.9), FOLLOW));
   const coat = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 0.8, 1.15), FOLLOW));
 
-  const chair = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 1, 1.4), FOLLOW));
-  const table = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 1.1, 1.5), FOLLOW));
+  const sofa = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 0.98, 1.3), FOLLOW));
+  const table = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 1.08, 1.4), FOLLOW));
+  const chair = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 1.18, 1.5), FOLLOW));
   const end = useDerivedValue(() => calm ? 1 : withSpring(part(climbed.get(), 1.45, 1.6), FOLLOW));
 
-  const chairAt = useSharedValue(CHAIR.home);
-  const tableAt = useSharedValue(TABLE.home);
+  const sofaAt = useSharedValue(PIECES[0].home);
+  const chairAt = useSharedValue(PIECES[1].home);
+  const tableAt = useSharedValue(PIECES[2].home);
+  const places = [sofaAt, chairAt, tableAt];
   // something was moved by hand: from then on nobody has to be told
   const known = useSharedValue(0);
-  const hint = useAnimatedStyle(() => ({ opacity: part(table.get(), 0.7, 1) * (1 - known.get()) }));
+  const hint = useAnimatedStyle(() => ({ opacity: part(chair.get(), 0.7, 1) * (1 - known.get()) }));
 
   // The frame's window moves in from the left and what is in it moves back by as much, so that it stands still.
   const drift = useDerivedValue(() => (deep - width / SHAPE) * (0.12 + (wide ? 0.72 : 0.62) * (calm ? 1 : part(climbed.get(), 0, 1.6))));
@@ -96,7 +103,7 @@ export function ScanRoom({ paints, width, wide }) {
   const words = <View style={wide ? styles.words : styles.wordsBelow}>
       {wide ? <Arrive><RisingLine accessibilityRole="header" style={[Type.title1, styles.lineWide, { color: colors.ink }]}>Your own room,</RisingLine><RisingLine wait={120} style={[Type.title1, styles.lineWide, { color: colors.ink }]}>in ScanSpace</RisingLine></Arrive> : null}
       <View style={styles.steps}>
-        {[[scan, 'Scan', 'With iPhone'], [coat, 'Paint', `In ${paintName(paint)}`], [table, 'Move', 'Furniture'], [end, 'Estimate', 'What to buy']].map(([clock, title, note]) => <Step key={title} clock={clock} title={title} note={note} colors={colors} half={wide && width < 500} />)}
+        {[[scan, 'Scan', 'With iPhone'], [coat, 'Paint', `In ${paintName(paint)}`], [chair, 'Move', 'Furniture'], [end, 'Estimate', 'What to buy']].map(([clock, title, note]) => <Step key={title} clock={clock} title={title} note={note} colors={colors} half={wide && width < 500} />)}
       </View>
       <View style={styles.buttons}>
         <Button title="Open ScanSpace" onPress={take(() => router.push('/scanspace'))} style={styles.button} />
@@ -119,11 +126,10 @@ export function ScanRoom({ paints, width, wide }) {
         </View>
         <GestureHandlerRootView pointerEvents="box-none" style={styles.window}>
           <Animated.View pointerEvents="box-none" style={[picture, still]}>
-            <Movable {...CHAIR} size={width / WIDTH} here={chair} at={chairAt} other={tableAt} known={known} />
-            <Movable {...TABLE} size={width / WIDTH} here={table} at={tableAt} other={chairAt} known={known} />
+            {[sofa, chair, table].map((here, index) => <Movable key={PIECES[index].name} index={index} size={width / WIDTH} scan={scan} here={here} places={places} known={known} />)}
           </Animated.View>
         </GestureHandlerRootView>
-        <Animated.View pointerEvents="none" style={[styles.hint, hint]}>
+        <Animated.View pointerEvents="none" style={[styles.hint, width < 440 && styles.hintBelow, hint]}>
           <Icon sf="arrow.up.and.down.and.arrow.left.and.right" ion="move-outline" size={16} strokeWidth={2} color={night.tool} />
           <Text style={[Type.subhead, Type.medium, { color: night.ink }]}>Drag the furniture</Text>
         </Animated.View>
@@ -135,34 +141,55 @@ export function ScanRoom({ paints, width, wide }) {
     </View></ArrivePage>;
 }
 
-/** The nearest place on the floor to [x, y] where a piece can stand: before the sofa, in the picture, and not in the `other` one. */
-function placeOnFloor(x, y, other) {
+/** The nearest place to [x, y] where a piece still stands on the floor: before the wall, the window and the little table there. */
+function onFloor([x, y], big) {
   'worklet';
-  const clear = (px, py) => {
-    const cx = Math.min(664, Math.max(96, px));
-    return [cx, Math.min(735, Math.max(580 + Math.max(0, 0.155 * (cx - 285)), py))];
-  };
-  const apart = ([px, py]) => {
-    const near = (other[1] - EYES) / 620;
-    const dx = (px - other[0]) / near;
-    const dy = (py - other[1]) / near / 0.5;
-    return [dx, dy, Math.hypot(dx, dy), near];
-  };
-  const wish = clear(x, y);
-  const [dx, dy, gap, near] = apart(wish);
-  if (gap >= 144) return wish;
-  if (gap < 1) return null;
-  // round the other one
-  const beside = clear(other[0] + dx / gap * 145 * near, other[1] + dy / gap * 145 * near * 0.5);
-  return apart(beside)[2] < 130 ? null : beside;
+  const cx = big ? Math.min(610, Math.max(190, x)) : Math.min(672, Math.max(88, x));
+  const back = big ? Math.max(480 + 0.139 * (cx - 480), Math.min(556, 480 + 0.5 * (480 - cx))) : Math.max(470 + 0.139 * (cx - 380), Math.min(522, 470 + 0.6 * (380 - cx)));
+  return [cx, Math.min(big ? 620 : 738, Math.max(back, y))];
+}
+
+/** Whether piece `a` at [px, py] and piece `b` at [qx, qy], `a` before `b` in PIECES, stand in each other, or `b` behind the couch where nobody sees it. */
+function meet(a, [px, py], b, [qx, qy]) {
+  'worklet';
+  const s = (py - EYES) / 620;
+  const t = (qy - EYES) / 620;
+  if (a === 0 && Math.abs(qx - px) < 170 * s && qy < py + 0.2 * (qx - px)) return true;
+  return PIECES[a].solid.some(([ax, ay, ar]) => PIECES[b].solid.some(([bx, by, br]) => Math.hypot(px + ax * s - qx - bx * t, 2 * (py + ay * s - qy - by * t)) < (ar + br) * (s + t) / 2));
+}
+
+/** Where the pieces go once number `last` was put down: it stays, and what it stands in goes to the nearest free floor. */
+function makeRoom(at, last) {
+  'worklet';
+  const result = [...at];
+  const done = [last];
+  for (let i = 0; i < at.length; i++) {
+    if (i === last) continue;
+    const free = place => done.every(j => i < j ? !meet(i, place, j, result[j]) : !meet(j, result[j], i, place));
+    if (!free(at[i])) {
+      let least = 1e9;
+      for (let x = 88; x <= 672; x += 14) for (let y = 440; y <= 738; y += 14) {
+        const place = onFloor([x, y], i === 0);
+        const far = Math.hypot(place[0] - at[i][0], 2 * (place[1] - at[i][1]));
+        if (far < least && free(place)) {
+          least = far;
+          result[i] = place;
+        }
+      }
+    }
+    done.push(i);
+  }
+  return result;
 }
 
 // a mouse does not scroll by dragging, so it can take a piece in any direction; a finger that goes up or down scrolls the page
 const MOUSE = Platform.OS === 'web' && typeof window !== 'undefined' && Boolean(window.matchMedia?.('(hover: hover) and (pointer: fine)').matches);
 
-/** A piece of furniture that goes to its place with `here`, and then anywhere on the floor with a finger or the mouse. */
-function Movable({ photo, name, box, body, foot, first, size, here, at, other, known }) {
-  const grip = useSharedValue([0, 0]);
+/** A piece of furniture: the line of the scan uncovers it, it goes to its place with `here`, and then anywhere on the floor with a finger or the mouse. */
+function Movable({ index, size, scan, here, places, known }) {
+  const { photo, name, box, body, foot, ring: floorRing, first } = PIECES[index];
+  const at = places[index];
+  const grip = useSharedValue(null);
   const held = useSharedValue(0);
   const drag = usePanGesture({
     activeOffsetX: MOUSE ? [-2, 2] : [-6, 6],
@@ -175,12 +202,17 @@ function Movable({ photo, name, box, body, foot, first, size, here, at, other, k
       known.set(withTiming(1, { duration: Motion.normal }));
     },
     onUpdate: event => {
-      const [x, y] = grip.get();
-      const place = placeOnFloor(x + event.translationX / size, y + event.translationY / size, other.get());
-      if (place) at.set(place);
+      const start = grip.get();
+      if (start) at.set(onFloor([start[0] + event.translationX / size, start[1] + event.translationY / size], index === 0));
     },
     onFinalize: () => {
+      if (!grip.get()) return;
+      grip.set(null);
       held.set(withTiming(0, { duration: Motion.normal }));
+      const now = places.map(place => place.get());
+      makeRoom(now, index).forEach((place, i) => {
+        if (place[0] !== now[i][0] || place[1] !== now[i][1]) places[i].set(withSpring(place, FOLLOW));
+      });
     }
   });
   // Gesture Handler 3.3 forgets `touchAction` in a browser when it takes the settings above, and a finger put down here could
@@ -193,18 +225,22 @@ function Movable({ photo, name, box, body, foot, first, size, here, at, other, k
     const x = mix(first[0], at.get()[0], here.get());
     const y = mix(first[1], at.get()[1], here.get());
     return {
-      // (the nearer one stands in front)
-      zIndex: Math.round(y),
-      opacity: part(here.get(), 0, 0.12),
+      // (the nearer one stands in front; near and far run along the couch, which stands a little askew)
+      zIndex: Math.round(1000 + y - 0.2 * x),
       transform: [{ translateX: (x - foot[0]) * size }, { translateY: (y - foot[1]) * size }, { scale: SMALL * (y - EYES) / (foot[1] - EYES) }]
     };
   });
+  // the line of the scan goes over the piece where it stands at first, and uncovers it as it does the room (all of it at the end: some stands out of the picture there)
+  const scale = SMALL * (first[1] - EYES) / (foot[1] - EYES);
+  const hidden = useDerivedValue(() => scan.get() > 0.995 ? 0 : box[2] * size * (1 - part(scan.get() * WIDTH, first[0] + (box[0] - foot[0]) * scale, first[0] + (box[0] + box[2] - foot[0]) * scale)));
+  const seen = useAnimatedStyle(() => ({ transform: [{ translateX: -hidden.get() }] }));
+  const back = useAnimatedStyle(() => ({ transform: [{ translateX: hidden.get() }] }));
   // the ring on the floor: until something was moved, and then under what is held
   const ring = useAnimatedStyle(() => ({ opacity: Math.max(held.get(), part(here.get(), 0.7, 1) * (1 - known.get())) }));
   const inside = ([left, top, width, height]) => ({ left: (left - box[0]) * size, top: (top - box[1]) * size, width: width * size, height: height * size });
   return <Animated.View pointerEvents="box-none" style={[styles.piece, { left: box[0] * size, top: box[1] * size, width: box[2] * size, height: box[3] * size, transformOrigin: [(foot[0] - box[0]) * size, (foot[1] - box[1]) * size, 0] }, move]}>
-      <Animated.Image source={RING} fadeDuration={0} style={[styles.piece, styles.through, inside([foot[0] - 210, foot[1] - 108, 420, 230]), ring]} />
-      <Image source={photo} fadeDuration={0} draggable={false} style={[styles.fill, styles.through]} />
+      <Animated.Image source={floorRing.photo} fadeDuration={0} style={[styles.piece, styles.through, inside([foot[0] + floorRing.box[0], foot[1] + floorRing.box[1], floorRing.box[2], floorRing.box[3]]), ring]} />
+      <Animated.View style={[styles.window, styles.through, seen]}><Animated.Image source={photo} fadeDuration={0} draggable={false} style={[styles.fill, back]} /></Animated.View>
       <GestureDetector gesture={drag} touchAction="pan-y" userSelect="none">
         <Animated.View ref={handle} accessible accessibilityRole="image" accessibilityLabel={`The ${name}, which you can drag`} style={[styles.piece, styles.handle, inside(body)]} />
       </GestureDetector>
@@ -234,14 +270,16 @@ const styles = StyleSheet.create({
   bare: { backgroundColor: BARE_WALL },
   line: { position: 'absolute', left: -1, top: 0, bottom: 0, width: 2, backgroundColor: night.tool },
   glow: { position: 'absolute', left: 2, top: 0, width: 64, height: '100%' },
-  // the paints stand down the side, off the wall and the furniture
+  // the paints stand high on the wall, off the furniture
   choice: { position: 'absolute', right: 12, top: 12, padding: 8, borderRadius: Radii.cardSm, borderCurve: 'continuous', backgroundColor: night.bar },
-  paints: { flexDirection: 'column', width: 36, height: 212, gap: 8 },
+  paints: { width: 212, height: 36, gap: 8 },
   piece: { position: 'absolute' },
   // (its shade must not lie over the other piece's handle)
   through: { pointerEvents: 'none' },
   handle: Platform.select({ web: { cursor: 'grab', userSelect: 'none' }, default: {} }),
   hint: { position: 'absolute', left: 12, top: 12, height: 40, paddingLeft: 12, paddingRight: 14, borderRadius: Radii.cardSm, borderCurve: 'continuous', backgroundColor: night.bar, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  // (under the paints where both do not fit side by side)
+  hintBelow: { top: 72 },
   words: { flex: 1, gap: 28 },
   wordsBelow: { gap: 20, paddingTop: 8 },
   lineWide: { fontSize: 34, lineHeight: 40 },

@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Platform } from 'react-native';
 import { Stack } from 'expo-router';
+import { pageTurn } from '@/components/PageTurn';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { Type } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
@@ -10,6 +11,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
  * (iOS 26 and later) or blur (16.4 to 18); Android gets a plain header, and a browser WebTopBar.
  */
 export function TabStackLayout({
+  tab,
   initialRouteName,
   children
 }) {
@@ -17,7 +19,8 @@ export function TabStackLayout({
     colors
   } = useShopTheme();
   const isIOS = Platform.OS === 'ios';
-  return <Stack initialRouteName={initialRouteName} screenOptions={{
+  const [layout] = useState(() => pageTurn(tab));
+  return <Stack initialRouteName={initialRouteName} screenLayout={layout} screenOptions={{
     headerLargeTitleEnabled: isIOS,
     headerTransparent: isIOS,
     headerBlurEffect: isIOS && !hasLiquidGlass ? 'systemChromeMaterial' : undefined,

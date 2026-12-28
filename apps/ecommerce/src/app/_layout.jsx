@@ -6,6 +6,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AskDialog } from '@/components/AskDialog';
 import { CartModal } from '@/components/CartModal';
+import { pageTurn } from '@/components/PageTurn';
 import { hasLiquidGlass } from '@/components/ui/GlassSurface';
 import { useScanSpaceStore } from '@/features/scanspace/store';
 import { Type } from '@/constants/theme';
@@ -15,6 +16,8 @@ import { useReservationCart } from '@/store/cartStore';
 import { isShopOnline } from '@/lib/shopApi';
 import { addFontOnWeb, inExpoGo, loadFontInExpoGo, loadIconsOnWeb } from '@/lib/webFont';
 import { useReservationsStore } from '@/store/reservationsStore';
+
+const turnPage = pageTurn();
 
 void SplashScreen.preventAutoHideAsync();
 addFontOnWeb();
@@ -49,7 +52,7 @@ function RootNavigator() {
   };
   return <ThemeProvider value={navTheme}>
       <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />
-      <Stack screenOptions={{
+      <Stack screenLayout={turnPage} screenOptions={{
       headerShown: false,
       // the app stands upright; only the room view turns with the phone (app.json allows both)
       orientation: 'portrait',

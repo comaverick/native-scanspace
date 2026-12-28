@@ -118,6 +118,11 @@ export default function HomeScreen() {
     if (now !== before) scheduleOnRN(setBar, now);
   });
   const searchIn = useAnimatedStyle(() => ({ opacity: part(said.get(), 400, 900), transform: [{ translateY: (1 - settle(said.get(), 400, 1400)) * 28 }] }));
+  // the field goes away as it reaches the bar, where its sign takes over
+  const searchOut = useAnimatedStyle(() => {
+    const gone = wide && web ? 0 : part(scroll.get(), searchAt.get() - place.top + (web ? -62 : -32), searchAt.get() - place.top + (web ? -6 : 24));
+    return { opacity: 1 - gone, transform: [{ scale: 1 - 0.06 * gone }] };
+  });
   const branchIn = useAnimatedStyle(() => ({ opacity: part(said.get(), 500, 1000), transform: [{ translateY: (1 - settle(said.get(), 500, 1500)) * 28 }] }));
 
   function openSearch() {
@@ -163,7 +168,7 @@ export default function HomeScreen() {
       const { width: w, height: h } = event.nativeEvent.layout;
       if (w > 0 && (w !== width || h !== height)) setStage({ width: w, height: h });
     }}>
-      <HeaderActions left={logo} over scrolled={scrolled} onSearch={docked && !web ? openSearch : undefined} />
+      <HeaderActions left={logo} over scrolled={scrolled} onSearch={web ? undefined : openSearch} searching={docked} />
       {focused ? <StatusBar style={isDark ? 'light' : 'dark'} /> : null}
 
       <Animated.ScrollView ref={scrollRef} contentInsetAdjustmentBehavior="never" showsVerticalScrollIndicator={false} scrollEventThrottle={1} onScroll={onScroll}>
@@ -177,7 +182,7 @@ export default function HomeScreen() {
                 <RisingLine clock={said} wait={220} maxFontSizeMultiplier={1} style={line}>pick it up tomorrow</RisingLine>
               </View>
               <Animated.View style={[styles.search, wide && styles.searchWide, searchIn]} onLayout={event => searchAt.set(event.nativeEvent.layout.y)}>
-                <SearchField onPress={openSearch} />
+                <Animated.View style={searchOut}><SearchField onPress={openSearch} /></Animated.View>
                 {pickup ? <PressableScale haptic scaleTo={0.99} onPress={() => router.push('/reservations')} accessibilityRole="button" style={[styles.pickup, { backgroundColor: colors.surface }]}>
                     <View style={styles.grow}>
                       <Text style={[Type.headline, { color: pickup.status === 'READY_FOR_PICKUP' ? colors.success : colors.ink }]} numberOfLines={1}>{pickup.status === 'READY_FOR_PICKUP' ? 'Ready for pickup' : `Reserved for ${formatPickupTime(pickup.pickupAt)}`}</Text>

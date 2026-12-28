@@ -3,6 +3,7 @@ import { formatDateTime, formatPrice } from '../../../../packages/shared/index.j
 import { quantityOf } from '../quantity.js';
 import { PAYMENTS } from './Payment.jsx';
 import { getSettings } from '../settings.js';
+import { Icon } from '../Icon.jsx';
 import { Sheet } from '../Sheet.jsx';
 
 export function Receipt({ receipt }) {
@@ -42,7 +43,7 @@ export function SaleComplete({ receipt, done, onClose }) {
       <button className="secondary" onClick={() => window.print()}>Print</button>
       <button className="primary" data-focus onClick={onClose}>{done}</button>
     </>}>
-      <p className="change-due"><span>{receipt.payment === 'cash' ? 'Change' : `Paid with ${PAYMENTS[receipt.payment]}`}</span><strong>{formatPrice(receipt.payment === 'cash' ? receipt.change : receipt.total)}</strong></p>
+      <p className="change-due"><span className="done"><Icon name="check" /></span><span>{receipt.payment === 'cash' ? 'Change' : `Paid with ${PAYMENTS[receipt.payment]}`}</span><strong>{formatPrice(receipt.payment === 'cash' ? receipt.change : receipt.total)}</strong></p>
       <Receipt receipt={receipt} />
     </Sheet>;
 }

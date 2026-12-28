@@ -1,21 +1,32 @@
 import { formatPrice } from '../../../../packages/shared/index.js';
+import { Icon } from '../Icon.jsx';
+import { centavos, isAmount, isPaid, likelyCash } from './cash.js';
 
 /** The shop takes cash. The others are only on receipts from before 23 December 2026. */
 export const PAYMENTS = { cash: 'Cash', gcash: 'GCash', card: 'Card' };
 
-const MOST_CASH = 999999999; // a barcode scanned into the cash box is not an amount
-const centavos = cash => Math.round(Number(cash) * 100);
+/** An amount to read from a distance: the centavos are smaller than the pesos. */
+export function Amount({ value }) {
+  const [pesos, rest] = formatPrice(value).split('.');
+  return <>{pesos}<small>.{rest}</small></>;
+}
 
-/** Whether the `cash` typed covers `total` (in centavos). */
-export const isPaid = (cash, total) => cash !== '' && centavos(cash) >= total && centavos(cash) <= MOST_CASH;
+const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'erase'];
 
-export const toCash = cash => centavos(cash) / 100;
-
-/** The cash the customer gives, as typed, and their change. */
-export function CashFields({ total, cash, onChange, disabled = false }) {
-  return <div className="group">
-      <label className="field"><span>Cash received</span><input type="number" min="0" step="0.01" inputMode="decimal" placeholder="0.00" value={cash} disabled={disabled}
-          onChange={e => onChange(e.target.value)} /></label>
-      <p className="field"><span>Change</span><span>{total > 0 && isPaid(cash, total) ? formatPrice((centavos(cash) - total) / 100) : '–'}</span></p>
+/** The cash the customer gives, as typed, and their change. `keypad` adds keys to tap. */
+export function CashFields({ total, cash, onChange, disabled = false, keypad = false }) {
+  const type = text => isAmount(text) && onChange(text);
+  return <div className="cash">
+      <label className="received"><span>Cash received</span><input type="text" inputMode="decimal" autoComplete="off" placeholder="0.00" value={cash} disabled={disabled}
+          onChange={e => type(e.target.value)} /></label>
+      {total > 0 && <div className="quick" role="group" aria-label="Quick amounts">
+          {likelyCash(total).map((amount, i) => <button key={amount} type="button" className="secondary" disabled={disabled} aria-pressed={cash !== '' && centavos(cash) === amount}
+              onClick={() => onChange(String(amount / 100))}>{i ? formatPrice(amount / 100).replace('.00', '') : 'Exact'}</button>)}
+        </div>}
+      <p className="change"><span>Change</span><strong>{total > 0 && isPaid(cash, total) ? formatPrice((centavos(cash) - total) / 100) : '–'}</strong></p>
+      {keypad && <div className="keypad" role="group" aria-label="Number pad">
+          {KEYS.map(key => <button key={key} type="button" disabled={disabled} aria-label={key === 'erase' ? 'Erase' : undefined}
+              onClick={() => type(key === 'erase' ? cash.slice(0, -1) : cash + key)}>{key === 'erase' ? <Icon name="erase" /> : key}</button>)}
+        </div>}
     </div>;
 }

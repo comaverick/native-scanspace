@@ -3,7 +3,8 @@ import { formatDateTime, formatPrice } from '../../../../packages/shared/index.j
 import { shop } from '../backend.js';
 import { quantityOf } from '../quantity.js';
 import { AtRest, Pane, Panel, Segments } from '../Pane.jsx';
-import { CashFields, isPaid, toCash } from '../sales/Payment.jsx';
+import { isPaid, toCash } from '../sales/cash.js';
+import { CashFields } from '../sales/Payment.jsx';
 import { SaleComplete } from '../sales/Receipt.jsx';
 import { ConfirmButton, SheetForm } from '../SheetForm.jsx';
 import { Table } from '../Table.jsx';

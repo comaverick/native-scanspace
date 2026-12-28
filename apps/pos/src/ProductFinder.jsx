@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { filterProducts, findByCode } from './filterProducts.js';
 import { Icon } from './Icon.jsx';
+import { Picture } from './Picture.jsx';
 
 /** Search and categories over the products; `children` draws the ones that match. A scanner types the code and Enter: `onPick`. */
 export function ProductFinder({ products, action, note, onPick, searchRef, children }) {
@@ -13,7 +14,7 @@ export function ProductFinder({ products, action, note, onPick, searchRef, child
     [products, search, category]);
 
   const choices = categories.length > 1 && <div className="chips" role="group" aria-label="Category">
-      {['', ...categories].map(c => <button key={c} type="button" aria-pressed={c === category} onClick={() => setChosen(c)}>{c || 'All'}</button>)}
+      {['', ...categories].map(c => <button key={c} type="button" aria-pressed={c === category} onClick={() => setChosen(c)}>{onPick && c && <Picture category={c} />}{c || 'All'}</button>)}
     </div>;
 
   return <>
@@ -29,6 +30,7 @@ export function ProductFinder({ products, action, note, onPick, searchRef, child
                 setSearch('');
               }
             }} />
+            {onPick && <Icon name="scan" />}
           </label>
           {action}
         </div>

@@ -5,7 +5,8 @@ import { Icon } from '../Icon.jsx';
 import { Picture } from '../Picture.jsx';
 import { ProductName } from '../ProductName.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
-import { CashFields, isPaid, toCash } from './Payment.jsx';
+import { isPaid, toCash } from './cash.js';
+import { Amount, CashFields } from './Payment.jsx';
 import { SaleComplete } from './Receipt.jsx';
 
 const newSale = () => ({ id: crypto.randomUUID(), lines: {}, cash: '' });
@@ -16,6 +17,10 @@ export function SellScreen({ products, branch, refresh, shown }) {
   const [receipt, setReceipt] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The sale is on screen, or the payment for it. On a phone the sale itself is behind a bar until it is opened.
+  const [charging, setCharging] = useState(false);
+  const [open, setOpen] = useState(false);
+  const payRef = useRef(null);
   // A new key empties the search field for the next customer.
   const [listKey, setListKey] = useState(0);
 
@@ -28,7 +33,24 @@ export function SellScreen({ products, branch, refresh, shown }) {
     return { ...p, typed, quantity, problem, centavos: problem === 'Enter a quantity' ? 0 : lineCentavos(p.price, quantity) };
   });
   const total = lines.reduce((sum, l) => sum + l.centavos, 0);
-  const canFinish = lines.length > 0 && lines.every(l => !l.problem) && isPaid(sale.cash, total) && !busy;
+  const isRight = lines.length > 0 && lines.every(l => !l.problem);
+  const isReady = isRight && !busy;
+  const canFinish = isReady && isPaid(sale.cash, total);
+  // Back to the sale when something in it no longer works, such as a quantity that was just sold elsewhere.
+  const paying = charging && isRight;
+  const count = lines.reduce((sum, l) => sum + (Number.isInteger(l.quantity) ? l.quantity : 1), 0);
+
+  // With a mouse and keys the amount can be typed at once. On a touch screen that would open a keyboard over the number pad.
+  useEffect(() => {
+    if (paying && matchMedia('(pointer: fine)').matches) payRef.current?.querySelector('input').focus();
+  }, [paying]);
+
+  function clear() {
+    setSale(newSale());
+    setCharging(false);
+    setOpen(false);
+    setError('');
+  }
 
   const setLine = (id, typed) => setSale(s => ({ ...s, lines: { ...s.lines, [id]: typed } }));
   const step = (id, by) => setSale(s => {
@@ -58,6 +80,12 @@ export function SellScreen({ products, branch, refresh, shown }) {
 
   async function finish(e) {
     e.preventDefault();
+    if (!paying) {
+      if (!isReady) return;
+      setSale(s => ({ ...s, cash: '' }));
+      setCharging(true);
+      return;
+    }
     if (!canFinish) return;
     setBusy(true);
     setError('');
@@ -69,7 +97,7 @@ export function SellScreen({ products, branch, refresh, shown }) {
         cash: toCash(sale.cash),
         total: total / 100
       }));
-      setSale(newSale());
+      clear();
       setListKey(n => n + 1);
     } catch (err) {
       setError(err.message);
@@ -83,27 +111,30 @@ export function SellScreen({ products, branch, refresh, shown }) {
         <ProductFinder key={listKey} products={products} searchRef={searchRef} onPick={pick}>
           {shownProducts => <ul className="products">{shownProducts.map(p => {
             const chosen = p.id in sale.lines;
-            return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
+            return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} title={p.sku} disabled={busy || p.available <= 0} onClick={() => step(p.id, 1)}>
                 <Picture id={p.id} category={p.category} />
-                <span className="label-name"><ProductName name={p.name} /><small className="label-code">{p.sku}</small></span>
-                <span className="label-price"><span><strong>{formatPrice(p.price)}</strong><small>per {p.unit}</small></span>
+                <span className="label-name"><ProductName name={p.name} /></span>
+                <span className="label-price"><strong>{formatPrice(p.price)}</strong><small>per {p.unit}</small>
                   <small className={`label-stock${p.available <= p.lowStockAt ? ' low' : ''}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small></span>
-                {chosen && <span className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
+                {chosen && <span key={sale.lines[p.id]} className="count" aria-label={`${sale.lines[p.id] || 0} in this sale`}>{sale.lines[p.id] || 0}</span>}
               </button></li>;
           })}</ul>}
         </ProductFinder>
       </div>
 
-      <form className="ticket" aria-label="Current sale" onSubmit={finish}>
+      {lines.length > 0 && <button type="button" className="ticket-bar" onClick={() => setOpen(true)}><span className="count">{count}</span><span>View sale</span><strong>{formatPrice(total / 100)}</strong></button>}
+      <form className={`ticket${open && lines.length ? ' open' : ''}`} aria-label="Current sale" onSubmit={finish}>
         <header>
-          <h1>Current sale</h1>
-          <small>{lines.length ? `${lines.length} ${lines.length === 1 ? 'product' : 'products'}` : branch}</small>
-          {lines.length > 0 && <button type="button" className="plain danger" disabled={busy} onClick={() => {
-          setSale(newSale());
-          setError('');
-        }}>Clear</button>}
+          {(paying || open) && <button type="button" className={`icon-button back${paying ? '' : ' phone-only'}`} aria-label={paying ? 'Back to the sale' : 'Back to the products'} disabled={busy}
+            onClick={() => paying ? setCharging(false) : setOpen(false)}><Icon name="back" /></button>}
+          <div><h1>{paying ? 'Cash payment' : 'Current sale'}</h1>
+            <small>{lines.length ? `${count} ${count === 1 ? 'item' : 'items'}` : branch}</small></div>
+          {lines.length > 0 && !paying && <button type="button" className="plain danger" disabled={busy} onClick={clear}>Clear</button>}
         </header>
-        <ul className="lines">
+        {paying ? <div className="pay" ref={payRef}>
+          <p className="due"><span>To pay</span><strong><Amount value={total / 100} /></strong></p>
+          <CashFields keypad total={total} cash={sale.cash} disabled={busy} onChange={cash => setSale(s => ({ ...s, cash }))} />
+        </div> : <ul className="lines">
           {lines.map(l => <li key={l.id}>
               <Picture id={l.id} category={l.category} />
               <p className="line-name"><ProductName name={l.name} /><small>{formatPrice(l.price)} per {l.unit}</small></p>
@@ -118,12 +149,11 @@ export function SellScreen({ products, branch, refresh, shown }) {
               {l.problem && <small className="error">{l.problem}</small>}
             </li>)}
           {!lines.length && <li className="at-rest"><Icon name="sell" /><p>No items yet</p></li>}
-        </ul>
+        </ul>}
         <footer>
-          <p className="total"><span>Total</span><strong>{formatPrice(total / 100)}</strong></p>
-          <CashFields total={total} cash={sale.cash} disabled={busy} onChange={cash => setSale(s => ({ ...s, cash }))} />
+          {!paying && <p className="total"><span>Total</span><strong><Amount value={total / 100} /></strong></p>}
           {error && <p className="error" role="alert">{error}</p>}
-          <button className="primary" disabled={!canFinish}>{busy ? 'Saving…' : 'Complete sale'}</button>
+          <button className="primary charge" disabled={paying ? !canFinish : !isReady}>{busy ? 'Saving…' : paying ? 'Complete sale' : 'Charge'}</button>
         </footer>
       </form>
       {receipt && <SaleComplete receipt={receipt} done="New sale" onClose={() => setReceipt(null)} />}

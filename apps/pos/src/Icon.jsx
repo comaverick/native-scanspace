@@ -1,5 +1,5 @@
 import {
-  ArrowLeftRight, Banknote, Bolt, Cable, ChevronRight, Drill, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, Minus, Package, PaintRoller, Plug, Plus,
+  ArrowLeftRight, Banknote, Bolt, Cable, ChevronRight, Drill, Eye, EyeOff, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, Minus, Package, PaintRoller, Plug, Plus,
   LogOut, ReceiptText, RulerDimensionLine, Search, Settings, ShelvingUnit, ShoppingBag, ShoppingCart, Sofa, Table2, Tag, Toolbox, Trash2, Truck, Users, X
 } from 'lucide-react';
 
@@ -12,6 +12,8 @@ const ICONS = {
   chevron: ChevronRight,
   close: X,
   leave: LogOut,
+  show: Eye,
+  hide: EyeOff,
   dashboard: LayoutDashboard,
   sell: ShoppingCart,
   orders: ShoppingBag,

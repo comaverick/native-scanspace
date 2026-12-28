@@ -161,7 +161,7 @@ input[type='checkbox']:disabled { opacity: 0.5; cursor: default; }
 .lid { width: 70%; aspect-ratio: 1; border-radius: 50%; box-shadow: 0 0 0 2px #a5a9af, 0 0 0 4px #ced1d5; }
 .pictured { display: flex; align-items: center; gap: 12px; }
 .pictured .product-name { min-width: 0; }
-:root[data-theme='dark'] :is(.picture, .sign-in > .bench) { filter: brightness(0.9); }
+:root[data-theme='dark'] .picture { filter: brightness(0.9); }
 
 /* A receipt is white paper in the dark too */
 .paper { --surface: #fff; color-scheme: light; color: var(--ink); background: #fff; border-radius: var(--r); box-shadow: 0 0 0 1px var(--edge), 0 8px 24px rgb(20 16 12 / 0.08); }
@@ -347,14 +347,28 @@ label.field.tall > span { padding-top: 10px; }
 .settings .field > .segments { flex: none; margin-left: auto; }
 
 /* ---- Sign in ---- */
-.sign-in { min-height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr) minmax(420px, 40%); background: var(--surface); }
-.sign-in > .bench { width: 100%; height: 100%; max-height: 100dvh; position: sticky; top: 0; object-fit: cover; object-position: 40% 50%; }
-.sign-in form { width: min(360px, 100% - 48px); margin: auto; padding-block: 32px; display: grid; gap: 14px; }
+/* The photo has no edge: it fades into the page the form stands on. In the dark the same photo stands in a pool of light. */
+.sign-in { position: relative; isolation: isolate; min-height: 100dvh; display: grid; grid-template-rows: auto 1fr; --edge-gap: clamp(24px, 7vw, 128px); padding: 32px var(--edge-gap); overflow: clip; background: var(--bg); }
+.scene { position: absolute; z-index: -1; background: var(--bg); inset: 0 0 0 calc(var(--edge-gap) + 372px); -webkit-mask: linear-gradient(to right, transparent, rgb(0 0 0 / 0.12) 50px, rgb(0 0 0 / 0.8) 170px, #000 240px); mask: linear-gradient(to right, transparent, rgb(0 0 0 / 0.12) 50px, rgb(0 0 0 / 0.8) 170px, #000 240px); animation: scene-in 700ms cubic-bezier(0.22, 1, 0.36, 1); }
+.scene img { width: 100%; height: 100%; object-fit: cover; object-position: 76% 60%; }
+.scene::after { content: ''; position: absolute; inset: 0; background: radial-gradient(78% 74% at 56% 48%, light-dark(#fff, #d2d2d6), light-dark(#fff, #8a8a90) 45%, light-dark(#fff, #121213)); mix-blend-mode: multiply; }
+@keyframes scene-in { from { opacity: 0; transform: translateX(24px); } }
 .sign-in .brand { padding: 0; }
-.sign-in h1 { margin: 20px 0 4px; font-size: 1.75rem; }
-.sign-in label.field > span:first-child { width: 80px; }
-.sign-in .primary { min-height: 46px; }
-.sign-in p.note { text-align: center; }
+.sign-in form { width: min(360px, 100%); margin-block: auto; padding-block: 40px; display: grid; align-content: start; gap: 16px; }
+.sign-in h1 { margin-bottom: 12px; font-size: 2.25rem; line-height: 1.1; letter-spacing: -0.03em; }
+.entry { position: relative; display: grid; gap: 6px; }
+.entry > :is(label, span) { font-weight: 500; }
+.sign-in .entry > input { min-height: 48px; box-shadow: inset 0 0 0 1px light-dark(#d5d5d9, #3a3a3e); }
+.sign-in .entry > input:has(+ .icon-button) { padding-right: 52px; }
+.entry > .icon-button { position: absolute; right: 1px; top: calc(1.45em + 7px); width: 46px; height: 46px; }
+.sign-in :is(.primary, .plain) { min-height: 48px; }
+.sign-in .primary { margin-top: 8px; }
+.sign-in .plain { margin-top: -8px; }
+@media (max-width: 860px) {
+  .sign-in { --scene: max(37dvh, min(56vw, 44dvh)); padding: 20px 24px; }
+  .sign-in form { width: min(420px, 100%); margin: 0 auto; padding: calc(var(--scene) - 58px) 0 8px; }
+  .scene { inset: 0 0 auto; height: var(--scene); -webkit-mask: linear-gradient(#000 74%, transparent); mask: linear-gradient(#000 74%, transparent); }
+}
 .demo { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 18px; border-top: 1px solid var(--line); }
 .demo p { grid-column: 1 / -1; color: var(--muted); font-size: var(--text-s); }
 .demo button { padding: 0 8px; }
@@ -458,8 +472,6 @@ dialog.slim[open] { animation-name: rise; }
   .goods, .dashboard .panel > h2 { padding-inline: 16px; }
   .branches li { flex-basis: 100%; grid-template-columns: minmax(0, 1fr) auto; }
   .branches li > small, .branches .share { grid-column: 1 / -1; }
-  .sign-in { grid-template-columns: minmax(0, 1fr); grid-template-rows: 30dvh auto; }
-  .sign-in > .bench { position: static; }
   .sell { grid-template-columns: minmax(0, 1fr); }
   .ticket { order: -1; margin: 12px 16px; border-radius: var(--r-panel); box-shadow: var(--box); }
   .ticket header { min-height: 0; }

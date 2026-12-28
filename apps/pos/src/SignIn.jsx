@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import tools from '../../ecommerce/assets/store/hardware-hero-minimal.webp';
+import tools from './pictures/tools.webp';
 import { isLocalShop, signIn, signUp } from './backend.js';
 import { Icon } from './Icon.jsx';
 
@@ -40,8 +40,8 @@ export function SignIn({ onSignedIn, problem }) {
   }
 
   return <main className="sign-in">
-      <div className="scene"><img src={tools} alt="" /></div>
       <p className="brand"><img src="/mark.png" alt="" width="36" height="36" />Multirays</p>
+      <div className="scene"><img src={tools} alt="" /></div>
       <form onSubmit={e => {
       e.preventDefault();
       if (isNew) create();

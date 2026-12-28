@@ -426,9 +426,6 @@ label.field.tall > span { padding-top: 10px; }
   .scene .hammer { left: calc(264 * var(--s)); right: auto; bottom: 0; }
   .scene .drill { left: calc(355 * var(--s)); bottom: calc(109 * var(--s)); }
 }
-.demo { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 18px; border-top: 1px solid light-dark(#d9d9dd, #2a2a2d); }
-.demo p { grid-column: 1 / -1; color: var(--muted); font-size: var(--text-s); }
-.demo button { padding: 0 8px; }
 
 /* ---- Dialogs: a sheet at the right, so the list it came from stays in sight. Short ones stand in the middle. ---- */
 dialog { --box: 0 0 0 1px var(--edge); width: min(500px, calc(100vw - 24px)); height: calc(100dvh - 24px); max-width: none; max-height: none; margin: 12px 12px 12px auto; padding: 0; border: 0; border-radius: 22px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); overflow: hidden; }

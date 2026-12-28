@@ -1,7 +1,7 @@
 // `npm run dev` without Supabase settings: answers the POS from the shop database on this computer (.local-db).
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { callFunction, DEMO_STAFF, bringUpToDate, openShopDb, signIn, signUp } from './db.mjs';
+import { callFunction, bringUpToDate, openShopDb, signIn, signUp } from './db.mjs';
 
 // LOCAL_SHOP=test keeps a second shop beside it, in .local-db-test, for trying things out.
 const dataDir = fileURLToPath(new URL(`../.local-db${process.env.LOCAL_SHOP ? `-${process.env.LOCAL_SHOP}` : ''}`, import.meta.url));
@@ -56,8 +56,7 @@ export function localShop() {
           const db = await openDb();
           const body = await readJson(req);
           if (req.url === '/sign-in') {
-            const demo = DEMO_STAFF.find(s => s.role === body.demo);
-            const userId = demo ? await signIn(db, demo.email, demo.password) : await signIn(db, body.email, body.password);
+            const userId = await signIn(db, body.email, body.password);
             if (!userId) return send(400, { message: 'Wrong email or password.' });
             const token = randomUUID();
             sessions.set(token, userId);

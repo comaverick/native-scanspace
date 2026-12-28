@@ -2,7 +2,7 @@ import { useState } from 'react';
 import drill from './pictures/tools-drill.webp';
 import hammer from './pictures/tools-hammer.webp';
 import paint from './pictures/tools-paint.webp';
-import { isLocalShop, signIn, signUp } from './backend.js';
+import { signIn, signUp } from './backend.js';
 import { Icon } from './Icon.jsx';
 
 export function SignIn({ onSignedIn, problem }) {
@@ -14,11 +14,11 @@ export function SignIn({ onSignedIn, problem }) {
   const [isNew, setIsNew] = useState(false);
   const [done, setDone] = useState('');
 
-  async function enter(credentials) {
+  async function enter() {
     setBusy(true);
     setError('');
     try {
-      await signIn(credentials);
+      await signIn({ email, password });
       await onSignedIn();
     } catch (err) {
       setError(err.message);
@@ -46,7 +46,7 @@ export function SignIn({ onSignedIn, problem }) {
       <form onSubmit={e => {
       e.preventDefault();
       if (isNew) create();
-      else enter({ email, password });
+      else enter();
     }}>
         <h1>{isNew ? 'New staff' : 'Staff sign-in'}</h1>
         <label className="entry"><span>Email</span><input type="email" autoComplete="username" required value={email} onChange={e => setEmail(e.target.value)} /></label>
@@ -64,10 +64,6 @@ export function SignIn({ onSignedIn, problem }) {
         setError('');
         setDone('');
       }}>{isNew ? 'I have a sign-in' : 'New staff'}</button>
-        {isLocalShop && <section className="demo" aria-label="Practice shop">
-            <p>Practice shop, saved on this computer only</p>
-            {['Cashier', 'Manager', 'Owner'].map(role => <button key={role} type="button" className="secondary" disabled={busy} onClick={() => enter({ demo: role.toLowerCase() })}>{role}</button>)}
-          </section>}
       </form>
       <div className="scene">
         <img className="paint" src={paint} alt="" />

@@ -26,7 +26,8 @@ npm test        # database rules, on a throwaway database (also run by GitHub on
 
 Without settings it runs a demo shop on this computer: the same tables and rules as Supabase
 (`supabase/migrations`), filled from the customer app's product list and saved in `apps/pos/.local-db`. It updates itself
-when a migration is added. Stop the POS and delete that folder to start fresh. The demo accounts are in `local/db.mjs`.
+when a migration is added. Stop the POS and delete that folder to start fresh. Sign in
+with one of the demo accounts in `local/db.mjs`.
 
 ## How stock stays right
 

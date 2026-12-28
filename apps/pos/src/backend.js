@@ -2,7 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import { createShopApi } from '../../../packages/shared/index.js';
 
 /* global __LOCAL_SHOP__ */
-export const isLocalShop = __LOCAL_SHOP__;
+const isLocalShop = __LOCAL_SHOP__;
 
 const TOKEN_KEY = 'pos:local-session';
 let onSignedOut = () => {};

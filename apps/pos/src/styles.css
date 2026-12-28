@@ -347,14 +347,18 @@ label.field.tall > span { padding-top: 10px; }
 .settings .field > .segments { flex: none; margin-left: auto; }
 
 /* ---- Sign in ---- */
-/* The tools are cut out, with their own shadows, and stand half on the orange, half on the page. */
-.sign-in { --inset: clamp(16px, 5vw, 88px); min-height: 100dvh; display: grid; grid-template: auto 1fr / minmax(calc(var(--inset) + 432px), 1fr) minmax(0, 1.3fr); padding: 16px; overflow: clip; background: var(--bg); }
-.sign-in .brand { padding: 24px 0 0 var(--inset); }
-.sign-in form { align-self: center; width: 360px; margin-left: var(--inset); padding-block: 32px; display: grid; gap: 16px; }
-.sign-in h1 { margin-bottom: 12px; font-size: 2.25rem; line-height: 1.1; letter-spacing: -0.03em; }
-.scene { position: relative; grid-area: 1 / 2 / -1; container-type: size; border-radius: 24px; background: #e8622a; clip-path: inset(0 0 0 -128px round 24px); }
-.scene img { position: absolute; top: 50%; left: calc(-6cqw - 28px); width: max(82cqh, min(106cqw + 20px, 122cqh)); translate: 0 -48%; animation: tools-in 600ms cubic-bezier(0.22, 1, 0.36, 1); }
-@keyframes tools-in { from { opacity: 0; transform: translateX(32px); } }
+/* The tools are cut out of one photo, each with its own shadow, and stand on the page at both sides of the form.
+   --s is the size on screen of one pixel of that photo, so they keep their sizes among each other. */
+.sign-in { position: relative; isolation: isolate; min-height: 100dvh; display: grid; justify-items: center; align-content: start; padding: clamp(24px, 9dvh, 104px) 24px 24px; overflow: clip; background: linear-gradient(light-dark(#f4f4f5, #0f0f10) 40%, light-dark(#e3e3e6, #1d1d20)); }
+.sign-in .brand { padding: 0; }
+.sign-in form { width: min(360px, 100%); margin-top: 32px; display: grid; gap: 16px; }
+.sign-in h1 { margin-bottom: 12px; font-size: 2.25rem; line-height: 1.1; letter-spacing: -0.03em; text-align: center; }
+.scene { position: absolute; z-index: -1; inset: 0; container-type: size; }
+.scene img { --s: min((100cqw - 360px) / 1560, 100cqh / 1120); --form: calc(50cqw + 180px); position: absolute; animation: tool-in 600ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.scene .paint { width: calc(488 * var(--s)); right: calc(var(--form) + 130 * var(--s)); bottom: calc(350 * var(--s)); }
+.scene .hammer { width: calc(675 * var(--s)); right: calc(var(--form) + 10 * var(--s)); bottom: calc(40 * var(--s)); animation-delay: 120ms; }
+.scene .drill { width: calc(725 * var(--s)); left: calc(var(--form) + 48 * var(--s)); bottom: calc(110 * var(--s)); animation-delay: 60ms; }
+@keyframes tool-in { from { opacity: 0; transform: translateY(24px); } }
 .entry { position: relative; display: grid; gap: 6px; }
 .entry > :is(label, span) { font-weight: 500; }
 .sign-in .entry > input { min-height: 48px; box-shadow: inset 0 0 0 1px light-dark(#d5d5d9, #3a3a3e); }
@@ -364,14 +368,16 @@ label.field.tall > span { padding-top: 10px; }
 .sign-in .primary { margin-top: 8px; }
 .sign-in .plain { margin-top: -8px; }
 @media (max-width: 860px) {
-  .sign-in { grid-template: auto auto 1fr / minmax(0, 1fr); padding: 16px; }
-  .sign-in .brand { padding: 0 8px 16px; }
-  .sign-in form { align-self: start; width: min(420px, 100% - 16px); margin: 0 auto; padding: 40px 0 8px; }
+  .sign-in { grid-template-rows: auto auto 1fr; padding: 28px 24px 16px; }
+  .sign-in form { width: min(420px, 100%); margin-top: 24px; }
   .sign-in h1 { font-size: 1.875rem; }
-  .scene { grid-area: auto; height: clamp(180px, 29dvh, 340px); clip-path: none; }
-  .scene img { top: auto; bottom: -20px; left: 50%; width: min(100cqw, 134cqh); translate: -50% 0; }
+  .scene { position: relative; inset: auto; align-self: end; width: min(520px, 100%); height: auto; aspect-ratio: 1080 / 790; margin-top: 20px; container-type: inline-size; }
+  .scene img { --s: calc(100cqw / 1080); }
+  .scene .paint { left: 0; right: auto; bottom: calc(208 * var(--s)); }
+  .scene .hammer { left: calc(264 * var(--s)); right: auto; bottom: 0; }
+  .scene .drill { left: calc(355 * var(--s)); bottom: calc(109 * var(--s)); }
 }
-.demo { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 18px; border-top: 1px solid var(--line); }
+.demo { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 18px; border-top: 1px solid light-dark(#d9d9dd, #2a2a2d); }
 .demo p { grid-column: 1 / -1; color: var(--muted); font-size: var(--text-s); }
 .demo button { padding: 0 8px; }
 

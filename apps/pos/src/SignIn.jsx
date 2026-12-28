@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import tools from './pictures/tools.webp';
+import drill from './pictures/tools-drill.webp';
+import hammer from './pictures/tools-hammer.webp';
+import paint from './pictures/tools-paint.webp';
 import { isLocalShop, signIn, signUp } from './backend.js';
 import { Icon } from './Icon.jsx';
 
@@ -41,7 +43,6 @@ export function SignIn({ onSignedIn, problem }) {
 
   return <main className="sign-in">
       <p className="brand"><img src="/mark.png" alt="" width="36" height="36" />Multirays</p>
-      <div className="scene"><img src={tools} alt="" /></div>
       <form onSubmit={e => {
       e.preventDefault();
       if (isNew) create();
@@ -68,5 +69,10 @@ export function SignIn({ onSignedIn, problem }) {
             {['Cashier', 'Manager', 'Owner'].map(role => <button key={role} type="button" className="secondary" disabled={busy} onClick={() => enter({ demo: role.toLowerCase() })}>{role}</button>)}
           </section>}
       </form>
+      <div className="scene">
+        <img className="paint" src={paint} alt="" />
+        <img className="drill" src={drill} alt="" />
+        <img className="hammer" src={hammer} alt="" />
+      </div>
     </main>;
 }

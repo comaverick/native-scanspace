@@ -1,5 +1,5 @@
 import {
-  ArrowDown, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Banknote, Bolt, Cable, Check, ChevronRight, Delete, Drill, Eye, EyeOff, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, LockKeyhole, Mail, Minus, Package, PaintRoller, Plug, Plus,
+  ArrowDown, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Banknote, Bolt, Cable, Check, ChevronRight, ChevronsUpDown, Delete, Drill, Eye, EyeOff, Faucet, Grid2x2, Hammer, HardHat, LayoutDashboard, LockKeyhole, Mail, Minus, Package, PaintRoller, Plug, Plus,
   LogOut, ReceiptText, RulerDimensionLine, Search, ScanBarcode, Settings, ShelvingUnit, ShoppingBag, ShoppingCart, Sofa, Store, Table2, Tag, Toolbox, Trash2, Truck, Users, X
 } from 'lucide-react';
 
@@ -18,6 +18,7 @@ const ICONS = {
   minus: Minus,
   trash: Trash2,
   chevron: ChevronRight,
+  switch: ChevronsUpDown,
   close: X,
   leave: LogOut,
   show: Eye,

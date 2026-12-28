@@ -127,24 +127,28 @@ function Shop({ me, products, refresh, reload, leave }) {
   const [nav, spot] = useSpot(shown);
 
   return <div className="app">
-      <header className="sidebar" data-role={me.role}>
-        <img className="mark" src="/mark.png" alt="Multirays" width="40" height="40" />
+      <header className="sidebar">
         <div className="where" title={me.branch.name}>
-          <Icon name="branch" /><span>{me.branch.name}</span>
-          {me.role === 'owner' && <select aria-label="Branch you are working in" value={here} onChange={e => switchBranch(e.target.value)}>{me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select>}
+          <img src="/mark.png" alt="" width="36" height="36" />
+          <span><strong>Multirays</strong><small>{me.branch.name}</small></span>
+          {me.role === 'owner' && <><Icon name="switch" /><select aria-label="Branch you are working in" value={here} onChange={e => switchBranch(e.target.value)}>{me.branches.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></>}
         </div>
         {problem && <p className="error" role="alert">{problem}</p>}
         <nav aria-label="Modules" ref={nav}>
           {spot && <span className="spot" aria-hidden="true" style={spot} />}
           {PARTS.map(part => [part, Object.entries(SCREENS).filter(([, [, needed, of]]) => of === part && allowed(me.role, needed))]).filter(([, screens]) => screens.length).map(([part, screens]) => <div key={part}>
               {part && <h2>{part}</h2>}
-              {screens.map(([key, [label]]) => <button key={key} title={label} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
+              {screens.map(([key, [label]]) => <button key={key} aria-current={shown === key ? 'page' : undefined} onClick={() => setScreen(key)}>
                   <Icon name={key} /><span>{label}</span>
                   {key === 'orders' && waiting > 0 && <span key={waiting} className="count" aria-label={`${waiting} new`}>{waiting}</span>}
                 </button>)}
             </div>)}
         </nav>
-        <div className="who" title={`${me.name}, ${ROLE_NAMES[me.role]}`}><span className="initials" aria-hidden="true">{me.name.split(/\s+/).map(w => w[0]).slice(0, 2).join('')}</span><span className="sr-only">{me.name}, {ROLE_NAMES[me.role]}</span><button className="icon-button" aria-label="Sign out" title="Sign out" onClick={leave}><Icon name="leave" /></button></div>
+        <div className="who">
+          <span className="initials" aria-hidden="true">{me.name.split(/\s+/).map(w => w[0]).slice(0, 2).join('')}</span>
+          <span><strong>{me.name}</strong><small>{ROLE_NAMES[me.role]}</small></span>
+          <button className="icon-button" aria-label="Sign out" title="Sign out" onClick={leave}><Icon name="leave" /></button>
+        </div>
       </header>
       {/* Stays open, so looking something up never loses a half-finished sale. A new branch starts a new sale. */}
       <main className="sell" hidden={shown !== 'sell'}><SellScreen key={here} shown={shown === 'sell'} products={products} branch={me.branch.name} refresh={refresh} /></main>

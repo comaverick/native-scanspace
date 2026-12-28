@@ -25,7 +25,7 @@
   --r-panel: 18px; --r: 12px; --r-s: 9px;
   --shadow: 0 24px 64px light-dark(rgb(20 16 12 / 0.2), rgb(0 0 0 / 0.6));
   --text-s: 0.8125rem; --text-l: 1rem; --text-xl: 1.75rem;
-  --control: 42px; --gap: 14px; --side-width: 92px;
+  --control: 42px; --gap: 14px; --side-width: 236px;
   --ease: 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 :root[data-theme='light'] { color-scheme: light; }
@@ -118,39 +118,37 @@ input[type='checkbox']:disabled { opacity: 0.5; cursor: default; }
 
 /* ---- Frame ---- */
 .app { position: fixed; inset: 0; display: grid; grid-template-columns: var(--side-width) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-.sidebar { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 16px 8px 12px; overflow-y: auto; scrollbar-width: none; }
-.mark { flex: none; border-radius: 12px; }
+.sidebar { display: flex; flex-direction: column; gap: 14px; padding: 14px 8px 12px 12px; min-width: 0; overflow-y: auto; scrollbar-width: none; }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.0625rem; font-weight: 600; }
 .brand img { border-radius: 9px; }
-.where { position: relative; flex: none; width: 100%; padding: 6px 2px; border-radius: var(--r); display: grid; justify-items: center; gap: 4px; color: var(--muted); text-align: center; font-size: 0.6875rem; font-weight: 500; line-height: 1.25; }
-.where span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.where, .who { position: relative; flex: none; display: flex; align-items: center; gap: 11px; padding: 8px; border-radius: 14px; }
+.where img { border-radius: 10px; }
+.where .icon { width: 16px; height: 16px; color: var(--muted); }
+:is(.where, .who) > span:not(.initials) { flex: 1; min-width: 0; display: grid; line-height: 1.3; }
+:is(.where, .who) :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.where strong { font-size: 0.9375rem; letter-spacing: -0.01em; }
 .where select { position: absolute; inset: 0; height: 100%; opacity: 0; }
 .where:has(select:focus-visible) { outline: 2px solid var(--link); outline-offset: -2px; }
-.sidebar > .error { padding: 8px; font-size: 0.75rem; }
-.sidebar nav { position: relative; flex: 1 0 auto; width: 100%; display: grid; align-content: start; gap: 12px; }
+.sidebar > .error { padding: 8px 10px; font-size: var(--text-s); }
+.sidebar nav { position: relative; flex: 1 0 auto; display: grid; align-content: start; gap: 18px; }
 .sidebar nav > div { display: grid; gap: 2px; }
-.sidebar h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.sidebar nav > div + div::before { content: ''; justify-self: center; width: 28px; height: 1px; margin-bottom: 9px; background: var(--edge); }
-.sidebar nav > div > button { position: relative; width: 100%; min-height: 52px; padding: 7px 2px 6px; display: grid; justify-items: center; align-content: center; gap: 4px; border-radius: 14px; color: var(--muted); font-size: 0.6875rem; font-weight: 500; line-height: 1.2; white-space: nowrap; }
-.sidebar nav .icon { width: 20px; height: 20px; }
-.spot { position: absolute; top: 0; left: 0; border-radius: 14px; background: var(--main); transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), width 280ms cubic-bezier(0.22, 1, 0.36, 1); }
-.sidebar nav > div > [aria-current] { color: var(--on-main); }
-.sidebar nav .count { position: absolute; top: 3px; left: calc(50% + 6px); min-width: 18px; padding: 0 5px; font-size: 0.6875rem; line-height: 18px; box-shadow: 0 0 0 2px var(--bg); }
+.sidebar h2 { padding: 0 12px 5px; font-size: 0.75rem; font-weight: 500; letter-spacing: 0; color: var(--muted); }
+.sidebar nav > div > button { position: relative; display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 0 12px; border-radius: 11px; color: var(--muted); font-weight: 500; white-space: nowrap; text-align: left; }
+.sidebar nav .icon { width: 19px; height: 19px; }
+.spot { position: absolute; top: 0; left: 0; border-radius: 11px; background: light-dark(#fff, #26262b); box-shadow: var(--box); transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), width 280ms cubic-bezier(0.22, 1, 0.36, 1); }
+.sidebar nav > div > [aria-current] { color: var(--ink); font-weight: 600; }
+.sidebar nav .count { margin-left: auto; }
 .sidebar nav :focus-visible { outline-offset: -2px; }
-.who { flex: none; display: grid; justify-items: center; gap: 4px; }
-.initials { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; background: var(--surface); box-shadow: var(--box); font-size: 0.75rem; font-weight: 600; }
-/* A low window has no room for the names, only the icons. An owner has the most pages, so theirs go first. */
-@media (min-width: 721px) and (max-height: 830px) {
-  .sidebar[data-role='owner'] { gap: 6px; padding-block: 12px 8px; }
-  .sidebar[data-role='owner'] nav { gap: 8px; }
-  .sidebar[data-role='owner'] nav > div > button { min-height: 38px; padding: 0; }
-  .sidebar[data-role='owner'] :is(nav > div > button > span:not(.count), .where span) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-}
-@media (min-width: 721px) and (max-height: 690px) {
-  .sidebar { gap: 6px; padding-block: 12px 8px; }
-  .sidebar nav { gap: 8px; }
-  .sidebar nav > div > button { min-height: 38px; padding: 0; }
-  .sidebar :is(nav > div > button > span:not(.count), .where span) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.who { padding-right: 0; gap: 10px; }
+.who .icon-button { width: 36px; }
+.who strong { font-weight: 500; }
+.initials { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: 50%; background: var(--surface); box-shadow: var(--box); font-size: 0.75rem; font-weight: 600; }
+/* All pages stay in view in a low window. */
+@media (min-width: 901px) and (max-height: 760px) {
+  .sidebar { gap: 8px; padding-block: 8px 6px; }
+  .sidebar nav { gap: 10px; }
+  .sidebar nav > div > button { min-height: 34px; }
+  .sidebar h2 { padding-bottom: 2px; }
 }
 .count { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--mark); color: var(--on-mark); font-size: 0.75rem; font-weight: 600; line-height: 20px; text-align: center; }
 
@@ -335,15 +333,14 @@ label.field.tall > span { padding-top: 10px; }
 .takings { padding: 22px 22px 0; }
 .takings > header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 20px 32px; }
 .takings :is(h2, dt) { font-size: 0.875rem; font-weight: 400; letter-spacing: 0; color: var(--muted); }
-.takings header strong { display: block; margin: 6px 0 10px; font-size: 3.5rem; line-height: 1; letter-spacing: -0.05em; font-variant-numeric: normal; }
+.takings header strong { display: block; margin: 6px 0 10px; font-size: 3.25rem; line-height: 1; letter-spacing: -0.05em; font-variant-numeric: normal; }
 .takings header p { color: var(--muted); }
 .change { display: inline-flex; align-items: center; gap: 3px; margin-right: 3px; padding: 2px 8px 2px 5px; border-radius: 7px; background: var(--good-soft); color: var(--good); font-weight: 600; }
 .change.down { background: var(--danger-soft); color: var(--danger); }
 .change .icon { width: 14px; height: 14px; stroke-width: 2.2; }
-.takings dl { display: flex; }
-.takings dl > div { display: grid; align-content: start; gap: 4px; padding: 0 22px; }
-.takings dl > div + div { border-left: 1px solid var(--line); }
-.takings dl > div:last-child { padding-right: 0; }
+.takings dl { display: flex; gap: 18px; }
+.takings dl > div { display: grid; align-content: start; gap: 4px; }
+.takings dl > div + div { padding-left: 18px; border-left: 1px solid var(--line); }
 .takings dd { margin: 0; font-size: 1.375rem; font-weight: 600; line-height: 1.3; letter-spacing: -0.02em; }
 
 /* The pegboard of the sign-in page, counting sales */
@@ -352,7 +349,7 @@ label.field.tall > span { padding-top: 10px; }
 .tick { position: absolute; left: 0; bottom: calc(34px + var(--tall) * var(--up)); translate: 0 50%; font-size: 0.75rem; line-height: 1; color: var(--muted); }
 .days { position: absolute; inset: 0 0 0 48px; display: flex; }
 .days > div { flex: 1; min-width: 0; display: grid; grid-template-rows: var(--tall) 34px; justify-items: center; }
-.pegs { position: relative; width: max(var(--peg), round(down, var(--wide, 80%), var(--peg))); background: radial-gradient(circle, light-dark(#dcdce1, #33333a) 1.4px, transparent 2px) 0 0 / var(--peg) var(--peg); }
+.pegs { position: relative; width: max(var(--peg), round(down, var(--wide, 88%), var(--peg))); background: radial-gradient(circle, light-dark(#dcdce1, #33333a) 1.4px, transparent 2px) 0 0 / var(--peg) var(--peg); }
 .few { --wide: 58%; }
 .pegs i { position: absolute; inset: auto 0 0; height: calc(var(--rows) * var(--peg)); background: radial-gradient(circle, var(--dot, var(--ink)) calc(var(--peg) * 0.37), transparent calc(var(--peg) * 0.43)) 0 100% / var(--peg) var(--peg), var(--surface); animation: fill 520ms steps(12) backwards; }
 @keyframes fill { from { clip-path: inset(100% 0 0); } }
@@ -550,28 +547,38 @@ dialog.slim[open] { animation-name: rise; }
 @media (prefers-reduced-motion: reduce) { *, *::before, dialog[open] { transition: none !important; animation: none !important; } }
 
 /* ---- Small laptops and tablets ---- */
-@media (max-width: 1180px) {
-  :root { --side-width: 84px; }
-  .pane, .module .pane { padding-inline: 8px 16px; }
-  .sell { grid-template-columns: minmax(0, 1fr) 336px; }
-  .sell .pane { padding-inline: 8px 12px; }
-  .products { grid-template-columns: repeat(auto-fill, minmax(152px, 1fr)); gap: 10px; }
+@media (max-width: 1300px) {
   .columns, .columns.even, .dashboard { grid-template-columns: minmax(0, 1fr); }
   .table .extra-wide { display: none; }
+}
+@media (max-width: 1180px) {
+  :root { --side-width: 212px; }
+  .pane, .module .pane { padding-inline: 8px 16px; }
+  .sell { grid-template-columns: minmax(0, 1fr) 312px; }
+  .sell .pane { padding-inline: 8px 12px; }
+  .products { grid-template-columns: repeat(auto-fill, minmax(152px, 1fr)); gap: 10px; }
+}
+
+/* An upright tablet has no width to spare, so the pages are in a row at the top. */
+@media (max-width: 900px) {
+  .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .sidebar { flex-direction: row; align-items: center; gap: 8px; padding: 8px 12px; overflow: visible; }
+  .sidebar nav { flex: 1; min-width: 0; display: flex; gap: 2px; overflow-x: auto; scroll-behavior: smooth; scrollbar-width: none; }
+  .sidebar nav > div { flex: none; display: flex; }
+  .sidebar h2, .who > span.initials, .who > span:not(.initials) { display: none; }
+  .where { max-width: 190px; }
+  .pane, .module .pane { padding-inline: 16px; }
 }
 
 /* ---- Phones ---- */
 @media (max-width: 720px) {
   .app { position: static; display: block; min-height: 100dvh; }
-  .sidebar { flex-direction: row; gap: 12px; padding: 10px 16px; overflow: visible; }
-  .where { width: auto; flex: 0 1 auto; margin-right: auto; padding: 8px 10px; grid-auto-flow: column; align-items: center; gap: 8px; color: var(--ink); font-size: 0.875rem; text-align: left; }
-  .where span { -webkit-line-clamp: 1; }
-  .mark { width: 34px; height: 34px; border-radius: 10px; }
-  .initials { display: none; }
-  .sidebar nav { position: fixed; z-index: 3; inset: auto 0 0; width: auto; display: flex; gap: 0; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--surface); box-shadow: 0 -1px var(--line); overflow-x: auto; scroll-behavior: smooth; scrollbar-width: none; }
-  .sidebar nav > div { display: flex; gap: 0; }
-  .sidebar nav > div::before { display: none; }
-  .sidebar nav > div > button { width: auto; min-width: 76px; }
+  .sidebar { justify-content: space-between; padding: 8px 8px 8px 10px; }
+  .where { max-width: none; }
+  .sidebar nav { position: fixed; z-index: 3; inset: auto 0 0; gap: 0; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: var(--surface); box-shadow: 0 -1px var(--line); }
+  .sidebar nav > div > button { min-width: 76px; min-height: 52px; display: grid; justify-items: center; align-content: center; gap: 4px; padding: 7px 2px 6px; font-size: 0.6875rem; line-height: 1.2; }
+  .sidebar nav .count { position: absolute; top: 3px; left: calc(50% + 6px); min-width: 18px; margin: 0; padding: 0 5px; font-size: 0.6875rem; line-height: 18px; }
+  .spot { background: var(--fill); box-shadow: none; }
   .app > main { padding-bottom: 72px; }
   .pane { overflow: visible; }
   .pane, .module .pane, .sell .pane { padding-inline: 16px; }
@@ -584,9 +591,9 @@ dialog.slim[open] { animation-name: rise; }
   .chips { margin-inline: -16px; padding-inline: 16px; }
   .takings { padding: 18px 16px 0; }
   .takings header strong { font-size: 2.75rem; }
-  .takings dl { flex: 1 0 100%; }
-  .takings dl > div { flex: 1; padding: 0 12px; }
-  .takings dl > div:first-child { padding-left: 0; }
+  .takings dl { flex: 1 0 100%; gap: 12px; }
+  .takings dl > div { flex: 1; }
+  .takings dl > div + div { padding-left: 12px; }
   .takings dd { font-size: 1rem; }
   .chart { --peg: 8px; }
   .days { left: 40px; }

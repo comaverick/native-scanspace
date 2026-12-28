@@ -107,7 +107,7 @@ function Sales({ data, at, setAt }) {
           <div><dt>Refunds</dt><dd>{formatPrice(data.refunds)}</dd><small>{formatPrice(before.refunds)} {earlier}</small></div>
         </dl>
       </header>
-      <SalesChart key={period} days={chart} before={period === 7 ? before.days : null} onlyLast={period === 1} branches={data.branches} at={at} setAt={setAt} dayName={dayName} />
+      <SalesChart key={period} days={chart} before={period === 7 && before.sales > 0 ? before.days : null} onlyLast={period === 1} branches={data.branches} at={at} setAt={setAt} dayName={dayName} />
     </section>;
 }
 

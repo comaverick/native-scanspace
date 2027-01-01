@@ -134,6 +134,8 @@ function sanitizeScanMesh(raw) {
       ...(sanitizePieceCut(raw.pieceCut) ? { pieceCut: sanitizePieceCut(raw.pieceCut) } : {}),
       // the crisp furniture for Walk (crisp.bin), and when it was made
       ...(sanitizeLocalUri(raw.crispUri) ? { crispUri: sanitizeLocalUri(raw.crispUri), crispStamp: Math.max(0, Math.round(Number(raw.crispStamp) || 0)) } : {}),
+      // (the cloud is still making it: looked for while the room is open)
+      ...(raw.crispAwaited === true ? { crispAwaited: true } : {}),
       // the doors, windows and curtains the cloud knew in the photos: they stay as they are when a wall is painted
       ...(Array.isArray(raw.wallOpenings) ? { wallOpenings: sanitizeWallOpenings(raw.wallOpenings) } : {}),
       ...(Array.isArray(raw.rebuiltPieces) ? {

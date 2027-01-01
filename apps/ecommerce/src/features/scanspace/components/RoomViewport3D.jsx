@@ -10,7 +10,7 @@ import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
 import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, inSlices, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjectsSteps, strayBits, wallBulges, wallBulgesAhead } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
-import { loadScanMeshAssets } from '../core/scanMeshLoader';
+import { loadCrisp, loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
 import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, roomForGlow, setWallPaint, WALL_BIT_GLSL, WALL_PAINT_GLSL, wallGlowSteps, wallPaintSteps } from './scanWallPaint';
 import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
@@ -1613,7 +1613,11 @@ export function RoomViewport3D({
   // Every edit of the room (a moved piece, a colour) makes a new copy of it, scan included: the scan is loaded again
   // only when it really changed, or each move read all its photos again (a long stall, and on a phone the old and new
   // photos together could close the app)
-  const scanMeshKey = useMemo(() => JSON.stringify(room.scanMesh || null), [room.scanMesh]);
+  // (the crisp furniture comes later than the rest and is put in on its own)
+  const scanMeshKey = useMemo(() => {
+    const { cloudScanId: _i, crispUri: _u, crispStamp: _s, crispAwaited: _a, ...rest } = room.scanMesh || {};
+    return JSON.stringify(rest);
+  }, [room.scanMesh]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const scanMesh = useMemo(() => room.scanMesh, [scanMeshKey]);
   const hasTexturedScan = Boolean(room.scanMesh?.meshUri && room.scanMesh?.keyframes?.length);
@@ -2045,6 +2049,25 @@ export function RoomViewport3D({
       active = false;
     };
   }, [scanMesh]);
+
+  // The crisp furniture, arrived while the room is open: only the pieces change, the room stays as it is
+  const crispUri = room.scanMesh?.crispUri || '';
+  useEffect(() => {
+    const assets = scanMeshAssetsRef.current;
+    if (scanLoad !== 'ready' || !assets?.spare || !crispUri || assets.crispUri === crispUri) return undefined;
+    let active = true;
+    void loadCrisp(crispUri).then(crisp => {
+      if (!active || !crisp || scanMeshAssetsRef.current !== assets) return;
+      assets.crispLayer?.dispose();
+      crispRef.current?.mesh.removeFromParent();
+      crispRef.current = null;
+      Object.assign(assets, { crisp, crispUri, crispLayer: undefined, ghostParts: undefined });
+      setScanMeshVersion(v => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [crispUri, scanLoad]);
 
   // Update 16x2 wall paint palette & sheen texture reactively without geometry rebuild
   useEffect(() => {
@@ -2602,7 +2625,7 @@ export function RoomViewport3D({
     if (builtScanRef.current) {
       const assets = scanMeshAssetsRef.current;
       const openings = room.scanMesh?.wallOpenings;
-      const key = `${outlineKey(room.floorPolygon)}|${room.ceilingHeight}|${JSON.stringify(openings || [])}`;
+      const key = `${outlineKey(room.floorPolygon)}|${room.ceilingHeight}|${JSON.stringify(openings || [])}|${assets.crispUri}`;
       if (wallMapRef.current?.assets !== assets || wallMapRef.current.key !== key) {
         dropWallMap(wallMapRef.current);
         wallMapRef.current = { assets, key, paint: undefined, steps: null };

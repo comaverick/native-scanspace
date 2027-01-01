@@ -335,6 +335,12 @@ const crispStampOf = done => fileStampOf(done, 'crisp.bin', 'crispAt');
 /** ... the ceiling and walls as clean flat pictures. */
 const flatStampOf = done => fileStampOf(done, 'flat.glb', 'flatAt');
 
+// The crisp furniture takes the cloud some 12 minutes more than the room (an hour when its computers are busy); after
+// this long nobody waits for it any more
+const CRISP_WAIT_SEC = 90 * 60;
+/** Whether the cloud is still at work on this result's crisp furniture. */
+const crispAwaitedOf = done => done?.crisp === 'pending' && Date.now() / 1000 - stage2StampOf(done) < CRISP_WAIT_SEC;
+
 /** The doors, windows and curtains in the walls: in the result's own list, so there is nothing to download. */
 const openingsOf = done => (Array.isArray(done?.openings) ? sanitizeWallOpenings(done.openings) : []);
 
@@ -343,7 +349,7 @@ async function downloadCrisp(folder, scanDir, done) {
   const crispStamp = crispStampOf(done);
   const crispUri = `${scanDir}/da3_crisp_${crispStamp}.bin`;
   await new File(crispUri).write(await downloadStorageBinary(`${folder}/crisp.bin`, true));
-  return { crispUri, crispStamp };
+  return { crispUri, crispStamp, crispAwaited: false };
 }
 
 /** Saves the clean ceiling and walls beside the mesh. */
@@ -392,7 +398,7 @@ async function downloadStage2(folder, scanDir, done) {
     }
     out.wallOpenings = openingsOf(done);
     if (crispStampOf(done)) Object.assign(out, await downloadCrisp(folder, scanDir, done));
-    else out.crispUri = ''; // (made for other pieces than these)
+    else Object.assign(out, { crispUri: '', crispAwaited: crispAwaitedOf(done) }); // (an older one was made for other pieces)
     if (flatStampOf(done)) Object.assign(out, await downloadFlat(folder, scanDir, done));
     else out.flatSheetsUri = '';
     complete = true;
@@ -416,7 +422,7 @@ async function findCloudScanId(sm) {
  * A room the cloud has worked on again since this phone got it: fetches the newer hole patches and pieces, and the
  * mesh when that is another one too. Returns the manifest fields to change, or null when there is nothing newer or
  * not everything arrived (tried again next time the room is opened). `onProgress`: 'found' when there is something newer
- * to fetch, 'failed' when it did not all arrive.
+ * to fetch ('crisp': nothing but its crisp furniture), 'failed' when it did not all arrive.
  */
 export async function fetchNewerStage2(room, onProgress) {
   const sm = room?.scanMesh;
@@ -437,13 +443,17 @@ export async function fetchNewerStage2(room, onProgress) {
       if (!stamp || stamp !== sm.stage2Stamp) return null;
       // the same result, its doors and windows found since, or found better: they are in the list just read
       const list = openingsOf(done);
-      const openings = list.length && JSON.stringify(list) !== JSON.stringify(sm.wallOpenings || []) ? { cloudScanId: scanId, wallOpenings: list } : null;
+      const openings = list.length && JSON.stringify(list) !== JSON.stringify(sm.wallOpenings || []) ? { wallOpenings: list } : null;
       // ... or its crisp furniture or its clean walls made since: only those are fetched
       const crisp = crispStampOf(done) > (sm.crispStamp || 0);
       const flat = flatStampOf(done) > (sm.flatStamp || 0);
-      if (!crisp && !flat) return openings;
+      if (!crisp && !flat) {
+        const awaited = crispAwaitedOf(done);
+        if (!openings && awaited === (sm.crispAwaited === true)) return null;
+        return { cloudScanId: scanId, ...openings, crispAwaited: awaited };
+      }
       found = true;
-      onProgress?.('found');
+      onProgress?.(flat ? 'found' : 'crisp');
       return { cloudScanId: scanId, ...openings, ...(crisp ? await downloadCrisp(folder, scanDir, done) : {}), ...(flat ? await downloadFlat(folder, scanDir, done) : {}) };
     }
     found = true;

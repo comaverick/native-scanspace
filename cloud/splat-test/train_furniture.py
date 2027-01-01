@@ -1,65 +1,29 @@
-"""Splat test 2 (not part of the worker): one scan's room as Gaussian splats from all its photos, held to the measured
-depths, with each photo's camera and brightness corrected on the way. Every 8th photo is kept out of training to judge
-by. It also learns from views no photo took (round the side, closer), made from the measured depths of all photos: without
-them a piece is only right from where the photos were and falls apart into hairs elsewhere.
-Input: <SPLAT_SCRATCH>/<SPLAT_NAME> from prep.py plus depths.npy (float16, photos x h x w).
-Writes <name>_splats.npz (room frame), <name>_report.json and <name>_test/*.jpg (photo | splats)."""
+"""One scan's furniture as Gaussian splats, from all its photos, held to the measured depths, with each photo's camera and
+brightness corrected on the way. What counts is the furniture (everything that stands clear of the walls, floor and
+ceiling): the rest is only learnt as far as it is the background of it. With `sides` it also learns from views no photo
+took (round the side, closer), made from the measured depths of all photos: without them a piece is only right from where
+the photos were and falls apart into hairs elsewhere.
+Run by the worker (crisp_train in modal_app.py); `crisptest` there runs it on a scan of this laptop.
+usage: train_furniture.py <folder of crisp.py's pack_inputs> <out.pkl> [settings as JSON, see SETTINGS]
+Writes {npz: the splats (room frame), report, pics: photo | splats}."""
 import io
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
-try:
-    import modal
-except (ImportError, RuntimeError):
-    modal = None      # the training half, in its own Python
-
-if modal:
-    SCRATCH = Path(os.environ.get("SPLAT_SCRATCH", "."))
-    NAME = os.environ.get("SPLAT_NAME", "d9ea")
-    ITERS = int(os.environ.get("SPLAT_ITERS", "30000"))
-    CAP = int(os.environ.get("SPLAT_CAP", "1200000"))
-    ALL = os.environ.get("SPLAT_ALL", "0") == "1"      # learn from every photo, none kept out: for a room with few
-    # the views no photo took, too; not for a room with few photos (0938 came out softer from where they were taken)
-    SIDES = os.environ.get("SPLAT_SIDES", "0" if ALL else "1") == "1"
-    GPU = os.environ.get("SPLAT_GPU", "A100-40GB")
-
-    app = modal.App("scanspace-splat-test")
-    # gsplat's ready-made build is for Python 3.10 (Ubuntu's own); Modal itself needs 3.11, so training runs beside it
-    GS = "/opt/gs/bin"
-    image = (
-        modal.Image.from_registry("nvidia/cuda:12.1.1-devel-ubuntu22.04", add_python="3.11")
-        .apt_install("python3.10-venv", "ninja-build", "build-essential")
-        .run_commands("/usr/bin/python3.10 -m venv /opt/gs", f"{GS}/pip install torch==2.4.0 'numpy<2' pillow scipy ninja",
-                      f"{GS}/pip install gsplat==1.4.0+pt24cu121 --extra-index-url https://docs.gsplat.studio/whl/pt24cu121")
-        .add_local_file(__file__, "/root/train_furniture.py")
-    )
-    if (SCRATCH / NAME).exists():
-        image = image.add_local_dir(str(SCRATCH / NAME), "/data")
-
-    @app.function(image=image, gpu=GPU, cpu=4.0, memory=24576, timeout=3600)
-    def train(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
-        import pickle
-        import subprocess
-
-        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(iters), str(cap), str(int(every)), str(int(sides))], check=True)
-        return pickle.loads(Path("/tmp/out.pkl").read_bytes())
-
-    @app.local_entrypoint()
-    def main():
-        r = train.remote(ITERS, CAP, ALL, SIDES)
-        (SCRATCH / f"{NAME}_splats.npz").write_bytes(r["npz"])
-        (SCRATCH / f"{NAME}_report.json").write_text(json.dumps(r["report"]))
-        t = SCRATCH / f"{NAME}_test"
-        t.mkdir(exist_ok=True)
-        for f, b in r["pics"].items():
-            (t / f).write_bytes(b)
-        print({k: v for k, v in r["report"].items() if k not in ("log", "test")})
+SETTINGS = {
+    "iters": 20000,      # 10000 is visibly softer from the side; 30000 of the whole room is no sharper than this
+    "cap": 600000,       # most splats; about half end up in the phone's file
+    "focus": True,       # the furniture first (needs the room's outline)
+    "sides": True,       # the views no photo took, too: cleaner edges from the side, hardly softer from where the photos were
+    "every": False,      # learn from every photo: for a room with few. Without it every 16th shape photo is kept out to judge by
+    "judge": True,       # how close to the photos kept out it comes, and pictures of it
+}
+REST = 0.12              # what a pixel of wall, floor or ceiling counts beside one of furniture
 
 
-def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
+def work(d: Path, iters: int, cap: int, focus: bool, sides: bool, every: bool, judge: bool) -> dict:
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -69,12 +33,11 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
     from gsplat.strategy import MCMCStrategy
 
     t0 = time.time()
-    d = Path("/data")
     meta = json.loads((d / "cameras.json").read_text())
     cams, off = meta["frames"], np.array(meta["roomOffset"])
     D = np.load(d / "depths.npy", mmap_mode="r")
     n_cam = len(cams)
-    test = {i for i in range(4, n_cam, 16) if cams[i]["file"].startswith("geo")}      # (the big photos are too few to spare)
+    test = {i for i in range(4, n_cam, 16) if cams[i]["file"].startswith("geo")} if judge else set()      # (the big photos are too few to spare)
     train_ids = [i for i in range(n_cam) if every or i not in test]
     imgs, Ks, c2w = [], [], []
     for f in cams:
@@ -95,6 +58,32 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
     edge = (F.max_pool2d(lg, 5, 1, 2) + F.max_pool2d(-lg, 5, 1, 2))[:, 0]
     trust = (edge < 0.08) & (depths > 0.15) & (depths < 8)
 
+    # which pixels show furniture: what stands clear of the walls, the floor and the ceiling
+    room = meta.get("room") or {}
+    focus = focus and len(room.get("outline") or []) > 2
+    inside = torch.ones_like(trust)
+    if focus:
+        line = torch.tensor(room["outline"], dtype=torch.float32).cuda()
+        ahead = torch.roll(line, -1, 0)
+        for i in range(n_cam):
+            H, W = imgs[i].shape[:2]
+            dh, dw = depths.shape[1:]
+            v, u = torch.meshgrid((torch.arange(dh, device="cuda") + 0.5) * H / dh, (torch.arange(dw, device="cuda") + 0.5) * W / dw, indexing="ij")
+            z = depths[i]
+            X = torch.stack([(u - Ks[i][0, 2]) / Ks[i][0, 0] * z, (v - Ks[i][1, 2]) / Ks[i][1, 1] * z, z], -1)
+            back = torch.linalg.inv(w2c0[i])
+            X = X @ back[:3, :3].T + back[:3, 3]
+            at = X[..., [0, 2]][..., None, :]
+            along = ahead - line
+            t = (((at - line) * along).sum(-1) / (along ** 2).sum(-1)).clamp(0, 1)
+            wall = (at - line - t[..., None] * along).norm(dim=-1).amin(-1)
+            cross = (line[:, 1] > at[..., 1]) != (ahead[:, 1] > at[..., 1])
+            odd = (cross & (at[..., 0] < (ahead[:, 0] - line[:, 0]) * (at[..., 1] - line[:, 1]) / (ahead[:, 1] - line[:, 1] + 1e-9) + line[:, 0])).sum(-1) % 2
+            inside[i] = (odd == 1) & (wall > 0.1) & (X[..., 1] > 0.05) & (X[..., 1] < room["ceiling"] - 0.15) & (z > 0.15) & (z < 8)
+    shown = inside.float().mean((1, 2)).cpu().numpy()
+    # (and a rim round it: its edges are learnt against what is behind them)
+    near = F.max_pool2d(inside[:, None].float(), 9, 1, 4)
+
     # how often each photo is shown: by how few others see the same places (30 cm cubes), so a corner with ten photos
     # is learnt as well as the desk with ninety
     rng = np.random.default_rng(0)
@@ -111,18 +100,21 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
             seen[c] = seen.get(c, 0) + 1
     often = np.array([np.mean([1 / seen[c] for c in cells[i]]) for i in train_ids])
     often = np.clip(often / np.median(often), 0.5, 6)
+    if focus:      # a photo of nothing but wall is hardly needed
+        often *= np.clip(shown[train_ids] / 0.3, 0.15, 1)
     often /= often.sum()
 
     # starting points: the measured depths of the training photos, more from the seldom seen places
     P, C = [], []
     for i, share in zip(train_ids, often):
-        per = int(600000 * share)
+        per = int(min(600000, 0.75 * cap) * share)
         z = depths[i].cpu().numpy()
         h, w = z.shape
         ok = np.flatnonzero(trust[i].cpu().numpy())
         if len(ok) < 100:
             continue
-        s = rng.choice(ok, min(per, len(ok)), replace=False)
+        pick = np.where(inside[i].cpu().numpy().ravel()[ok], 1.0, REST if focus else 1.0)
+        s = rng.choice(ok, min(per, len(ok)), replace=False, p=pick / pick.sum())
         v, u = np.divmod(s, w)
         H, W = imgs[i].shape[:2]
         U, V = (u + 0.5) * W / w, (v + 0.5) * H / h
@@ -176,12 +168,16 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
     g = (g / g.sum())
     win = (g[:, None] * g[None])[None, None].repeat(3, 1, 1, 1)
 
-    def ssim(a, b):
+    def ssim(a, b, weight=None):
         a, b = a.permute(2, 0, 1)[None], b.permute(2, 0, 1)[None]
         f = lambda x: F.conv2d(x, win, padding=5, groups=3)
         ma, mb = f(a), f(b)
         va, vb, cab = f(a * a) - ma * ma, f(b * b) - mb * mb, f(a * b) - ma * mb
-        return (((2 * ma * mb + 1e-4) * (2 * cab + 9e-4)) / ((ma * ma + mb * mb + 1e-4) * (va + vb + 9e-4))).mean()
+        m = ((2 * ma * mb + 1e-4) * (2 * cab + 9e-4)) / ((ma * ma + mb * mb + 1e-4) * (va + vb + 9e-4))
+        return m.mean() if weight is None else (m * weight).sum() / weight.sum() / 3
+
+    def counts(i, h, w):      # what each pixel of a photo counts
+        return REST + (1 - REST) * F.interpolate(near[i:i + 1], (h, w), mode="nearest")[0, 0] if focus else torch.ones(h, w, device="cuda")
 
     def canonical(i):      # a photo's depth-sized colours, without its own brightness
         c = F.interpolate(imgs[i].float().permute(2, 0, 1)[None] / 255.0, depths.shape[1:], mode="area")[0].permute(1, 2, 0)
@@ -298,7 +294,8 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
         out, alpha, info = draw(view(i, p), Ks[i], w, h, 0 if step < 2000 else 1)
         rgb = out[0, ..., :3] * torch.exp(tn[:3]) + tn[3:]
         strategy.step_pre_backward(params, opts, state, step, info)
-        loss = 0.8 * (rgb - gt).abs().mean() + 0.2 * (1 - ssim(rgb, gt))
+        q = counts(i, h, w)
+        loss = 0.8 * ((rgb - gt).abs().mean(-1) * q).sum() / q.sum() + 0.2 * (1 - ssim(rgb, gt, q))
         wd = 0.2 * (0.25 if every else 0.05) ** (step / iters)      # (few photos: the measured depth holds the shape longer)
         dh, dw = depths.shape[1:]
         zd = F.interpolate(out[0, ..., 3][None, None], (dh, dw), mode="area")[0, 0].clamp(0.05, 50)
@@ -351,13 +348,16 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
         with torch.no_grad():
             out, _, _ = draw(view(i, p), Ks[i], w, h)
             rgb = (out[0, ..., :3] * torch.exp(tn[:3]) + tn[3:]).clamp(0, 1)
-            res.append({"file": cams[i]["file"], "psnr": round(float(-10 * torch.log10(((rgb - gt) ** 2).mean())), 2), "ssim": round(float(ssim(rgb, gt)), 3), "w2c": view(i, p).cpu().numpy().tolist()})
+            own = F.interpolate(inside[i][None, None].float(), (h, w), mode="nearest")[0, 0]      # (its furniture alone)
+            res.append({"file": cams[i]["file"], "psnr": round(float(-10 * torch.log10(((rgb - gt) ** 2).mean())), 2), "ssim": round(float(ssim(rgb, gt)), 3),
+                        "share": round(float(own.mean()), 3), "psnrOwn": round(float(-10 * torch.log10((((rgb - gt) ** 2).mean(-1) * own).sum() / own.sum().clamp(min=1) + 1e-9)), 2),
+                        "ssimOwn": round(float(ssim(rgb, gt, own + 1e-6)), 3), "w2c": view(i, p).cpu().numpy().tolist()})
             both = (torch.cat([gt, rgb], 1) * 255).byte().cpu().numpy()
         b = io.BytesIO()
         Image.fromarray(both).save(b, "JPEG", quality=90)
         pics[cams[i]["file"]] = b.getvalue()
 
-    if cloud is not None:      # to look at: what the measured points show | the splats, from where no photo was taken
+    if judge and cloud is not None:      # to look at: what the measured points show | the splats, from where no photo was taken
         rng = np.random.default_rng(1)
         for k in range(16):
             t = unseen_view(int(rng.choice(train_ids)), cloud, 40)
@@ -377,11 +377,12 @@ def work(iters: int, cap: int, every: bool = False, sides: bool = True) -> dict:
     b = io.BytesIO()
     np.savez_compressed(b, **a)
     sh = np.linalg.norm(a["pose"][train_ids][:, 3:], axis=1)
+    mean = lambda key: round(float(np.mean([r[key] for r in res if r["share"] > 0.1] or [0])), 3)
     return {"npz": b.getvalue(), "pics": pics, "report": {"seconds": round(time.time() - t0), "splats": int(keep.sum()), "log": log, "test": res,
-            "psnr": round(float(np.mean([r["psnr"] for r in res])), 2), "ssim": round(float(np.mean([r["ssim"] for r in res])), 3),
+            "photos": n_cam, "furniture": round(float(shown.mean()), 3), "psnr": mean("psnr"), "ssim": mean("ssim"), "psnrOwn": mean("psnrOwn"), "ssimOwn": mean("ssimOwn"),
             "camera_shift_cm": [round(float(np.percentile(sh, q)) * 100, 2) for q in (50, 90, 100)]}}
 
 
-if __name__ == "__main__" and not modal:
+if __name__ == "__main__":
     import pickle
-    Path("/tmp/out.pkl").write_bytes(pickle.dumps(work(int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4] == "1")))
+    Path(sys.argv[2]).write_bytes(pickle.dumps(work(Path(sys.argv[1]), **{**SETTINGS, **json.loads(sys.argv[3] if len(sys.argv) > 3 else "{}")})))

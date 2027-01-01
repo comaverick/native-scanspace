@@ -410,6 +410,10 @@ DEPTH_FIX = True
 RECOGNIZE = True
 RECOGNIZE_BOX_CONTAINERS = 8   # the wide views (~40) shared over this many box finders, 5 each
 RECOGNIZE_OUTLINE_GPUS = 4     # and over this many outline GPUs, 10 each
+# CRISP: the furniture is then learnt from the photos (cloud/splat-test), which takes longer than anyone wants to wait: the
+# room is shown before, and the app swaps the crisp furniture in once stage2.json says it is there. Off for one call: crisp=False
+CRISP = False
+CRISP_SETTINGS = {"iters": 20000, "cap": 600000, "every": True, "judge": False}      # (about 300,000 splats in the phone's file)
 
 
 def write_keyframe_photos(raw_bytes: bytes, work_dir: str) -> None:
@@ -553,6 +557,7 @@ if modal is not None:
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "scan_pieces_cli.mjs"), "/opt/scanspace/scan_pieces_cli.mjs")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "holefill.py"), "/opt/scanspace/holefill.py")
         .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "harmonize_depths.py"), "/opt/scanspace/harmonize_depths.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "modal-da3" / "crisp.py"), "/opt/scanspace/crisp.py")
     )
 
     def _warm_sam():
@@ -680,12 +685,115 @@ if modal is not None:
             b = _io.BytesIO(); res.save(b, "PNG"); out[name] = b.getvalue()
         return out, {"loadSec": round(t1 - t0, 2), "fillSec": round(time.time() - t1, 2)}
 
+    # Crisp furniture: the training (gsplat's ready-made build is for Python 3.10, Ubuntu's own; Modal itself needs 3.11,
+    # so it runs beside it) ...
+    GS = "/opt/gs/bin"
+    crisp_image = (
+        modal.Image.from_registry("nvidia/cuda:12.1.1-devel-ubuntu22.04", add_python="3.11")
+        .apt_install("python3.10-venv", "ninja-build", "build-essential")
+        .run_commands("/usr/bin/python3.10 -m venv /opt/gs", f"{GS}/pip install torch==2.4.0 'numpy<2' pillow scipy ninja",
+                      f"{GS}/pip install gsplat==1.4.0+pt24cu121 --extra-index-url https://docs.gsplat.studio/whl/pt24cu121")
+        .pip_install("numpy", "pillow")      # (this file's own)
+        .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "train_furniture.py"), "/root/train_furniture.py")
+        .add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "pack_splats.py"), "/root/pack_splats.py")
+    )
+
+    # (one at a time: a new scan takes up to 9 of the 10 GPUs the account may use at once, and must not wait for this)
+    @app.function(image=crisp_image, gpu="A100-40GB", cpu=4.0, memory=24576, timeout=2700, max_containers=1)
+    def crisp_train(inputs: bytes, settings: dict, everything: bool = False) -> dict:
+        """inputs: crisp.py's pack_inputs. Returns the splats as pack_splats.py writes them (and with everything, for tests,
+        what train_furniture.py gave)."""
+        import pickle
+        import zipfile
+        from io import BytesIO
+
+        d = Path(tempfile.mkdtemp())
+        zipfile.ZipFile(BytesIO(inputs)).extractall(d)
+        subprocess.run([f"{GS}/python", "/root/train_furniture.py", str(d), str(d / "out.pkl"), json.dumps(settings)], check=True)
+        got = pickle.loads((d / "out.pkl").read_bytes())
+        (d / "splats.npz").write_bytes(got["npz"])
+        t0 = time.time()
+        subprocess.run([f"{GS}/python", "/root/pack_splats.py", str(d / "splats.npz"), str(d / "room.splats"), str(d)], check=True)
+        got["report"]["packSec"] = round(time.time() - t0, 1)
+        return {"splats": (d / "room.splats").read_bytes(), "views": (d / "views.json").read_bytes(), "report": got["report"],
+                **({"npz": got["npz"], "pics": got["pics"]} if everything else {})}
+
+    # ... and the small file the phone draws, with the pieces cut and judged by the app's own code
+    APP_SRC = "apps/ecommerce/src/features/scanspace"
+    crisp_file_image = (
+        modal.Image.debian_slim(python_version="3.11")
+        .apt_install("curl", "ca-certificates")
+        .run_commands("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs && rm -rf /var/lib/apt/lists/*")
+        .pip_install("requests", "numpy", "pillow")
+        .run_commands(f"mkdir -p /opt/scanspace/{APP_SRC}/core /opt/scanspace/{APP_SRC}/components /opt/scanspace/cloud/splat-test"
+                      " && cd /opt/scanspace && echo '{\"type\":\"module\"}' > package.json && npm install --no-fund --no-audit three@0.187.0")
+    )
+    for _f in ("core/scanMeshBinary.js", "core/scanObjects.js", "core/scanFloor.js", "core/pieceLayout.js", "components/scanSplats.js"):
+        crisp_file_image = crisp_file_image.add_local_file(str(REPO_ROOT / APP_SRC / _f), f"/opt/scanspace/{APP_SRC}/{_f}")
+    crisp_file_image = crisp_file_image.add_local_file(str(REPO_ROOT / "cloud" / "splat-test" / "phone_splats.mjs"), "/opt/scanspace/cloud/splat-test/phone_splats.mjs")
+
+    @app.function(image=crisp_file_image, cpu=1.0, memory=4096, timeout=3600)
+    def crisp_job(scan_id: str, inputs: bytes, stage2_call: str, supabase_url: str, supabase_key: str, out_folder: str = ""):
+        """Learns the furniture beside the second stage, and when both are done adds {out}/stage2/crisp.bin to its result:
+        stage2.json then names it in "files", with "crispAt" and "crisp": "done" (or "none": no piece is good enough, or
+        "failed"; the app stops waiting for it)."""
+        import requests
+        import zipfile
+        from io import BytesIO
+
+        headers = {"apikey": supabase_key, "Authorization": f"Bearer {supabase_key}"}
+        at = f"{supabase_url.rstrip('/')}/storage/v1/object/scan-captures/{(out_folder or scan_id).strip('/')}/stage2"
+        t0 = time.time()
+        room, said, report = None, "failed", {}
+
+        def put(name, data, ctype):
+            up = requests.post(f"{at}/{name}", headers={**headers, "Content-Type": ctype, "x-upsert": "true"}, data=data, timeout=120)
+            if not up.ok:
+                raise RuntimeError(f"upload {name} ({up.status_code})")
+
+        try:
+            learning = crisp_train.spawn(inputs, CRISP_SETTINGS)
+            room = modal.FunctionCall.from_id(stage2_call).get(timeout=1200)
+            if not room.get("ok"):
+                learning.cancel(terminate_containers=True)
+                return {"ok": False, "error": "no second stage"}
+            learnt = learning.get()
+            report = {k: learnt["report"].get(k) for k in ("seconds", "splats", "photos", "furniture", "packSec")}
+            d = Path(tempfile.mkdtemp())
+            zipfile.ZipFile(BytesIO(room.pop("scan"))).extractall(d)
+            (d / "splats").mkdir()
+            (d / "splats" / "room.splats").write_bytes(learnt["splats"])
+            (d / "splats" / "views.json").write_bytes(learnt["views"])
+            p = subprocess.run(["node", "/opt/scanspace/cloud/splat-test/phone_splats.mjs", str(d)], capture_output=True, text=True, timeout=600)
+            print(p.stdout[-1500:], p.stderr[-1500:], flush=True)
+            if p.returncode != 0:
+                raise RuntimeError(p.stderr[-300:])
+            report["pieces"] = json.loads(p.stdout.strip().splitlines()[-1])
+            said = "done" if report["pieces"]["crisp"] else "none"
+        except Exception as exc:  # noqa: BLE001 - the solid furniture stays
+            report["error"] = str(exc)[-400:]
+            print("crisp:", report["error"], flush=True)
+        if not room:
+            return {"ok": False, **report}
+        # (another run of this scan may have put its own result there meanwhile: its pieces are others)
+        now = requests.get(f"{at}/stage2.json", headers={**headers, "Cache-Control": "no-cache"}, params={"t": int(time.time())}, timeout=60).json()
+        if now.get("madeAt") != room["madeAt"]:
+            return {"ok": False, "error": "the room was made again", **report}
+        if said == "done":
+            put("crisp.bin", (d / "splats" / "crisp.bin").read_bytes(), "application/octet-stream")
+            now["files"] = [f for f in now["files"] if f != "crisp.bin"] + ["crisp.bin"]
+            now["crispAt"] = int(time.time())
+        now["crisp"] = said
+        now["crispReport"] = {**report, "total": round(time.time() - t0, 1)}
+        put("stage2.json", json.dumps(now).encode("utf-8"), "application/json")
+        return {"ok": said != "failed", "crisp": said, **now["crispReport"]}
+
     # (the worker's own name, so the second stage reaches lama_fill of the same deploy, test or live)
     @app.function(image=stage2_image, cpu=float(STAGE2_CORES), memory=12288, timeout=900,
                   secrets=[modal.Secret.from_dict({"SCANSPACE_APP_NAME": APP_NAME})])
     def stage2_job(scan_id: str, bundle_path: str, supabase_url: str, supabase_key: str, manifest: dict,
                    out_folder: str = "", seam: bool = False, labels_path: str = "", outlines_call: str = "",
-                   progress_id: str = "", recognize: bool = RECOGNIZE, gpu_app: str = ""):
+                   progress_id: str = "", recognize: bool = RECOGNIZE, gpu_app: str = "", crisp: bool = False):
         # seam leveling off by default: it recoloured 2-4% of what is on screen with nothing moved (the scan is kept as
         # scanned); seam=True still runs it
         """Everything after the room mesh: {out}/stage2/ gets mesh_sl.bin (colours evened where photos meet, with seam=True),
@@ -794,11 +902,23 @@ if modal is not None:
                     # doors, windows, curtains, cabinets, shelves, pipes and pictures in the walls: a painted wall leaves them as they are
                     **({"openings": json.loads((work / "openings.json").read_text())} if report["steps"].get("openings", {}).get("ok") else {}),
                     "files": [n for n, _, _ in uploads], "pieces": rebuilt, "steps": report["steps"],
+                    **({"crisp": "pending"} if crisp else {}),      # (crisp_job adds it later, and says so here)
                     "sec": {"download": round(t_dl, 1), "outlinesWait": round(t_wait, 1), "work": report.get("sec"), "upload": round(time.time() - t_up, 1),
                             "total": round(time.time() - t0, 1)}}
             requests.post(f"{base}/{out_folder}/stage2/stage2.json", headers={**headers, "Content-Type": "application/json", "x-upsert": "true"},
                           data=json.dumps(done).encode("utf-8"), timeout=60)
-            return {"ok": True, **done}
+            if not crisp:
+                return {"ok": True, **done}
+            import io as _io
+            import zipfile
+            packed = _io.BytesIO()
+            with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+                for name, pth in (("mesh.bin", scan / "mesh.bin"), ("room-preview.json", scan / "room-preview.json"), ("header.json", scan / "header.json"),
+                                  ("rebuilt/photo_labels.json", work / "photo_labels.json"),
+                                  ("rebuilt/regroup.json", work / "regroup.json" if "regroup.json" in done["files"] else None)):
+                    if pth and pth.exists():
+                        z.write(pth, name)
+            return {"ok": True, **done, "scan": packed.getvalue()}
         except Exception as exc:  # noqa: BLE001 - the app opens the room with its plain look
             tell("stage2_failed")
             return {"ok": False, "error": str(exc)[-500:], "sec": round(time.time() - t0, 1)}
@@ -1247,14 +1367,27 @@ if modal is not None:
 
                 # The second stage starts at once: it fetches its files while the outlines are made, then waits for them
                 if want_stage2:
+                    want_crisp = body.get("crisp", CRISP) is True
                     try:
-                        stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder,
+                        second = stage2_job.spawn(scan_id, bundle_path, supabase_url, supabase_key, json.loads(json.dumps(manifest)), out_folder,
                                          labels_path=labels_path if outlines_call else "", outlines_call=outlines_call,
-                                         progress_id=progress.progress_id, recognize=body.get("recognize", RECOGNIZE) is True)
+                                         progress_id=progress.progress_id, recognize=body.get("recognize", RECOGNIZE) is True, crisp=want_crisp)
                         # The app looks for {folder}/stage2.json until it appears (it is uploaded last)
                         manifest["stage2"] = {"folder": f"{out_folder}/stage2", "pending": True, "since": since}
                     except Exception as exc:  # noqa: BLE001 - reported, the mesh is still good
                         manifest["stage2Error"] = str(exc)[-400:]
+                        want_crisp = False
+                    if want_crisp:
+                        t_c = time.time()
+                        try:
+                            sys.path.insert(0, "/opt/scanspace")
+                            import crisp
+                            crisp_job.spawn(scan_id, crisp.pack_inputs(raw_bytes, geo_bytes if geo else None, depths_flat, offsets, dims_out,
+                                                                       geo["indices"] if geo else [], manifest),
+                                            second.object_id, supabase_url, supabase_key, out_folder)
+                        except Exception as exc:  # noqa: BLE001 - reported, the solid furniture is still good
+                            manifest["crispError"] = str(exc)[-400:]
+                        timings["crisp"] = round(time.time() - t_c, 1)
 
                 up_manifest = requests.post(
                     f"{supabase_url}/storage/v1/object/scan-captures/{manifest_obj_path}",
@@ -1421,3 +1554,39 @@ if modal is not None:
                               out_folder=f"{scan_id}/{folder}", seam=True, labels_path=f"{scan_id}/photo_labels.json", recognize=recognize,
                               gpu_app=gpu_app)
         print(json.dumps({**r, "wallSec": round(time.time() - t0, 1)}, indent=1))
+
+
+if modal is not None:
+    @app.local_entrypoint()
+    def crispdepths(scan: str, out: str):
+        """What the crisp furniture is learnt from, for a scan of this laptop (a .scan-debug folder with raw_scan.scraw,
+        raw_geo.scraw and room-preview.json): only the depth step runs in the cloud, nothing is uploaded."""
+        sys.path.insert(0, str(Path(__file__).parent))
+        import crisp
+        import harmonize_depths
+
+        d = Path(scan)
+        raw = (d / "raw_scan.scraw").read_bytes()
+        geo_bytes = (d / "raw_geo.scraw").read_bytes() if (d / "raw_geo.scraw").exists() else None
+        work_dir = tempfile.mkdtemp()
+        parsed = parse_scr1_for_da3(raw, work_dir)
+        geo = parse_geometry_photos(geo_bytes, work_dir) if geo_bytes else None
+        flat, offsets, dims, used = parallel_depths(combine_photos(parsed, geo), DEPTH_GRID_SCALE)
+        picked = geo["indices"] if geo else []
+        flat = harmonize_depths.harmonize(raw, geo_bytes if geo else None, flat, offsets, dims, picked)
+        man = json.loads((d / "room-preview.json").read_text(encoding="utf-8"))["metadata"]["scanMesh"]
+        Path(out).write_bytes(crisp.pack_inputs(raw, geo_bytes if geo else None, flat, offsets, dims, picked, man))
+        print(out, used, len(dims), "photos", round(Path(out).stat().st_size / 1e6, 1), "MB")
+
+    @app.local_entrypoint()
+    def crisptest(inputs: str, out: str, settings: str = "{}"):
+        """Learns the crisp furniture from crispdepths' file, with these settings (JSON, see train_furniture.py)."""
+        t0 = time.time()
+        r = crisp_train.remote(Path(inputs).read_bytes(), {**CRISP_SETTINGS, "every": False, "judge": True, **json.loads(settings)}, True)
+        d = Path(out)
+        (d / "pics").mkdir(parents=True, exist_ok=True)
+        for name, data in (("room.splats", r["splats"]), ("views.json", r["views"]), ("splats.npz", r["npz"]), ("report.json", json.dumps(r["report"]).encode())):
+            (d / name).write_bytes(data)
+        for name, data in r["pics"].items():
+            (d / "pics" / name).write_bytes(data)
+        print({k: v for k, v in r["report"].items() if k not in ("log", "test")}, "wallSec", round(time.time() - t0))

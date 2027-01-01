@@ -63,7 +63,7 @@ function loadKeyframeTexture(textureUri, width, height) {
 }
 
 /** The crisp furniture (crisp.bin), or null: the pieces then stand as their solid models. */
-async function loadCrisp(uri) {
+export async function loadCrisp(uri) {
   try {
     if (Platform.OS === 'web') {
       const resp = await fetch(uri);
@@ -150,6 +150,8 @@ export async function loadScanMeshAssets(manifest) {
       filledSurfaces,
       stage2,
       crisp,
+      crispUri: manifest.crispUri || '', // (the one that was asked for)
+      spare: !light, // (enough memory for it)
       crispLayer: undefined, // (made by the room view, which has the renderer)
       dispose() {
         // (left the room before it settled, the app still alive: not a failed load)

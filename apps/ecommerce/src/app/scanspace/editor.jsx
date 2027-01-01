@@ -32,6 +32,17 @@ function changeObject(room, id, change) {
 }
 
 const cloudPickupTried = new Set();
+// How often an open room looks whether the cloud is done with its crisp furniture
+const CRISP_LOOK_MS = 30000;
+
+/** Puts what the cloud made since (fetchNewerStage2) into the open room, if it is still the same one. */
+function takeNewer(rawCaptureUri, newer, tell) {
+  const now = useScanSpaceStore.getState().room?.scanMesh;
+  if (!newer || now?.rawCaptureUri !== rawCaptureUri) return;
+  useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, { ...now, ...newer });
+  if (newer.stage2Stamp || newer.flatSheetsUri || newer.wallOpenings) tell('This room is now the newest version.');
+  else if (newer.crispUri) tell('The furniture is sharp now.');
+}
 
 export default function RoomEditorScreen() {
   const insets = useSafeAreaInsets();
@@ -85,7 +96,12 @@ export default function RoomEditorScreen() {
   const [unfinishedUri, setUnfinishedUri] = useState(() => getScanCloudSyncState().unfinishedUri);
   useEffect(() => subscribeScanCloudSync(next => setUnfinishedUri(next.unfinishedUri)), []);
   const [unfinishedRead, setUnfinishedRead] = useState(false);
-  const toast = error || notice || (rawCaptureUri && unfinishedUri === rawCaptureUri && !unfinishedRead ? 'Not finished yet: the cloud is still cleaning up this room. It gets better by itself in a few minutes. Keep the app open.' : '');
+  // The cloud is still learning its furniture from the photos
+  const crispAwaited = room?.scanMesh?.crispAwaited === true;
+  const [crispRead, setCrispRead] = useState(false);
+  const unfinished = Boolean(rawCaptureUri) && unfinishedUri === rawCaptureUri && !unfinishedRead;
+  const toast = error || notice || (unfinished ? 'Not finished yet: the cloud is still cleaning up this room. It gets better by itself in a few minutes. Keep the app open.'
+    : crispAwaited && !crispRead ? 'The furniture gets sharper by itself in about 15 minutes. You can already use the room, or close the app.' : '');
   // A cloud result that finished while the app was closed is collected when the room opens
   useEffect(() => {
     const tried = `${rawCaptureUri}${cloudEnhanced ? '#newer' : ''}`;
@@ -96,13 +112,10 @@ export default function RoomEditorScreen() {
       // Worked on again in the cloud since: newer hole patches, pieces and crisp furniture
       void fetchNewerStage2(current, step => {
         if (useScanSpaceStore.getState().room?.scanMesh?.rawCaptureUri !== rawCaptureUri) return;
-        setNotice(step === 'found' ? 'Getting the newest version of this room. Stay here for a minute.' : 'The newest version did not arrive. Open the room again on Wi-Fi to retry.');
+        if (step !== 'crisp') setNotice(step === 'found' ? 'Getting the newest version of this room. Stay here for a minute.' : 'The newest version did not arrive. Open the room again on Wi-Fi to retry.');
       }).then(newer => {
         cloudPickupTried.delete(tried); // (opening the room again looks again)
-        const now = useScanSpaceStore.getState().room?.scanMesh;
-        if (!newer || now?.rawCaptureUri !== rawCaptureUri) return;
-        useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, { ...now, ...newer });
-        setNotice('This room is now the newest version.');
+        takeNewer(rawCaptureUri, newer, setNotice);
       });
       return;
     }
@@ -110,6 +123,20 @@ export default function RoomEditorScreen() {
       useScanSpaceStore.getState().applyEnhancedScanMesh(rawCaptureUri, enhanced);
     });
   }, [rawCaptureUri, cloudEnhanced]);
+  // The furniture of a new scan gets its sharp look some 12 minutes after the room: looked for while the room is open
+  useEffect(() => {
+    if (!rawCaptureUri || !crispAwaited) return undefined;
+    let busy = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void fetchNewerStage2(useScanSpaceStore.getState().room).then(newer => {
+        busy = false;
+        takeNewer(rawCaptureUri, newer, setNotice);
+      });
+    }, CRISP_LOOK_MS);
+    return () => clearInterval(timer);
+  }, [rawCaptureUri, crispAwaited]);
   const reservedMap = useMemo(() => computeReservedStockMap(reservations), [reservations]);
   const scanCatalog = useMemo(() => STORE_PRODUCTS.filter(p => p.scanSpace?.enabled), []);
   const activeRoom = room || sampleRoom();
@@ -493,7 +520,7 @@ export default function RoomEditorScreen() {
                 {toast}
               </Text>
               <Pressable onPress={() => {
-            if (!error && !notice) setUnfinishedRead(true);
+            if (!error && !notice) (unfinished ? setUnfinishedRead : setCrispRead)(true);
             setNotice('');
             setError('');
           }} hitSlop={8}>

@@ -52,3 +52,4 @@ const hide = scraps.flatMap((l, c) => Array.from(l.keys()).filter(t => l[t]).map
 const out = packSplats(splats, owners, ids, hide);
 fs.writeFileSync(to, out);
 console.log(`${to}: ${(out.length / 1e6).toFixed(2)} MB, ${owners.reduce((n, o) => n + (o ? 1 : 0), 0)} splats, ${drawn.filter(Boolean).length} of ${ids.length} pieces crisp, ${hide.length} scraps hidden`);
+console.log(JSON.stringify({ splats: owners.reduce((n, o) => n + (o ? 1 : 0), 0), crisp: drawn.filter(Boolean).length, of: ids.length }));

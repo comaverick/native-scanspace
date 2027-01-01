@@ -218,6 +218,38 @@ test('the owner edits products, and the customer app sees it', async () => {
   assert.equal((await owner.me()).branches.find(b => b.id === 'branch-bgc').name, 'BGC');
 });
 
+test('the owner gives a product a photo, and everyone sees it', async () => {
+  const product = { id: 'prod-photo', sku: 'PH-1', name: 'Level', unit: 'piece', price: 5 };
+  const jpeg = (bytes, type = 'jpeg') => `data:image/${type};base64,${Buffer.from(bytes).toString('base64')}`;
+  const [first, second] = [jpeg([0xff, 0xd8, 0xff, ...Array(200).fill(1)]), jpeg([...Buffer.from('RIFF0000WEBP'), 7], 'webp')];
+  await assert.rejects(manager.saveProduct(product, first), /Only the owner/);
+  await assert.rejects(customer('pos_save_product_photo', { p_product: product, p_photo: first }), /permission denied/);
+  for (const bad of ['', 'https://example.com/a.jpg', jpeg([1, 2, 3]), jpeg([0xff, 0xd8, 0xff], 'webp'), jpeg([0xff, 0xd8, 0xff], 'svg+xml')]) {
+    await assert.rejects(owner.saveProduct(product, bad), /can’t be used/);
+  }
+  await assert.rejects(owner.saveProduct(product, jpeg([0xff, 0xd8, 0xff, ...Array(300000).fill(1)])), /too large/);
+  assert.equal(await of(cashier, product.id), undefined); // a refused photo saves nothing
+
+  const photoOf = async () => {
+    const id = (await of(cashier, product.id)).photo;
+    assert.equal((await customer('shop_catalog')).products.find(p => p.id === product.id).photo, id);
+    assert.equal((await owner.catalog()).find(p => p.id === product.id).photo, id);
+    return id;
+  };
+  await owner.saveProduct(product, first);
+  const old = await photoOf();
+  assert.deepEqual(await customer('shop_photos', { p_ids: [old, randomUUID()] }), { [old]: first });
+  await owner.saveProduct({ ...product, price: 6 });
+  assert.equal(await photoOf(), old); // stays when only the price changes
+  await owner.saveProduct(product, second);
+  const next = await photoOf();
+  assert.notEqual(next, old);
+  assert.deepEqual(await cashier.photos([old, next]), { [next]: second });
+  await owner.saveProduct(product, null);
+  assert.equal(await photoOf(), null);
+  assert.deepEqual(await cashier.photos([next]), {});
+});
+
 test('a new sign-in opens nothing until the owner adds the person', async () => {
   const id = await signUp(db, 'New@Demo.test', 'long-enough');
   await assert.rejects(signUp(db, 'new@demo.test', 'long-enough'), /already has a sign-in/);
@@ -259,7 +291,7 @@ test('every stock count is the sum of its recorded changes', async () => {
 test('customers without a sign-in can call the shop functions and nothing else', async () => {
   const { rows } = await db.query(`select p.oid::regprocedure::text as f, p.proname from pg_proc p
     where p.pronamespace in ('public'::regnamespace, 'private'::regnamespace) and has_function_privilege('anon', p.oid, 'execute')`);
-  assert.deepEqual(rows.map(r => r.proname).sort(), ['shop_cancel_order', 'shop_catalog', 'shop_orders', 'shop_place_order']);
+  assert.deepEqual(rows.map(r => r.proname).sort(), ['shop_cancel_order', 'shop_catalog', 'shop_orders', 'shop_photos', 'shop_place_order']);
   await assert.rejects(asUser(db, null, 'select * from private.held'), /permission denied/);
   await assert.rejects(customer('pos_products', {}), /permission denied/);
 });

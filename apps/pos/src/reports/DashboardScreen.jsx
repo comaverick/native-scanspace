@@ -47,7 +47,10 @@ export function DashboardScreen({ me, products }) {
     };
   }, [days, branch, me]));
 
-  const categoryOf = id => products.find(p => p.id === id)?.category;
+  const lookOf = id => {
+    const { category, photo } = products.find(p => p.id === id) || {};
+    return { id, category, photo };
+  };
 
   return <Pane title="Dashboard" error={error} loading={!data}
     action={<>
@@ -63,7 +66,7 @@ export function DashboardScreen({ me, products }) {
             <section className="panel">
               <h2>Best sellers</h2>
               {data.top.length > 0 ? <ol className="best">{data.top.slice(0, TOP_SHOWN).map(p => <li key={p.id}>
-                  <Picture id={p.id} category={categoryOf(p.id)} />
+                  <Picture {...lookOf(p.id)} />
                   <ProductName name={p.name} />
                   <strong>{formatPrice(p.total)}</strong>
                   <small>{quantityOf(p.quantity, p.unit)} sold</small>
@@ -79,7 +82,7 @@ export function DashboardScreen({ me, products }) {
                 {data.payments.map(p => <div key={p.method}><dt>{PAYMENTS[p.method]}</dt><dd>{formatPrice(p.net)}</dd></div>)}
               </dl>
             </section>}
-            <LowStock key={branch} items={data.low} several={data.branches.length > 1} categoryOf={categoryOf} />
+            <LowStock key={branch} items={data.low} several={data.branches.length > 1} lookOf={lookOf} />
           </div>
         </div>}
     </Pane>;
@@ -129,14 +132,14 @@ function Branches({ data, at }) {
 }
 
 /** What to reorder, emptiest first. A product is there once, with each branch that runs low on it. */
-function LowStock({ items, several, categoryOf }) {
+function LowStock({ items, several, lookOf }) {
   const [all, setAll] = useState(false);
   const goods = byProduct(items);
   const left = p => <b className={p.available > 0 ? undefined : 'error'}>{p.available > 0 ? `${p.available} left` : 'None left'}</b>;
   return <section className="panel low-stock">
       <h2>Running low{goods.length > 0 && <small>{count(goods.length, 'product')}</small>}</h2>
       {goods.length > 0 ? <ul className="goods">{(all ? goods : goods.slice(0, LOW_SHOWN)).map(places => <li key={places[0].id}>
-          <Picture id={places[0].id} category={categoryOf(places[0].id)} />
+          <Picture {...lookOf(places[0].id)} />
           <div><ProductName name={places[0].name} />
             {several && places.map(p => <small key={p.branchId}><span>{p.branch}</span>{left(p)}</small>)}</div>
           {!several && left(places[0])}

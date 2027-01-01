@@ -2,6 +2,7 @@ import React from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { isWhite } from '@/lib/paint';
+import { useProductPhoto } from '@/lib/productPhotos';
 import { CategoryIcon } from './CategoryIcon';
 
 const CAN = require('@/assets/store/product-paint.webp');
@@ -16,15 +17,22 @@ const GRAIN = {
 };
 
 /**
- * A product's picture, edge to edge: a paint on its own colour, a floor as itself, anything else on the lit bench. What has
+ * A product's picture, edge to edge: the photo the shop added, else a paint on its own colour, a floor as itself, anything else on the lit bench. What has
  * no photo gets a line drawing. `top` and `bottom` keep the product away from what lies over the picture there.
  */
 export function ProductVisual({ product, icon = 56, top = 0, bottom = 0 }) {
   const { colors, isDark } = useShopTheme();
+  const shopPhoto = useProductPhoto(product.photo);
   const kind = product.scanSpace?.materialType;
   const paint = kind === 'paint' ? product.scanSpace.color : null;
   const photo = product.localImage || (kind === 'paint' ? CAN : null);
 
+  // Empty until the shop's photo is there, and as if there were none when it can't be loaded.
+  if (shopPhoto || (product.photo && shopPhoto === undefined)) {
+    return <View style={[styles.fill, { backgroundColor: colors.studio }]}>
+        {shopPhoto ? <Image source={{ uri: shopPhoto }} resizeMode="cover" style={styles.fill} accessibilityLabel={product.name || 'Product'} /> : null}
+      </View>;
+  }
   if (GRAIN[kind] && product.scanSpace.color && !photo) {
     return <View style={[styles.fill, { backgroundColor: product.scanSpace.color }]}>
         <Image source={GRAIN[kind]} resizeMode="cover" style={styles.fill} />

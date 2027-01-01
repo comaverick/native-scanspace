@@ -13,7 +13,7 @@ export function ItemsEditor({ products, lines, onChange, detail, withCost = fals
   return <>
       {Object.keys(lines).length > 0 && <ul className="group">
           {products.filter(p => p.id in lines).map(p => <li key={p.id} className="item-line">
-              <Picture id={p.id} category={p.category} />
+              <Picture id={p.id} category={p.category} photo={p.photo} />
               <span className="row-text"><span>{p.name}</span><small>{detail(p)}</small></span>
               <label><small>Quantity</small><input type="number" min="0" step={p.allowFraction ? '0.001' : '1'} aria-label={`Quantity of ${p.name}`}
                   value={lines[p.id].quantity} onChange={e => set(p.id, { quantity: e.target.value })} /></label>
@@ -40,7 +40,7 @@ export function ItemsEditor({ products, lines, onChange, detail, withCost = fals
             {found.map(p => <li key={p.id}><button type="button" className="row" onClick={() => {
               set(p.id, { quantity: '1', unitCost: '' });
               setSearch('');
-            }}><Picture id={p.id} category={p.category} /><span className="row-text"><span>{p.name}</span><small>{detail(p)}</small></span><Icon name="plus" /></button></li>)}
+            }}><Picture id={p.id} category={p.category} photo={p.photo} /><span className="row-text"><span>{p.name}</span><small>{detail(p)}</small></span><Icon name="plus" /></button></li>)}
             {!found.length && <li className="field">No products match</li>}
           </ul>}
       </div>

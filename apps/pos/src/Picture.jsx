@@ -3,6 +3,7 @@ import fasteners from '../../ecommerce/assets/store/product-fasteners.webp';
 import hammer from '../../ecommerce/assets/store/product-hammer.webp';
 import paint from '../../ecommerce/assets/store/product-paint.webp';
 import { Icon } from './Icon.jsx';
+import { usePhoto } from './photos.js';
 import { ProductName } from './ProductName.jsx';
 import tile from './pictures/tile.webp';
 import wood from './pictures/wood.webp';
@@ -35,7 +36,7 @@ const LOOKS = {
   'prod-obj-table': { icon: 'table' }
 };
 
-// A product added by the shop has no photo, so it gets the icon of its category. The photo is for the category itself, on Sell.
+// A product the shop added no photo to gets the icon of its category. The photo is for the category itself, on Sell.
 const CATEGORIES = {
   Electrical: { icon: 'electrical' },
   Fasteners: { icon: 'fasteners', photo: fasteners },
@@ -48,8 +49,17 @@ const CATEGORIES = {
   Safety: { icon: 'safety' }
 };
 
-/** A product's picture, by its `id`, or by its `category` alone. It adds nothing to the name beside it, so it is not read out. */
-export function Picture({ id, category }) {
+/**
+ * A product's picture: the `photo` the shop added, else the one for its `id`, or for its `category` alone. `src` is a photo that
+ * is not saved yet. It adds nothing to the name beside it, so it is not read out.
+ */
+export function Picture({ id, category, photo, src }) {
+  const saved = usePhoto(src ? null : photo);
+  const shown = src || saved;
+  // Empty until the photo is there, and as if there were none when it can't be loaded.
+  if (shown || (photo && saved === undefined)) {
+    return <span className="picture" aria-hidden="true" style={{ backgroundImage: shown ? `url(${shown})` : 'none' }} />;
+  }
   const look = id ? LOOKS[id] || { icon: CATEGORIES[category]?.icon } : CATEGORIES[category] || {};
   const style = look.photo ? { backgroundImage: `url(${look.photo})` }
     : look.floor ? { backgroundColor: look.floor, backgroundImage: `url(${look.grain})`, backgroundBlendMode: 'soft-light' } : undefined;
@@ -59,4 +69,4 @@ export function Picture({ id, category }) {
 }
 
 /** The picture and the name, for a row of a list. `product` needs an id, a name, and a category if there is one. */
-export const PicturedName = ({ product }) => <span className="pictured"><Picture id={product.id} category={product.category} /><ProductName name={product.name} /></span>;
+export const PicturedName = ({ product }) => <span className="pictured"><Picture id={product.id} category={product.category} photo={product.photo} /><ProductName name={product.name} /></span>;

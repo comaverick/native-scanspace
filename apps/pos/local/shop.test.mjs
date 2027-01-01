@@ -127,7 +127,7 @@ test('no one reads or writes the tables directly', async () => {
   for (const user of [cashierId, null]) {
     for (const table of ['branches', 'products', 'stock', 'staff', 'sales', 'sale_items', 'stock_movements',
       'orders', 'order_items', 'refunds', 'refund_items', 'transfers', 'transfer_items', 'suppliers', 'purchases',
-      'purchase_items', 'activity', 'cash_counts']) {
+      'purchase_items', 'activity', 'cash_counts', 'product_photos']) {
       await assert.rejects(asUser(db, user, `select * from public.${table}`), /permission denied/);
       await assert.rejects(asUser(db, user, `delete from public.${table}`), /permission denied/);
       await assert.rejects(asUser(db, user, `truncate public.${table} cascade`), /permission denied/);

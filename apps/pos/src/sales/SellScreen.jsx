@@ -129,7 +129,7 @@ export function SellScreen({ products, refresh, shown }) {
           {shownProducts => <ul className="products">{shownProducts.map(p => {
             const chosen = p.id in sale.lines;
             return <li key={p.id}><button className={`product${chosen ? ' chosen' : ''}`} title={p.sku} disabled={busy || p.available <= 0} onClick={() => pick(p)}>
-                <Picture id={p.id} category={p.category} />
+                <Picture id={p.id} category={p.category} photo={p.photo} />
                 <span className="label-name"><ProductName name={p.name} /></span>
                 <span className="label-price"><strong>{formatPrice(p.price)}</strong> <small>per {p.unit}</small></span>
                 <small className={`label-stock${p.available <= p.lowStockAt ? ' low' : ''}`}>{p.available > 0 ? `${p.available} left` : 'Out of stock'}</small>
@@ -166,7 +166,7 @@ export function SellScreen({ products, refresh, shown }) {
           {lines.map(l => {
             const { title, detail } = splitName(l.name);
             return <li key={l.id} data-id={l.id}>
-              <Picture id={l.id} category={l.category} />
+              <Picture id={l.id} category={l.category} photo={l.photo} />
               <p><span>{title}</span><strong>{formatPrice(l.centavos / 100)}</strong></p>
               <div><small>{detail && <>{detail}<br /></>}{formatPrice(l.price)} per {l.unit}</small>
                 {paying ? <span className="times">× {l.quantity}</span> : <span className="stepper">

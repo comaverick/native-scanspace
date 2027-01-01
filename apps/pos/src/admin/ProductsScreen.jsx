@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { formatPrice } from '../../../../packages/shared/index.js';
 import { shop } from '../backend.js';
 import { Pane, Panel } from '../Pane.jsx';
 import { ProductFinder } from '../ProductFinder.jsx';
 import { LongBox, SheetForm } from '../SheetForm.jsx';
-import { PicturedName } from '../Picture.jsx';
+import { Picture, PicturedName } from '../Picture.jsx';
+import { shrinkPhoto } from '../photos.js';
 import { Table } from '../Table.jsx';
 import { useLoad } from '../useLoad.js';
 
@@ -26,22 +27,58 @@ export function ProductsScreen({ refreshProducts }) {
           { label: 'On sale', wide: true, cell: p => p.active ? 'Yes' : <span className="status">Not sold</span> },
           { label: 'Price', end: true, cell: p => <><strong>{formatPrice(p.price)}</strong> <small>/ {p.unit}</small></> }
         ]} /></Panel>}</ProductFinder>}
-      {editing && <ProductSheet product={editing} categories={[...new Set(data.map(p => p.category).filter(Boolean))]} onClose={() => setEditing(null)} onDone={async () => {
+      {editing && <ProductSheet product={editing} categories={[...new Set(data.map(p => p.category).filter(Boolean))]}
+        withPhoto={data.some(p => 'photo' in p)} onClose={() => setEditing(null)} onDone={async () => {
         setEditing(null);
         await Promise.all([refresh(), refreshProducts().catch(() => {})]);
       }} />}
     </Pane>;
 }
 
-function ProductSheet({ product, categories, onClose, onDone }) {
+/** The photo of a product, to choose, change or take away. `photo` is the new one, null for none, or undefined while it stays as it is. */
+function PhotoField({ product, photo, onChange, onBusy }) {
+  const input = useRef(null);
+  const [error, setError] = useState('');
+  const hasPhoto = photo === undefined ? product.photo : photo;
+  return <div className="group photo-field">
+      <Picture id={product.id} category={product.category} photo={photo === undefined ? product.photo : null} src={photo} />
+      <div>
+        <button type="button" className="secondary" onClick={() => input.current.click()}>{hasPhoto ? 'Replace photo' : 'Add photo'}</button>
+        {hasPhoto && <button type="button" className="plain" onClick={() => {
+          setError('');
+          onChange(product.photo ? null : undefined);
+        }}>Remove</button>}
+        {error && <p className="error" role="alert">{error}</p>}
+      </div>
+      <input ref={input} type="file" accept="image/*" hidden onChange={async e => {
+        const file = e.target.files[0];
+        e.target.value = ''; // so the same file can be chosen again
+        if (!file) return;
+        setError('');
+        onBusy(true);
+        try {
+          onChange(await shrinkPhoto(file));
+        } catch (err) {
+          setError(err.message);
+        }
+        onBusy(false);
+      }} />
+    </div>;
+}
+
+/** `withPhoto` is off for a shop database from before photos could be added. */
+function ProductSheet({ product, categories, withPhoto, onClose, onDone }) {
+  const [photo, setPhoto] = useState();
+  const [reading, setReading] = useState(false);
   const [p, setP] = useState({ ...product, price: String(product.price), lowStockAt: String(product.lowStockAt) });
   const text = key => ({ value: p[key], onChange: e => setP({ ...p, [key]: e.target.value }) });
   const check = key => ({ type: 'checkbox', checked: p[key], onChange: e => setP({ ...p, [key]: e.target.checked }) });
   const valid = p.name.trim() && p.sku.trim() && p.unit.trim() && p.price !== '' && Number(p.price) >= 0 && p.lowStockAt !== '';
-  return <SheetForm title={product.name ? 'Edit product' : 'New product'} action="Save" valid={Boolean(valid)} onClose={onClose} onSubmit={async () => {
-    await shop.saveProduct({ ...p, price: Number(p.price), lowStockAt: Number(p.lowStockAt) });
+  return <SheetForm title={product.name ? 'Edit product' : 'New product'} action="Save" valid={Boolean(valid) && !reading} onClose={onClose} onSubmit={async () => {
+    await shop.saveProduct({ ...p, price: Number(p.price), lowStockAt: Number(p.lowStockAt) }, photo);
     await onDone();
   }}>
+      {withPhoto && <PhotoField product={p} photo={photo} onChange={setPhoto} onBusy={setReading} />}
       <div className="group">
         <label className="field"><span>Name</span><LongBox required maxLength={150} {...text('name')} /></label>
         <label className="field"><span>SKU</span><input required maxLength={40} {...text('sku')} /></label>

@@ -74,7 +74,10 @@ export function createShopApi(rpc) {
     closePurchase: id => rpc('pos_close_purchase', { p_purchase_id: id }),
 
     catalog: () => rpc('pos_catalog'),
-    saveProduct: product => rpc('pos_save_product', { p_product: product }),
+    // `photo` is a data URL, null to take the photo away, or nothing to leave it as it is.
+    saveProduct: (product, photo) => photo === undefined ? rpc('pos_save_product', { p_product: product })
+      : rpc('pos_save_product_photo', { p_product: product, p_photo: photo }),
+    photos: ids => rpc('shop_photos', { p_ids: ids }),
     saveBranch: ({ id, name, address, phone }) =>
       rpc('pos_save_branch', { p_id: id, p_name: name, p_address: address, p_phone: phone }),
     staff: () => rpc('pos_staff'),

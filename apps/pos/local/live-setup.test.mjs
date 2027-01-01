@@ -25,6 +25,7 @@ const check = async db => {
   assert.deepEqual([me.name, me.role, me.branches.length], ["Ana O'Neil", 'owner', 3]);
   assert.equal((await callFunction(db, OWNER, 'pos_products')).length, 29);
   assert.equal((await callFunction(db, null, 'shop_catalog')).products.length, 29);
+  assert.deepEqual(await callFunction(db, null, 'shop_photos', { p_ids: [OWNER] }), {});
   await assert.rejects(callFunction(db, null, 'pos_products'), /permission denied/);
   assert.equal((await db.query('select * from public.scan_captures')).rows.length, 1);
 };

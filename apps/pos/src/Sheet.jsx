@@ -35,7 +35,7 @@ export function Sheet({ title, footer, slim = false, locked = false, onClose, on
     el.showModal();
     // On a touch screen, opening the keyboard at once would cover what the person came to read.
     const box = matchMedia('(pointer: fine)').matches
-      && el.querySelector('.sheet-body :is(input:not([type=checkbox], [type=radio], [readonly]), select, textarea):enabled');
+      && el.querySelector('.sheet-body :is(input:not([type=checkbox], [type=radio], [type=file], [readonly]), select, textarea):enabled');
     (el.querySelector('[data-focus]') || box || el.querySelector('.sheet > header button')).focus();
     return () => {
       slideAway(el);

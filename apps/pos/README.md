@@ -61,6 +61,9 @@ cd apps/ecommerce; $env:EXPO_PUBLIC_SHOP_URL='http://127.0.0.1:4190'; npx expo s
    owner. It is safe to run again, and running a newer one later adds only what is new.
 3. Staff system: put `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in `apps/pos/.env.local`, then `npm run build`
    and host the `dist` folder. `npm run dev` with that file also uses the live shop.
+   Cloudflare Pages reads the protection settings in `public/_headers`; another host needs the same ones set its own way.
+   In Supabase, under Authentication, URL Configuration, set the Site URL to the address of the staff system, so the link
+   in the email to new staff opens it.
 4. iPhone app: on GitHub, under Settings, Secrets and variables, Actions, Variables, add `SHOP_URL` and `SHOP_KEY` with the
    same two values. The next build connects to the shop. Without them the app keeps its built-in products and saves
    reservations on the phone only.

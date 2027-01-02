@@ -412,7 +412,7 @@ RECOGNIZE_BOX_CONTAINERS = 8   # the wide views (~40) shared over this many box 
 RECOGNIZE_OUTLINE_GPUS = 4     # and over this many outline GPUs, 10 each
 # CRISP: the furniture is then learnt from the photos (cloud/splat-test), which takes longer than anyone wants to wait: the
 # room is shown before, and the app swaps the crisp furniture in once stage2.json says it is there. Off for one call: crisp=False
-CRISP = False
+CRISP = True
 CRISP_SETTINGS = {"iters": 20000, "cap": 600000, "every": True, "judge": False}      # (about 300,000 splats in the phone's file)
 
 

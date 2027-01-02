@@ -116,6 +116,100 @@ export function applyRegroup(found, chunks, regroup) {
   return found;
 }
 
+const ON_TOP_CELL_M = 0.03;
+const ON_TOP_FROM_M = [-0.25, 0.05]; // from the piece's top to where such a thing begins
+const ON_TOP_LEAST_HEIGHT_M = 0.4;
+const ON_TOP_ASIDE_M = 0.3;
+const ON_TOP_OVER = 0.9;
+const ON_TOP_LEAST_M2 = 0.05;
+const ON_TOP_OFF_WALL_M = 0.1;
+const ON_TOP_FLAT = 0.6;
+/**
+ * What stands loose on a piece and belongs to none (a ball on a wardrobe) goes with that piece: an island of the scan
+ * joined to nothing else, over its footprint, that begins at its top. A bulge of the wall is flat on it: that stays.
+ * Changes `found` in place (triangles, extra, onTop: [{ id, low, high, has(x, z) }]).
+ */
+export function thingsOnTop(found, chunks, polygon, ceiling) {
+  const boxes = (found?.objects || []).filter(o => o.scanOrigin && o.dimensions.height >= ON_TOP_LEAST_HEIGHT_M && found.triangles.has(o.scanSourceId)).map(o => ({
+    o, c: Math.cos(o.scanOrigin.rotation), s: Math.sin(o.scanOrigin.rotation), w: o.dimensions.width / 2, d: o.dimensions.depth / 2, top: o.dimensions.height,
+  }));
+  if (!boxes.length || !(polygon?.length > 2)) return;
+  const edges = polygon.map((a, i) => {
+    const b = polygon[(i + 1) % polygon.length], l = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+    return { a, l, x: (b.x - a.x) / l, z: (b.z - a.z) / l };
+  });
+  const own = chunks.map(c => new Uint8Array(c.indices.length / 3));
+  for (const m of [found.triangles, found.loose, found.extra]) if (m) for (const parts of m.values()) for (const q of parts) for (const t of q.triangles) own[q.chunk][t] = 1;
+  /** How far (m) a place lies outside a piece's footprint. */
+  const aside = (b, x, z) => {
+    const u = x - b.o.scanOrigin.x, v = z - b.o.scanOrigin.z;
+    return Math.max(Math.abs(u * b.c - v * b.s) - b.w, Math.abs(u * b.s + v * b.c) - b.d);
+  };
+  const lowest = Math.min(...boxes.map(b => b.top)) + ON_TOP_FROM_M[0];
+  const cells = new Map(), all = [];
+  const cellOf = (x, y, z) => ((Math.floor(x / ON_TOP_CELL_M) + 2048) * 4096 + Math.floor(y / ON_TOP_CELL_M) + 2048) * 4096 + Math.floor(z / ON_TOP_CELL_M) + 2048;
+  chunks.forEach(({ positions: P, indices: I }, chunk) => {
+    for (let t = 0; t < I.length / 3; t++) {
+      if (own[chunk][t]) continue;
+      const A = I[t * 3] * 3, B = I[t * 3 + 1] * 3, C = I[t * 3 + 2] * 3;
+      const y = (P[A + 1] + P[B + 1] + P[C + 1]) / 3;
+      if (!(y > lowest) || y > ceiling - 0.1) continue;
+      const x = (P[A] + P[B] + P[C]) / 3, z = (P[A + 2] + P[B + 2] + P[C + 2]) / 3;
+      if (!boxes.some(b => y > b.top + ON_TOP_FROM_M[0] && aside(b, x, z) < ON_TOP_ASIDE_M)) continue;
+      let far = Infinity, wall = null;
+      for (const e of edges) {
+        const u = Math.max(0, Math.min(e.l, (x - e.a.x) * e.x + (z - e.a.z) * e.z)), f = Math.hypot(x - e.a.x - e.x * u, z - e.a.z - e.z * u);
+        if (f < far) { far = f; wall = e; }
+      }
+      if (far < ON_TOP_OFF_WALL_M) continue;
+      const ux = P[B] - P[A], uy = P[B + 1] - P[A + 1], uz = P[B + 2] - P[A + 2], vx = P[C] - P[A], vy = P[C + 1] - P[A + 1], vz = P[C + 2] - P[A + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, two = Math.hypot(nx, ny, nz);
+      const k = cellOf(x, y, z);
+      if (!cells.has(k)) cells.set(k, []);
+      cells.get(k).push(all.length);
+      all.push({ chunk, t, x, y, z, area: two / 2, flat: Math.abs(nx * wall.z - nz * wall.x) > 0.9 * two });
+    }
+  });
+  const seen = new Uint8Array(all.length);
+  for (const [first, here] of cells) {
+    if (seen[here[0]]) continue;
+    const island = [], stack = [first];
+    for (const n of here) seen[n] = 1;
+    while (stack.length) {
+      const k = stack.pop();
+      for (const n of cells.get(k)) island.push(all[n]);
+      for (let a = -1; a < 2; a++) for (let b = -1; b < 2; b++) for (let c = -1; c < 2; c++) {
+        const next = k + (a * 4096 + b) * 4096 + c, there = cells.get(next);
+        if (!there || seen[there[0]]) continue;
+        for (const n of there) seen[n] = 1;
+        stack.push(next);
+      }
+    }
+    const area = island.reduce((sum, q) => sum + q.area, 0);
+    if (area < ON_TOP_LEAST_M2) continue;
+    if (island.reduce((sum, q) => sum + (q.flat ? q.area : 0), 0) > area * ON_TOP_FLAT) continue;
+    const low = island.reduce((least, q) => Math.min(least, q.y), Infinity), high = island.reduce((most, q) => Math.max(most, q.y), -Infinity);
+    const b = boxes.find(p => low > p.top + ON_TOP_FROM_M[0] && low < p.top + ON_TOP_FROM_M[1] && island.reduce((n, q) => n + (aside(p, q.x, q.z) < 0.05 ? 1 : 0), 0) > island.length * ON_TOP_OVER);
+    if (!b) continue;
+    const id = b.o.scanSourceId;
+    (found.onTop ||= []).push({ id, low, high, has: (x, z) => aside(b, x, z) < 0.05 });
+    const by = new Map();
+    for (const q of island) {
+      if (!by.has(q.chunk)) by.set(q.chunk, []);
+      by.get(q.chunk).push(q.t);
+    }
+    const parts = [...by].map(([chunk, l]) => ({ chunk, triangles: Uint32Array.from(l) }));
+    found.triangles.set(id, [...found.triangles.get(id), ...parts]);
+    (found.extra ||= new Map()).set(id, [...(found.extra.get(id) || []), ...parts]);
+  }
+}
+
+/** Whether a fill of the cloud's (its corners' places) lies in such a thing: it took the thing's side for a wall. */
+export function fillOnTop({ low, high, has }, places) {
+  for (let i = 0; i < places.length; i += 3) if (places[i + 1] < low || places[i + 1] > high || !has(places[i], places[i + 2])) return false;
+  return true;
+}
+
 /**
  * The room's outline for dragging: the scan's own outline, with each wall where its scanned surface is (they lean in by
  * up to some 15 cm), and without a corner that lies behind a scanned inner wall (the outline has only the outer walls).

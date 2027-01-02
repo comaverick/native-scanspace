@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseScanMeshBinary } from '../../apps/ecommerce/src/features/scanspace/core/scanMeshBinary.js';
 import { segmentScanObjects, strayBits, trimScanShards } from '../../apps/ecommerce/src/features/scanspace/core/scanObjects.js';
 import { findScanFloor, trianglesOf } from '../../apps/ecommerce/src/features/scanspace/core/scanFloor.js';
-import { applyRegroup, keepWallBits } from '../../apps/ecommerce/src/features/scanspace/core/pieceLayout.js';
+import { applyRegroup, keepWallBits, thingsOnTop } from '../../apps/ecommerce/src/features/scanspace/core/pieceLayout.js';
 import { createSplatViews, dropWallBits, packSplats, photosPerPiece, readSplats, SPLAT_MAX_UNSEEN, SPLAT_MIN_PHOTOS, splatOwners, splatsHold, splatsUnseen, standingInSpots } from '../../apps/ecommerce/src/features/scanspace/components/scanSplats.js';
 
 const [dir, to = path.join(process.argv[2], 'splats', 'crisp.bin')] = process.argv.slice(2);
@@ -21,7 +21,10 @@ const polygon = preview.metadata?.floorPolygon || header?.polygon || [];
 const found = segmentScanObjects(chunks, polygon, ceiling, read('rebuilt/photo_labels.json'));
 const regroup = read('rebuilt/regroup.json');
 keepWallBits(found, chunks);
-if (regroup) applyRegroup(found, chunks, regroup);
+if (regroup) {
+  applyRegroup(found, chunks, regroup);
+  thingsOnTop(found, chunks, polygon, ceiling);
+}
 
 const lists = [...found.triangles.values(), ...(found.loose?.values() || []), ...(found.extra?.values() || [])];
 const ground = findScanFloor(chunks, polygon, trianglesOf(chunks, lists)).height;

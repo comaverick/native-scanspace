@@ -8,7 +8,7 @@ import { GlassSurface } from '@/components/ui/GlassSurface';
 import { Radii } from '@/constants/theme';
 import { useShopTheme } from '@/hooks/use-shop-theme';
 import { distance, footprint, inside, placementValid, roomCenter, scannedPlacementValid, segmentDistance, signedArea } from '../core/domain';
-import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, inSlices, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjectsSteps, strayBits, wallBulges, wallBulgesAhead } from '../core/scanObjects';
+import { carried, CONTACT_SHADOW_MARGIN, contactShadowPixels, floorScraps, inSlices, isMovedFromScan, joinedPieces, offFloorScraps, offWallSpikes, patchInRoom, patchRimToWalls, scanEdgeFade, scanWalls, segmentScanObjectsSteps, strayBits, wallBulges, wallScraps, wallBulgesAhead } from '../core/scanObjects';
 import { computeFloorTintColor, createProceduralSurfaceTexture, loadPbrFloorMaps } from '../core/glTextures';
 import { loadCrisp, loadScanMeshAssets } from '../core/scanMeshLoader';
 import { bitsLeftLying, chunkShape, findScanFloorSteps, finish, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '../core/scanFloor';
@@ -16,7 +16,7 @@ import { ALL_WALLS, createWallPaintUniforms, createWallSheet, glowPlaces, roomFo
 import { buildFloorCutSteps, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloorSteps, pieceFloorOdds, pieceFloorOddsSteps, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from './scanFloorMaterial';
 import { compactScanTextures } from '../core/scanTextureCompactor';
 import { joinParts, packStage2 } from '../core/stage2Atlas';
-import { applyRegroup, dragOutline, dragOutlineSteps, keepInRoom, keepWallBits, outermost, outlineOf, roomCheck } from '../core/pieceLayout';
+import { applyRegroup, dragOutline, dragOutlineSteps, fillOnTop, keepInRoom, keepWallBits, outermost, outlineOf, roomCheck, thingsOnTop } from '../core/pieceLayout';
 import { createCover, giveBall, hitsAlong, RigidGroup, showInView } from './roomParts';
 import { createPackedLayer } from './scanSplats';
 import { createSheetUniforms, setFlatSheets, sheetUnder } from './flatSheets';
@@ -579,7 +579,7 @@ function disposeScanFloor(cached) {
 
 /** The pieces that no longer stand where they were scanned (moved, stored or removed). */
 function leftPieceIds(scanObjects, placed) {
-  return [...scanObjects.under.keys()].filter(id => !placed.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
+  return scanObjects.objects.map(piece => piece.scanSourceId).filter(id => !placed.some(item => item.kind === 'scanned' && item.scanSourceId === id && !isMovedFromScan(item)));
 }
 
 /** Time a frame in which nothing moves may spend on work done ahead (ms). */
@@ -1076,9 +1076,10 @@ function buildStage2Patches(stage2, paint) {
   return { stage2, paint, group, pages, sheet, flat, key: null };
 }
 
-function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPaint, maxY) {
+function showStage2Patches(built, room, leftIds, onTop, mode, floorCustomized, showPaint, maxY) {
   // pieces moved off their spot, put away in storage or deleted: their spots show the fill
   const moved = new Set(leftIds);
+  const gone = (onTop || []).filter(thing => moved.has(thing.id));
   const key = (room.floorPolygon || []).map(v => v.x.toFixed(2) + ',' + v.z.toFixed(2)).join(';');
   for (const mesh of [built.sheet, built.flat]) {
     if (!mesh) continue;
@@ -1104,7 +1105,7 @@ function showStage2Patches(built, room, leftIds, mode, floorCustomized, showPain
     mesh.material.uniforms.uShowPaint.value = showPaint ? 1.0 : 0.0;
     mesh.material.uniforms.uMaxY.value = maxY;
     // (a piece's wall fill shows while it stands there too: the wall swelling into it is cut away, the fill behind)
-    const isShown = ({ p }) => !((p.kind === 'piece' && !moved.has(p.pieceId) && !p.surface.startsWith('wall')) || (p.surface === 'floor' && floorCustomized) || (p.surface === 'ceiling' && mode !== 'first'));
+    const isShown = ({ p }) => !((p.surface.startsWith('stand') && gone.some(thing => fillOnTop(thing, p.geometry.attributes.position.array))) || (p.kind === 'piece' && !moved.has(p.pieceId) && !p.surface.startsWith('wall')) || (p.surface === 'floor' && floorCustomized) || (p.surface === 'ceiling' && mode !== 'first'));
     const parts = page.parts.filter(isShown).sort((a, b) => isFlat(a) - isFlat(b));
     const shown = parts.map(part => part.from).join();
     if (page.shown !== shown || !shown) {
@@ -1992,6 +1993,7 @@ export function RoomViewport3D({
               // furniture stands as solid models: bits of wall dropped from a piece stay, or the wall has holes
               keepWallBits(found, assets.chunks);
               applyRegroup(found, assets.chunks, regroup);
+              thingsOnTop(found, assets.chunks, cut.floorPolygon, cut.ceilingHeight);
               // (doors, curtains and windows, which stay as they are when a wall is painted)
             }
           }
@@ -2006,6 +2008,7 @@ export function RoomViewport3D({
             under: found.under,
             loose: found.loose,
             extra: found.extra || null,
+            onTop: found.onTop || null,
             solid: !!regroup,
             polygon: cut.floorPolygon,
             outline: null
@@ -2326,7 +2329,7 @@ export function RoomViewport3D({
         setFlatSheets(wallPaintRef.current, stage2.flat);
         let patches = keptPatches;
         if (patches?.stage2 !== stage2 || patches.paint !== wallPaintRef.current) patches = buildStage2Patches(stage2, wallPaintRef.current);
-        showStage2Patches(patches, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], mode, floorCustomized, !before, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
+        showStage2Patches(patches, room, scanObjects ? leftPieceIds(scanObjects, room.placedProducts) : [], scanObjects?.onTop, mode, floorCustomized, !before, mode === 'first' ? 999.0 : Math.max(1.5, room.ceilingHeight - 0.18));
         builtPatchesRef.current = patches;
         roomGroup.add(patches.group);
       }
@@ -2524,7 +2527,7 @@ export function RoomViewport3D({
           const ghosts = ghostParts(scanMeshAssetsRef.current);
           const ghostsOf = ids => ids.map(id => ghosts.get(id)).filter(Boolean);
           const lowGhosts = ghostsOf(leftSpots.filter(isLow)).map(parts => ghostsWithoutThings(chunks, scanFloor.found, parts));
-          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...ghostsOf(leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
+          const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id) || []), ...ghostsOf(leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
           yield;
           // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
           const emptied = moved.filter(item => !isLow(item.scanSourceId));
@@ -2535,6 +2538,11 @@ export function RoomViewport3D({
           // and what lay on a mat that has gone, or its own edge, that joined no piece
           if (scanFloor?.found.colourChecked) cutParts(chunks, cut, bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height }))));
           yield;
+          // and the crumbs of a piece's lower edge on the floor it stood on
+          if (scanFloor?.found.colourChecked && emptied.length) {
+            cutParts(chunks, cut, floorScraps(chunks, scanFloor.found.floor.map((floor, c) => floor.map((on, t) => on || (cut[c]?.[t] ?? 0))), emptied));
+            yield;
+          }
           // and the wall where it swells out into the furniture against it (the piece's wall fill shows behind)
           // (as scanned: behind a deleted piece too)
           const pieces = scanObjects.objects.filter(item => item.scanOrigin && item.dimensions);
@@ -2546,6 +2554,9 @@ export function RoomViewport3D({
             const outline = scanObjects.polygon || room.floorPolygon;
             const onWall = (x, z) => outline.some((a, i) => segmentDistance({ x, z }, a, outline[(i + 1) % outline.length]) < 0.12);
             cutParts(chunks, cut, strayBits(chunks, shows, emptied, { keepFlush: false, onWall }));
+            yield;
+            // and furniture's scraps on them
+            cutParts(chunks, cut, wallScraps(chunks, shows.map((on, c) => (chunks[c].sheet ? on.map((v, t) => v || (cut[c]?.[t] ?? 0)) : cut[c])), pieces, onWall));
           }
           return cut;
         };

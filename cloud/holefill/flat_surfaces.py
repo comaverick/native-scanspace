@@ -45,11 +45,14 @@ SURE = 0.2           # m: where the scan has no wall so far round, a photo may s
 NEAR = 0.3           # m: behind what stands this close before a surface no photo is asked, only what is round it
 CORNER = 0.12        # m: scan so near two surfaces, both distances together, is their rounded corner
 ROUND = 0.3          # m: ...or this near, where it has the colour of one of them
+OUTWARD = (0.15, 0.08) # m: a corner that stands out into the room is cut off aslant so near it, so far before a wall
 PIPE_OUT = 0.2       # m: a pipe up a corner stands out no farther
 SHADE = 0.2          # (log) ...the hue of a shade in the corner under the ceiling differs from the wall's by no more
 EDGE = 0.05          # m: so near a wall's end the scan's own colour is not asked
 RIM = 0.16           # m: so near its end a ceiling's picture may show the wall under it
 OTHER = (0.15, 0.7)  # (log) a hue, a light so far from the rest of a patch: both together tell another thing
+STAIN = (0.12, 0.05) # (log) behind a thing, scan of a hue so far from the wall's round it is in the thing's colours; a hole patch keeps but
+                     # so much of its own
 THERE = 0.25         # of a surface the scan must have so much on its plane, or it gets no picture (0.35 to 0.95 in plain rooms)
 BARE = 0.3           # m2: of a surface something must show at least so much
 ROD = 12             # cells: a thin thing on a wall is at least so long
@@ -609,6 +612,16 @@ def picture(S, scan, frames, views, extra, dense, walls):
         S['toned'] = S['toned'] & ~stray; doubt |= stray
         if os.environ.get('FLAT_DEBUG'): print('wall seen in the ceiling', round(float(stray.sum() * CELL ** 2), 2), 'm2')
     seen = seen & ~doubt
+    # behind a thing the scan may have the surface in the thing's own colours, a cupboard's wood say: what is of quite
+    # another hue than the surface round it tells nothing of it
+    hue = lambda a: a - a.mean(-1, keepdims=True)
+    own = LOG(S['tone'])
+    sure = ndimage.binary_opening(seen, iterations=3) | (S['toned'] & ~S['behind'])
+    round_hue = hue(soft(spread_in(np.where(seen[..., None], tone, own), sure), 0.1)) if sure.any() else None
+    if round_hue is not None:
+        stain = S['toned'] & S['behind'] & ~seen & (np.abs(hue(own) - round_hue).max(-1) > STAIN[0])
+        S['toned'] = S['toned'] & ~ndimage.binary_dilation(stain, iterations=2, mask=S['behind'] & ~seen)
+        if os.environ.get('FLAT_DEBUG'): print(S['name'], 'in the colours of what stood before it', round(float(stain.sum() * CELL ** 2), 2), 'm2')
     for v in views:
         (y, x), (a, b) = v['at'], v['weight'].shape
         v['weight'] = np.where(doubt[y:y + a, x:x + b], 0, v['weight'])
@@ -682,7 +695,9 @@ def picture(S, scan, frames, views, extra, dense, walls):
         also = extra['known'] & ~known
         rim = ndimage.binary_dilation(also, iterations=6) & known & extra['known']
         off = np.median((tone - extra['log'])[rim], 0) if rim.sum() > 20 else 0
-        tone = np.where(also[..., None], extra['log'] + off, tone); known = known | also
+        patch = extra['log'] + off
+        if round_hue is not None: patch = patch - hue(patch) + round_hue + np.clip(hue(patch) - round_hue, -STAIN[1], STAIN[1])
+        tone = np.where(also[..., None], patch, tone); known = known | also
     # (a surface nothing tells about gets no picture: what the scan has of it stays)
     if known.sum() * CELL ** 2 < BARE: S['open'] = np.ones_like(S['open'])
     base = cv2.resize(soft(spread_in(tone, known), 0.03), (W, H), interpolation=cv2.INTER_LINEAR)
@@ -849,9 +864,33 @@ def rounded_corners(surfaces, P, N, colour, haunted):
     both = np.take_along_axis(off, two, 1)
     near, before = both.sum(1) < CORNER, both.min(1) > 0.02
     wide = before & ~near & (both.sum(1) < ROUND)
+    # one that stands out into the room is cut off aslant: a little before the one wall, behind the other. (What lies flat on
+    # a wall there is a door's frame, unless it has the colour of the wall beside it)
+    aslant = np.zeros(len(P), bool)
+    walls = [S for S in surfaces if S['name'] != 'ceiling']
+    for A in walls:
+        for B in walls:
+            edge = A['corners'][1]
+            if A is B or np.linalg.norm(edge - B['corners'][0]) > 0.01 or (B['corners'][1] - edge) @ A['n'] > -OUTWARD[0]: continue
+            ahead = np.maximum((P - edge) @ A['n'], (P - edge) @ B['n'])
+            by = np.hypot(P[:, 0] - edge[0], P[:, 2] - edge[2])
+            m = (by < OUTWARD[0]) & (ahead < OUTWARD[1]) & (ahead > -OUTWARD[0])
+            slant = (N @ A['n']) * (N @ B['n']) > 0.04
+            like = np.zeros(len(P), bool)
+            for S in (A, B):
+                wall = np.nonzero((np.abs((P - edge) @ S['n']) < ON) & (np.abs(N @ S['n']) > 0.7) & (by < 0.5) & np.isfinite(colour[:, 0]) & ~haunted)[0]
+                k = np.nonzero(m & ~slant & (np.abs(N @ S['n']) > 0.5) & np.isfinite(colour[:, 0]))[0]
+                for y in np.unique(np.floor(P[k, 1] / 0.25)):
+                    beside, mine = wall[np.abs(P[wall, 1] - (y + 0.5) * 0.25) < 0.25], k[np.floor(P[k, 1] / 0.25) == y]
+                    if len(beside) < 50: continue
+                    d = LOG(colour[mine]) - np.median(LOG(colour[beside]), 0); light = d.mean(1)
+                    like[mine] |= (np.abs(light) < 0.5) & (np.abs(d - light[:, None]).max(1) < 0.12)
+            m &= slant | like
+            aslant |= m
+            if os.environ.get('FLAT_DEBUG'): print('a corner that stands out,', A['name'], B['name'], int(m.sum()), 'points aslant')
     pipes = np.zeros(len(P), bool)
     at = np.nonzero((near | wide) & before & np.isfinite(colour[:, 0]))[0]
-    if not len(at): return near, pipes, wide
+    if not len(at): return near | aslant, pipes, wide, aslant
     other = np.ones(len(at), bool); like = np.zeros(len(at), bool)
     top = next((i for i, S in enumerate(surfaces) if S['name'] == 'ceiling'), -1)
     for i, S in enumerate(surfaces):
@@ -882,7 +921,24 @@ def rounded_corners(surfaces, P, N, colour, haunted):
         # (thicker than what is rounded off, it stands out farther)
         all_ = np.nonzero((np.take_along_axis(off, two, 1).max(1) < PIPE_OUT) & (two == (a, b)).all(1))[0]; far = ((P[all_] @ np.cross(surfaces[a]['n'], surfaces[b]['n']) - along.min()) / 0.1).astype(int)
         pipes[all_[pipe[np.clip(far, 0, len(pipe) - 1)]]] = True
-    return near & ~pipes, pipes & before, wide & ~pipes
+    return (near & ~pipes) | aslant, pipes & before, wide & ~pipes, aslant & ~pipes
+
+
+def clear_aslant(surfaces, P, keep, aslant):
+    """The same for the corners that are cut off aslant (rounded_corners): their walls' `reach` goes past them, with room to
+    spare, but not to what else stands there."""
+    if not aslant.any(): return
+    for S in surfaces:
+        if S['name'] == 'ceiling': continue
+        w, h = S['cells']
+        q = P - S['o']; d = q @ S['n']; x, y = np.floor(q @ S['u'] / CELL).astype(int), np.floor(q @ S['v'] / CELL).astype(int)
+        m = (x >= 0) & (y >= 0) & (x < w) & (y < h) & (d > 0) & (d < OUTWARD[1])
+        cell = y * w + x
+        first = np.full(w * h, 9.0); k = m & keep & ~aslant; np.minimum.at(first, cell[k], d[k])
+        last = np.zeros(w * h); k = m & aslant; np.maximum.at(last, cell[k], d[k] + 0.02)
+        last = np.minimum(ndimage.maximum_filter(last.reshape(h, w), 5), first.reshape(h, w) - 0.01)
+        S['reach'] = np.maximum(S['reach'], np.where(last > ON, last, 0)).astype(np.float32)
+        keep[k] &= d[k] > S['reach'][y[k], x[k]]
 
 
 def clear_specks(surfaces, P, keep, spacing, wide, voxel=0.03):
@@ -971,7 +1027,7 @@ def main():
         m = (np.abs(q @ S['n']) < 0.06) & (np.abs(N @ S['n']) > 0.6) & (x > -0.05) & (y > -0.05) & (x < S['size'][0] + 0.05) & (y < S['size'][1] + 0.05)
         whose[m] = i
     whose[(P[:, 1] < 0.06) & (N[:, 1] > 0.6)] = len(surfaces)
-    rounded, pipes, wide = rounded_corners(surfaces, P, N, colour, haunted)
+    rounded, pipes, wide, aslant = rounded_corners(surfaces, P, N, colour, haunted)
     whose[pipes] = -1
     whose[(whose < 0) & rounded] = len(surfaces) + 1
     for i, S in enumerate(surfaces):
@@ -985,6 +1041,7 @@ def main():
         m = (x >= 0) & (y >= 0) & (x < S['cells'][0]) & (y < S['cells'][1]) & (d > 0)
         keep[m] &= d[m] > S['reach'][y[m], x[m]]
         print(S['name'], S['size'].round(2), 'on', S['on'].mean().round(2), 'open', round(float(S['open'].sum() * CELL ** 2), 2), 'm2', 'n', S['n'].round(3).tolist())
+    clear_aslant(surfaces, P, keep, aslant)
     clear_specks(surfaces, P, keep, 0.012, wide)
     clear_shreds(surfaces, P, keep, colour)
     solid = P[keep]

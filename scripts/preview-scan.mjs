@@ -176,7 +176,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, slicesOf, trimScanShards, strayBits, looseScraps, wallBulges, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
+    import { segmentScanObjects, wallFacingSides, isMovedFromScan, carryJoined, joinedPieces, carried, slicesOf, trimScanShards, strayBits, looseScraps, wallBulges, wallScraps, floorScraps, scanWalls, offWallSpikes, offFloorScraps, patchInRoom, patchRimToWalls, trimCeilingFringe, scanEdgeFade, keepBackToWall, contactShadowPixels, CONTACT_SHADOW_MARGIN } from '/core/scanObjects.js';
     import { bitsLeftLying, findScanFloor, ghostsWithoutThings, grownOutline, LYING_PIECE_M, PIECE_LOW_M, scanFloorTop, trianglesOf } from '/core/scanFloor.js';
     import { buildFloorCut, buildFloorLightMap, buildFloorShade, buildRoomMirror, createScanFloorMaterial, cutOldFloor, floorLay, keepFloorLikePieceFloor, pieceFloorOdds, roomOnly, scanExposure, STAND_TALL, withoutFloorBase, withoutOldFloor } from '/core/scanFloorMaterial.js';
 
@@ -187,6 +187,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
     import { segmentDistance } from '/core/domain.js';
     import { createFlatSheets, readOnSheets, SURFACE_FRAGMENT_SHADER, SURFACE_VERTEX_SHADER } from '/core/flatSheetMesh.js';
     import { parseGlb } from '/core/glbLite.js';
+    import { fillOnTop, thingsOnTop } from '/core/pieceLayout.js';
     import { createSplatFrame, createSplatLayer, createSplatViews, dropWallBits, packSplats, photosPerPiece, readPackedSplats, readSplats, splatOwners, splatsHold, splatsUnseen } from '/core/scanSplats.js';
 
     const SCAN_VERTEX_SHADER = \`
@@ -1209,7 +1210,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
           const g = m.geometry.clone().applyMatrix4(m.matrixWorld), map = m.material.map;
           if (!map || !g.attributes.uv) { plain[si].push(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: !!g.attributes.color, side }))); return; }
           let top = m; while (top.parent && top.parent !== s) top = top.parent;
-          items.push({ si, group: groupOf(top.name || m.name), width: map.image.width, height: map.image.height, open: async () => map.image, uvs: g.attributes.uv.array, tris: g.index.array, pos: g.attributes.position.array });
+          items.push({ si, group: groupOf(top.name || m.name, g), width: map.image.width, height: map.image.height, open: async () => map.image, uvs: g.attributes.uv.array, tris: g.index.array, pos: g.attributes.position.array });
         });
       });
       const texs = await packPhotos(items, paint ? THREE.NoColorSpace : THREE.SRGBColorSpace, SCAN_COPIES);
@@ -1270,7 +1271,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       }
       const scenes = ids.map(id => ({ scene: piecesState.rebuilt[id].scene, groupOf: () => 'model', side: THREE.DoubleSide }));
       const done = await packModels(scenes);
-      const holes = raw && (await packModels([{ scene: raw, groupOf: n => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? 'hole__' + a : kind + '__' + a + '__' + b; }, side: THREE.FrontSide }], true))[0];
+      const holes = raw && (await packModels([{ scene: raw, groupOf: (n, g) => { const [kind, a, b] = n.split('__'); return kind === 'hole' ? (a.startsWith('stand') && piecesState.found?.onTop?.some(thing => fillOnTop(thing, g.attributes.position.array)) ? n : 'hole__' + a) : kind + '__' + a + '__' + b; }, side: THREE.FrontSide }], true))[0];
       ids.forEach((id, i) => { piecesState.rebuilt[id].scene = done[i]; });
       await packScan();
       if (raw) showHoles(holes);
@@ -1690,7 +1691,8 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         // under a new floor, no fill of the old floor (a hole's or a moved piece's spot): the new floor shows there
         const oldFloor = !!floorState.choice && (kind === 'hole' ? id === 'floor' : part === 'floor');
         // (a piece's wall patch shows while it stands there too: the wall swelling into it is gone, the patch behind)
-        node.visible = !oldFloor && !(id === 'ceiling' && mode !== 'first') && (kind === 'hole' || (kind === 'piece' && (moved.has(id) || (BULGE_FIX && part?.startsWith('wall')))));
+        const gone = id.startsWith('stand') && (piecesState.found?.onTop || []).some(thing => moved.has(thing.id) && node.geometry && fillOnTop(thing, node.geometry.attributes.position.array));
+        node.visible = !gone && !oldFloor && !(id === 'ceiling' && mode !== 'first') && (kind === 'hole' || (kind === 'piece' && (moved.has(id) || (BULGE_FIX && part?.startsWith('wall')))));
       }
     }
     window.scanPieces = piecesState;
@@ -1761,7 +1763,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         splatState.layer.place(n, outer ? outer.children[0].matrixWorld : null);
       });
     }
-    const cutKeyNow = () => [...piecesState.found.under.keys()].filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
+    const cutKeyNow = () => piecesState.found.objects.map(o => o.scanSourceId).filter(id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it))).join();
     function lightSoon() {
       clearTimeout(piecesState.settled);
       piecesState.settled = setTimeout(lightWalls, 250);
@@ -1864,6 +1866,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
             // scanned parts its solid model lost (thin bars, a top board): drawn with the model. ?extra=0 turns it off
             if (g.extra?.length && viewerParams.get('extra') !== '0') (found.extra ||= new Map()).set(id, grouped(g.extra));
           }
+          thingsOnTop(found, piecesState.chunks, piecesState.polygon, ceilingHeight);
         }
         piecesState.items = piecesState.found.objects.map(o => ({ ...o, position: { ...o.position } }));
         try {
@@ -1910,7 +1913,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       }
       const hidden = piecesState.chunks.map(c => new Uint8Array(c.indices.length / 3));
       const isLeft = id => spotClean(id) || !piecesState.items.some(it => it.scanSourceId === id && !isAway(it));
-      const leftSpots = [...piecesState.found.under.keys()].filter(isLeft);
+      const leftSpots = piecesState.found.objects.map(o => o.scanSourceId).filter(isLeft);
       // ghosts (holefill/patches.json): wall and floor coloured from photos with the piece in front go with its spot
       if (!holeGhosts) {
         // [chunk, a, b, c] -> triangle numbers in the (trimmed) chunks
@@ -1924,7 +1927,7 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         }
       }
       const ghostSpots = Object.keys(holeGhosts).filter(isLeft).map(id => (floorState.found?.colourChecked && piecesState.items.some(it => it.scanSourceId === id && it.dimensions.height < LYING_PIECE_M) ? ghostsWithoutThings(piecesState.chunks, floorState.found, holeGhosts[id]) : holeGhosts[id]));
-      const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id)), ...ghostSpots];
+      const cutParts = [...piecesState.found.triangles.values(), ...(piecesState.found.loose ? piecesState.found.loose.values() : []), ...leftSpots.map(id => piecesState.found.under.get(id) || []), ...ghostSpots];
       for (const parts of cutParts) for (const part of parts) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
       const strays = strayBits(piecesState.chunks, hidden, piecesState.items.filter(it => isLeft(it.scanSourceId) && !(floorState.found?.colourChecked && it.dimensions.height < LYING_PIECE_M)));
@@ -1945,6 +1948,9 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
       const goneItems = piecesState.items.filter(it => isLeft(it.scanSourceId));
       if (goneItems.length && checkFloorColour(floorFound())) return; // (all made again, now that flat things are known)
       if (goneItems.length && floorFound().colourChecked) for (const part of bitsLeftLying(piecesState.chunks, floorFound(), goneItems.map(it => ({ parts: piecesState.found.triangles.get(it.scanSourceId), height: it.dimensions.height })))) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+      // and the crumbs of a piece's lower edge on the floor it stood on
+      const stoodThere = goneItems.filter(it => it.scanOrigin && it.dimensions.height >= LYING_PIECE_M);
+      if (stoodThere.length && floorFound().colourChecked) for (const part of floorScraps(piecesState.chunks, hidden.map((h, c) => h.map((on, t) => on || floorFound().floor[c][t])), stoodThere)) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       // and the wall where it swells out into the furniture against it (?bulge=0 keeps it, for comparing)
       if (BULGE_FIX) {
         const bulges = wallBulges(piecesState.chunks, piecesState.polygon, hidden, piecesState.items, piecesState.wallFill || null);
@@ -1957,7 +1963,9 @@ function renderPage(scanId, rooms = [], room = null, hasSplats = false) {
         const onWall = (x, z) => outline.some((a, i) => segmentDistance({ x, z }, a, outline[(i + 1) % outline.length]) < 0.12);
         const shows = piecesState.chunks.map((c, ci) => c.sheet.triangles.map((on, t) => on || hidden[ci][t]));
         const emptied = piecesState.items.filter(it => isLeft(it.scanSourceId) && !(floorState.found?.colourChecked && it.dimensions.height < LYING_PIECE_M));
-        for (const part of strayBits(piecesState.chunks, shows, emptied, { keepFlush: false, onWall })) for (const t of part.triangles) hidden[part.chunk][t] = 1;
+        for (const part of strayBits(piecesState.chunks, shows, emptied, { keepFlush: false, onWall })) for (const t of part.triangles) hidden[part.chunk][t] = shows[part.chunk][t] = 1;
+        // and furniture's scraps on them
+        for (const part of wallScraps(piecesState.chunks, shows, piecesState.found.objects.filter(o => o.scanOrigin && o.dimensions), onWall)) for (const t of part.triangles) hidden[part.chunk][t] = 1;
       }
       // and the scraps all this left loose, anywhere in the room (?scraps=0 keeps them)
       if (viewerParams.get('scraps') !== '0') for (const part of looseScraps(piecesState.chunks, hidden)) for (const t of part.triangles) hidden[part.chunk][t] = 1;

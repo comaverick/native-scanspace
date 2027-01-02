@@ -2678,11 +2678,64 @@ export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keep
   return partsOf(map, [...loose.values()].filter(tris => !tris.some(n => cornersOf(n).some(touches))).flat());
 }
 
+const SCRAP_NEAR_M = 0.35;
+const SCRAP_AREA_M2 = 0.004; // (some 6 x 6 cm)
+const STRING_AREA_M2 = 0.03;
+const STRING_FILLS = 0.2;
+const SCRAP_FLOOR_M = 0.08;
+/**
+ * Scraps of furniture on the walls beside it: small bits of the scan, or stringy ones (the outline a piece left there),
+ * that still show before the walls' clean flat pictures. With the piece in place they are its torn edge, without it dirt.
+ * @param {Array<Uint8Array|null>} hidden triangles that do not show, per chunk: cut away, or part of a flat picture
+ * @param pieces everything the scan knows as furniture, as scanned
+ * @param onWall(x, z): whether a place is at a wall
+ * @returns {Array<{chunk: number, triangles: Uint32Array}>}
+ */
+export function wallScraps(chunks, hidden, pieces, onWall) {
+  return scraps(chunks, hidden, inSpots(pieces, SCRAP_NEAR_M), (x, y, z) => onWall(x, z));
+}
+
+/**
+ * The same on the floor where `pieces` stood that have gone: crumbs of their lower edge. What lies all in such a spot may
+ * be as large as strayBits': a scan sees little else there. `hidden`: the floor too, which is no scrap.
+ */
+export function floorScraps(chunks, hidden, pieces) {
+  return scraps(chunks, hidden, inSpots(pieces, STRAY_MARGIN_M, -Infinity), (x, y) => y < SCRAP_FLOOR_M, inSpots(pieces, 0, -Infinity));
+}
+
+function scraps(chunks, hidden, beside, there, under = null) {
+  const map = scanMap(chunks), { mid, chunkOf, first } = map;
+  const off = flatMarks(map, hidden);
+  const islands = islandsOf(map, off, STRAY_WALL_TRIANGLES);
+  const seen = new Set(), out = [];
+  for (const n of trianglesIn(map, beside.boxes)) {
+    if (off[n] || !beside(mid[n * 3], mid[n * 3 + 1], mid[n * 3 + 2]) || !there(mid[n * 3], mid[n * 3 + 1], mid[n * 3 + 2]) || !islands.small(n)) continue;
+    const island = islands.of(n);
+    if (seen.has(island)) continue;
+    seen.add(island);
+    const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    let area = 0;
+    for (const m of island) {
+      const { positions: P, indices: I } = chunks[chunkOf[m]], o = (m - first[chunkOf[m]]) * 3;
+      area += triangleNormal(P, I[o], I[o + 1], I[o + 2]).area;
+      for (let k = 0; k < 3; k++) {
+        low[k] = Math.min(low[k], mid[m * 3 + k]);
+        high[k] = Math.max(high[k], mid[m * 3 + k]);
+      }
+    }
+    const long2 = (high[0] - low[0]) ** 2 + (high[1] - low[1]) ** 2 + (high[2] - low[2]) ** 2;
+    const within = under && island.length <= STRAY_MAX_TRIANGLES && island.every(m => under(mid[m * 3], mid[m * 3 + 1], mid[m * 3 + 2]));
+    if (!within && area > SCRAP_AREA_M2 && (area > STRING_AREA_M2 || area > long2 * STRING_FILLS)) continue;
+    if (island.every(m => there(mid[m * 3], mid[m * 3 + 1], mid[m * 3 + 2]))) out.push(...island);
+  }
+  return partsOf(map, out);
+}
+
 /** Whether a point is in one of the spots pieces stood on (`margin` more all round), over the floor. */
-function inSpots(spots, margin) {
+function inSpots(spots, margin, low = 0.03) {
   const boxes = spots.map(({ scanOrigin: o, dimensions: d }) => ({ x: o.x, z: o.z, c: Math.cos(o.rotation || 0), s: Math.sin(o.rotation || 0), hw: d.width / 2 + margin, hd: d.depth / 2 + margin, top: d.height + margin }));
   const inSpot = (x, y, z) => {
-    if (!(y > 0.03)) return false;
+    if (!(y > low)) return false;
     for (const b of boxes) {
       const dx = x - b.x, dz = z - b.z;
       if (y < b.top && Math.abs(dx * b.c - dz * b.s) < b.hw && Math.abs(dx * b.s + dz * b.c) < b.hd) return true;

@@ -888,7 +888,7 @@ function* outlineThings(here, edges, open, thing, behind, depth, { cells, w: sw,
         if (!at) return false;
         const [off, hue, light] = at;
         if (!inBox) return hue > THING_HUE && light > -THING_DARK;
-        return hue > THING_HUE || off > THING_OFF / 2 || ((air || shadeToo) && light > THING_LIGHT) || (shadeToo && light < -THING_DARK);
+        return hue > THING_HUE || (inBox !== 'seen' && off > THING_OFF / 2) || ((air || shadeToo) && light > THING_LIGHT) || (shadeToo && light < -THING_DARK);
       };
       // (a black switch is only darker; where the thing has a colour of its own, what is darker or lighter is a shadow's edge)
       // (nor is a switch's: most of its box is dark and but its lamp has a colour)
@@ -926,9 +926,15 @@ function* outlineThings(here, edges, open, thing, behind, depth, { cells, w: sw,
         if (list.length > 1.5 * own) for (const k of list.splice(own)) mask[k] = 0;
         yield;
       }
-      const whole = yield* grow(yield* grow(mask, w, h, 1), w, h, 1, 0);
+      let whole = yield* grow(yield* grow(mask, w, h, 1), w, h, 1, 0);
       // (what lies in the box beside the thing itself is a shadow's or a stain's)
       yield* dropSpecks(whole, w, h, 1, Math.max(FLAT_LEAST, 0.3 * largest(whole, w, h)));
+      // (the scan swells out round a thing: what has the wall's own colour in its flat picture is the wall. Only now: it joins a hose to its air conditioner)
+      if (!plate) {
+        for (let k = 0; k < w * h; k++) if (whole[k] && calm(k) && !isIt(k, 'seen')) whole[k] = 0;
+        whole = yield* grow(yield* grow(whole, w, h, 1), w, h, 1, 0);
+        yield* dropSpecks(whole, w, h, 1, FLAT_LEAST);
+      }
       // (a plate in the wall's own colour has no outline to find: its box, then)
       let found = 0;
       for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (whole[y * w + x]) found++;
@@ -1608,6 +1614,13 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
       const counts = k => !wall.calm(k) || [-2, 2, -2 * w, 2 * w].some(d => wall.open[k + d]);
       wall.flat = yield* flatThings(wall.colours, k => !wall.thing[k] && !wall.open[k] && pixels[at + ((k - k % w) / w * width + k % w) * 4] > 0 && !besideTv(wall.open, k), wall.colourOf, w, h, wall.ends, counts);
     }
+    // (the scan swells out round a thing: what has the wall's own colour in its flat picture is the wall)
+    let inSheet = null;
+    if (wall.thing) {
+      const like = likeWall(wall.colours, wall.colourOf, w);
+      inSheet = yield* grow(yield* grow(Uint8Array.from(wall.thing, (v, k) => (v && wall.calm(k) && !like(k) ? 1 : 0)), w, h, 1), w, h, 1, 0);
+      yield* dropSpecks(inSheet, w, h, 1, FLAT_LEAST);
+    }
     const things = wall.thing ? yield* soften(Float32Array.from(wall.thing), w, h, 1) : null;
     const hangs = wall.thing ? yield* soften(Float32Array.from(wall.thing, (v, k) => (v || (wall.open[k] > 1 && wall.open[k] !== RECESS) ? 1 : 0)), w, h, HANG_WIDE) : null;
     yield;
@@ -1627,8 +1640,7 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
         data[o] = Math.round(Math.min(255, light * LIGHT_BYTE));
         data[o + 1] = Math.round(255 * (things ? 1 - things[py * w + px] : 1));
         data[o + 2] = Math.round((surface / WALL_REACH + 1) / 2 * 255);
-        const inSheet = wall.thing?.[py * w + px] && wall.calm(py * w + px);
-        data[o + 3] = OPEN_BYTE[wall.open[py * w + px]] || (inSheet ? 255 : 0) || (wall.flat?.[py * w + px] ? FLAT_BYTE : 0);
+        data[o + 3] = OPEN_BYTE[wall.open[py * w + px]] || (inSheet?.[py * w + px] && wall.calm(py * w + px) ? 255 : 0) || (wall.flat?.[py * w + px] ? FLAT_BYTE : 0);
       }
     }
     yield;
@@ -1646,7 +1658,8 @@ export function* wallPaintMap(pixels, depths, layout, openings = null, ceiling =
       const step = ((x + 0.5) * COLOUR_BLOCK - left) * WALL_PIXEL / ceiling[i].step;
       const o = ((y + old.height) * old.width + x) * 4;
       old.data[o + 1] = Math.round(128 + Math.max(-1, Math.min(1, alongAt(ceiling[i].top, step) / TOP_RANGE)) * 127);
-      if (gy - low < h / 2) continue;
+      // (the row that is half the light's tint is all of it: see wallGlowSteps)
+      if (gy - COLOUR_BLOCK / 2 - low < h / 2) continue;
       const at = Math.max(0, Math.min(ceiling[i].top.length - 1, Math.round(step))) * 3;
       const sky = ceiling[i].sky?.subarray(at, at + 3);
       const known = sky && sky[0] + sky[1] + sky[2] > 0;

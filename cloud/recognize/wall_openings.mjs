@@ -144,6 +144,10 @@ const PROUD = { door: 0.25, picture: 0.25 };
 const middle = list => list.sort((a, b) => a - b)[list.length >> 1] ?? 0;
 /** The strip (m) under a curtain's rail that says how wide it is. */
 const RAIL = 0.5;
+/** Parts of a curtain are so full of it at least, and share this much (m) of their width and of their height, to be one:
+ * a dark one on a dark wall is known in parts only. */
+const PART_FULL = 0.8;
+const PART_SHARED = [0.2, 0.3];
 const CELL = 0.02;
 const grids = frames.map(f => {
   const [w, h] = [Math.max(1, Math.ceil(f.length / CELL)), Math.ceil(height / CELL)];
@@ -315,6 +319,7 @@ frames.forEach((f, n) => {
       }
     }
     const drawn = own.slice();
+    const parts = [];
     for (let turn = 0; turn < 8; turn++) {
       const score = own.map((v, c) => (taken[c] || looked[c] ? -1 : v - other[c] - (kind === 'door' ? -0.4 : 0.6) * (some[c] - v - other[c]) - 0.15 * (1 - Math.min(1, some[c]))));
       const r = bestRectangle(score, w, h);
@@ -362,9 +367,25 @@ frames.forEach((f, n) => {
       }
       const proud = middle(fronts) - wallAt;
       if (process.env.SHOW) console.log('proud', proud.toFixed(2), f.slot, n, kind, fits && mine >= rule.full * seen ? 'YES' : 'no', [from, to, low, high].map(v => v.toFixed(2)).join(' '), 'full', (mine / seen).toFixed(2), 'wall', (wall / seen).toFixed(2));
+      if (kind === 'curtain' && mine >= PART_FULL * seen) parts.push({ from, to, low: r.y0 * S * CELL, high });
       if (!fits || mine < rule.full * seen || proud > (PROUD[kind] ?? 9)) continue;
       for (let y = Math.round(low / S / CELL); y < r.y1; y++) for (let x = Math.round(from / S / CELL); x < Math.min(w, Math.round(to / S / CELL)); x++) taken[y * w + x] = 1;
       known.push({ kind, from, to: Math.min(f.length, to), low, high: Math.min(height, high) });
+    }
+    // a curtain hangs straight down from one rail: as high as the highest of its parts, and as wide as all of them
+    for (const one of known.filter(k => k.kind === kind && kind === 'curtain')) {
+      const all = { ...one };
+      for (let more = true; more;) {
+        more = false;
+        for (const o of parts) {
+          if (o.from >= all.from && o.to <= all.to && o.high <= all.high) continue;
+          if (Math.min(all.to, o.to) - Math.max(all.from, o.from) < PART_SHARED[0] || Math.min(all.high, o.high) - Math.max(all.low, o.low) < PART_SHARED[1]) continue;
+          Object.assign(all, { from: Math.min(all.from, o.from), to: Math.min(f.length, Math.max(all.to, o.to)), high: Math.min(height, Math.max(all.high, o.high)) });
+          more = true;
+        }
+      }
+      // (not over what is something else)
+      if (known.every(k => k === one || shared(k, all) <= shared(k, one) + 0.1 * areaOf(k))) Object.assign(one, all);
     }
   }
   const surface = middle(Array.from(g.top).filter(v => v > -5));

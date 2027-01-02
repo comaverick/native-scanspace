@@ -170,8 +170,8 @@ vec3 paintOld(vec3 kept) {
 }
 vec3 paintWall(vec3 seen, vec3 at, vec3 normal, vec3 eye, float slot) {
   bool sheet_ = slot > ${ON_SHEET - 1}.5;
-  // (where the walls have flat pictures, all else that is still drawn is no wall)
-  if (uWallSheets > 0.5 && !sheet_) return seen;
+  // (where the walls have flat pictures, no patch that is still drawn is wall)
+  if (uWallSheets > 0.5 && !sheet_ && abs(slot + 1.0) > 0.25) return seen;
   if (sheet_) slot -= ${ON_SHEET}.0;
   float wall = -1.0;
   float limit = slot < -0.5 ? 0.18 : 100.0;

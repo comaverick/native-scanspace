@@ -308,6 +308,229 @@ function nearestSurface(chunks, owners, box, scraps) {
 }
 
 /**
+ * The cheapest cut between two ends (Dinic's maximum flow). `a[i]`, `b[i]`: how much node i hangs on each end;
+ * `links`: [from, to, how much, ...], as much both ways. Returns 1 for the nodes that stay with end a.
+ */
+function cheapestCut(a, b, links) {
+  const n = a.length;
+  const [S, T] = [n, n + 1];
+  const FINE = 1000;
+  const head = new Int32Array(n + 2).fill(-1);
+  const edges = (n + links.length / 3) * 2 + n * 2;
+  const next = new Int32Array(edges);
+  const to = new Int32Array(edges);
+  const room = new Int32Array(edges);
+  let m = 0;
+  const link = (u, v, there, back) => {
+    to[m] = v; room[m] = there; next[m] = head[u]; head[u] = m++;
+    to[m] = u; room[m] = back; next[m] = head[v]; head[v] = m++;
+  };
+  for (let i = 0; i < n; i++) {
+    link(S, i, Math.round(a[i] * FINE), 0);
+    link(i, T, Math.round(b[i] * FINE), 0);
+  }
+  for (let k = 0; k < links.length; k += 3) link(links[k], links[k + 1], Math.round(links[k + 2] * FINE), Math.round(links[k + 2] * FINE));
+  const level = new Int32Array(n + 2);
+  const at = new Int32Array(n + 2);
+  const queue = new Int32Array(n + 2);
+  const path = [];
+  const reach = () => {
+    level.fill(-1);
+    level[S] = 0;
+    queue[0] = S;
+    for (let i = 0, many = 1; i < many; i++) for (let e = head[queue[i]]; e >= 0; e = next[e]) {
+      if (room[e] > 0 && level[to[e]] < 0) { level[to[e]] = level[queue[i]] + 1; queue[many++] = to[e]; }
+    }
+    return level[T] >= 0;
+  };
+  while (reach()) {
+    at.set(head);
+    path.length = 0;
+    for (let u = S; ;) {
+      if (u === T) {
+        let least = Infinity;
+        for (const e of path) least = Math.min(least, room[e]);
+        let back = 0;
+        path.forEach((e, k) => { room[e] -= least; room[e ^ 1] += least; if (!room[e] && !back) back = k + 1; });
+        path.length = back - 1;
+        u = path.length ? to[path[path.length - 1]] : S;
+      }
+      while (at[u] >= 0 && !(room[at[u]] > 0 && level[to[at[u]]] === level[u] + 1)) at[u] = next[at[u]];
+      if (at[u] >= 0) { path.push(at[u]); u = to[at[u]]; continue; }
+      if (u === S) break;
+      level[u] = -1;
+      path.pop();
+      u = path.length ? to[path[path.length - 1]] : S;
+    }
+  }
+  return Uint8Array.from(a, (_, i) => (level[i] >= 0 ? 1 : 0));
+}
+
+// Where pieces touch, the nearest scanned surface can be the neighbour's: a strip of the chair would stay with the desk, a
+// cloth hanging off the rack with the shelf. So the splats of a piece are put in groups, close together and of like colour,
+// and a small group goes with the piece it touches most; then two pieces that touch are parted where they hang together
+// least
+const TOUCH = 0.035;         // m
+const TOUCHING = 10;         // the nearest splats looked at
+const LIKE = 0.14;           // colours this far apart (of 1) hardly count as like
+const TOGETHER = 0.35;
+const OWN_HOLD = 1.5;        // its own piece counts for more: only what clearly hangs on another goes there
+const BODY = 0.12;           // a group with this much of its piece is the piece itself
+const SEEN = 70;             // (of 255; a fainter splat goes with the clear one beside it)
+const PART_CELL = 0.04;
+const PART_REACH = 3;        // (cells) only what lies this near the other piece can change hands
+const PART_HOLD = 0.1;
+const PART_CONTACT = 3;
+function keepTogether(splats, owners, count) {
+  const P = splats.places;
+  const C = splats.colours;
+  const grid = new Map();
+  const key = (x, y, z) => ((x + 2048) * 4096 + y + 2048) * 4096 + z + 2048;
+  const cellOf = (i, k) => Math.floor(P[i * 3 + k] / TOUCH);
+  const clear = [];
+  const faint = [];
+  for (let i = 0; i < owners.length; i++) {
+    if (!owners[i]) continue;
+    if (C[i * 4 + 3] <= SEEN) { faint.push(i); continue; }
+    const k = key(cellOf(i, 0), cellOf(i, 1), cellOf(i, 2));
+    const cell = grid.get(k);
+    if (cell) cell.push(clear.length); else grid.set(k, [clear.length]);
+    clear.push(i);
+  }
+  /** Calls `take(number in clear, distance squared)` for the clear splats within reach of splat i. */
+  const around = (i, take) => {
+    const [x, y, z] = [cellOf(i, 0), cellOf(i, 1), cellOf(i, 2)];
+    for (let a = x - 1; a <= x + 1; a++) for (let b = y - 1; b <= y + 1; b++) for (let c = z - 1; c <= z + 1; c++) {
+      for (const n of grid.get(key(a, b, c)) || []) {
+        const j = clear[n];
+        const d = (P[i * 3] - P[j * 3]) ** 2 + (P[i * 3 + 1] - P[j * 3 + 1]) ** 2 + (P[i * 3 + 2] - P[j * 3 + 2]) ** 2;
+        if (d < TOUCH * TOUCH && j !== i) take(n, d);
+      }
+    }
+  };
+  const to = new Int32Array(clear.length * TOUCHING).fill(-1);
+  const how = new Float32Array(clear.length * TOUCHING);
+  const root = Int32Array.from(clear, (_, n) => n);
+  const find = n => { while (root[n] !== n) n = root[n] = root[root[n]]; return n; };
+  const best = new Float64Array(TOUCHING);
+  clear.forEach((i, n) => {
+    const at = n * TOUCHING;
+    let many = 0;
+    around(i, (m, d) => {
+      if (many === TOUCHING && d >= best[many - 1]) return;
+      let s = many < TOUCHING ? many++ : many - 1;
+      for (; s > 0 && best[s - 1] > d; s--) { best[s] = best[s - 1]; to[at + s] = to[at + s - 1]; }
+      best[s] = d;
+      to[at + s] = m;
+    });
+    for (let s = 0; s < many; s++) {
+      const j = clear[to[at + s]];
+      const off = (Math.abs(C[i * 4] - C[j * 4]) + Math.abs(C[i * 4 + 1] - C[j * 4 + 1]) + Math.abs(C[i * 4 + 2] - C[j * 4 + 2])) / 765 / LIKE;
+      how[at + s] = Math.exp(-off * off) * (1 - Math.sqrt(best[s]) / TOUCH * 0.7);
+      if (owners[i] === owners[j] && how[at + s] > TOGETHER) root[find(n)] = find(to[at + s]);
+    }
+  });
+  const size = new Int32Array(clear.length);
+  const total = new Int32Array(count + 1);
+  const largest = new Int32Array(count + 1);
+  clear.forEach((i, n) => { size[find(n)]++; total[owners[i]]++; });
+  clear.forEach((i, n) => { largest[owners[i]] = Math.max(largest[owners[i]], size[n]); });
+  const touches = new Map();      // small group: [[other group, how much], ...]
+  const small = n => size[n] < largest[owners[clear[n]]] && size[n] <= BODY * total[owners[clear[n]]];
+  const note = (a, b, much) => {
+    if (!small(a)) return;
+    if (!touches.has(a)) touches.set(a, new Map());
+    touches.get(a).set(b, (touches.get(a).get(b) || 0) + much);
+  };
+  for (let n = 0; n < clear.length; n++) {
+    for (let s = n * TOUCHING; s < (n + 1) * TOUCHING && to[s] >= 0; s++) {
+      const [a, b] = [find(n), find(to[s])];
+      if (a !== b) { note(a, b, how[s]); note(b, a, how[s]); }
+    }
+  }
+  const now = Uint8Array.from(clear, i => owners[i]);      // of each group's first
+  const pull = new Float32Array(count + 1);
+  for (let round = 0; round < 12; round++) {
+    const moved = [];
+    for (const [a, others] of touches) {
+      pull.fill(0);
+      for (const [b, much] of others) pull[now[b]] += much;
+      pull[owners[clear[a]]] *= OWN_HOLD;
+      const most = pull.indexOf(Math.max(...pull));
+      if (pull[most] > pull[now[a]] * 1.01) moved.push([a, most]);
+    }
+    if (!moved.length) break;
+    for (const [a, piece] of moved) now[a] = piece;
+  }
+  const piece = Uint8Array.from(clear, (_, n) => now[find(n)]);
+  partPieces(splats, clear, piece, to, how, count);
+  const goes = faint.map(i => {
+    let [near, goesTo] = [Infinity, owners[i]];
+    around(i, (n, d) => { if (d < near && owners[clear[n]] === owners[i]) { near = d; goesTo = piece[n]; } });
+    return goesTo;
+  });
+  faint.forEach((i, n) => { owners[i] = goes[n]; });
+  clear.forEach((i, n) => { owners[i] = piece[n]; });
+}
+
+/** Parts touching pieces where they hang together least: changes `piece` (of each splat in `clear`). `to`, `how`: each
+ * one's nearest neighbours and how much it hangs on them. */
+function partPieces(splats, clear, piece, to, how, count) {
+  if (!clear.length) return;
+  const P = splats.places;
+  const low = [0, 1, 2].map(k => clear.reduce((l, i) => Math.min(l, P[i * 3 + k]), Infinity) - (PART_REACH + 1) * PART_CELL);
+  const [w, h, d] = [0, 1, 2].map(k => Math.ceil((clear.reduce((l, i) => Math.max(l, P[i * 3 + k]), -Infinity) - low[k]) / PART_CELL) + PART_REACH + 2);
+  const cell = Int32Array.from(clear, i => Math.floor((P[i * 3] - low[0]) / PART_CELL) + w * (Math.floor((P[i * 3 + 1] - low[1]) / PART_CELL) + h * Math.floor((P[i * 3 + 2] - low[2]) / PART_CELL)));
+  /** The cells within reach of a piece. */
+  const nearPiece = q => {
+    let mask = new Uint8Array(w * h * d);
+    clear.forEach((_, n) => { if (piece[n] === q) mask[cell[n]] = 1; });
+    for (const step of [1, w, w * h]) {
+      const wide = mask.slice();
+      for (let c = PART_REACH * step; c < mask.length - PART_REACH * step; c++) if (mask[c]) for (let k = -PART_REACH; k <= PART_REACH; k++) wide[c + k * step] = 1;
+      mask = wide;
+    }
+    return mask;
+  };
+  const first = piece.slice();
+  const number = new Int32Array(clear.length);
+  for (let pass = 0; pass < 2; pass++) {
+    const contact = new Float64Array((count + 1) * (count + 1));
+    for (let n = 0; n < clear.length; n++) for (let s = n * TOUCHING; s < (n + 1) * TOUCHING && to[s] >= 0; s++) {
+      const [p, q] = [piece[n], piece[to[s]]];
+      if (p !== q) contact[Math.min(p, q) * (count + 1) + Math.max(p, q)] += how[s];
+    }
+    const pairs = Array.from(contact.keys()).filter(c => contact[c] >= PART_CONTACT).sort((p, q) => contact[q] - contact[p]);
+    let moved = 0;
+    for (const pair of pairs) {
+      const [A, B] = [Math.floor(pair / (count + 1)), pair % (count + 1)];
+      const [nearA, nearB] = [nearPiece(A), nearPiece(B)];
+      number.fill(-1);
+      const here = [];
+      for (let n = 0; n < clear.length; n++) if ((piece[n] === A && nearB[cell[n]]) || (piece[n] === B && nearA[cell[n]])) number[n] = here.push(n) - 1;
+      const a = Float64Array.from(here, n => (first[n] === A ? PART_HOLD : 0));
+      const b = Float64Array.from(here, n => (first[n] === B ? PART_HOLD : 0));
+      const links = [];
+      for (let n = 0; n < clear.length; n++) for (let s = n * TOUCHING; s < (n + 1) * TOUCHING && to[s] >= 0; s++) {
+        const [p, q] = [number[n], number[to[s]]];
+        if (p >= 0 && q >= 0) links.push(p, q, how[s]);
+        else if (p >= 0 || q >= 0) {
+          const other = piece[p >= 0 ? to[s] : n];
+          if (other === A) a[p >= 0 ? p : q] += how[s];
+          else if (other === B) b[p >= 0 ? p : q] += how[s];
+        }
+      }
+      const stays = cheapestCut(a, b, links);
+      here.forEach((n, k) => {
+        const goesTo = stays[k] ? A : B;
+        if (piece[n] !== goesTo) { piece[n] = goesTo; moved++; }
+      });
+    }
+    if (!moved) return;
+  }
+}
+
+/**
  * `owners`: the piece each splat belongs to, its number in `ids` + 1, or 0 for the room's own surface; `loose`: how far
  * each lies from its piece's scanned surface, for dropWallBits. `triangles` maps a piece's
  * id to its [{ chunk, triangles }]; `polygon` is the room's outline, `ground(x, z)` its floor height;
@@ -334,6 +557,7 @@ export function splatOwners(splats, chunks, ids, triangles, polygon, ground, cei
     loose[i] = own;
   }
   dropFloorSpecks(splats, out, ground);
+  keepTogether(splats, out, ids.length);
   return { owners: out, loose };
 }
 

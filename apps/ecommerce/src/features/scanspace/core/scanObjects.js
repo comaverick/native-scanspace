@@ -2131,27 +2131,37 @@ function scannedGap(a, b) {
   return best;
 }
 
+/** Narrower than this, what the cloud cut off a piece ("<its id>-b") is no chair: */
+const OWN_MIN_SIDE = 0.35;
+/** Whether one of two pieces is a mere slice of the other: the side of a tower of drawers, the pillows of a bed. */
+const oneThing = (a, b) => [[a, b], [b, a]].some(([slice, whole]) => !!whole.scanSourceId && slice.scanSourceId === `${whole.scanSourceId}-b`
+  && Math.min(slice.dimensions.width, slice.dimensions.depth) < OWN_MIN_SIDE);
+
 /**
- * The other small pieces that lay with this one in the scan (each within JOINED_GAP of the next), and have not been
- * moved apart from it since. They keep their own ids: only moves and turns are shared, so saved rooms and the cloud's
+ * The other small pieces that lay with this one in the scan (each within JOINED_GAP of the next), and the slices cut off
+ * it, that have not been moved apart from it since. They keep their own ids: only moves and turns are shared, so saved rooms and the cloud's
  * patches stay as they are.
  * @param pose where the piece stood before the change, when `item` already has it
  */
 export function joinedPieces(item, items, pose = item) {
-  const small = o => o.scanOrigin && o.dimensions.height <= JOINED_MAX_HEIGHT && Math.max(o.dimensions.width, o.dimensions.depth) <= JOINED_MAX_SIDE;
-  if (!small(item)) return [];
+  if (!item.scanOrigin) return [];
+  const small = o => o.dimensions.height <= JOINED_MAX_HEIGHT && Math.max(o.dimensions.width, o.dimensions.depth) <= JOINED_MAX_SIDE;
+  const together = (a, b) => oneThing(a, b) || (small(a) && small(b) && scannedGap(a, b) <= JOINED_GAP);
   const turn = pose.rotation - item.scanOrigin.rotation;
   const still = items.filter(o => {
-    if (o.id === item.id || !small(o)) return false;
+    if (o.id === item.id || !o.scanOrigin) return false;
     const at = carried({ position: o.scanOrigin, rotation: o.scanOrigin.rotation }, { position: item.scanOrigin, rotation: 0 }, { position: pose.position, rotation: turn });
     return Math.hypot(at.x - o.position.x, at.z - o.position.z) < 0.03 && Math.abs(at.rotation - o.rotation) < 0.02;
   });
   const joined = [item];
   for (let i = 0; i < joined.length; i++) {
-    for (const o of still) if (!joined.includes(o) && scannedGap(joined[i], o) <= JOINED_GAP) joined.push(o);
+    for (const o of still) if (!joined.includes(o) && together(joined[i], o)) joined.push(o);
   }
   return joined.slice(1);
 }
+
+/** The slices in `items` that were cut off `item` and still stand with it: they leave the room and come back together. */
+export const slicesOf = (item, items) => joinedPieces(item, items).filter(o => oneThing(o, item));
 
 /** Where something lands when it goes along with a piece that went from one pose to another. */
 export function carried(thing, from, to) {
@@ -2578,6 +2588,7 @@ export function wallBulges(chunks, floorPolygon, hidden, pieces, fill = null) {
 }
 
 const STRAY_MAX_TRIANGLES = 40;
+const STRAY_WALL_TRIANGLES = 200; // (some 20 x 20 cm)
 const STRAY_MARGIN_M = 0.1;
 const STRAY_GAP_M = 0.015;
 /** Loose scraps (looseScraps): smaller than this, and reaching higher than this. */
@@ -2590,16 +2601,17 @@ const SCRAP_LOW_M = 0.06;
  * air in front of the hole fill. Islands are found across chunks (corners joined at the same spot, 2 mm), so a wall
  * bit that only looks loose in its own photo's chunk stays. The scanned floor is never taken.
  * keepFlush false: flush islands go too (round a piece standing against a wall, whose wall fill shows behind them).
+ * onWall(x, z), with that: larger ones go as well where they lie against a wall all over, and nearly all in the spots.
  * @param {Array<Uint8Array|null>} hidden triangles already hidden, per chunk
  * @param {Array<{scanOrigin: {x: number, z: number, rotation: number}, dimensions: {width: number, depth: number, height: number}}>} spots
  * @returns {Array<{chunk: number, triangles: Uint32Array}>}
  */
-export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keepFlush = true } = {}) {
+export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keepFlush = true, onWall = null } = {}) {
   if (!spots.length) return [];
   const map = scanMap(chunks), { mid, chunkOf, first, firstV, start, list, byCorner } = map;
   const inSpot = inSpots(spots, margin);
   const off = flatMarks(map, hidden);
-  const islands = islandsOf(map, off);
+  const islands = islandsOf(map, off, onWall ? STRAY_WALL_TRIANGLES : STRAY_MAX_TRIANGLES);
   // the bits of small islands in the spots (islands over everything that still shows, joined by corners at the same spot)
   const loose = new Map();
   for (const n of trianglesIn(map, inSpot.boxes)) {
@@ -2608,6 +2620,11 @@ export function strayBits(chunks, hidden, spots, { margin = STRAY_MARGIN_M, keep
     const it = islands.of(n);
     if (loose.has(it)) loose.get(it).push(n);
     else loose.set(it, [n]);
+  }
+  for (const [it, tris] of loose) {
+    if (it.length <= STRAY_MAX_TRIANGLES) continue;
+    if (tris.length >= it.length * 0.8 && it.every(n => onWall(mid[n * 3], mid[n * 3 + 2]))) loose.set(it, it);
+    else loose.delete(it);
   }
   if (!keepFlush) return partsOf(map, [...loose.values()].flat());
   // a small island flush with a bigger surface is a bit of that wall the cut split off (the hole fill behind it may
@@ -2677,12 +2694,12 @@ function inSpots(spots, margin) {
 }
 
 /** Islands of the triangles that show (`off`: those that do not), by `scanMap`'s numbers: looked at only as far as asked. */
-function islandsOf(map, off) {
+function islandsOf(map, off, most = STRAY_MAX_TRIANGLES) {
   const { corner, start, list } = map;
   const SMALL = 1, BIG = 2, OPEN = 3;
   const state = new Uint8Array(map.total);
   const of = new Map();
-  /** No more than STRAY_MAX_TRIANGLES triangles in `n`'s island. */
+  /** No more than `most` triangles in `n`'s island. */
   const small = n => {
     if (state[n]) return state[n] === SMALL;
     const island = [n];
@@ -2694,7 +2711,7 @@ function islandsOf(map, off) {
         for (let j = start[s]; j < start[s + 1]; j++) {
           const m = list[j];
           if (off[m] || state[m] === OPEN) continue;
-          if (state[m] === BIG || island.length === STRAY_MAX_TRIANGLES) {
+          if (state[m] === BIG || island.length === most) {
             big = true;
             break;
           }

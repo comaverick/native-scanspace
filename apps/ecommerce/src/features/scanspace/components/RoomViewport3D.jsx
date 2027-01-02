@@ -79,7 +79,9 @@ void main() {
   vec3 over = max(vec3(0.0), lit - 0.85);
   vec3 knee = 0.85 + 0.15 * (over / (0.15 + over));
   vec3 tex = clamp(mix(lit, knee, step(vec3(0.85), lit)), 0.0, 1.0);
-  vec3 outCol = uShowPaint > 0.5 ? paintWall(tex, vAt, vNormal_, cameraPosition, -1.0) : tex;
+  // (beside the walls' flat pictures the scan is wall only where they are open: its ragged edge round a window)
+  bool wall_ = uShowPaint > 0.5 && (uWallSheets < 0.5 || (vSheet < -0.2 && vNormal_.y < 0.7));
+  vec3 outCol = wall_ ? paintWall(tex, vAt, vNormal_, cameraPosition, -1.0) : tex;
   // With filled room surfaces behind, the scanned walls/floor/ceiling fade out where they stop
   gl_FragColor = vec4(outCol, uFeather > 0.5 ? smoothstep(0.0, 1.0, vFade) : 1.0);
 }
@@ -2525,7 +2527,8 @@ export function RoomViewport3D({
           const cut = buildScanCutout(chunks, [...scanObjects.triangles.values(), ...(scanObjects.loose ? scanObjects.loose.values() : []), ...leftSpots.map(id => scanObjects.under.get(id)), ...ghostsOf(leftSpots.filter(id => !isLow(id))), ...lowGhosts]);
           yield;
           // and the loose bits each moved piece left floating in its spot (round a mat they are things beside it)
-          cutParts(chunks, cut, strayBits(chunks, cut, moved.filter(item => !isLow(item.scanSourceId))));
+          const emptied = moved.filter(item => !isLow(item.scanSourceId));
+          cutParts(chunks, cut, strayBits(chunks, cut, emptied));
           yield;
           // and the scraps of its scanned surface that would stick out of crisp furniture
           if (crisp) cutParts(chunks, cut, ghosts.get('crisp'));
@@ -2533,8 +2536,17 @@ export function RoomViewport3D({
           if (scanFloor?.found.colourChecked) cutParts(chunks, cut, bitsLeftLying(chunks, scanFloor.found, moved.map(item => ({ parts: scanObjects.triangles.get(item.scanSourceId), height: item.dimensions.height }))));
           yield;
           // and the wall where it swells out into the furniture against it (the piece's wall fill shows behind)
-          const pieces = room.placedProducts.filter(item => item.kind === 'scanned' && item.scanOrigin && item.dimensions);
+          // (as scanned: behind a deleted piece too)
+          const pieces = scanObjects.objects.filter(item => item.scanOrigin && item.dimensions);
           cutParts(chunks, cut, wallBulges(chunks, scanObjects.polygon || room.floorPolygon, cut, pieces));
+          // and before a clean flat wall every small bit that now ends in an emptied spot: a pipe or a cable goes on past it
+          if (chunks.some(chunk => chunk.sheet)) {
+            yield;
+            const shows = chunks.map((chunk, c) => (chunk.sheet ? chunk.sheet.triangles.map((on, t) => on || (cut[c]?.[t] ?? 0)) : cut[c]));
+            const outline = scanObjects.polygon || room.floorPolygon;
+            const onWall = (x, z) => outline.some((a, i) => segmentDistance({ x, z }, a, outline[(i + 1) % outline.length]) < 0.12);
+            cutParts(chunks, cut, strayBits(chunks, shows, emptied, { keepFlush: false, onWall }));
+          }
           return cut;
         };
         scanKey = `${scanObjects.source}|${leftSpots.join(',')}|${crisp ? 'crisp' : ''}`;

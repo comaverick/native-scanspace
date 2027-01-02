@@ -15,7 +15,7 @@ import { fetchNewerStage2, getScanCloudSyncState, pickUpFinishedCloudResult, sub
 import { clone, estimateRoom, material, placementValid, roomCenter, scannedPlacementValid, surfaceAreas } from '@/features/scanspace/core/domain';
 import { paintFinishes } from '@/features/scanspace/core/finishCatalog';
 import { productLook, productObject } from '@/features/scanspace/core/roomProducts';
-import { carryJoined, isMovedFromScan } from '@/features/scanspace/core/scanObjects';
+import { carried, carryJoined, isMovedFromScan, slicesOf } from '@/features/scanspace/core/scanObjects';
 import { isCabinetWall } from '@/features/scanspace/core/wallPaint';
 import { exportJsonFile, sampleRoom, useScanSpaceStore } from '@/features/scanspace/store';
 import { randomUuid } from '@/lib/crypto';
@@ -277,8 +277,9 @@ export default function RoomEditorScreen() {
     safeEdit(r => {
       const item = r.placedProducts.find(o => o.id === id);
       if (!item) return;
-      r.placedProducts = r.placedProducts.filter(o => o.id !== id);
-      r.storedProducts = [...(r.storedProducts || []), item];
+      const gone = [item, ...slicesOf(item, r.placedProducts)];
+      r.placedProducts = r.placedProducts.filter(o => !gone.includes(o));
+      r.storedProducts = [...(r.storedProducts || []), ...gone];
     });
     select('floor');
     setNotice('Put away in storage. Place it again from Storage.');
@@ -293,8 +294,12 @@ export default function RoomEditorScreen() {
         const c = roomCenter(r);
         placed.position = { ...placed.position, x: c.x, z: c.z };
       }
-      r.storedProducts = r.storedProducts.filter(o => o.id !== id);
-      r.placedProducts = [...r.placedProducts, placed];
+      const slices = slicesOf(item, r.storedProducts);
+      r.storedProducts = r.storedProducts.filter(o => o !== item && !slices.includes(o));
+      r.placedProducts = [...r.placedProducts, placed, ...slices.map(o => {
+        const { rotation, ...at } = carried(o, item, placed);
+        return { ...clone(o), position: { ...o.position, ...at }, rotation };
+      })];
     });
     select(id);
   }
@@ -909,7 +914,8 @@ export default function RoomEditorScreen() {
                   </Pressable>
                   <Pressable onPress={() => {
               safeEdit(r => {
-                r.placedProducts = r.placedProducts.filter(o => o.id !== selectedObject.id);
+                const gone = [selectedObject, ...slicesOf(selectedObject, r.placedProducts)].map(o => o.id);
+                r.placedProducts = r.placedProducts.filter(o => !gone.includes(o.id));
               });
               select('floor');
             }} style={[styles.smallActionBtn, {

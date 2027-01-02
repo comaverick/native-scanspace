@@ -46,6 +46,7 @@ NEAR = 0.3           # m: behind what stands this close before a surface no phot
 CORNER = 0.12        # m: scan so near two surfaces, both distances together, is their rounded corner
 ROUND = 0.3          # m: ...or this near, where it has the colour of one of them
 PIPE_OUT = 0.2       # m: a pipe up a corner stands out no farther
+SHADE = 0.2          # (log) ...the hue of a shade in the corner under the ceiling differs from the wall's by no more
 EDGE = 0.05          # m: so near a wall's end the scan's own colour is not asked
 RIM = 0.16           # m: so near its end a ceiling's picture may show the wall under it
 OTHER = (0.15, 0.7)  # (log) a hue, a light so far from the rest of a patch: both together tell another thing
@@ -221,9 +222,9 @@ def looks_like(S, P, N, colour, elsewhere, haunted, pipes):
     flat = (np.abs(d) < ON) & facing & ~pipes
     on = count(flat) > 0
     clean, known = toned(flat & shown & ~haunted)
-    def usual(a):
-        """What most of the surface half a metre round a cell is like."""
-        a = spread_in(a.astype(np.float32).reshape(h, w, -1), known)[::2, ::2]
+    def usual(a, there=known):
+        """What most of the surface (where it is `there`) half a metre round a cell is like."""
+        a = spread_in(a.astype(np.float32).reshape(h, w, -1), there)[::2, ::2]
         return cv2.resize(ndimage.median_filter(a, (13, 13, 1)), (w, h), interpolation=cv2.INTER_LINEAR).reshape(h, w, -1)
     plain = np.abs(clean - usual(clean)).max(-1)
     # each point's colour beside the surface's round it: another hue, lighter or darker
@@ -270,8 +271,11 @@ def looks_like(S, P, N, colour, elsewhere, haunted, pipes):
             size[k] = 0; wrong |= label == k
     gone = (size > 0.06)[label]
     # (right up to where the scan has the surface: its own edge shows, not a line drawn round it)
-    # (its frame too: the scan has that sharp, the photos show it from all sides)
-    frame = ndimage.binary_closing(known & (plain > 0.25))
+    # (its frame too: the scan has that sharp, the photos show it from all sides. It has another colour than the wall a little
+    # farther off: what is but lighter or darker is the wall in the window's light)
+    beside = clean - usual(clean, known & ~ndimage.binary_dilation(gone, iterations=5))
+    lit = beside.mean(-1)
+    frame = ndimage.binary_closing(known & (np.abs(beside).max(-1) > 0.25) & ((np.abs(beside - lit[..., None]).max(-1) > 0.1) | (np.abs(lit) > 0.5)))
     gone = ndimage.binary_dilation(gone, iterations=7, mask=(~on & ~wrong) | frame) if not above else gone
     if not above:
         # an open doorway: nothing at all scanned from the floor up, as wide and high as a door
@@ -849,6 +853,7 @@ def rounded_corners(surfaces, P, N, colour, haunted):
     at = np.nonzero((near | wide) & before & np.isfinite(colour[:, 0]))[0]
     if not len(at): return near, pipes, wide
     other = np.ones(len(at), bool); like = np.zeros(len(at), bool)
+    top = next((i for i, S in enumerate(surfaces) if S['name'] == 'ceiling'), -1)
     for i, S in enumerate(surfaces):
         w, h = np.ceil(S['size'] / CELL).astype(int)
         def cells(k):
@@ -860,7 +865,9 @@ def rounded_corners(surfaces, P, N, colour, haunted):
         k = (two[at] == i).any(1)
         d = LOG(colour[at[k]]) - tone[cells(at[k])]; light = d.mean(1)
         hue = np.abs(d - light[:, None]).max(1)
-        other[k] &= (np.abs(light) > 0.5) | (hue > 0.2)
+        # (under the ceiling what is but darker than both is a dark wall's shade there: a moulding is pale or of another hue)
+        shade = (two[at[k]] == top).any(1) & (light < 0) & (hue < SHADE)
+        other[k] &= ((np.abs(light) > 0.5) & ~shade) | (hue > 0.2)
         like[k] |= (np.abs(light) < 0.4) & (hue < 0.1)
     wide[at] &= like
     at, other = at[near[at]], other[near[at]]
